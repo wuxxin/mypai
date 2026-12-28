@@ -193,6 +193,60 @@ const POLICY_REFUSAL_PATTERNS: readonly RegExp[] = [
   /^ask denied\b/i,
 ];
 
+export type OmpApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo";
+
+const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set([
+  "always-ask",
+  "always-ask-cached",
+  "write",
+  "yolo",
+]);
+
+/** Safely read the effective `omp v19.8.15+` approval mode from `ctx.getApprovalMode()` or event payload. */
+export function resolveApprovalMode(ctx: unknown, event?: unknown): OmpApprovalMode | undefined {
+  if (ctx && typeof ctx === "object") {
+    const getter = (ctx as { getApprovalMode?: unknown }).getApprovalMode;
+    if (typeof getter === "function") {
+      try {
+        const mode = (getter as () => unknown).call(ctx);
+        if (typeof mode === "string" && VALID_APPROVAL_MODES.has(mode)) {
+          return mode as OmpApprovalMode;
+        }
+      } catch {
+        /* fail open when runtime lacks an active session */
+      }
+    }
+  }
+  if (event && typeof event === "object") {
+    const raw = (event as { approvalMode?: unknown }).approvalMode;
+    if (typeof raw === "string" && VALID_APPROVAL_MODES.has(raw)) {
+      return raw as OmpApprovalMode;
+    }
+  }
+  return undefined;
+}
+
+/** Map `omp` ApprovalMode onto Claude Code's `permission_mode` hook field. */
+export function toClaudePermissionMode(mode: OmpApprovalMode | undefined): string {
+  if (mode === "yolo") return "bypassPermissions";
+  if (mode === "write") return "acceptEdits";
+  return "default";
+}
+
+function isHookSkipped(reg: HookReg): boolean {
+  const raw = process.env.OMP_BRIDGE_SKIP_HOOKS?.trim();
+  if (!raw) return false;
+  const skipped = new Set(
+    raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  if (skipped.size === 0) return false;
+  const rawName = hookName(reg);
+  return skipped.has(rawName) || skipped.has(normalizeHookLabel(rawName));
+}
+
 export type ToolFailureKind = "policy_refusal" | "tool_error";
 
 export interface ClassifiedToolFailure {
@@ -311,6 +365,12 @@ export function buildHookSubprocessEnv(
     hookEnv.LIFEOS_HOOK_MODEL = LIGHTWEIGHT_HOOK_MODEL;
     hookEnv.LIFEOS_TOOLS_MODEL_NAME = LIGHTWEIGHT_TOOLS_MODEL_NAME;
     hookEnv.LIFEOS_TOOLS_MODEL_EFFORT = "off";
+  }
+  if (rawHook === PROMPT_PROCESSING_HOOK || label === "PromptProcessing") {
+    // Trim noisy follow-up inference on interactive turns unless caller explicitly opted in.
+    if (!hookEnv.LIFEOS_FOLLOWUP_MODEL?.trim()) {
+      hookEnv.LIFEOS_FOLLOWUP_MODEL = "off";
+    }
   }
   return hookEnv;
 }
@@ -927,11 +987,15 @@ function syncTranscriptMirror(ctx: unknown, state: MirrorState, fallbackSid?: st
 
 function forEvent(event: string): HookReg[] {
   // "*" and ".*" are both match-all; an empty matcher is normalized to "*" at parse time.
-  return registry.filter((r) => r.event === event && (r.matcher === "*" || r.matcher === ".*"));
+  return registry.filter(
+    (r) => r.event === event && (r.matcher === "*" || r.matcher === ".*") && !isHookSkipped(r),
+  );
 }
 
 function forTool(event: string, ccName: string): HookReg[] {
-  return registry.filter((r) => r.event === event && matcherToRegex(r.matcher).test(ccName));
+  return registry.filter(
+    (r) => r.event === event && matcherToRegex(r.matcher).test(ccName) && !isHookSkipped(r),
+  );
 }
 
 function toolCcName(name: string): string {
@@ -1210,7 +1274,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     captureCtx(ctx);
     const info = readToolCall(event);
     if (!info) return;
-    log({ event: "tool_call", tool: info.name });
+    const approvalMode = resolveApprovalMode(ctx, event);
+    log({ event: "tool_call", tool: info.name, ...(approvalMode ? { approval_mode: approvalMode } : {}) });
     tTools += 1;
     const ccName = toolCcName(info.name);
     const regs = forTool("PreToolUse", ccName);
@@ -1225,7 +1290,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
       transcript_path: transcriptPathFor(ctx),
       cwd: process.cwd(),
       hook_event_name: "PreToolUse",
-      permission_mode: "default",
+      permission_mode: toClaudePermissionMode(approvalMode),
+      ...(approvalMode ? { approval_mode: approvalMode } : {}),
       source: "omp",
       tool_use_id: info.toolCallId,
     }, { tool: info.name });
@@ -1297,6 +1363,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     );
     const sid = resolveSessionId(ctx);
     const mirror = transcriptPathFor(ctx);
+    const approvalMode = resolveApprovalMode(ctx, event);
     await dispatch(ccEvent, forTool(ccEvent, toolCcName(info.name)), classified
       ? {
           tool_name: toolCcName(info.name),
@@ -1308,6 +1375,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
           transcript_path: mirror,
           cwd: process.cwd(),
           hook_event_name: "PostToolUseFailure",
+          ...(approvalMode ? { approval_mode: approvalMode } : {}),
           tool_use_id: info.toolCallId,
         }
       : {
@@ -1319,7 +1387,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
           transcript_path: mirror,
           cwd: process.cwd(),
           hook_event_name: "PostToolUse",
-          permission_mode: "default",
+          permission_mode: toClaudePermissionMode(approvalMode),
+          ...(approvalMode ? { approval_mode: approvalMode } : {}),
           source: "omp",
           tool_use_id: info.toolCallId,
         }, { tool: info.name });
@@ -1491,12 +1560,15 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     captureCtx(ctx);
     const e = event as Record<string, unknown> | undefined;
     const toolName = typeof e?.toolName === "string" ? toolCcName(e.toolName) : "tool";
+    const approvalMode = resolveApprovalMode(ctx, e);
 
-    log({ event: "tool_approval_requested", tool: toolName });
+    log({ event: "tool_approval_requested", tool: toolName, ...(approvalMode ? { approval_mode: approvalMode } : {}) });
     await dispatch("PermissionRequest", forEvent("PermissionRequest"), {
       session_id: resolveSessionId(ctx),
       cwd: process.cwd(),
       hook_event_name: "PermissionRequest",
+      permission_mode: toClaudePermissionMode(approvalMode),
+      ...(approvalMode ? { approval_mode: approvalMode } : {}),
       tool_name: toolName,
       tool_input: {},
       tool_use_id: typeof e?.toolCallId === "string" ? e.toolCallId : undefined,
@@ -1540,6 +1612,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const blockerClearRegs = forTool("PostToolUse", toolName).filter(
       (r) => r.type === "command" && hookName(r) === "BlockerText.hook.ts",
     );
+    const approvalMode = resolveApprovalMode(ctx, e);
     if (blockerClearRegs.length > 0) {
       await dispatch("PostToolUse", blockerClearRegs, {
         tool_name: toolName,
@@ -1550,7 +1623,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         transcript_path: mirror,
         cwd: process.cwd(),
         hook_event_name: "PostToolUse",
-        permission_mode: "default",
+        permission_mode: toClaudePermissionMode(approvalMode),
+        ...(approvalMode ? { approval_mode: approvalMode } : {}),
         source: "omp",
         tool_use_id: toolUseId,
       }, { tool: toolName });

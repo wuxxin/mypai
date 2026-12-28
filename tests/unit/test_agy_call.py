@@ -295,3 +295,91 @@ def test_resolve_agy_transcript_path_enforces_uuid_and_brain_confinement(tmp_pat
     escape_link = brain_dir / "escape.jsonl"
     escape_link.symlink_to(outside_file)
     assert resolve_agy_transcript_path(transcript_path=escape_link, env=env) is None
+
+
+def test_agy_call_parity_flags_quiet_vs_silent_schema_max_tokens_and_ephemeral_telemetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+
+    from mypai.cli.telemetry import TurnTelemetry
+
+    fake_agy = _make_fake_agy(tmp_path)
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_AGY_PATH", str(fake_agy))
+    monkeypatch.delenv("MYPAI_PRINCIPAL_ROUTING", raising=False)
+    monkeypatch.delenv("OMP_VOICE", raising=False)
+    monkeypatch.delenv("MYPAI_CALL_ID", raising=False)
+    monkeypatch.delenv("MYPAI_PARENT_CALL_ID", raising=False)
+
+    # Invalid inline JSON schema and invalid --max-tokens fail fast with exit 2
+    assert agy_call.main(["--json-schema", "{not-json"]) == 2
+    capsys.readouterr()
+    assert agy_call.main(["--max-tokens", "-5"]) == 2
+    capsys.readouterr()
+
+    # --quiet disables voice without disabling principal routing; non-ephemeral exec propagates CL- IDs
+    class _ExecStop(BaseException):
+        pass
+
+    exec_cmd: list[str] = []
+    exec_env: dict[str, str] = {}
+
+    def _fake_execvpe(file: str, args: list[str], env: dict[str, str]) -> None:
+        del file
+        exec_cmd.clear()
+        exec_cmd.extend(args)
+        exec_env.clear()
+        exec_env.update(env)
+        raise _ExecStop
+
+    monkeypatch.setattr(os, "execvpe", _fake_execvpe)
+    schema = '{"type":"object","properties":{"status":{"type":"string"}}}'
+    with pytest.raises(_ExecStop):
+        agy_call.main(
+            [
+                "--quiet",
+                "--model",
+                "gemini-4-neon-high",
+                "--json-schema",
+                schema,
+                "--max-tokens",
+                "2048",
+                "-p",
+                "hello",
+            ]
+        )
+    assert exec_env["OMP_VOICE"] == "0"
+    assert "MYPAI_PRINCIPAL_ROUTING" not in exec_env
+    assert exec_env["MYPAI_MAX_OUTPUT_TOKENS"] == "2048"
+    assert exec_env["MYPAI_CALL_ID"].startswith("CL-")
+    assert exec_env["MYPAI_PARENT_CALL_ID"] == exec_env["MYPAI_CALL_ID"]
+    assert exec_cmd[exec_cmd.index("--model") + 1] == "gemini-4-neon-high"
+    assert exec_cmd[exec_cmd.index("--json-schema") + 1] == schema
+
+    # --ephemeral (non-workflow) runs subprocess with TurnTelemetry and try/finally cancelled guard
+    finish_calls: list[dict[str, Any]] = []
+    orig_finish = TurnTelemetry.finish
+
+    def _spy_finish(self: TurnTelemetry, **kwargs: Any) -> dict[str, Any]:
+        finish_calls.append(dict(kwargs))
+        return orig_finish(self, **kwargs)
+
+    def _interrupt_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(TurnTelemetry, "finish", _spy_finish)
+    monkeypatch.setattr(subprocess, "run", _interrupt_run)
+
+    with pytest.raises(KeyboardInterrupt):
+        agy_call.main(["--ephemeral", "-p", "interrupted"])
+    assert len(finish_calls) == 1
+    assert finish_calls[0]["status"] == "cancelled"
+
+    finish_calls.clear()
+    with pytest.raises(KeyboardInterrupt):
+        agy_call.main(["--workflow", "interrupted workflow"])
+    assert len(finish_calls) == 1
+    assert finish_calls[0]["status"] == "cancelled"

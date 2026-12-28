@@ -6,33 +6,51 @@ and `dagu-lifeos` bash wrappers with a single fail-closed, sandbox-aware CLI.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import yaml
 
 from mypai.cli.common import (
+    DEFAULT_EPHEMERAL_MAX_OUTPUT_TOKENS,
+    DEFAULT_PROBE_TIMEOUT_SECONDS,
+    EXIT_ERROR,
+    EXIT_NOT_FOUND,
+    EXIT_OK,
+    EXIT_TIMEOUT,
+    EXIT_USAGE,
     build_caller_env,
+    exit_code_to_telemetry_status,
+    extract_flag_value,
     extract_omp_json_text,
     find_real_binary,
     infer_caller_type,
     is_inside_sandbox,
+    normalize_json_schema_arg,
     parse_omp_events,
+    parse_positive_float_flag,
+    parse_positive_int_flag,
     reexec_in_sandbox,
 )
 from mypai.cli.shim_common import (
     LIFEOS_ROUTER_CLIENT_ID,
     ROUTER_CLIENT_ID_ENV,
 )
-from mypai.cli.telemetry import PARENT_CALL_ID_ENV, TurnTelemetry
+from mypai.cli.telemetry import (
+    MAX_OUTPUT_TOKENS_ENV,
+    TurnTelemetry,
+    propagate_call_env,
+)
 from mypai.defaults import DEFAULT_OMP_CLOUD_MODEL, default_lifeos_cwd, default_lifeos_dir
 
 
@@ -59,55 +77,26 @@ _EPHEMERAL_SYMLINKS = (
 )
 
 LOCAL_PERSONA_ENV = "MYPAI_OMP_LOCAL_PERSONA"
-
-
-class _RichTurnTelemetry(TurnTelemetry):
-    """TurnTelemetry subclass adding Phase 18 top-level metadata columns."""
-
-    def __init__(
-        self,
-        *,
-        title: str | None = None,
-        harness_call: str | None = None,
-        session_size_bytes: int | None = None,
-        cost_usd: float | None = None,
-        resolved_model: str | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.title: str | None = title
-        self.harness_call: str | None = harness_call
-        self.session_size_bytes: int | None = session_size_bytes
-        self.cost_usd: float | None = cost_usd
-        self.resolved_model: str | None = resolved_model
-
-    def _build_payload(self, **kwargs: Any) -> dict[str, Any]:
-        payload = super()._build_payload(**kwargs)
-        if self.title is not None:
-            payload["title"] = self.title
-        if self.harness_call is not None:
-            payload["harness_call"] = self.harness_call
-        if self.session_size_bytes is not None:
-            payload["session_size_bytes"] = self.session_size_bytes
-        if self.cost_usd is not None:
-            payload["cost_usd"] = self.cost_usd
-        if self.resolved_model is not None:
-            payload["resolved_model"] = self.resolved_model
-        return payload
+_MEDIA_MODEL_KINDS: frozenset[str] = frozenset({"image", "tts", "stt"})
 
 
 _USAGE = """Usage: omp-call --local|--cloud [options] [-- <omp-args...>]
 
-Required mode (mutually exclusive):
+Required mode (mutually exclusive; --probe defaults to --local if omitted):
   --local                     Run against local inference (MYPAI_CALLER_LLM=local)
   --cloud                     Run against cloud inference (MYPAI_CALLER_LLM=cloud; rejects --lifeos)
 
 Options:
+  --probe                     Fast liveness check (sandbox + omp binary + config/mount; no LLM turn)
+  --probe-timeout SEC         Timeout in seconds for --probe (default: 15)
   --lifeos                    Load LifeOS config & prompts (requires --local; selects --profile local-lifeos on host)
   --ephemeral                 Stateless run (memory.backend=off, --no-session, --only-mcp=local-tools)
   --silent                    Disable voice & principal routing (OMP_VOICE=0, MYPAI_PRINCIPAL_ROUTING=0)
   --quiet, --no-voice         Disable local TTS voice only (OMP_VOICE=0; keeps principal routing)
   --workflow                  Workflow mode (implies --ephemeral --silent, runs -p --mode=json, extracts final text)
+  -m, --model VAL             Explicit model identifier forwarded to omp (--model VAL)
+  --json-schema VAL           JSON schema string or file path (translated to omp --output-schema)
+  --max-tokens N              Explicit output-token budget (sets MYPAI_MAX_OUTPUT_TOKENS and ephemeral models.yml maxTokens)
   --rpc                       Run omp in headless RPC mode (--mode=rpc)
   --rpc-ui                    Run omp in headless RPC UI mode (--mode=rpc-ui --no-ui)
   --no-lifeos-prompt          Skip LifeOS startup prompt (CONSTITUTION.md + StartupContext files + LIFEOS_OMP_APPEND_SYSTEM.md)
@@ -131,11 +120,16 @@ Options:
 @dataclass
 class OmpCallOptions:
     llm_mode: str = ""  # "local" | "cloud"
+    probe: bool = False
+    probe_timeout: float = DEFAULT_PROBE_TIMEOUT_SECONDS
     lifeos: bool = False
     ephemeral: bool = False
     silent: bool = False
     quiet: bool = False
     workflow: bool = False
+    model: str | None = None
+    json_schema: str | None = None
+    max_tokens: int | None = None
     rpc_mode: str = ""  # "" | "rpc" | "rpc-ui"
     no_lifeos_prompt: bool = False
     no_local_persona: bool = False
@@ -183,6 +177,12 @@ def parse_args(argv: list[str]) -> OmpCallOptions:
             if opts.llm_mode == "local":
                 raise ValueError("--local and --cloud are mutually exclusive")
             opts.llm_mode = "cloud"
+        elif arg == "--probe":
+            opts.probe = True
+        elif arg == "--probe-timeout":
+            opts.probe_timeout = parse_positive_float_flag(arg, _need_val(arg))
+        elif arg.startswith("--probe-timeout="):
+            opts.probe_timeout = parse_positive_float_flag("--probe-timeout", arg.split("=", 1)[1])
         elif arg == "--lifeos":
             opts.lifeos = True
         elif arg == "--ephemeral":
@@ -196,6 +196,25 @@ def parse_args(argv: list[str]) -> OmpCallOptions:
             opts.workflow = True
             opts.ephemeral = True
             opts.silent = True
+            opts.quiet = True
+        elif arg in ("-m", "--model"):
+            val = _need_val(arg).strip()
+            if not val:
+                raise ValueError(f"{arg} value must not be empty")
+            opts.model = val
+        elif arg.startswith("--model="):
+            val = arg.split("=", 1)[1].strip()
+            if not val:
+                raise ValueError("--model value must not be empty")
+            opts.model = val
+        elif arg == "--json-schema":
+            opts.json_schema = normalize_json_schema_arg(_need_val(arg))
+        elif arg.startswith("--json-schema="):
+            opts.json_schema = normalize_json_schema_arg(arg.split("=", 1)[1])
+        elif arg == "--max-tokens":
+            opts.max_tokens = parse_positive_int_flag(arg, _need_val(arg))
+        elif arg.startswith("--max-tokens="):
+            opts.max_tokens = parse_positive_int_flag("--max-tokens", arg.split("=", 1)[1])
         elif arg == "--rpc":
             if opts.rpc_mode == "rpc-ui":
                 raise ValueError("--rpc and --rpc-ui are mutually exclusive")
@@ -241,7 +260,10 @@ def parse_args(argv: list[str]) -> OmpCallOptions:
         i += 1
 
     if not opts.llm_mode:
-        raise ValueError("Must specify either --local or --cloud")
+        if opts.probe:
+            opts.llm_mode = "local"
+        else:
+            raise ValueError("Must specify either --local or --cloud")
     if opts.llm_mode == "cloud" and opts.lifeos:
         raise ValueError(
             "--cloud and --lifeos are mutually exclusive "
@@ -250,7 +272,56 @@ def parse_args(argv: list[str]) -> OmpCallOptions:
     return opts
 
 
-def _build_ephemeral_agent_dir(tmpdir: Path, omp_agent_dir: Path) -> Path:
+def _write_or_link_ephemeral_models(
+    tmpdir: Path,
+    models_src: Path,
+    *,
+    max_tokens: int | None = None,
+) -> None:
+    """Symlink ``models.yml`` or materialize an explicit-``maxTokens`` copy to prevent silent fallbacks."""
+    if not models_src.is_file():
+        return
+    try:
+        parsed = yaml.safe_load(models_src.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        os.symlink(models_src, tmpdir / "models.yml")
+        return
+
+    needs_rewrite = False
+    if isinstance(parsed, dict) and isinstance(parsed.get("providers"), dict):
+        for prov in parsed["providers"].values():
+            if not isinstance(prov, dict):
+                continue
+            models = prov.get("models")
+            if not isinstance(models, list):
+                continue
+            for entry in models:
+                if not isinstance(entry, dict):
+                    continue
+                kind = str(entry.get("kind") or "").strip().lower()
+                if kind in _MEDIA_MODEL_KINDS:
+                    continue
+                if max_tokens is not None:
+                    entry["maxTokens"] = max_tokens
+                    needs_rewrite = True
+                elif entry.get("maxTokens") is None:
+                    entry["maxTokens"] = DEFAULT_EPHEMERAL_MAX_OUTPUT_TOKENS
+                    needs_rewrite = True
+
+    if needs_rewrite:
+        (tmpdir / "models.yml").write_text(
+            yaml.safe_dump(parsed, sort_keys=False), encoding="utf-8"
+        )
+    else:
+        os.symlink(models_src, tmpdir / "models.yml")
+
+
+def _build_ephemeral_agent_dir(
+    tmpdir: Path,
+    omp_agent_dir: Path,
+    *,
+    max_tokens: int | None = None,
+) -> Path:
     """Create a temporary PI_CODING_AGENT_DIR with memory.backend=off (fail closed if config.yml missing)."""
     cfg_src = omp_agent_dir / "config.yml"
     if not cfg_src.is_file():
@@ -260,7 +331,11 @@ def _build_ephemeral_agent_dir(tmpdir: Path, omp_agent_dir: Path) -> Path:
         )
     for item in _EPHEMERAL_SYMLINKS:
         src = omp_agent_dir / item
-        if src.exists():
+        if not src.exists():
+            continue
+        if item == "models.yml":
+            _write_or_link_ephemeral_models(tmpdir, src, max_tokens=max_tokens)
+        else:
             os.symlink(src, tmpdir / item)
 
     raw = yaml.safe_load(cfg_src.read_text(encoding="utf-8"))
@@ -413,22 +488,6 @@ _OMP_VALUE_FLAGS = frozenset(
 )
 
 
-def _extract_flag_value(args: list[str], names: tuple[str, ...]) -> str | None:
-    i = 0
-    n = len(args)
-    while i < n:
-        tok = args[i]
-        if tok == "--":
-            break
-        for name in names:
-            if tok == name and i + 1 < n:
-                return args[i + 1].strip() or None
-            if tok.startswith(f"{name}="):
-                return tok.split("=", 1)[1].strip() or None
-        i += 1
-    return None
-
-
 def _resolve_workflow_prompt(opts: OmpCallOptions) -> tuple[str, list[str]]:
     """Extract workflow prompt from positional args or stdin, preserving flag args."""
     flags: list[str] = list(opts.extra_omp_args)
@@ -459,17 +518,174 @@ def _resolve_workflow_prompt(opts: OmpCallOptions) -> tuple[str, list[str]]:
     raise ValueError("omp-call --workflow requires a prompt (positional argument or stdin)")
 
 
+def _run_probe(opts: OmpCallOptions, env: dict[str, str]) -> int:
+    """Fast omp liveness check: verifies binary, version, config, and optional LifeOS mount without a turn."""
+    t0 = time.monotonic()
+    sandbox_name = (env.get("SANDBOX_NAME") or env.get("SANDBOX") or "").strip()
+
+    def _emit(payload: dict[str, Any]) -> None:
+        print(json.dumps(payload, ensure_ascii=False))
+
+    try:
+        if opts.lifeos:
+            _validate_lifeos_mount(env)
+        agent_dir = _resolve_omp_agent_dir(env)
+        cfg_path = agent_dir / "config.yml"
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Canonical omp config not found: {cfg_path}")
+        omp_bin = find_real_binary(
+            "omp", env_override="PI_OMP_PATH", default_path="/usr/bin/omp", env=env
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+        _emit(
+            {
+                "ok": False,
+                "harness": "omp",
+                "lane": opts.llm_mode,
+                "lifeos": opts.lifeos,
+                "sandbox": sandbox_name,
+                "binary": None,
+                "duration_ms": duration_ms,
+                "error": str(exc),
+            }
+        )
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    probe_env = dict(env)
+    probe_env["HISTFILE"] = "/dev/null"
+    probe_env["OMP_EPHEMERAL"] = "1"
+    probe_env["OMP_BRIDGE_DISABLE"] = "1"
+    probe_env["MYPAI_PRINCIPAL_ROUTING"] = "0"
+    probe_env["OMP_VOICE"] = "0"
+
+    try:
+        proc = subprocess.run(
+            [omp_bin, "--version"],
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            timeout=opts.probe_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+        err = f"omp --version probe timed out after {opts.probe_timeout:g}s"
+        _emit(
+            {
+                "ok": False,
+                "harness": "omp",
+                "lane": opts.llm_mode,
+                "lifeos": opts.lifeos,
+                "sandbox": sandbox_name,
+                "binary": omp_bin,
+                "duration_ms": duration_ms,
+                "error": err,
+            }
+        )
+        print(f"ERROR: {err}", file=sys.stderr)
+        return EXIT_TIMEOUT
+    except OSError as exc:
+        duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+        err = f"failed to execute {omp_bin}: {exc}"
+        _emit(
+            {
+                "ok": False,
+                "harness": "omp",
+                "lane": opts.llm_mode,
+                "lifeos": opts.lifeos,
+                "sandbox": sandbox_name,
+                "binary": omp_bin,
+                "duration_ms": duration_ms,
+                "error": err,
+            }
+        )
+        print(f"ERROR: {err}", file=sys.stderr)
+        return EXIT_ERROR
+
+    duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+    if proc.returncode != 0:
+        detail = (
+            proc.stderr.strip()
+            or proc.stdout.strip()
+            or f"omp --version exited with code {proc.returncode}"
+        )[:400]
+        _emit(
+            {
+                "ok": False,
+                "harness": "omp",
+                "lane": opts.llm_mode,
+                "lifeos": opts.lifeos,
+                "sandbox": sandbox_name,
+                "binary": omp_bin,
+                "returncode": proc.returncode,
+                "duration_ms": duration_ms,
+                "error": detail,
+            }
+        )
+        print(f"ERROR: {detail}", file=sys.stderr)
+        return proc.returncode
+
+    version_line = next(
+        (line.strip() for line in proc.stdout.splitlines() if line.strip()),
+        "",
+    )
+    if not version_line:
+        err = "omp --version returned empty output"
+        _emit(
+            {
+                "ok": False,
+                "harness": "omp",
+                "lane": opts.llm_mode,
+                "lifeos": opts.lifeos,
+                "sandbox": sandbox_name,
+                "binary": omp_bin,
+                "duration_ms": duration_ms,
+                "error": err,
+            }
+        )
+        print(f"ERROR: {err}", file=sys.stderr)
+        return EXIT_ERROR
+
+    _emit(
+        {
+            "ok": True,
+            "harness": "omp",
+            "lane": opts.llm_mode,
+            "lifeos": opts.lifeos,
+            "sandbox": sandbox_name,
+            "binary": omp_bin,
+            "version": version_line,
+            "duration_ms": duration_ms,
+        }
+    )
+    return EXIT_OK
+
+
+def _resolve_effective_max_tokens(opts: OmpCallOptions, env: Mapping[str, str]) -> int | None:
+    if opts.max_tokens is not None:
+        return opts.max_tokens
+    raw_env = (env.get(MAX_OUTPUT_TOKENS_ENV) or "").strip()
+    if raw_env:
+        try:
+            return parse_positive_int_flag(MAX_OUTPUT_TOKENS_ENV, raw_env)
+        except ValueError:
+            return None
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
         opts = parse_args(raw_argv)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
 
     if opts.show_help:
         print(_USAGE.rstrip())
-        return 0
+        return EXIT_OK
 
     # Host-side dispatch: enter the sandbox with the appropriate profile.
     if not is_inside_sandbox():
@@ -483,12 +699,15 @@ def main(argv: list[str] | None = None) -> int:
             )
         except FileNotFoundError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
-            return 127
+            return EXIT_NOT_FOUND
 
     env = dict(os.environ)
     env.setdefault("LIFEOS_DIR", str(default_lifeos_dir()))
     env.setdefault("LIFEOS_CWD", str(default_lifeos_cwd()))
     env.setdefault("LIFEOS_CONFIG_DIR", str(default_lifeos_cwd()))
+
+    if opts.probe:
+        return _run_probe(opts, env)
 
     lifeos_omp_config: Path | None = None
     try:
@@ -500,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
 
     # Resolve target working directory
     if opts.cwd:
@@ -511,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
         target_cwd = Path.cwd()
     if not target_cwd.is_dir():
         print(f"ERROR: Target --cwd directory does not exist: {target_cwd}", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
 
     # Environment setup
     if opts.quiet or opts.silent:
@@ -519,6 +738,10 @@ def main(argv: list[str] | None = None) -> int:
     if opts.silent:
         env["MYPAI_PRINCIPAL_ROUTING"] = "0"
         env["LIFEOS_NOTIFICATION_CHANNEL"] = "headless"
+    effective_max_tokens = _resolve_effective_max_tokens(opts, env)
+    if effective_max_tokens is not None:
+        env[MAX_OUTPUT_TOKENS_ENV] = str(effective_max_tokens)
+
     headless_hint = bool(
         opts.rpc_mode
         or opts.ephemeral
@@ -557,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
         p = Path(overlay).expanduser()
         if not p.is_file():
             print(f"ERROR: Config overlay not found: {p}", file=sys.stderr)
-            return 1
+            return EXIT_ERROR
         cmd.extend(["--config", str(p)])
     if opts.rpc_mode == "rpc":
         cmd.append("--mode=rpc")
@@ -568,20 +791,28 @@ def main(argv: list[str] | None = None) -> int:
     if opts.session_id:
         cmd.append(f"--session-id={opts.session_id}")
 
-    explicit_model = _extract_flag_value(
+    passthrough_model = extract_flag_value(
         [*opts.extra_omp_args, *opts.passthrough], ("-m", "--model")
     )
-    resolved_model = explicit_model
-    if opts.llm_mode == "cloud" and not explicit_model:
+    resolved_model = opts.model or passthrough_model
+    if opts.model and not passthrough_model:
+        cmd.extend(["--model", opts.model])
+    elif opts.llm_mode == "cloud" and not resolved_model:
         resolved_model = resolve_omp_cloud_model(env)
         cmd.extend(["--model", resolved_model])
+
+    passthrough_schema = extract_flag_value(
+        [*opts.extra_omp_args, *opts.passthrough], ("--output-schema",)
+    )
+    if opts.json_schema and not passthrough_schema:
+        cmd.extend(["--output-schema", opts.json_schema])
 
     # Ephemeral or workflow mode uses a managed tempdir and subprocess.run so cleanup is guaranteed.
     if opts.ephemeral or opts.workflow:
         tmpdir = Path(tempfile.mkdtemp(prefix="omp-ephemeral-"))
         try:
-            omp_agent_dir = Path.home() / ".omp" / "agent"
-            _build_ephemeral_agent_dir(tmpdir, omp_agent_dir)
+            omp_agent_dir = _resolve_omp_agent_dir(env)
+            _build_ephemeral_agent_dir(tmpdir, omp_agent_dir, max_tokens=effective_max_tokens)
             env["HISTFILE"] = "/dev/null"
             env["PI_CODING_AGENT_DIR"] = str(tmpdir)
             env["OMP_EPHEMERAL"] = "1"
@@ -604,7 +835,14 @@ def main(argv: list[str] | None = None) -> int:
             elif opts.ephemeral:
                 harness_flags.append("--ephemeral")
             telemetry_title = (opts.name or (env.get("MYPAI_SESSION_TITLE") or "")).strip() or None
-            telemetry = _RichTurnTelemetry(
+            telemetry_meta: dict[str, Any] = {
+                "lifeos": opts.lifeos,
+                "workflow": opts.workflow,
+                "ephemeral": opts.ephemeral,
+            }
+            if effective_max_tokens is not None:
+                telemetry_meta["max_output_tokens"] = effective_max_tokens
+            telemetry = TurnTelemetry(
                 runner="omp-call",
                 lane="local" if opts.llm_mode == "local" else "cloud",
                 source=telemetry_source,
@@ -616,18 +854,17 @@ def main(argv: list[str] | None = None) -> int:
                 title=telemetry_title,
                 harness_call=" ".join(harness_flags),
                 resolved_model=req_model,
-                metadata={
-                    "lifeos": opts.lifeos,
-                    "workflow": opts.workflow,
-                    "ephemeral": opts.ephemeral,
-                },
+                metadata=telemetry_meta,
                 environ=env,
             )
-            env["MYPAI_CALL_ID"] = telemetry.call_id
-            env[PARENT_CALL_ID_ENV] = telemetry.call_id
+            telemetry.apply_child_env(env)
 
             if opts.workflow:
-                workflow_prompt, extra_flags = _resolve_workflow_prompt(opts)
+                try:
+                    workflow_prompt, extra_flags = _resolve_workflow_prompt(opts)
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return EXIT_USAGE
                 cmd.extend(["-p", "--mode=json", *extra_flags])
                 telemetry_finished = False
                 telemetry.start()
@@ -647,15 +884,7 @@ def main(argv: list[str] | None = None) -> int:
                     if proc.stderr:
                         sys.stderr.write(proc.stderr)
                     parsed = parse_omp_events(proc.stdout, req_model or "")
-                    wf_status: Literal["done", "error", "cancelled"] = (
-                        "done"
-                        if proc.returncode == 0
-                        else (
-                            "cancelled"
-                            if proc.returncode >= 128 or proc.returncode < 0
-                            else "error"
-                        )
-                    )
+                    wf_status = exit_code_to_telemetry_status(proc.returncode)
                     telemetry.resolved_model = parsed.model_name or req_model
                     telemetry.session_size_bytes = len(proc.stdout.encode("utf-8"))
                     telemetry.finish(
@@ -685,7 +914,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(extracted)
                 elif opts.fallback:
                     print(opts.fallback)
-                return 0
+                return EXIT_OK
 
             cmd.extend(opts.extra_omp_args)
             cmd.extend(opts.passthrough)
@@ -693,11 +922,7 @@ def main(argv: list[str] | None = None) -> int:
             telemetry.start()
             try:
                 proc = subprocess.run(cmd, env=env, check=False)
-                ephem_status: Literal["done", "error", "cancelled"] = (
-                    "done"
-                    if proc.returncode == 0
-                    else ("cancelled" if proc.returncode >= 128 or proc.returncode < 0 else "error")
-                )
+                ephem_status = exit_code_to_telemetry_status(proc.returncode)
                 telemetry.finish(
                     status=ephem_status,
                     error_summary=f"omp exited with code {proc.returncode}"
@@ -715,13 +940,12 @@ def main(argv: list[str] | None = None) -> int:
                     )
         except (FileNotFoundError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
+            return EXIT_ERROR
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     # Non-ephemeral interactive or RPC mode: exec directly so parent gets the real omp PID.
-    if opts.parent_call_id:
-        env[PARENT_CALL_ID_ENV] = opts.parent_call_id
+    propagate_call_env(env, parent_call_id=opts.parent_call_id)
     if prompt_text:
         fd = os.memfd_create("mypai-omp-prompt")
         os.write(fd, prompt_text.encode("utf-8"))

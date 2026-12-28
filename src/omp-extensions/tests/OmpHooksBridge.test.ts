@@ -1666,4 +1666,85 @@ describe("Phase 20 hook parentage, tiny routing, HTTP headers, and fast-scan hin
     expect((res as { reason: string }).reason).toContain("grep(pattern=..., path=...)");
     expect((res as { reason: string }).reason).toContain("glob(pattern=..., path=...)");
   });
+
+  test("omp v19.8.15 ctx.getApprovalMode() propagates permission_mode and approval_mode cleanly", async () => {
+    const s = fixture((ev) => ({
+      PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: ev }] }],
+      PostToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: ev }] }],
+      PermissionRequest: [{ matcher: "*", hooks: [{ type: "command", command: ev }] }],
+    }));
+    const pi = await bootAndLoad(s);
+
+    const yoloCtx = { getApprovalMode: () => "yolo" as const };
+    await fire(pi, "tool_call", { toolName: "bash", input: { command: "echo hi" }, toolCallId: "am-1" }, yoloCtx);
+    await fire(pi, "tool_result", { toolName: "bash", input: { command: "echo hi" }, toolCallId: "am-1", isError: false, content: "hi" }, yoloCtx);
+
+    const writeCtx = { getApprovalMode: () => "write" as const };
+    await fire(pi, "tool_approval_requested", { toolName: "bash", toolCallId: "am-2" }, writeCtx);
+
+    // Throwing getApprovalMode() falls back cleanly to event.approvalMode
+    const brokenCtx = {
+      getApprovalMode: () => {
+        throw new Error("no session");
+      },
+    };
+    await fire(
+      pi,
+      "tool_approval_requested",
+      { toolName: "bash", toolCallId: "am-3", approvalMode: "always-ask-cached" },
+      brokenCtx,
+    );
+
+    const evs = s.events();
+    expect(evs).toHaveLength(4);
+    expect(evs[0].permission_mode).toBe("bypassPermissions");
+    expect(evs[0].approval_mode).toBe("yolo");
+    expect(evs[1].permission_mode).toBe("bypassPermissions");
+    expect(evs[1].approval_mode).toBe("yolo");
+    expect(evs[2].permission_mode).toBe("acceptEdits");
+    expect(evs[2].approval_mode).toBe("write");
+    expect(evs[3].permission_mode).toBe("default");
+    expect(evs[3].approval_mode).toBe("always-ask-cached");
+  });
+
+  test("PromptProcessing defaults LIFEOS_FOLLOWUP_MODEL=off and OMP_BRIDGE_SKIP_HOOKS trims named hooks", async () => {
+    const s = scenarioIn(mkdtempSync(join(tmpdir(), "bridge-test-")));
+    const ppOut = join(s.dir, "pp-followup.txt");
+    const noisyOut = join(s.dir, "noisy-ran.txt");
+    const ppScript = join(s.dir, "PromptProcessing.hook.ts");
+    const noisyScript = join(s.dir, "NoisyExtra.hook.ts");
+    writeFileSync(ppScript, `#!/bin/sh\necho "$LIFEOS_FOLLOWUP_MODEL" > "${ppOut}"\n`, { mode: 0o755 });
+    writeFileSync(noisyScript, `#!/bin/sh\necho "ran" > "${noisyOut}"\n`, { mode: 0o755 });
+    writeFileSync(
+      join(s.dir, "settings.json"),
+      JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [
+            {
+              matcher: "",
+              hooks: [
+                { type: "command", command: ppScript },
+                { type: "command", command: noisyScript },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    const prevFollowup = process.env.LIFEOS_FOLLOWUP_MODEL;
+    const prevSkip = process.env.OMP_BRIDGE_SKIP_HOOKS;
+    delete process.env.LIFEOS_FOLLOWUP_MODEL;
+    process.env.OMP_BRIDGE_SKIP_HOOKS = "NoisyExtra";
+    try {
+      const pi = await bootAndLoad(s);
+      await fire(pi, "message_start", { message: { role: "user", content: [{ type: "text", text: "trim probe" }] } });
+      expect(readFileSync(ppOut, "utf8").trim()).toBe("off");
+      expect(existsSync(noisyOut)).toBe(false);
+    } finally {
+      if (prevFollowup === undefined) delete process.env.LIFEOS_FOLLOWUP_MODEL;
+      else process.env.LIFEOS_FOLLOWUP_MODEL = prevFollowup;
+      if (prevSkip === undefined) delete process.env.OMP_BRIDGE_SKIP_HOOKS;
+      else process.env.OMP_BRIDGE_SKIP_HOOKS = prevSkip;
+    }
+  });
 });
