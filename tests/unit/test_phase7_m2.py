@@ -265,8 +265,15 @@ class _MemInforms:
         return enabled
 
     async def mark_read(
-        self, inform_id: str, *, read_channel: str = "ui", actor: str | None = None
+        self,
+        inform_id: str,
+        *,
+        read_channel: str = "ui",
+        actor: str | None = None,
+        record_presence: bool = True,
+        silent: bool = False,
     ) -> dict[str, Any] | None:
+        del actor, record_presence, silent
         row = self.items.get(inform_id)
         if row is None:
             return None
@@ -553,7 +560,7 @@ def test_csrf_origin_guards_and_ui_actions_audit_logging() -> None:
         json={"action": "mark_inform_read", "inform_id": "IN-1"},
     )
     assert r_read.status_code == 200
-    assert r_read.json()["inform"]["read_channel"] == "ui"
+    assert r_read.json()["inform"]["read_channel"] == "webui"
 
     r_react = client.post(
         "/ui/actions",

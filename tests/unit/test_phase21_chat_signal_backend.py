@@ -35,7 +35,7 @@ from mypai.gateway.asks import AskService
 from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.board import BoardService
 from mypai.gateway.board_schemas import BoardCardCreateRequest
-from mypai.gateway.channels.base import InboundEvent, OutboundResult
+from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.channels.signal import SignalChannel, parse_signal_envelope
 from mypai.gateway.chat import PrincipalChatController, resolve_starter_surface
 from mypai.gateway.chat_memory import (
@@ -140,7 +140,8 @@ class _SignalStubChannel:
         self.deleted.append(target_ts)
         return True
 
-    async def download_attachment(self, _att: Any) -> bytes:
+    async def download_attachment(self, attachment: InboundAttachment) -> bytes:
+        del attachment
         return b""
 
 
@@ -305,29 +306,19 @@ class _UnifiedInMemoryDb(InMemoryBoardDb):
             if r["id"] == turn_id:
                 r["embedding"] = embedding
 
-    async def insert_gateway_event(
-        self,
-        *,
-        event_kind: str,
-        summary: str,
-        source: str = "gateway",
-        channel: str = "messenger",
-        payload: dict[str, Any] | None = None,
-        **_kwargs: Any,
-    ) -> int:
+    async def insert_gateway_event(self, **kwargs: Any) -> dict[str, Any]:
         self._event_seq += 1
-        self.gateway_events.append(
-            {
-                "id": self._event_seq,
-                "event_kind": event_kind,
-                "source": source,
-                "channel": channel,
-                "summary": summary,
-                "payload": payload or {},
-                "created_at": datetime.now(timezone.utc),
-            }
-        )
-        return self._event_seq
+        row: dict[str, Any] = {
+            "id": self._event_seq,
+            "event_kind": str(kwargs.get("event_kind") or "event"),
+            "source": str(kwargs.get("source") or "gateway"),
+            "channel": str(kwargs.get("channel") or "messenger"),
+            "summary": str(kwargs.get("summary") or ""),
+            "payload": dict(kwargs.get("payload") or {}),
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.gateway_events.append(row)
+        return row
 
     async def latest_gateway_event_id(self) -> int:
         return self._event_seq
@@ -982,14 +973,10 @@ async def test_all_six_new_slash_commands_and_parity(
 
     names = {s.name for s in SLASH_COMMANDS}
     assert {"/askme", "/wish", "/bio", "/friction"}.issubset(names)
-    assert (
-        match_slash_command("/update") is not None
-        and match_slash_command("/update").name == "/status"
-    )
-    assert (
-        match_slash_command("/approve") is not None
-        and match_slash_command("/approve").name == "/ok"
-    )
+    m_update = match_slash_command("/update")
+    assert m_update is not None and m_update.name == "/status"
+    m_approve = match_slash_command("/approve")
+    assert m_approve is not None and m_approve.name == "/ok"
 
     cfg = GatewayConfig(
         attachments_dir=tmp_path / "att",
@@ -1062,7 +1049,8 @@ async def test_all_six_new_slash_commands_and_parity(
     # Preserve /approve <id> [note]
     r_app_direct = await execute_slash_command(env, f"/approve {ap['id'][-4:]} looks good")
     assert r_app_direct is not None and r_app_direct.ok
-    assert (await approvals.get_approval(ap["id"]))["status"] == "approved"
+    ap_approved = await approvals.get_approval(ap["id"])
+    assert ap_approved is not None and ap_approved["status"] == "approved"
 
     # 3. /askme stepper
     r_askme = await execute_slash_command(env, "/askme")
@@ -1296,7 +1284,8 @@ async def test_signal_companion_reactions_read_receipts_selection_and_xxx_stop(
                 reaction_target_ts=eyes_ts,
             )
         )
-        assert (await informs.get_inform(inf_eyes["inform_id"]))["read_at"] is not None
+        inf_eyes_after = await informs.get_inform(inf_eyes["inform_id"])
+        assert inf_eyes_after is not None and inf_eyes_after["read_at"] is not None
         assert not any(t["ref_entity_id"] == inf_eyes["inform_id"] for t in db.chat_turns)
 
         # 3. 👎 on AP- sends 1-line note prompt; text reply resolves as denied with note
@@ -1315,7 +1304,8 @@ async def test_signal_companion_reactions_read_receipts_selection_and_xxx_stop(
             )
         )
         assert ch.sent[-1]["text"] == DENY_NOTE_PROMPT
-        assert (await approvals.get_approval(ap_deny["id"]))["status"] == "pending"
+        ap_deny_pending = await approvals.get_approval(ap_deny["id"])
+        assert ap_deny_pending is not None and ap_deny_pending["status"] == "pending"
 
         await router.handle_event(
             InboundEvent(

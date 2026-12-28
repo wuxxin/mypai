@@ -508,8 +508,15 @@ class _MemInforms:
         return dict(item) if item else None
 
     async def mark_read(
-        self, inform_id: str, *, read_channel: str = "ui", actor: str | None = None
+        self,
+        inform_id: str,
+        *,
+        read_channel: str = "ui",
+        actor: str | None = None,
+        record_presence: bool = True,
+        silent: bool = False,
     ) -> dict[str, Any] | None:
+        del actor, record_presence, silent
         item = self.items.get(inform_id)
         if item is None:
             return None
