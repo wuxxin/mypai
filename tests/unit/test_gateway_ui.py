@@ -66,8 +66,15 @@ class _FakeInforms:
         return True
 
     async def mark_read(
-        self, inform_id: str, *, read_channel: str, actor: str
+        self,
+        inform_id: str,
+        *,
+        read_channel: str,
+        actor: str,
+        record_presence: bool = True,
+        silent: bool = False,
     ) -> dict[str, Any] | None:
+        del actor, record_presence, silent
         for item in self.items:
             if item["id"] == inform_id:
                 item["read_at"] = "2026-12-17T20:10:00Z"
