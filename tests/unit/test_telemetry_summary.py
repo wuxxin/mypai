@@ -550,3 +550,15 @@ def test_turn_telemetry_accepts_hook_caller_type() -> None:
         status="done",
     )
     assert req.caller_type == "hook"
+
+
+@pytest.mark.asyncio
+async def test_turn_telemetry_service_weekly_rollups_no_db_returns_empty() -> None:
+    svc = TurnTelemetryService(None, retention_days=30)
+    assert await svc.refresh_weekly_rollups() == {
+        "telemetry_upserted": 0,
+        "telemetry_pruned": 0,
+        "activity_upserted": 0,
+        "activity_pruned": 0,
+    }
+    assert await svc.get_weekly_rollups(weeks=12) == []

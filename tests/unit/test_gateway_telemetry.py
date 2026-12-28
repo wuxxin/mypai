@@ -426,3 +426,14 @@ async def test_lifecycle_engine_prunes_turn_telemetry_hourly() -> None:
 
     await engine.tick(prune_housekeeping=True)
     assert db.pruned_calls == 2
+
+
+def test_ui_telemetry_weekly_route_registered_and_rejects_bearer() -> None:
+    db = _StubTelemetryDb()
+    client = TestClient(_make_app(db))
+    # /ui/telemetry/weekly is cookie-only (never accepts Bearer tokens)
+    r = client.get(
+        "/ui/telemetry/weekly?weeks=12",
+        headers={"Authorization": "Bearer telemetry-secret"},
+    )
+    assert r.status_code in (401, 503)

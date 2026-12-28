@@ -17,6 +17,7 @@ import sqlite3
 import sys
 import threading
 import time
+import weakref
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -41,6 +42,7 @@ from prometheus_client import (
     generate_latest,
 )
 from starlette.datastructures import UploadFile
+from starlette.requests import ClientDisconnect
 
 from mypai.defaults import (
     DEFAULT_ROUTER_BASE_URL,
@@ -328,7 +330,7 @@ def _summarize_error_for_telemetry(
         except Exception:
             pass
     if status_code == 499:
-        return "HTTP 499 (client_canceled)"
+        return "HTTP 499 (client_closed_request)"
     return f"HTTP {status_code}"
 
 
@@ -524,6 +526,79 @@ SERVICE_TIMEOUT_DEFAULTS: dict[str, float] = {
     "embedding": 120.0,
     "rerank": 120.0,
 }
+
+DEFAULT_FIM_MAX_CONCURRENCY: int = 2
+DEFAULT_FIM_QUEUE_WAIT_SECONDS: float = 0.25
+MAX_USAGE_QUERY_LIMIT: int = 1000
+_SERVICE_TOKEN_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
+
+
+class _FimConcurrencyGate:
+    """Loop-aware bounded concurrency limiter for fast-shedding saturated FIM bursts."""
+
+    def __init__(self) -> None:
+        self._by_loop: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+        ] = weakref.WeakKeyDictionary()
+
+    def _semaphore_for_loop(self, max_slots: int) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        entry = self._by_loop.get(loop)
+        if entry is None or entry[0] != max_slots:
+            sem = asyncio.Semaphore(max_slots)
+            self._by_loop[loop] = (max_slots, sem)
+            return sem
+        return entry[1]
+
+    async def acquire(self, *, max_slots: int, wait_seconds: float) -> asyncio.Semaphore | None:
+        sem = self._semaphore_for_loop(max(1, int(max_slots)))
+        if not sem.locked():
+            await sem.acquire()
+            return sem
+        if wait_seconds <= 0.0:
+            return None
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=wait_seconds)
+            return sem
+        except TimeoutError:
+            return None
+
+    def reset(self) -> None:
+        self._by_loop.clear()
+
+
+_fim_concurrency_gate = _FimConcurrencyGate()
+
+
+def resolve_fim_max_concurrency() -> int:
+    """Resolve max concurrent in-flight FIM slots (env > router.yml > default 2)."""
+    raw_env = os.environ.get("LROUT_FIM_MAX_CONCURRENCY")
+    if raw_env is not None and raw_env.strip():
+        try:
+            return max(1, int(raw_env.strip()))
+        except ValueError:
+            pass
+    fim_spec = _configured_backends().get("fim", {})
+    raw_cfg = fim_spec.get("max_concurrency")
+    if isinstance(raw_cfg, int) and not isinstance(raw_cfg, bool) and raw_cfg >= 1:
+        return raw_cfg
+    return DEFAULT_FIM_MAX_CONCURRENCY
+
+
+def resolve_fim_queue_wait_seconds() -> float:
+    """Resolve short queue wait before fast-shedding saturated FIM bursts (default 0.25s)."""
+    raw_env = os.environ.get("LROUT_FIM_QUEUE_WAIT_SECONDS")
+    if raw_env is not None and raw_env.strip():
+        try:
+            return max(0.0, float(raw_env.strip()))
+        except ValueError:
+            pass
+    fim_spec = _configured_backends().get("fim", {})
+    raw_cfg = fim_spec.get("queue_wait_seconds")
+    if isinstance(raw_cfg, (int, float)) and not isinstance(raw_cfg, bool):
+        return max(0.0, float(raw_cfg))
+    return DEFAULT_FIM_QUEUE_WAIT_SECONDS
+
 
 DEFAULT_VOICE_CONFIG: dict[str, Any] = {
     "default_language": "en",
@@ -738,6 +813,16 @@ def _configured_backends() -> dict[str, dict[str, Any]]:
                 spec["api_path"] = entry["api_path"].strip()
             if isinstance(entry.get("engine"), str) and entry["engine"].strip():
                 spec["engine"] = entry["engine"].strip()
+            if (
+                isinstance(entry.get("max_concurrency"), int)
+                and not isinstance(entry.get("max_concurrency"), bool)
+                and entry["max_concurrency"] >= 1
+            ):
+                spec["max_concurrency"] = entry["max_concurrency"]
+            if isinstance(entry.get("queue_wait_seconds"), (int, float)) and not isinstance(
+                entry.get("queue_wait_seconds"), bool
+            ):
+                spec["queue_wait_seconds"] = max(0.0, float(entry["queue_wait_seconds"]))
         merged[name] = spec
     return merged
 
@@ -2047,6 +2132,302 @@ def query_weekly_aggregates(
     return _run(db_conn)
 
 
+def _resolve_backend_name(service: str) -> str:
+    svc = (service or "").strip().lower() or "unknown"
+    backends = _configured_backends()
+    engine = backends.get(svc, {}).get("engine")
+    if isinstance(engine, str) and engine.strip():
+        return engine.strip()
+    return svc
+
+
+def _summarize_http_error_buckets(errors: Mapping[str, Any] | None) -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    status_5xx = 0
+    status_504 = 0
+    status_499 = 0
+    status_4xx = 0
+    total_errors = 0
+    if isinstance(errors, Mapping):
+        for raw_k, raw_v in errors.items():
+            try:
+                cnt = int(raw_v or 0)
+            except (TypeError, ValueError):
+                continue
+            if cnt <= 0:
+                continue
+            key_str = str(raw_k).strip()
+            counts[key_str] = counts.get(key_str, 0) + cnt
+            total_errors += cnt
+            try:
+                code = int(key_str)
+            except ValueError:
+                continue
+            if 500 <= code <= 599:
+                status_5xx += cnt
+                if code == 504:
+                    status_504 += cnt
+            elif 400 <= code <= 499:
+                status_4xx += cnt
+                if code == 499:
+                    status_499 += cnt
+    return {
+        "total_errors": total_errors,
+        "status_5xx": status_5xx,
+        "status_504": status_504,
+        "status_499": status_499,
+        "status_4xx": status_4xx,
+        "errors_by_status": dict(sorted(counts.items())),
+    }
+
+
+def get_weekly_usage(
+    weeks: int = 12,
+    *,
+    conn: sqlite3.Connection | None = None,
+    refresh: bool = True,
+) -> dict[str, Any]:
+    """Return structured 2-year ISO-week (Mo-So, Europe/Berlin) usage buckets from ``weekly_aggregates``."""
+    clamped = max(1, min(int(weeks), WEEKLY_ROLLUP_RETENTION_WEEKS))
+    own_conn = conn is None
+    db_conn = get_db_connection() if own_conn else conn
+    assert db_conn is not None
+
+    def _run(c: sqlite3.Connection) -> dict[str, Any]:
+        _migrate_weekly_aggregates_schema(c)
+        if refresh:
+            existing_count = int(c.execute("SELECT COUNT(*) FROM weekly_aggregates;").fetchone()[0])
+            if existing_count == 0:
+                rollup_weekly_aggregates(c)
+            else:
+                rollup_weekly_aggregates(c, iso_week=iso_week_for_datetime().iso_week)
+
+        rows = query_weekly_aggregates(weeks=clamped, conn=c)
+        target_weeks = {str(r["iso_week"]) for r in rows}
+
+        # Gather exact per-request tok/s & duration samples from request_events for any target weeks
+        # still present in raw retention so totals / by_backend / by_model / by_service percentiles
+        # are exact, falling back to persisted weekly_aggregates percentiles for pruned historical weeks.
+        raw_samples: dict[tuple[str, str, str], tuple[list[float], list[float]]] = {}
+        if target_weeks:
+            for ev in c.execute(
+                """
+                SELECT timestamp, date, service, model, output, duration
+                FROM request_events
+                WHERE duration IS NOT NULL AND duration > 0
+                """
+            ).fetchall():
+                ts_val, day_str, svc, mdl, out_tok, dur = ev
+                if ts_val is not None:
+                    wk = iso_week_for_datetime(float(ts_val)).iso_week
+                elif day_str:
+                    try:
+                        wk = iso_week_for_date(datetime.date.fromisoformat(str(day_str))).iso_week
+                    except ValueError:
+                        continue
+                else:
+                    continue
+                if wk not in target_weeks:
+                    continue
+                svc_s = str(svc or "unknown")
+                mdl_s = str(mdl or "unknown")
+                be_s = _resolve_backend_name(svc_s)
+                dur_f = float(dur)
+                out_i = int(out_tok or 0)
+                tok_s_val = (out_i / dur_f) if out_i > 0 and dur_f > 0.0 else None
+                for dim, key in (
+                    ("totals", "totals"),
+                    ("service", svc_s),
+                    ("backend", be_s),
+                    ("model", mdl_s),
+                ):
+                    slot = raw_samples.setdefault((wk, dim, key), ([], []))
+                    slot[1].append(dur_f)
+                    if tok_s_val is not None:
+                        slot[0].append(tok_s_val)
+
+        def _new_acc(key: str, label: str) -> dict[str, Any]:
+            return {
+                "key": key,
+                "label": label,
+                "calls": 0,
+                "streaming_calls": 0,
+                "calls_post": 0,
+                "uncached_input": 0,
+                "cached_input": 0,
+                "cached_write": 0,
+                "output": 0,
+                "total_duration_s": 0.0,
+                "errors": {},
+                "_med_tok_s_weighted": [],
+                "_p95_tok_s_vals": [],
+                "_med_dur_weighted": [],
+                "_p95_dur_vals": [],
+            }
+
+        def _accum(acc: dict[str, Any], row: Mapping[str, Any]) -> None:
+            calls_v = int(row.get("calls") or 0)
+            acc["calls"] += calls_v
+            acc["streaming_calls"] += int(row.get("streaming_calls") or 0)
+            acc["calls_post"] += int(row.get("calls_post") or 0)
+            acc["uncached_input"] += int(row.get("uncached_input") or 0)
+            acc["cached_input"] += int(row.get("cached_input") or 0)
+            acc["cached_write"] += int(row.get("cached_write") or 0)
+            acc["output"] += int(row.get("output") or 0)
+            acc["total_duration_s"] += float(row.get("duration_post") or 0.0) + float(
+                row.get("duration_streaming") or 0.0
+            )
+            errs = row.get("errors")
+            if isinstance(errs, Mapping):
+                for ek, ev in errs.items():
+                    iv = int(ev or 0)
+                    if iv > 0:
+                        acc["errors"][str(ek)] = acc["errors"].get(str(ek), 0) + iv
+            weight = max(1, calls_v)
+            if row.get("median_tok_s") is not None:
+                acc["_med_tok_s_weighted"].append((float(row["median_tok_s"]), weight))
+            if row.get("p95_tok_s") is not None:
+                acc["_p95_tok_s_vals"].append(float(row["p95_tok_s"]))
+            if row.get("median_duration_s") is not None:
+                acc["_med_dur_weighted"].append((float(row["median_duration_s"]), weight))
+            if row.get("p95_duration_s") is not None:
+                acc["_p95_dur_vals"].append(float(row["p95_duration_s"]))
+
+        def _weighted_avg(pairs: list[tuple[float, int]]) -> float | None:
+            if not pairs:
+                return None
+            total_w = sum(w for _, w in pairs)
+            if total_w <= 0:
+                return None
+            return round(sum(v * w for v, w in pairs) / total_w, 4)
+
+        def _finalize(
+            wk: str,
+            dim: str,
+            acc: dict[str, Any],
+            *,
+            include_identity: bool = True,
+        ) -> dict[str, Any]:
+            prompt_tokens = int(acc["uncached_input"]) + int(acc["cached_input"])
+            cached_tokens = int(acc["cached_input"])
+            cached_write = int(acc["cached_write"])
+            completion_tokens = int(acc["output"])
+            cache_hit_pct = (
+                round((cached_tokens / prompt_tokens) * 100.0, 2) if prompt_tokens > 0 else 0.0
+            )
+            sample_pair = raw_samples.get((wk, dim, str(acc["key"])))
+            if sample_pair is not None and sample_pair[1]:
+                tok_sorted = sorted(sample_pair[0])
+                dur_sorted = sorted(sample_pair[1])
+                median_tok_s = _compute_percentile(tok_sorted, 50.0)
+                p95_tok_s = _compute_percentile(tok_sorted, 95.0)
+                median_duration_s = _compute_percentile(dur_sorted, 50.0)
+                p95_duration_s = _compute_percentile(dur_sorted, 95.0)
+            else:
+                median_tok_s = _weighted_avg(acc["_med_tok_s_weighted"])
+                p95_tok_s = (
+                    round(max(acc["_p95_tok_s_vals"]), 4) if acc["_p95_tok_s_vals"] else None
+                )
+                median_duration_s = _weighted_avg(acc["_med_dur_weighted"])
+                p95_duration_s = (
+                    round(max(acc["_p95_dur_vals"]), 4) if acc["_p95_dur_vals"] else None
+                )
+
+            err_summary = _summarize_http_error_buckets(acc["errors"])
+            payload: dict[str, Any] = {
+                "calls": int(acc["calls"]),
+                "streaming_calls": int(acc["streaming_calls"]),
+                "calls_post": int(acc["calls_post"]),
+                "prompt_tokens": prompt_tokens,
+                "uncached_input_tokens": int(acc["uncached_input"]),
+                "cached_tokens": cached_tokens,
+                "cached_write_tokens": cached_write,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + cached_write + completion_tokens,
+                "cache_hit_pct": cache_hit_pct,
+                "total_duration_s": round(float(acc["total_duration_s"]), 4),
+                "median_tok_s": median_tok_s,
+                "p95_tok_s": p95_tok_s,
+                "median_duration_s": median_duration_s,
+                "p95_duration_s": p95_duration_s,
+                **err_summary,
+            }
+            if include_identity:
+                return {"key": str(acc["key"]), "label": str(acc["label"]), **payload}
+            return payload
+
+        by_week_order: list[str] = []
+        week_meta: dict[str, tuple[str, str, str]] = {}
+        week_totals: dict[str, dict[str, Any]] = {}
+        week_backends: dict[str, dict[str, dict[str, Any]]] = {}
+        week_models: dict[str, dict[str, dict[str, Any]]] = {}
+        week_services: dict[str, dict[str, dict[str, Any]]] = {}
+
+        for row in rows:
+            wk = str(row["iso_week"])
+            if wk not in week_meta:
+                by_week_order.append(wk)
+                week_meta[wk] = (
+                    str(row["week_start"]),
+                    str(row["week_end"]),
+                    str(row.get("timezone") or ROLLUP_TIMEZONE_NAME),
+                )
+                week_totals[wk] = _new_acc("totals", "Totals")
+                week_backends[wk] = {}
+                week_models[wk] = {}
+                week_services[wk] = {}
+
+            svc = str(row.get("service") or "unknown")
+            mdl = str(row.get("model") or "unknown")
+            be = _resolve_backend_name(svc)
+
+            _accum(week_totals[wk], row)
+            _accum(week_backends[wk].setdefault(be, _new_acc(be, be)), row)
+            _accum(week_models[wk].setdefault(mdl, _new_acc(mdl, mdl)), row)
+            _accum(week_services[wk].setdefault(svc, _new_acc(svc, svc)), row)
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+            return (-int(item["calls"]), -int(item["total_tokens"]), str(item["key"]))
+
+        week_buckets: list[dict[str, Any]] = []
+        for wk in by_week_order:
+            ws, we, tz_name = week_meta[wk]
+            week_buckets.append(
+                {
+                    "iso_week": wk,
+                    "week_start": ws,
+                    "week_end": we,
+                    "timezone": tz_name,
+                    "totals": _finalize(wk, "totals", week_totals[wk], include_identity=False),
+                    "by_backend": sorted(
+                        (_finalize(wk, "backend", a) for a in week_backends[wk].values()),
+                        key=_sort_key,
+                    ),
+                    "by_model": sorted(
+                        (_finalize(wk, "model", a) for a in week_models[wk].values()),
+                        key=_sort_key,
+                    ),
+                    "by_service": sorted(
+                        (_finalize(wk, "service", a) for a in week_services[wk].values()),
+                        key=_sort_key,
+                    ),
+                }
+            )
+
+        return {
+            "available": True,
+            "weeks_requested": clamped,
+            "retention_weeks": WEEKLY_ROLLUP_RETENTION_WEEKS,
+            "timezone": ROLLUP_TIMEZONE_NAME,
+            "weeks": week_buckets,
+        }
+
+    if own_conn:
+        with _db_lock:
+            return _run(db_conn)
+    return _run(db_conn)
+
+
 def get_db_connection() -> sqlite3.Connection:
     global _db_conn
     with _db_lock:
@@ -2985,17 +3366,35 @@ def _row_to_request_event_dict(row: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
+def _parse_service_filter(raw: str | None) -> list[str]:
+    """Parse an optional comma-separated list of service filter names safely."""
+    if not raw or not raw.strip():
+        return []
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        cleaned = part.strip().lower()
+        if cleaned and _SERVICE_TOKEN_RE.match(cleaned) and cleaned not in seen:
+            seen.add(cleaned)
+            tokens.append(cleaned)
+    return tokens
+
+
 def get_usage_requests(
     *,
     call_id: str | None = None,
     parent_call_id: str | None = None,
     include_children: bool = False,
+    service: str | None = None,
+    exclude_service: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
     """Query linked ``request_events`` rows from SQLite via strictly parameterized SQL."""
-    bounded_limit = max(1, min(200, int(limit)))
+    bounded_limit = max(1, min(MAX_USAGE_QUERY_LIMIT, int(limit)))
     clean_call_id = sanitize_call_id(call_id)
     clean_parent_id = sanitize_call_id(parent_call_id)
+    include_services = _parse_service_filter(service)
+    exclude_services = _parse_service_filter(exclude_service)
 
     select_cols = """
         SELECT id, timestamp, agent, service, model,
@@ -3004,29 +3403,36 @@ def get_usage_requests(
                call_id, parent_call_id, resolved_model, endpoint, error
         FROM request_events
     """
+    where_parts: list[str] = []
+    params: list[Any] = []
+    if clean_call_id and include_children:
+        where_parts.append("(call_id = ? OR parent_call_id = ?)")
+        params.extend((clean_call_id, clean_call_id))
+    elif clean_call_id:
+        where_parts.append("call_id = ?")
+        params.append(clean_call_id)
+    elif clean_parent_id:
+        where_parts.append("parent_call_id = ?")
+        params.append(clean_parent_id)
+
+    if include_services:
+        placeholders = ",".join("?" for _ in include_services)
+        where_parts.append(f"LOWER(COALESCE(service, '')) IN ({placeholders})")
+        params.extend(include_services)
+    if exclude_services:
+        placeholders = ",".join("?" for _ in exclude_services)
+        where_parts.append(f"LOWER(COALESCE(service, '')) NOT IN ({placeholders})")
+        params.extend(exclude_services)
+
+    where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    params.append(bounded_limit)
+
     conn = get_db_connection()
     with _db_lock:
-        if clean_call_id and include_children:
-            cursor = conn.execute(
-                f"{select_cols} WHERE call_id = ? OR parent_call_id = ? "
-                "ORDER BY timestamp DESC, id DESC LIMIT ?;",
-                (clean_call_id, clean_call_id, bounded_limit),
-            )
-        elif clean_call_id:
-            cursor = conn.execute(
-                f"{select_cols} WHERE call_id = ? ORDER BY timestamp DESC, id DESC LIMIT ?;",
-                (clean_call_id, bounded_limit),
-            )
-        elif clean_parent_id:
-            cursor = conn.execute(
-                f"{select_cols} WHERE parent_call_id = ? ORDER BY timestamp DESC, id DESC LIMIT ?;",
-                (clean_parent_id, bounded_limit),
-            )
-        else:
-            cursor = conn.execute(
-                f"{select_cols} ORDER BY timestamp DESC, id DESC LIMIT ?;",
-                (bounded_limit,),
-            )
+        cursor = conn.execute(
+            f"{select_cols}{where_sql} ORDER BY timestamp DESC, id DESC LIMIT ?;",
+            tuple(params),
+        )
         rows = cursor.fetchall()
 
     return {
@@ -3039,57 +3445,73 @@ def get_usage_audit(
     *,
     day_filter: str | None = None,
     range_filter: str | None = None,
+    service: str | None = None,
+    exclude_service: str | None = None,
     limit: int = 50,
 ) -> dict[str, Any]:
     """Audit unknown-client requests and recorded HTTP >= 400 errors from SQLite ``request_events``."""
-    bounded_limit = max(1, min(200, int(limit)))
+    bounded_limit = max(1, min(MAX_USAGE_QUERY_LIMIT, int(limit)))
     dates = _resolve_range_dates(day_filter, range_filter)
-    date_where = ""
-    date_params: tuple[Any, ...] = ()
+    include_services = _parse_service_filter(service)
+    exclude_services = _parse_service_filter(exclude_service)
+
+    base_parts: list[str] = []
+    base_params_list: list[Any] = []
     if dates is not None:
         placeholders = ",".join("?" for _ in dates)
-        date_where = f"date IN ({placeholders})"
-        date_params = tuple(dates)
+        base_parts.append(f"date IN ({placeholders})")
+        base_params_list.extend(dates)
+    if include_services:
+        placeholders = ",".join("?" for _ in include_services)
+        base_parts.append(f"LOWER(COALESCE(service, '')) IN ({placeholders})")
+        base_params_list.extend(include_services)
+    if exclude_services:
+        placeholders = ",".join("?" for _ in exclude_services)
+        base_parts.append(f"LOWER(COALESCE(service, '')) NOT IN ({placeholders})")
+        base_params_list.extend(exclude_services)
+
+    base_cond = " AND ".join(base_parts)
+    base_params = tuple(base_params_list)
 
     def _and_where(cond: str) -> str:
-        return f"WHERE {date_where} AND ({cond})" if date_where else f"WHERE ({cond})"
+        return f"WHERE {base_cond} AND ({cond})" if base_cond else f"WHERE ({cond})"
 
-    base_where = f"WHERE {date_where}" if date_where else ""
+    base_where = f"WHERE {base_cond}" if base_cond else ""
     conn = get_db_connection()
     with _db_lock:
         total_calls = int(
             conn.execute(
-                f"SELECT COUNT(*) FROM request_events {base_where};", date_params
+                f"SELECT COUNT(*) FROM request_events {base_where};", base_params
             ).fetchone()[0]
         )
         unknown_client_calls = int(
             conn.execute(
                 f"SELECT COUNT(*) FROM request_events {_and_where('agent IS NULL OR agent = ? OR LOWER(agent) = ?')};",
-                (*date_params, "", "unknown"),
+                (*base_params, "", "unknown"),
             ).fetchone()[0]
         )
         unknown_by_model_rows = conn.execute(
             f"SELECT COALESCE(model, 'unknown'), COUNT(*) FROM request_events "
             f"{_and_where('agent IS NULL OR agent = ? OR LOWER(agent) = ?')} "
             "GROUP BY COALESCE(model, 'unknown') ORDER BY COUNT(*) DESC;",
-            (*date_params, "", "unknown"),
+            (*base_params, "", "unknown"),
         ).fetchall()
         err_status_rows = conn.execute(
             f"SELECT status_code, COUNT(*) FROM request_events {_and_where('status_code >= 400')} "
             "GROUP BY status_code ORDER BY COUNT(*) DESC;",
-            date_params,
+            base_params,
         ).fetchall()
         err_model_rows = conn.execute(
             f"SELECT COALESCE(model, 'unknown'), COUNT(*) FROM request_events "
             f"{_and_where('status_code >= 400')} "
             "GROUP BY COALESCE(model, 'unknown') ORDER BY COUNT(*) DESC;",
-            date_params,
+            base_params,
         ).fetchall()
         err_agent_rows = conn.execute(
             f"SELECT COALESCE(agent, 'unknown'), COUNT(*) FROM request_events "
             f"{_and_where('status_code >= 400')} "
             "GROUP BY COALESCE(agent, 'unknown') ORDER BY COUNT(*) DESC;",
-            date_params,
+            base_params,
         ).fetchall()
         recent_err_rows = conn.execute(
             f"""
@@ -3102,7 +3524,7 @@ def get_usage_audit(
             ORDER BY timestamp DESC, id DESC
             LIMIT ?;
             """,
-            (*date_params, bounded_limit),
+            (*base_params, bounded_limit),
         ).fetchall()
 
     errors_by_status = {str(int(code)): int(cnt) for code, cnt in err_status_rows}
@@ -3854,6 +4276,63 @@ def _decrement_active_call(agent_id: str, service_id: str, model_id: str, is_str
                 )
 
 
+async def _send_with_disconnect_watch(
+    req: httpx.Request,
+    request: Request,
+    *,
+    poll_interval: float = 0.05,
+) -> httpx.Response:
+    """Send upstream request while polling ``request.is_disconnected()`` to abort early on client drop."""
+    if await request.is_disconnected():
+        raise ClientDisconnect()
+
+    send_task: asyncio.Task[httpx.Response] = asyncio.create_task(client.send(req, stream=True))
+
+    async def _watch() -> bool:
+        while True:
+            await asyncio.sleep(poll_interval)
+            if await request.is_disconnected():
+                return True
+
+    watch_task: asyncio.Task[bool] = asyncio.create_task(_watch())
+    try:
+        done, _pending = await asyncio.wait(
+            {send_task, watch_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if watch_task in done and not send_task.done():
+            send_task.cancel()
+            try:
+                maybe_resp = await send_task
+            except (asyncio.CancelledError, Exception):
+                maybe_resp = None
+            if maybe_resp is not None:
+                try:
+                    await maybe_resp.aclose()
+                except Exception:
+                    pass
+            raise ClientDisconnect()
+        return send_task.result()
+    finally:
+        if not watch_task.done():
+            watch_task.cancel()
+            try:
+                await watch_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if not send_task.done():
+            send_task.cancel()
+            try:
+                maybe_resp = await send_task
+            except (asyncio.CancelledError, Exception):
+                maybe_resp = None
+            if maybe_resp is not None:
+                try:
+                    await maybe_resp.aclose()
+                except Exception:
+                    pass
+
+
 async def proxy_request(
     target_url: str,
     request: Request,
@@ -3865,7 +4344,6 @@ async def proxy_request(
     resolved_model: str | None = None,
 ) -> Response:
     """Asynchronously streams request to target and forwards the response back."""
-    body = content if content is not None else await request.body()
     start_time = time.perf_counter()
 
     agent_id = agent or "unknown"
@@ -3877,6 +4355,42 @@ async def proxy_request(
         resolved_model or (model if model and model not in ("props", "status") else "") or ""
     ).strip()
 
+    try:
+        body = content if content is not None else await request.body()
+    except ClientDisconnect:
+        if track_usage:
+            elapsed = time.perf_counter() - start_time
+            client_cancel_gauge.labels(agent=agent_id, service=service_id, model=model_id).inc()
+            try:
+                await process_response_usage(
+                    agent=agent_id,
+                    service=service_id,
+                    model=model_id,
+                    is_sse=False,
+                    response_body=b"",
+                    request_body=None,
+                    is_streaming=False,
+                    status_code=499,
+                    duration=elapsed,
+                    call_id=req_call_id,
+                    parent_call_id=req_parent_call_id,
+                    resolved_model=header_model or model_id,
+                    endpoint=req_endpoint,
+                    error="HTTP 499 (client_closed_request)",
+                )
+            except Exception:
+                pass
+        return JSONResponse(
+            status_code=499,
+            content={
+                "error": {
+                    "message": "Client closed request",
+                    "type": "client_closed_request",
+                    "code": 499,
+                }
+            },
+        )
+
     is_streaming = False
     if body:
         try:
@@ -3886,6 +4400,14 @@ async def proxy_request(
 
     stream_response_returned = False
     active_decremented = False
+    acquired_fim_sem: asyncio.Semaphore | None = None
+    fim_slot_released = False
+
+    def _release_fim_slot() -> None:
+        nonlocal fim_slot_released
+        if acquired_fim_sem is not None and not fim_slot_released:
+            fim_slot_released = True
+            acquired_fim_sem.release()
 
     if is_debug() and body:
         print_debug_raw(
@@ -3909,6 +4431,80 @@ async def proxy_request(
             },
             headers={"Retry-After": "5"},
         )
+
+    # Fast-abort if client already disconnected before acquiring a backend concurrency slot
+    if await request.is_disconnected():
+        if track_usage:
+            elapsed = time.perf_counter() - start_time
+            client_cancel_gauge.labels(agent=agent_id, service=service_id, model=model_id).inc()
+            try:
+                await process_response_usage(
+                    agent=agent_id,
+                    service=service_id,
+                    model=model_id,
+                    is_sse=False,
+                    response_body=b"",
+                    request_body=body,
+                    is_streaming=is_streaming,
+                    status_code=499,
+                    duration=elapsed,
+                    call_id=req_call_id,
+                    parent_call_id=req_parent_call_id,
+                    resolved_model=header_model or model_id,
+                    endpoint=req_endpoint,
+                    error="HTTP 499 (client_closed_request)",
+                )
+            except Exception:
+                pass
+        return JSONResponse(
+            status_code=499,
+            content={
+                "error": {
+                    "message": "Client closed request",
+                    "type": "client_closed_request",
+                    "code": 499,
+                }
+            },
+        )
+
+    # Fast-shed saturated FIM queue instead of piling into 30s upstream timeout storms
+    if service == "fim" and track_usage:
+        acquired_fim_sem = await _fim_concurrency_gate.acquire(
+            max_slots=resolve_fim_max_concurrency(),
+            wait_seconds=resolve_fim_queue_wait_seconds(),
+        )
+        if acquired_fim_sem is None:
+            elapsed = time.perf_counter() - start_time
+            try:
+                await process_response_usage(
+                    agent=agent_id,
+                    service=service_id,
+                    model=model_id,
+                    is_sse=False,
+                    response_body=b"",
+                    request_body=body,
+                    is_streaming=is_streaming,
+                    status_code=429,
+                    duration=elapsed,
+                    call_id=req_call_id,
+                    parent_call_id=req_parent_call_id,
+                    resolved_model=header_model or model_id,
+                    endpoint=req_endpoint,
+                    error="HTTP 429 (fim_queue_saturated)",
+                )
+            except Exception:
+                pass
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": {
+                        "message": "FIM backend queue is saturated — retry shortly",
+                        "type": "fim_queue_saturated",
+                        "code": 429,
+                    }
+                },
+                headers={"Retry-After": "1"},
+            )
 
     if track_usage:
         _increment_active_call(agent_id, service_id, model_id, is_streaming)
@@ -3997,6 +4593,7 @@ async def proxy_request(
                     except Exception as e:
                         print(f"Error processing mock usage: {e}", file=sys.stderr)
                     finally:
+                        _release_fim_slot()
                         if track_usage and not active_decremented:
                             _decrement_active_call(agent_id, service_id, model_id, is_streaming)
                             active_decremented = True
@@ -4039,23 +4636,61 @@ async def proxy_request(
                 timeout=req_timeout,
             )
 
-            response = await client.send(req, stream=True)
+            response = await _send_with_disconnect_watch(req, request)
 
             is_sse = response.headers.get("content-type", "").startswith("text/event-stream")
 
             async def response_generator():
                 nonlocal active_decremented
                 body_accumulator = []
+                final_status = response.status_code
+                final_error: str | None = None
+                stream_completed = False
                 try:
                     async for chunk in response.aiter_bytes():
+                        if await request.is_disconnected():
+                            final_status = 499
+                            final_error = "HTTP 499 (client_closed_request)"
+                            client_cancel_gauge.labels(
+                                agent=agent_id, service=service_id, model=model_id
+                            ).inc()
+                            break
                         yield chunk
                         body_accumulator.append(chunk)
+                    else:
+                        stream_completed = True
+                except (ClientDisconnect, asyncio.CancelledError) as exc:
+                    final_status = 499
+                    final_error = "HTTP 499 (client_closed_request)"
+                    client_cancel_gauge.labels(
+                        agent=agent_id, service=service_id, model=model_id
+                    ).inc()
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                except GeneratorExit:
+                    if not stream_completed and final_status < 400:
+                        final_status = 499
+                        final_error = "HTTP 499 (client_closed_request)"
+                        client_cancel_gauge.labels(
+                            agent=agent_id, service=service_id, model=model_id
+                        ).inc()
+                    raise
+                except httpx.TimeoutException as exc:
+                    print(
+                        f"Stream TimeoutException proxying to {target_url}: {exc}", file=sys.stderr
+                    )
+                    final_status = 504
+                    final_error = "HTTP 504 (gateway_timeout)"
                 finally:
-                    await response.aclose()
+                    _release_fim_slot()
+                    if track_usage and not active_decremented:
+                        _decrement_active_call(agent_id, service_id, model_id, is_streaming)
+                        active_decremented = True
+                    try:
+                        await response.aclose()
+                    except Exception:
+                        pass
                     if track_usage:
-                        if not active_decremented:
-                            _decrement_active_call(agent_id, service_id, model_id, is_streaming)
-                            active_decremented = True
                         try:
                             full_body = b"".join(body_accumulator)
                             elapsed = time.perf_counter() - start_time
@@ -4067,12 +4702,13 @@ async def proxy_request(
                                 full_body,
                                 body,
                                 is_streaming,
-                                status_code=response.status_code,
+                                status_code=final_status,
                                 duration=elapsed,
                                 call_id=req_call_id,
                                 parent_call_id=req_parent_call_id,
                                 resolved_model=header_model or model_id,
                                 endpoint=req_endpoint,
+                                error=final_error,
                             )
                         except Exception as e:
                             print(f"Error processing usage: {e}", file=sys.stderr)
@@ -4094,6 +4730,39 @@ async def proxy_request(
                 media_type=response.headers.get("content-type"),
             )
 
+        except ClientDisconnect:
+            if track_usage:
+                elapsed = time.perf_counter() - start_time
+                client_cancel_gauge.labels(agent=agent_id, service=service_id, model=model_id).inc()
+                try:
+                    await process_response_usage(
+                        agent=agent_id,
+                        service=service_id,
+                        model=model_id,
+                        is_sse=False,
+                        response_body=b"",
+                        request_body=body,
+                        is_streaming=is_streaming,
+                        status_code=499,
+                        duration=elapsed,
+                        call_id=req_call_id,
+                        parent_call_id=req_parent_call_id,
+                        resolved_model=header_model or model_id,
+                        endpoint=req_endpoint,
+                        error="HTTP 499 (client_closed_request)",
+                    )
+                except Exception:
+                    pass
+            return JSONResponse(
+                status_code=499,
+                content={
+                    "error": {
+                        "message": "Client closed request",
+                        "type": "client_closed_request",
+                        "code": 499,
+                    }
+                },
+            )
         except httpx.HTTPStatusError as exc:
             print(f"HTTPStatusError proxying to {target_url}: {exc}", file=sys.stderr)
             if track_usage:
@@ -4126,7 +4795,40 @@ async def proxy_request(
                     }
                 },
             )
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        except httpx.TimeoutException as exc:
+            print(f"TimeoutException proxying to {target_url}: {exc}", file=sys.stderr)
+            if track_usage:
+                elapsed = time.perf_counter() - start_time
+                try:
+                    await process_response_usage(
+                        agent=agent or "unknown",
+                        service=service or "",
+                        model=model or "",
+                        is_sse=False,
+                        response_body=b"",
+                        request_body=body,
+                        is_streaming=is_streaming,
+                        status_code=504,
+                        duration=elapsed,
+                        call_id=req_call_id,
+                        parent_call_id=req_parent_call_id,
+                        resolved_model=header_model or model_id,
+                        endpoint=req_endpoint,
+                        error="HTTP 504 (gateway_timeout)",
+                    )
+                except Exception:
+                    pass
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "error": {
+                        "message": f"Local service backend ({target_url}) timed out. {str(exc)}",
+                        "type": "gateway_timeout",
+                        "code": 504,
+                    }
+                },
+            )
+        except httpx.ConnectError as exc:
             print(f"ConnectionError proxying to {target_url}: {exc}", file=sys.stderr)
             if track_usage:
                 elapsed = time.perf_counter() - start_time
@@ -4219,15 +4921,17 @@ async def proxy_request(
                     parent_call_id=req_parent_call_id,
                     resolved_model=header_model or model_id,
                     endpoint=req_endpoint,
-                    error="HTTP 499 (client_canceled)",
+                    error="HTTP 499 (client_closed_request)",
                 )
             except Exception:
                 pass
         raise
     finally:
-        if track_usage and not stream_response_returned and not active_decremented:
-            _decrement_active_call(agent_id, service_id, model_id, is_streaming)
-            active_decremented = True
+        if not stream_response_returned:
+            _release_fim_slot()
+            if track_usage and not active_decremented:
+                _decrement_active_call(agent_id, service_id, model_id, is_streaming)
+                active_decremented = True
 
 
 # --- Usage & Metrics Routes ---
@@ -4249,12 +4953,24 @@ async def route_usage(day: str | None = None, range: str | None = None, format: 
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
+@app.get("/usage/weekly")
+@app.get("/v1/usage/weekly")
+async def route_usage_weekly(weeks: int = 12):
+    try:
+        return get_weekly_usage(weeks=weeks)
+    except Exception as e:
+        print(f"Error in route_usage_weekly: {e}", file=sys.stderr)
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
 @app.get("/usage/requests")
 @app.get("/v1/usage/requests")
 async def route_usage_requests(
     call_id: str | None = None,
     parent_call_id: str | None = None,
     include_children: bool = False,
+    service: str | None = None,
+    exclude_service: str | None = None,
     limit: int = 50,
 ):
     if call_id is not None and call_id.strip() and sanitize_call_id(call_id) is None:
@@ -4276,6 +4992,8 @@ async def route_usage_requests(
             call_id=call_id,
             parent_call_id=parent_call_id,
             include_children=include_children,
+            service=service,
+            exclude_service=exclude_service,
             limit=limit,
         )
     except Exception as e:
@@ -4288,10 +5006,18 @@ async def route_usage_requests(
 async def route_usage_audit(
     day: str | None = None,
     range: str | None = None,
+    service: str | None = None,
+    exclude_service: str | None = None,
     limit: int = 50,
 ):
     try:
-        return get_usage_audit(day_filter=day, range_filter=range, limit=limit)
+        return get_usage_audit(
+            day_filter=day,
+            range_filter=range,
+            service=service,
+            exclude_service=exclude_service,
+            limit=limit,
+        )
     except Exception as e:
         print(f"Error in route_usage_audit: {e}", file=sys.stderr)
         return JSONResponse(status_code=500, content={"error": str(e)})
