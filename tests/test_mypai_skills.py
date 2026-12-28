@@ -35,9 +35,16 @@ MYPAI_OWNED_DOCS: tuple[Path, ...] = (
     REPO_ROOT / "omp" / "agent" / "prompts" / "board-privacy-classifier.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "board-planner.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "board-verifier.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "board-dedup.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "morning-brief.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "evening-review.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "signal-harvester.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "media-briefing.md",
+    REPO_ROOT / "omp" / "agent" / "APPEND_SYSTEM.md",
     REPO_ROOT / "omp" / "agent" / "LIFEOS_OMP_APPEND_SYSTEM.md",
+    REPO_ROOT / "omp" / "agent" / "agents" / "orchestrator.md",
+    REPO_ROOT / "omp" / "agent" / "agents" / "reviewer.md",
+    REPO_ROOT / "omp" / "agent" / "agents" / "security-reviewer.md",
     REPO_ROOT / "omp" / "agent" / "WATCHDOG.md",
     REPO_ROOT / "gemini" / "GEMINI.md",
 )
@@ -204,8 +211,20 @@ PHASE21_OWNED_SKILLS_AND_PROMPTS: tuple[Path, ...] = (
     SHARED_SKILLS_DIR / "mypai" / "SKILL.md",
     SHARED_SKILLS_DIR / "mypai" / "references" / "http-api.md",
     SHARED_SKILLS_DIR / "sandbox-ctl" / "SKILL.md",
+    OMP_SKILLS_DIR / "local-pim" / "SKILL.md",
+    OMP_SKILLS_DIR / "chat-history-recall" / "SKILL.md",
+    REPO_ROOT / "gemini" / "GEMINI.md",
+    REPO_ROOT / "omp" / "agent" / "APPEND_SYSTEM.md",
+    REPO_ROOT / "omp" / "agent" / "LIFEOS_OMP_APPEND_SYSTEM.md",
+    REPO_ROOT / "omp" / "agent" / "agents" / "orchestrator.md",
+    REPO_ROOT / "omp" / "agent" / "agents" / "reviewer.md",
+    REPO_ROOT / "omp" / "agent" / "agents" / "security-reviewer.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "principal-chat.md",
     REPO_ROOT / "omp" / "agent" / "prompts" / "lifeos-ops.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "morning-brief.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "evening-review.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "board-verifier.md",
+    REPO_ROOT / "omp" / "agent" / "prompts" / "board-dedup.md",
 )
 
 PHASE21_RETIRED_TOKENS: tuple[str, ...] = (
@@ -218,6 +237,8 @@ PHASE21_RETIRED_TOKENS: tuple[str, ...] = (
     "local-tools-mcp",
     "mypai-attention",
     "bin/principal-chat",
+    "principal-chat --history",
+    "claude-shim",
 )
 
 
@@ -275,13 +296,18 @@ def test_mypai_skill_operational_contracts() -> None:
         "--only-mcp=mypai",
         "AGY_EPHEMERAL=1",
         "mypai-dropdown",
+        "mypai-dropdown@mypai",
         "sandbox-ctl run --secret",
         "gateway_system_upgrade",
         "gateway_system_restart",
+        "desktop_play_sound",
+        "desktop_mpris",
+        "privileged_run",
         "board_action",
         "dagu_watch",
         "extract_document",
         "session:lifeos-ops",
+        "session:agy-ops",
         "403",
         "#/chat",
         "#/sessions",
@@ -293,12 +319,32 @@ def test_mypai_skill_operational_contracts() -> None:
         "/v1/audio/dictations",
         "/ui/sessions/live/dagu/",
         "/ui/sessions/live/rpc/",
+        "/pulse/*",
+        "/dagu/*",
+        "/update",
+        "/approve",
+        "/askme",
+        "/wish",
+        "/bio",
+        "/friction",
+        "hillclimb-local",
+        "board-dedup-triage",
+        "25 canonical DAGs",
+        "bench_pipeline_cost.py",
+        "Milestone 21",
         "agy-hook",
         "references/http-api.md",
         "skill://sandbox-ctl",
     )
     for snippet in required_snippets:
         assert snippet in text, f"skills/mypai/SKILL.md missing required contract '{snippet}'"
+
+    # Every tool in ALL_MCP_TOOLS (35 tools) must be documented in skills/mypai/SKILL.md
+    from mypai.gateway.role_auth import ALL_MCP_TOOLS
+
+    assert len(ALL_MCP_TOOLS) == 35
+    for tool_name in ALL_MCP_TOOLS:
+        assert tool_name in text, f"skills/mypai/SKILL.md missing unified MCP tool '{tool_name}'"
 
     # On-demand HTTP API reference must exist and carry raw /v1/* curl & payload details
     assert http_ref_path.is_file(), "Missing skills/mypai/references/http-api.md"
@@ -309,6 +355,13 @@ def test_mypai_skill_operational_contracts() -> None:
         "token:admin",
         "token:desktop-bridge",
         "/v1/mcp/capabilities",
+        "/v1/peers/",
+        "/v1/media/desktop-sound",
+        "/v1/media/mpris",
+        "/v1/workflows/",
+        "/v1/privileged/run",
+        "/v1/chat/starters",
+        "/v1/biofeedback/checkin",
         "/v1/system/upgrade",
         "/v1/system/restart",
         "/v1/overview",
@@ -319,8 +372,15 @@ def test_mypai_skill_operational_contracts() -> None:
         "/ui/presence/routing",
         "/v1/telemetry/turns",
         "/ui/telemetry/turns/{call_id}/requests",
+        "/ui/telemetry/weekly",
         "/ui/sessions/live/dagu/{dag_name}/{run_id}",
         "/ui/sessions/live/rpc/{session_name}",
+        "/ui/sessions/abort",
+        "/ui/host/media",
+        "/ui/chat/settings",
+        "/pulse/*",
+        "/dagu/*",
+        "/v1/usage/weekly",
         "/v1/usage/requests",
         "/v1/usage/audit",
         "/v1/audio/dictations",
@@ -362,6 +422,12 @@ def test_sandbox_ctl_skill_v2_and_gateway_contracts() -> None:
         "memory_max",
         "sandbox-ctl render",
         "sandbox-ctl run --secret",
+        "sandbox-ctl secret add",
+        "sandbox-ctl secret get",
+        "--generate",
+        "DAGU_AUTH_BASIC_",
+        "MYPAI_TOKEN_ADMIN",
+        "MYPAI_TOKEN_DESKTOP_BRIDGE",
         "MYPAI_GATEWAY_TOKEN",
         "token:admin",
         "/v1/system/upgrade",
@@ -383,6 +449,7 @@ def test_local_pim_and_chat_history_recall_contracts() -> None:
         "--preview",
         "read_only",
         "pim-sync-local.yaml",
+        "build_ritual_pim_context()",
     ):
         assert snippet in pim_text, f"local-pim/SKILL.md missing '{snippet}'"
 
@@ -393,6 +460,9 @@ def test_local_pim_and_chat_history_recall_contracts() -> None:
         "before_id",
         "next_before_id",
         "previous_session_file",
+        "webui",
+        "gnome-webview",
+        "signal",
     ):
         assert snippet in recall_text, f"chat-history-recall/SKILL.md missing '{snippet}'"
 
@@ -402,10 +472,70 @@ def test_agent_prompts_and_gemini_contract_alignment() -> None:
     pc_text = (REPO_ROOT / "omp" / "agent" / "prompts" / "principal-chat.md").read_text(
         encoding="utf-8"
     )
-    for snippet in ("/ui#/sessions", "dagu_watch", "extract_document", "[peer:<caller>]", "120s"):
+    for snippet in (
+        "/ui#/sessions",
+        "dagu_watch",
+        "extract_document",
+        "[peer:<caller>]",
+        "120s",
+        "<gateway-context>",
+        "desktop_mpris",
+        "desktop_play_sound",
+        "privileged_run",
+        "/update",
+        "/approve",
+        "/askme",
+        "/wish",
+        "/bio",
+        "/friction",
+    ):
         assert snippet in pc_text, f"principal-chat.md missing '{snippet}'"
     for retired in ("/mood", "#/mood", "--mood", "Zero-LLM Hybrid Mood Review"):
         assert retired not in pc_text, f"principal-chat.md still mentions retired '{retired}'"
+
+    for ritual_name in ("morning-brief.md", "evening-review.md"):
+        ritual_text = (REPO_ROOT / "omp" / "agent" / "prompts" / ritual_name).read_text(
+            encoding="utf-8"
+        )
+        for snippet in ("POST /v1/chat/starters", "build_ritual_pim_context()"):
+            assert snippet in ritual_text, f"{ritual_name} missing '{snippet}'"
+
+    verifier_text = (REPO_ROOT / "omp" / "agent" / "prompts" / "board-verifier.md").read_text(
+        encoding="utf-8"
+    )
+    for snippet in (
+        "measured_keep",
+        "STOP_REASONS",
+        "plateau",
+        "target",
+        "budget",
+        "abort",
+        "reviewed",
+    ):
+        assert snippet in verifier_text, f"board-verifier.md missing '{snippet}'"
+
+    for append_path in (
+        REPO_ROOT / "omp" / "agent" / "APPEND_SYSTEM.md",
+        REPO_ROOT / "omp" / "agent" / "LIFEOS_OMP_APPEND_SYSTEM.md",
+    ):
+        append_text = append_path.read_text(encoding="utf-8")
+        for snippet in (
+            "desktop_play_sound",
+            "desktop_mpris",
+            "privileged_run",
+            "POST /v1/chat/starters",
+            "OpenLoops",
+            "WorkRedact",
+            "hillclimb-local",
+            "board-dedup-triage",
+            "STOP_REASONS",
+            "TranscriptSource.ts",
+            "Inference.ts",
+            "mypai-dropdown",
+        ):
+            assert snippet in append_text, (
+                f"{append_path.relative_to(REPO_ROOT)} missing '{snippet}'"
+            )
 
     ops_text = (REPO_ROOT / "omp" / "agent" / "prompts" / "lifeos-ops.md").read_text(
         encoding="utf-8"
@@ -449,6 +579,14 @@ def test_agent_prompts_and_gemini_contract_alignment() -> None:
     for snippet in (
         "dagu_watch",
         "extract_document",
+        "desktop_play_sound",
+        "desktop_mpris",
+        "privileged_run",
+        "MYPAI_GATEWAY_TOKEN",
+        "POST /v1/chat/starters",
+        "sandbox-ctl run --secret",
+        "/pulse/*",
+        "/dagu/*",
         "cron-local",
         "exec-local",
         "plan-cloud",

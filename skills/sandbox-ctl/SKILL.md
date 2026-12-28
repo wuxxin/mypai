@@ -56,12 +56,16 @@ echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}
 
 - **Required URI:** `kpxc://[<group>/][<user>@]<target>[:<field>]` (default field `password`; optional `username`, `url`, `totp`, or `KPH: <attr>`).
 - **Optional URI (`?` prefix):** `?kpxc://...` (e.g. `PIM_*_PASSWORD` in `mypai.yml`) — silently omitted when absent in KeePassXC instead of failing unit startup.
+- **Native KeePassXC CLI (`sandbox-ctl secret`):**
+  - `sandbox-ctl secret add <URI> [--group <g>] [--user <u>] [--secret <val> | --generate [BYTES]]` (alias `set`; `--generate` defaults to 32 random bytes = 64 hex chars; stores directly into KeePassXC).
+  - `sandbox-ctl secret get <URI>` (resolves a single URI to stdout on host).
+  - `sandbox-ctl secret groups|ls [--raw]`, `sandbox-ctl secret export KEY=URI [...]`, `sandbox-ctl secret run --secret KEY=URI [...] -- <cmd...>`.
 - **Runtime delivery:** Persistent units depend on `<unit>-secrets.service` (`Type=oneshot`, `RemainAfterExit=yes`, `secrets_wait_unlock: 120`) writing RAM-only `0600` `%t/sandbox-ctl/<unit>.env`.
-- **Privileged ephemeral runner (`sandbox-ctl run --secret`):** Ephemeral secret-bearing runs use valueless `systemd-run --user --setenv=KEY` (inheriting secret values from parent env — zero secrets on argv or disk), hardened with `ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `KeyringMode=private`, `UMask=0077`, secret output scrubbing (raw + URL/base64), and strict profile/args/mount allowlisting rejecting `kpxc://` injection.
-- **Secrets confinement:** Keep sensitive secrets scoped to the exact service/profile that needs them:
-  - 6 role-bound Gateway tokens (`MYPAI_TOKEN_{ADMIN,COORDINATOR,PEER,LIMITED,DAGU_INTERNAL,DESKTOP_BRIDGE}`) strictly on `mypai-gateway`; clients/helpers/workers receive only their single scoped `MYPAI_GATEWAY_TOKEN`.
+- **Privileged ephemeral workers (`sandbox-ctl run --secret KEY=kpxc://...`):** Launches transient `mypai-priv-<uuid>.service` units via valueless `systemd-run --user --setenv=KEY` (inheriting secret values from parent env — zero secrets on argv or disk), hardened with `ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `KeyringMode=private`, `UMask=0077`, output secret scrubbing (raw + URL/base64), and strict pre-declared profile/args/mount allowlisting (`git-push`, `gh-pr-merge`, `web-task`) rejecting arbitrary `kpxc://` injection.
+- **Secrets confinement (6 role-bound tokens, zero `DAGU_AUTH_BASIC_*` in agent sandboxes):**
+  - **6 role-bound Gateway tokens** (`MYPAI_TOKEN_ADMIN`, `MYPAI_TOKEN_COORDINATOR`, `MYPAI_TOKEN_PEER`, `MYPAI_TOKEN_LIMITED`, `MYPAI_TOKEN_DAGU_INTERNAL`, `MYPAI_TOKEN_DESKTOP_BRIDGE`) strictly on `mypai-gateway`; every sandbox, helper, CLI, extension, and worker receives ONLY its single scoped `MYPAI_GATEWAY_TOKEN` (`sanitize_child_gateway_env()` strips `MYPAI_TOKEN_*` and Gateway private secrets from child processes).
   - `PRINCIPAL_GATEWAY_UI_PASSWORD` strictly on `mypai-gateway`.
-  - `DAGU_AUTH_BASIC_PASSWORD` strictly on `mypai-dagu` and `mypai-gateway` (never on Dagu workers or agent sandboxes).
+  - **Zero `DAGU_AUTH_BASIC_*` in agent sandboxes:** `DAGU_AUTH_BASIC_USERNAME` / `DAGU_AUTH_BASIC_PASSWORD` live strictly on `mypai-dagu` and `mypai-gateway` (NEVER in `antigravity-gui`, `headless-agy`, `local-lifeos`, or Dagu workers; agents call Gateway-fronted `/v1/workflows/*` via `mypai` MCP).
   - `PIM_*_PASSWORD` strictly on `local-lifeos`, `mypai-gateway`, `mypai-dagu-local`, and `mypai-dagu-cron`.
 
 ## Gateway Deployment & Host CLI Reference
@@ -81,7 +85,10 @@ Direct host CLI (outside sandbox only — e.g. bootstrap or recovery when Gatewa
 sandbox-ctl render ./mypai.yml
 sandbox-ctl install mypai --new-config-from .
 sandbox-ctl selftest mypai
+sandbox-ctl secret add kpxc://mypai/mypai@example.localhost --generate 32
+sandbox-ctl secret get kpxc://mypai/mypai@example.localhost
 sandbox-ctl secret-export mypai --all [--refresh]
+sandbox-ctl run --secret "KEY=kpxc://..." [--profile <name>] [--mount host:sandbox[:ro]] [--timeout <sec>] -- <cmd...>
 sandbox-ctl run|shell [--profile <name>] [--gui] [--mount host:sandbox[:ro]] [--secret "VAR=kpxc://..."] <app> [cmd...]
 sandbox-ctl hotrun|hotshell [--profile <name>] [--gui] [--sudo] [--all-access] [--mount ...] [--secret ...] <app> [cmd...]
 ```
