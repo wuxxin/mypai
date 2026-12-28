@@ -9,11 +9,11 @@ description: Local-only skill to look up prior principal-chat conversation turns
 RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` and `AVOID` MUST be interpreted as aliases for `MUST NOT` and `SHOULD NOT` respectively.
 </system-conventions>
 
-On idle restart, `mypai-gateway` (`:22085`) injects an ephemeral `<gateway-context>` block with a compact summary, recent informs/events, the last turn pair, and `previous_session_id` (plus `previous_session_file` when available). Use this local-only skill when you need earlier details beyond that compact window.
+On idle restart (and warm turns), `mypai-gateway` (`:22085`) injects an ephemeral `<gateway-context>` block with a compact summary, recent resolved outcomes, unread `IN-` handles/titles, the last turn pair, and `previous_session_id` (plus `previous_session_file` when available). Use this local-only skill when you need earlier details beyond that compact window.
 
 ## Primary Lookup: Gateway Chat History API
 
-ALWAYS query `GET http://127.0.0.1:22085/v1/chat/turns` first (`limit` 1–200, default 50). It is indexed, interleaved across `messenger`, `ui`, and `terminal`, and free of raw tool bloat:
+ALWAYS query `GET http://127.0.0.1:22085/v1/chat/turns` first (`limit` 1–200, default 50). It is indexed, interleaved across canonical channels (`webui`, `gnome-webview`, `signal`) and turn kinds (`chat|slash_command|starter|action_resolution|inform_ack|media_inbound` with optional `ref_entity_id`), and free of raw tool bloat:
 
 ```bash
 # Fetch prior session turns
@@ -32,7 +32,7 @@ curl -sS -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
   "http://127.0.0.1:22085/v1/chat/turns?before_id=${NEXT_BEFORE_ID}&limit=50"
 ```
 
-Terminal quick check: `principal-chat --history 30` prints recent interleaved turns directly.
+For interactive human browsing, open `#/chat` in WebUI or toggle `mypai-dropdown` (`Super+Shift+Y`).
 
 ## Secondary Fallback: `previous_session_file` JSONL (Tool Outputs Only)
 
