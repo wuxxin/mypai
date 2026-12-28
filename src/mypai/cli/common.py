@@ -7,12 +7,21 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 from mypai.defaults import normalize_router_base_url
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_TIMEOUT = 124
+EXIT_NOT_FOUND = 127
+
+DEFAULT_PROBE_TIMEOUT_SECONDS = 15.0
+DEFAULT_EPHEMERAL_MAX_OUTPUT_TOKENS = 8192
 
 _AGY_DEFAULT_APP_DATA_DIR = "~/.gemini/antigravity"
 _AGY_UUID_RE = re.compile(
@@ -172,6 +181,70 @@ def build_caller_env(
         "MYPAI_CALLER_TYPE": caller_type,
         "MYPAI_CALLER_LLM": llm,
     }
+
+
+def extract_flag_value(args: Sequence[str], names: tuple[str, ...]) -> str | None:
+    """Return the first non-empty value for any flag in *names* before ``--``."""
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            break
+        for name in names:
+            if tok == name and i + 1 < n:
+                return args[i + 1].strip() or None
+            if tok.startswith(f"{name}="):
+                return tok.split("=", 1)[1].strip() or None
+        i += 1
+    return None
+
+
+def parse_positive_float_flag(flag: str, raw: str) -> float:
+    """Parse a strictly positive finite float CLI flag value."""
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {flag} {raw!r}: expected positive number") from exc
+    if not (val > 0.0) or val == float("inf"):
+        raise ValueError(f"{flag} must be > 0")
+    return val
+
+
+def parse_positive_int_flag(flag: str, raw: str) -> int:
+    """Parse a strictly positive integer CLI flag value."""
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid {flag} {raw!r}: expected positive integer") from exc
+    if val <= 0:
+        raise ValueError(f"{flag} must be > 0")
+    return val
+
+
+def normalize_json_schema_arg(raw: str) -> str:
+    """Validate and normalize a ``--json-schema`` value (inline JSON object or schema file path)."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("--json-schema value must not be empty")
+    if cleaned.startswith(("{", "[")):
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid --json-schema inline JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("--json-schema inline JSON must be a JSON object")
+        return cleaned
+    return cleaned
+
+
+def exit_code_to_telemetry_status(returncode: int) -> Literal["done", "error", "cancelled"]:
+    """Map a subprocess return code to canonical telemetry status."""
+    if returncode == 0:
+        return "done"
+    if returncode < 0 or returncode >= 128:
+        return "cancelled"
+    return "error"
 
 
 def resolve_dagu_cli_context(
@@ -661,21 +734,33 @@ def find_single_updated_agy_transcript(
 
 
 __all__ = [
+    "DEFAULT_EPHEMERAL_MAX_OUTPUT_TOKENS",
+    "DEFAULT_PROBE_TIMEOUT_SECONDS",
+    "EXIT_ERROR",
+    "EXIT_NOT_FOUND",
+    "EXIT_OK",
+    "EXIT_TIMEOUT",
+    "EXIT_USAGE",
     "STOP_REASON_MAP",
     "DaguCliContext",
     "ParsedOmpResult",
     "TokenUsage",
     "build_caller_env",
+    "exit_code_to_telemetry_status",
     "extract_agy_stream_json_meta",
     "extract_agy_stream_json_text",
+    "extract_flag_value",
     "extract_omp_json_text",
     "find_real_binary",
     "find_sandbox_ctl",
     "find_single_updated_agy_transcript",
     "infer_caller_type",
     "is_inside_sandbox",
+    "normalize_json_schema_arg",
     "normalize_router_base_url",
     "parse_omp_events",
+    "parse_positive_float_flag",
+    "parse_positive_int_flag",
     "read_agy_transcript_meta",
     "reexec_in_sandbox",
     "resolve_agy_transcript_path",

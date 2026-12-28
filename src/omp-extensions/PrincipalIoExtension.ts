@@ -33,6 +33,39 @@ interface ExtensionAPI {
   ) => void;
 }
 
+export type OmpApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo";
+
+const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set([
+  "always-ask",
+  "always-ask-cached",
+  "write",
+  "yolo",
+]);
+
+/** Safely read effective `omp v19.8.15+` approval mode from `ctx.getApprovalMode()` or event payload. */
+export function resolveApprovalMode(ctx: unknown, event?: unknown): OmpApprovalMode | undefined {
+  if (ctx && typeof ctx === "object") {
+    const getter = (ctx as { getApprovalMode?: unknown }).getApprovalMode;
+    if (typeof getter === "function") {
+      try {
+        const mode = (getter as () => unknown).call(ctx);
+        if (typeof mode === "string" && VALID_APPROVAL_MODES.has(mode)) {
+          return mode as OmpApprovalMode;
+        }
+      } catch {
+        /* fail open when runtime lacks an active session */
+      }
+    }
+  }
+  if (event && typeof event === "object") {
+    const raw = (event as { approvalMode?: unknown }).approvalMode;
+    if (typeof raw === "string" && VALID_APPROVAL_MODES.has(raw)) {
+      return raw as OmpApprovalMode;
+    }
+  }
+  return undefined;
+}
+
 interface PendingApprovalEntry {
   timer?: ReturnType<typeof setTimeout>;
   ac?: AbortController;
@@ -761,6 +794,7 @@ export default function (pi: ExtensionAPI): void {
         : undefined);
     const sessionId = resolveSessionId(ctx);
     const sessionTitle = resolveSessionTitle(pi, ctx);
+    const approvalMode = resolveApprovalMode(ctx, e);
 
     const dispatchApproval = () => {
       if (pendingApprovals.get(approvalId) !== entry) return;
@@ -788,6 +822,7 @@ export default function (pi: ExtensionAPI): void {
           tool: toolName,
           approval_id: approvalId,
           mode: interactive ? "interactive_escalate" : "headless",
+          ...(approvalMode ? { approval_mode: approvalMode } : {}),
           ...(interactive
             ? { terminal_escalate: true, idle_escalate_seconds: idleSeconds }
             : {}),
@@ -860,6 +895,7 @@ export default function (pi: ExtensionAPI): void {
 
     const sessionId = resolveSessionId(ctx);
     const sessionTitle = resolveSessionTitle(pi, ctx);
+    const approvalMode = resolveApprovalMode(ctx, e);
     const uiSurface = buildFormUiSurface(rawInput, {
       surfaceId: `omp-ask:${callId}`,
       title: extracted.question,
@@ -878,6 +914,7 @@ export default function (pi: ExtensionAPI): void {
         tool: rawName,
         tool_call_id: callId,
         mode: "headless",
+        ...(approvalMode ? { approval_mode: approvalMode } : {}),
       },
     });
 
@@ -930,6 +967,7 @@ export default function (pi: ExtensionAPI): void {
     const escalationId = callId ?? String(Date.now());
     const sessionId = resolveSessionId(ctx);
     const sessionTitle = resolveSessionTitle(pi, ctx);
+    const approvalMode = resolveApprovalMode(ctx, e);
     const uiSurface = buildFormUiSurface(rawInput, {
       surfaceId: `omp-ask-escalate:${escalationId}`,
       title: extracted.question,
@@ -950,6 +988,7 @@ export default function (pi: ExtensionAPI): void {
         tool: rawName,
         tool_call_id: escalationId,
         mode: "interactive_escalate",
+        ...(approvalMode ? { approval_mode: approvalMode } : {}),
         terminal_escalate: true,
         idle_escalate_seconds: idleSeconds,
       },

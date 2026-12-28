@@ -563,3 +563,230 @@ def test_telemetry_disable_env_and_conftest_default(monkeypatch: pytest.MonkeyPa
     enabled_tel.finish(status="done")
     enabled_tel.flush(timeout=0.5)
     assert len(posted) == 2
+
+
+def test_omp_call_probe_healthy_failure_timeout_and_host_reexec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from typing import Any
+
+    from mypai.cli import omp_call
+
+    # 1. Host-side --probe dispatches into sandbox (defaults lane to local even without --local)
+    reexec_calls: list[dict[str, Any]] = []
+
+    def _fake_reexec(**kwargs: Any) -> None:
+        reexec_calls.append(kwargs)
+        raise _ExecIntercepted
+
+    monkeypatch.setattr(omp_call, "is_inside_sandbox", lambda: False)
+    monkeypatch.setattr(omp_call, "reexec_in_sandbox", _fake_reexec)
+    with pytest.raises(_ExecIntercepted):
+        omp_call.main(["--probe"])
+    assert reexec_calls == [
+        {
+            "sandbox_name": "mypai",
+            "profile": None,
+            "command": "omp-call",
+            "argv": ["--probe"],
+        }
+    ]
+
+    # 2. Inside sandbox: healthy `omp --version` returns exit 0 with concise JSON
+    home, _, fake_omp = _make_fake_omp_env(tmp_path)
+    monkeypatch.setattr(omp_call, "is_inside_sandbox", lambda: True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_OMP_PATH", str(fake_omp))
+
+    seen: list[tuple[list[str], float | None, dict[str, str]]] = []
+
+    def _ok_run(
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        timeout: float | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        del capture_output, text, check
+        seen.append((list(cmd), timeout, dict(env)))
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="omp 19.8.15\n", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", _ok_run)
+    rc_ok = omp_call.main(["--probe", "--probe-timeout=8"])
+    assert rc_ok == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["harness"] == "omp"
+    assert payload["lane"] == "local"
+    assert payload["version"] == "omp 19.8.15"
+    assert seen[-1][0] == [str(fake_omp), "--version"]
+    assert seen[-1][1] == 8.0
+    assert seen[-1][2]["OMP_EPHEMERAL"] == "1"
+    assert seen[-1][2]["OMP_BRIDGE_DISABLE"] == "1"
+
+    # 3. Timeout -> exit 124
+    def _timeout_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_run)
+    rc_to = omp_call.main(["--probe", "--probe-timeout", "5"])
+    assert rc_to == 124
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 4. Missing config.yml -> exit 1
+    (home / ".omp" / "agent" / "config.yml").unlink()
+    rc_missing = omp_call.main(["--probe"])
+    assert rc_missing == 1
+    missing_payload = json.loads(capsys.readouterr().out)
+    assert missing_payload["ok"] is False
+    assert "config.yml" in missing_payload["error"]
+
+
+def test_omp_call_parity_flags_json_schema_model_max_tokens_and_call_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import yaml
+
+    home, agent_dir, fake_omp = _make_fake_omp_env(tmp_path)
+    (agent_dir / "models.yml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "llama.cpp": {
+                        "models": [
+                            {"id": "chat", "name": "chat"},
+                            {"id": "tts", "name": "tts", "kind": "tts"},
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_OMP_PATH", str(fake_omp))
+    monkeypatch.delenv("MYPAI_CALL_ID", raising=False)
+    monkeypatch.delenv("MYPAI_PARENT_CALL_ID", raising=False)
+    monkeypatch.delenv("MYPAI_MAX_OUTPUT_TOKENS", raising=False)
+
+    # Invalid inline --json-schema fails fast with exit 2
+    assert main(["--local", "--json-schema", "{bad-json", "-p", "hi"]) == 2
+    capsys.readouterr()
+
+    # Invalid --max-tokens fails fast with exit 2
+    assert main(["--local", "--max-tokens", "0", "-p", "hi"]) == 2
+    capsys.readouterr()
+
+    captured_cmd: list[str] = []
+    captured_env: dict[str, str] = {}
+    captured_models: dict[str, object] = {}
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        input: str | None = None,
+        env: dict[str, str],
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text, check
+        captured_cmd.clear()
+        captured_cmd.extend(cmd)
+        captured_env.clear()
+        captured_env.update(env)
+        models_file = Path(env["PI_CODING_AGENT_DIR"]) / "models.yml"
+        captured_models.clear()
+        captured_models.update(yaml.safe_load(models_file.read_text(encoding="utf-8")))
+        payload = json.dumps(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "model": "llama.cpp/chat",
+                    "content": [{"type": "text", "text": '{"ok":true}'}],
+                    "usage": {"input": 10, "cacheRead": 0, "output": 4},
+                },
+            }
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload + "\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    schema = '{"type":"object","properties":{"ok":{"type":"boolean"}}}'
+    rc = main(
+        [
+            "--local",
+            "--workflow",
+            "--model",
+            "llama.cpp/chat",
+            "--json-schema",
+            schema,
+            "--max-tokens",
+            "4096",
+            "Respond with JSON",
+        ]
+    )
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == '{"ok":true}'
+    assert captured_cmd[captured_cmd.index("--model") + 1] == "llama.cpp/chat"
+    assert captured_cmd[captured_cmd.index("--output-schema") + 1] == schema
+    assert captured_env["MYPAI_MAX_OUTPUT_TOKENS"] == "4096"
+    assert captured_env["MYPAI_CALL_ID"].startswith("CL-")
+    assert captured_env["MYPAI_PARENT_CALL_ID"] == captured_env["MYPAI_CALL_ID"]
+
+    providers = captured_models["providers"]
+    assert isinstance(providers, dict)
+    models = providers["llama.cpp"]["models"]
+    assert models[0]["maxTokens"] == 4096
+    assert "maxTokens" not in models[1]
+
+    # When --max-tokens is omitted, models lacking maxTokens still receive an explicit budget (Bug #4)
+    rc2 = main(["--local", "--workflow", "No explicit budget"])
+    assert rc2 == 0
+    capsys.readouterr()
+    providers2 = captured_models["providers"]
+    assert isinstance(providers2, dict)
+    assert providers2["llama.cpp"]["models"][0]["maxTokens"] == 8192
+
+    # Non-ephemeral exec also propagates CL- MYPAI_CALL_ID and MYPAI_PARENT_CALL_ID
+    exec_env: dict[str, str] = {}
+
+    def _fake_execvpe(file: str, args: list[str], env: dict[str, str]) -> None:
+        del file, args
+        exec_env.update(env)
+        raise _ExecIntercepted
+
+    monkeypatch.setattr(os, "execvpe", _fake_execvpe)
+    with pytest.raises(_ExecIntercepted):
+        main(["--local", "--rpc"])
+    assert exec_env["MYPAI_CALL_ID"].startswith("CL-")
+    assert exec_env["MYPAI_PARENT_CALL_ID"] == exec_env["MYPAI_CALL_ID"]
+
+
+def test_omp_agent_configs_enforce_v19_8_15_steering_target_and_compaction_hygiene() -> None:
+    import yaml
+
+    for name in ("config.yml", "lifeos-config.yml", "principal-chat.yml"):
+        cfg = yaml.safe_load((REPO_ROOT / "omp" / "agent" / name).read_text(encoding="utf-8"))
+        assert cfg["steeringTarget"] == "steer", f"{name} must pin steeringTarget: steer"
+    lifeos_cfg = yaml.safe_load(
+        (REPO_ROOT / "omp" / "agent" / "lifeos-config.yml").read_text(encoding="utf-8")
+    )
+    assert lifeos_cfg["compaction"]["thresholdPercent"] == 70
+    assert lifeos_cfg["compaction"]["summaryMaxTokens"] == 4096
+    chat_cfg = yaml.safe_load(
+        (REPO_ROOT / "omp" / "agent" / "principal-chat.yml").read_text(encoding="utf-8")
+    )
+    assert chat_cfg["advisor"]["enabled"] is False
+    assert chat_cfg["compaction"]["summaryMaxTokens"] == 4096

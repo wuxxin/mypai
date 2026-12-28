@@ -630,3 +630,52 @@ def test_omp_call_cloud_injects_default_model_and_respects_overrides(
         omp_call.main(["--cloud", "--rpc"])
     assert "--model" in exec_args
     assert exec_args[exec_args.index("--model") + 1] == "deepseek/deepseek-flash"
+
+
+def test_omp_call_and_agy_call_help_and_call_tree_parity(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Both wrappers expose the aligned parity flags and unified telemetry call-ID helpers."""
+    assert omp_call.main(["--help"]) == 0
+    omp_help = capsys.readouterr().out
+    assert agy_call.main(["--help"]) == 0
+    agy_help = capsys.readouterr().out
+
+    for flag in (
+        "--ephemeral",
+        "--workflow",
+        "--probe",
+        "--model",
+        "--json-schema",
+        "--quiet",
+        "--max-tokens",
+        "--parent-call-id",
+    ):
+        assert flag in omp_help, f"omp-call --help missing {flag}"
+        assert flag in agy_help, f"agy-call --help missing {flag}"
+
+    # Verify unified TurnTelemetry chains parent -> child call IDs cleanly
+    from mypai.cli.telemetry import TurnTelemetry
+
+    parent = TurnTelemetry(runner="omp-call", lane="local", source="bench:parent")
+    child_env = parent.child_env({}, export_call_id=True)
+    assert child_env["MYPAI_CALL_ID"] == parent.call_id
+    assert child_env["MYPAI_PARENT_CALL_ID"] == parent.call_id
+
+    child = TurnTelemetry(
+        runner="agy-call",
+        lane="cloud",
+        source="bench:child",
+        harness_call="agy-call --workflow",
+        resolved_model="gemini-4-neon-high",
+        environ=child_env,
+    )
+    assert child.call_id.startswith("CL-")
+    assert child.call_id != parent.call_id
+    assert child.parent_call_id == parent.call_id
+    payload = child.finish(
+        status="done", input_tokens=100, cached_input_tokens=40, output_tokens=20
+    )
+    assert payload["parent_call_id"] == parent.call_id
+    assert payload["harness_call"] == "agy-call --workflow"
+    assert payload["resolved_model"] == "gemini-4-neon-high"

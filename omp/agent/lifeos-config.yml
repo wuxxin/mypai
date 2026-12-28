@@ -58,10 +58,15 @@ tui:
 async:
   widgets: false
 
-# Compact earlier (70% vs. 85% in base) to preserve headroom and speed on local KV-cache windows.
+# Compact earlier (70% vs. 85% in base) with an explicit summary token ceiling to preserve
+# headroom and speed on local KV-cache windows (omp v19.8.15).
 compaction:
   thresholdPercent: 70
   idleEnabled: true
+  summaryMaxTokens: 4096
+
+# Keep steering on explicit steer (never concurrent /btw aside calls on single-slot Strata).
+steeringTarget: steer
 
 # Activate post-turn WATCHDOG advisor (~/.omp/agent/WATCHDOG.md + ~/.omp/agent/WATCHDOG.yml)
 # using local modelRoles.advisor to enforce retired LifeOS StopGates with zero cloud calls.

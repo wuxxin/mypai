@@ -22,6 +22,7 @@ from mypai.defaults import resolve_gateway_url
 from mypai.gateway.ids import new_call_id
 from mypai.http_clients import sanitize_call_id
 
+CALL_ID_ENV = "MYPAI_CALL_ID"
 PARENT_CALL_ID_ENV = "MYPAI_PARENT_CALL_ID"
 CALLER_SOURCE_ENV = "MYPAI_CALLER_SOURCE"
 CALL_SOURCE_ENV = "MYPAI_CALL_SOURCE"
@@ -29,6 +30,7 @@ CALLER_TYPE_ENV = "MYPAI_CALLER_TYPE"
 CALL_TITLE_ENV = "MYPAI_CALL_TITLE"
 LIFEOS_HOOK_NAME_ENV = "LIFEOS_HOOK_NAME"
 ROUTER_CLIENT_ID_ENV = "MYPAI_ROUTER_CLIENT_ID"
+MAX_OUTPUT_TOKENS_ENV = "MYPAI_MAX_OUTPUT_TOKENS"
 TELEMETRY_DISABLE_ENV = "MYPAI_TELEMETRY_DISABLE"
 _TRUTHY_DISABLE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _HOOK_SUFFIX_RE = re.compile(r"(?:\.hook)?\.(?:ts|tsx|js|mjs|cjs|sh|py)$", re.IGNORECASE)
@@ -111,6 +113,11 @@ def resolve_caller_type(
     return "interactive-terminal" if is_tty else "headless-harness"
 
 
+def mint_call_id(explicit: str | None = None) -> str:
+    """Return a sanitized explicit call ID or mint a new RFC 9562 ``CL-<uuidv7>`` ID."""
+    return sanitize_call_id(explicit) or new_call_id()
+
+
 def resolve_parent_call_id(
     explicit: str | None = None,
     environ: Mapping[str, str] | None = None,
@@ -154,16 +161,39 @@ def build_telemetry_child_env(
     call_id: str,
     base_env: Mapping[str, str] | None = None,
     *,
+    export_call_id: bool = False,
     scrub_gui_caller_type: bool = True,
 ) -> dict[str, str]:
     """Return a child environment dict exporting ``MYPAI_PARENT_CALL_ID=<call_id>``."""
     env = dict(os.environ if base_env is None else base_env)
     clean_id = sanitize_call_id(call_id)
     if clean_id:
+        if export_call_id:
+            env[CALL_ID_ENV] = clean_id
         env[PARENT_CALL_ID_ENV] = clean_id
     if scrub_gui_caller_type and (env.get(CALLER_TYPE_ENV) or "").strip() == "interactive-gui":
         env.pop(CALLER_TYPE_ENV, None)
     return env
+
+
+def propagate_call_env(
+    env: dict[str, str],
+    *,
+    call_id: str | None = None,
+    parent_call_id: str | None = None,
+    scrub_gui_caller_type: bool = False,
+) -> str:
+    """Ensure ``env`` carries a valid ``CL-`` ``MYPAI_CALL_ID`` and ``MYPAI_PARENT_CALL_ID``."""
+    clean_call_id = mint_call_id(call_id or env.get(CALL_ID_ENV))
+    env[CALL_ID_ENV] = clean_call_id
+    explicit_parent = sanitize_call_id(parent_call_id)
+    if explicit_parent:
+        env[PARENT_CALL_ID_ENV] = explicit_parent
+    elif not sanitize_call_id(env.get(PARENT_CALL_ID_ENV)):
+        env[PARENT_CALL_ID_ENV] = clean_call_id
+    if scrub_gui_caller_type and (env.get(CALLER_TYPE_ENV) or "").strip() == "interactive-gui":
+        env.pop(CALLER_TYPE_ENV, None)
+    return clean_call_id
 
 
 def _default_post_turn(url: str, payload: dict[str, Any], token: str, timeout: float) -> None:
@@ -196,6 +226,11 @@ class TurnTelemetry:
         client_id: str | None = None,
         model: str | None = None,
         session_id: str | None = None,
+        title: str | None = None,
+        harness_call: str | None = None,
+        session_size_bytes: int | None = None,
+        cost_usd: float | None = None,
+        resolved_model: str | None = None,
         metadata: dict[str, Any] | None = None,
         call_id: str | None = None,
         gateway_url: str | None = None,
@@ -205,7 +240,7 @@ class TurnTelemetry:
         post_fn: PostFn | None = None,
     ) -> None:
         env = os.environ if environ is None else environ
-        self.call_id: str = sanitize_call_id(call_id) or new_call_id()
+        self.call_id: str = mint_call_id(call_id)
         self.parent_call_id: str | None = resolve_parent_call_id(parent_call_id, environ=env)
         self.source: str = resolve_telemetry_source(source, runner=runner, environ=env)
         self.caller_type: str | None = resolve_caller_type(
@@ -221,6 +256,11 @@ class TurnTelemetry:
         self.session_id: str | None = (
             session_id or env.get("MYPAI_SESSION_ID") or ""
         ).strip() or None
+        self.title: str | None = title
+        self.harness_call: str | None = harness_call
+        self.session_size_bytes: int | None = session_size_bytes
+        self.cost_usd: float | None = cost_usd
+        self.resolved_model: str | None = resolved_model
         self.metadata: dict[str, Any] = dict(metadata) if metadata else {}
 
         raw_url = resolve_gateway_url(gateway_url, env=env)
@@ -237,9 +277,28 @@ class TurnTelemetry:
         self._started_monotonic: float = time.monotonic()
         self._threads: list[threading.Thread] = []
 
-    def child_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    def child_env(
+        self,
+        base_env: Mapping[str, str] | None = None,
+        *,
+        export_call_id: bool = False,
+    ) -> dict[str, str]:
         """Return a copy of *base_env* with ``MYPAI_PARENT_CALL_ID`` set to this call's ID."""
-        return build_telemetry_child_env(self.call_id, base_env=base_env)
+        return build_telemetry_child_env(
+            self.call_id, base_env=base_env, export_call_id=export_call_id
+        )
+
+    def apply_child_env(
+        self,
+        env: dict[str, str],
+        *,
+        scrub_gui_caller_type: bool = True,
+    ) -> None:
+        """Mutate *env* in place to export this call's ``MYPAI_CALL_ID`` and ``MYPAI_PARENT_CALL_ID``."""
+        env[CALL_ID_ENV] = self.call_id
+        env[PARENT_CALL_ID_ENV] = self.call_id
+        if scrub_gui_caller_type and (env.get(CALLER_TYPE_ENV) or "").strip() == "interactive-gui":
+            env.pop(CALLER_TYPE_ENV, None)
 
     def _build_payload(
         self,
@@ -252,7 +311,7 @@ class TurnTelemetry:
         error_summary: str | None = None,
         finished_at: str | None = None,
     ) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "call_id": self.call_id,
             "parent_call_id": self.parent_call_id,
             "source": self.source,
@@ -272,6 +331,17 @@ class TurnTelemetry:
             "started_at": self.started_at,
             "finished_at": finished_at,
         }
+        if self.title is not None:
+            payload["title"] = self.title
+        if self.harness_call is not None:
+            payload["harness_call"] = self.harness_call
+        if self.session_size_bytes is not None:
+            payload["session_size_bytes"] = self.session_size_bytes
+        if self.cost_usd is not None:
+            payload["cost_usd"] = self.cost_usd
+        if self.resolved_model is not None:
+            payload["resolved_model"] = self.resolved_model
+        return payload
 
     def _dispatch(self, payload: dict[str, Any]) -> threading.Thread | None:
         if self._disabled or not self._token:

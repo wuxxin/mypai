@@ -14,6 +14,12 @@
 advisor:
   enabled: false
 
+steeringTarget: steer
+
+compaction:
+  thresholdPercent: 70
+  summaryMaxTokens: 4096
+
 tools:
   commands: false
 

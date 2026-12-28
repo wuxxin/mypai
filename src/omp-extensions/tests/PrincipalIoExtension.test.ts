@@ -3,6 +3,7 @@ import principalIoExtension, {
   buildBoolDeckUiSurface,
   buildFormUiSurface,
   extractAskPayload,
+  resolveApprovalMode,
 } from "../PrincipalIoExtension.ts";
 
 type Handler = (event: unknown, ctx?: unknown) => unknown;
@@ -1141,6 +1142,82 @@ describe("PrincipalIoExtension", () => {
           expect(comps).toHaveLength(1);
           expect(comps[0].type).toBe("toggle");
           expect(comps[0].id).toBe("deploy");
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("omp v19.8.15 ctx.getApprovalMode() and event.approvalMode flow into gateway metadata", async () => {
+    expect(resolveApprovalMode({ getApprovalMode: () => "write" })).toBe("write");
+    expect(resolveApprovalMode({ getApprovalMode: () => "invalid-mode" }, { approvalMode: "yolo" })).toBe("yolo");
+    expect(
+      resolveApprovalMode(
+        {
+          getApprovalMode: () => {
+            throw new Error("no session");
+          },
+        },
+        { approvalMode: "always-ask-cached" },
+      ),
+    ).toBe("always-ask-cached");
+    expect(resolveApprovalMode({})).toBeUndefined();
+
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json()) as Record<string, unknown>;
+        calls.push({ path: url.pathname, body });
+        if (url.pathname === "/v1/approvals") {
+          return Response.json({ id: "AP-MODE-1", status: "approved" });
+        }
+        return Response.json({ id: "AK-MODE-1", status: "answered", answer: "Go" });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          MYPAI_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "headless",
+          OMP_EPHEMERAL: undefined,
+        },
+        async () => {
+          const mock = createMockPi();
+          const ctx = {
+            hasUI: false,
+            getApprovalMode: () => "always-ask" as const,
+            resolveToolApproval: () => true,
+          };
+          await mock.fire(
+            "tool_approval_requested",
+            {
+              approvalId: "ap-mode-1",
+              toolName: "bash",
+              answerable: true,
+              prompt: { full: "Run git status" },
+            },
+            ctx,
+          );
+          await mock.fire(
+            "tool_call",
+            {
+              toolCallId: "tc-mode-1",
+              toolName: "ask",
+              input: { question: "Proceed?", options: ["Go", "Stop"] },
+            },
+            ctx,
+          );
+          await Bun.sleep(40);
+          expect(calls).toHaveLength(2);
+          const apMeta = calls[0].body.metadata as Record<string, unknown>;
+          expect(apMeta.approval_mode).toBe("always-ask");
+          const askMeta = calls[1].body.metadata as Record<string, unknown>;
+          expect(askMeta.approval_mode).toBe("always-ask");
         },
       );
     } finally {
