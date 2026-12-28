@@ -521,3 +521,116 @@ async def test_lifecycle_pim_handles_stale_calendar_error_and_mail_only_degraded
     assert res_rollover["pim_reminders_sent"] == 1
     assert presence.in_meeting is True
     assert emitted_informs[-1]["title"] == "Starting now: Midnight Deploy"
+
+
+def test_pim_build_ritual_context_and_free_cancelled_events_and_canonical_dedup(
+    tmp_path: Path,
+) -> None:
+    """Unlocked #6: cancelled/free events skipped, Z/+00:00 deduped, ritual context built cleanly."""
+    from mypai.gateway.pim import build_ritual_pim_context
+
+    snap_path = tmp_path / "latest.json"
+    now = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+    payload = _sample_snapshot(now)
+    # Add cancelled and transparent/free active events that MUST NOT trigger in_meeting or reminders
+    payload["calendar"]["today"].extend(
+        [
+            {
+                "title": "Cancelled Standup",
+                "start-long": (now - timedelta(minutes=5)).isoformat(),
+                "end-long": (now + timedelta(minutes=25)).isoformat(),
+                "calendar": "work",
+                "status": "CANCELLED",
+                "all-day": False,
+            },
+            {
+                "title": "Optional Focus Block",
+                "start-long": (now + timedelta(minutes=10)).isoformat(),
+                "end-long": (now + timedelta(minutes=40)).isoformat(),
+                "calendar": "work",
+                "transparency": "TRANSPARENT",
+                "all-day": False,
+            },
+        ]
+    )
+    # Add Z-formatted duplicate of Dentist Appointment + a tomorrow event in upcoming
+    payload["calendar"]["upcoming"].extend(
+        [
+            {
+                "title": "Dentist Appointment",
+                "start-long": (now + timedelta(minutes=12)).isoformat().replace("+00:00", "Z"),
+                "end-long": (now + timedelta(minutes=45)).isoformat().replace("+00:00", "Z"),
+                "calendar": "personal",
+                "location": "Main Street 5",
+                "all-day": False,
+            },
+            {
+                "title": "Quarterly Planning",
+                "start-long": (now + timedelta(days=1, hours=1)).isoformat(),
+                "end-long": (now + timedelta(days=1, hours=2)).isoformat(),
+                "calendar": "work",
+                "location": "HQ",
+                "all-day": False,
+                "description": "Secret quarterly figures should never appear in ritual markdown",
+            },
+        ]
+    )
+    _write_snapshot(snap_path, payload)
+
+    reader = PimSnapshotReader(
+        PimConfig(enabled=True, snapshot_path=snap_path, reminder_lead_minutes=15),
+        tz=timezone.utc,
+    )
+
+    # Canonical dedup: Z vs +00:00 yields exactly 1 Dentist reminder; transparent block skipped
+    due = reader.due_reminders(now=now)
+    assert [c.title for c in due] == ["Dentist Appointment"]
+
+    # Morning ritual context: leads with Today's Agenda, includes Tomorrow Preview + Unread Mail, zero description leaks
+    morning = build_ritual_pim_context(reader, ritual="morning", now=now)
+    assert morning["configured"] is True
+    assert morning["ritual"] == "morning"
+    assert morning["in_meeting"] is True
+    assert any(ev["title"] == "Architecture Sync" for ev in morning["today_events"])
+    assert all(ev["title"] != "Cancelled Standup" for ev in morning["today_events"])
+    assert [ev["title"] for ev in morning["tomorrow_events"]] == ["Quarterly Planning"]
+    assert morning["mail"]["unread_count"] == 2
+    assert len(morning["mail"]["unread_items"]) == 1
+    assert morning["mail"]["unread_items"][0]["subject"] == "Top Secret Tax Return"
+    assert "#### Today's Agenda" in morning["markdown"]
+    assert "#### Tomorrow Preview" in morning["markdown"]
+    assert "#### Unread Mail (2)" in morning["markdown"]
+    assert "Secret quarterly figures" not in morning["markdown"]
+    assert "root canal" not in morning["markdown"]
+
+    # Evening ritual context: leads with Tomorrow's Agenda
+    evening = reader.ritual_context(ritual="evening", now=now)
+    assert evening["ritual"] == "evening"
+    assert evening["markdown"].index("#### Tomorrow's Agenda") < evening["markdown"].index(
+        "#### Today's Events"
+    )
+
+    # Only cancelled/free events active -> in_meeting MUST be False
+    only_free = _sample_snapshot(now)
+    only_free["calendar"]["today"] = [
+        {
+            "title": "Cancelled Sync",
+            "start-long": (now - timedelta(minutes=5)).isoformat(),
+            "end-long": (now + timedelta(minutes=20)).isoformat(),
+            "calendar": "work",
+            "status": "DECLINED",
+            "all-day": False,
+        },
+        {
+            "title": "Free Reminder",
+            "start-long": (now - timedelta(minutes=5)).isoformat(),
+            "end-long": (now + timedelta(minutes=20)).isoformat(),
+            "calendar": "personal",
+            "free": True,
+            "all-day": False,
+        },
+    ]
+    _write_snapshot(snap_path, only_free)
+    st = snap_path.stat()
+    os.utime(snap_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    assert reader.summary(now=now).in_meeting is False

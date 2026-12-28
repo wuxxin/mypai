@@ -1,0 +1,56 @@
+description: "Scheduled advisory Work Board duplicate-idea triage proposing non-destructive board_merge consolidations via Principal AK- asks (never auto-merges)"
+schedule: "15 7 * * *"
+catchup_window: "6h"
+overlap_policy: "latest"
+queue: cron-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: cron
+
+params:
+  - DRY_RUN: "false"
+  - THRESHOLD: "0.84"
+  - LIMIT: "100"
+  - MAX_PROPOSALS: "5"
+
+steps:
+  - name: triage_duplicate_ideas
+    description: "Run embedding + tiny verifier duplicate-idea scan via board-stage dedup-ideas and emit non-destructive Principal AK- merge proposals"
+    timeout_sec: 180
+    run: |
+      set -euo pipefail
+      ARGS=(
+        dedup-ideas
+        --threshold "${THRESHOLD}"
+        --limit "${LIMIT}"
+        --max-proposals "${MAX_PROPOSALS}"
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"
+        --router-url "${LOCAL_ROUTER_BASE_URL:-http://127.0.0.1:21080/v1}"
+        --json
+      )
+      if [[ "${DRY_RUN}" == "true" ]]; then
+        ARGS+=(--dry-run)
+      fi
+      board-stage "${ARGS[@]}"
+    output: DEDUP_REPORT
+
+  - name: summarize_triage_proposals
+    depends:
+      - triage_duplicate_ideas
+    description: "Log concise summary of proposed duplicate-idea consolidations without performing any destructive merge"
+    timeout_sec: 30
+    run: |
+      set -euo pipefail
+      export DEDUP_REPORT_JSON="${DEDUP_REPORT:-{}}"
+      python3 -c '
+      import json, os
+      raw = (os.environ.get("DEDUP_REPORT_JSON") or "").strip() or "{}"
+      data = json.loads(raw)
+      count = int(data.get("count") or 0)
+      checked = int(data.get("candidate_pairs_checked") or 0)
+      dry_run = bool(data.get("dry_run"))
+      print(f"board-dedup-triage: checked={checked} proposals={count} dry_run={dry_run}")
+      for prop in data.get("proposals") or []:
+          print(f"  - merge {prop.get(\"source_id\")} -> {prop.get(\"target_id\")} (sim={prop.get(\"similarity\")}, ask={prop.get(\"ask_id\")})")
+      '

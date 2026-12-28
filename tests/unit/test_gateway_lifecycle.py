@@ -253,3 +253,51 @@ async def test_lifecycle_pim_quiet_presence_toggle_and_degraded_clear() -> None:
     )
     await engine.tick(now=t0 + timedelta(minutes=1))
     assert presence.in_meeting is False
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_pim_exception_clears_meeting_and_exposes_ritual_context() -> None:
+    """Unlocked #6: summary exception clears stuck in_meeting=True and exposes ritual context helper."""
+    from types import SimpleNamespace
+
+    from mypai.gateway.config import PimConfig
+
+    t0 = datetime(2026, 12, 25, 11, 0, tzinfo=timezone.utc)
+    cfg = GatewayConfig(pim=PimConfig(enabled=True, in_meeting_quiet_presence=True))
+    presence = PrincipalPresenceState(cfg.presence, in_meeting_quiet_presence=True, now=t0)
+    published: list[tuple[str, dict[str, Any]]] = []
+
+    class _Bus:
+        def publish(self, topic: str, data: dict[str, Any]) -> None:
+            published.append((topic, data))
+
+    class _FlakyPim:
+        fail = False
+
+        def summary(self, *, now: datetime | None = None) -> Any:
+            if self.fail:
+                raise RuntimeError("snapshot IO error")
+            return SimpleNamespace(
+                configured=True, stale=False, degraded=False, error_sources=[], in_meeting=True
+            )
+
+        def due_reminders(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+        def ritual_context(self, **kwargs: Any) -> dict[str, Any]:
+            return {"ritual": kwargs.get("ritual", "morning"), "configured": True}
+
+    pim = _FlakyPim()
+    engine = LifecycleEngine(cfg, None, presence=presence, event_bus=cast(Any, _Bus()), pim=pim)
+
+    await engine.tick(now=t0)
+    assert presence.in_meeting is True
+
+    pim.fail = True
+    await engine.tick(now=t0 + timedelta(minutes=1))
+    assert presence.in_meeting is False
+    assert published[-1][0] == "presence"
+    assert published[-1][1]["in_meeting"] is False
+
+    ritual_ctx = engine.build_ritual_pim_context(ritual="evening", now=t0)
+    assert ritual_ctx == {"ritual": "evening", "configured": True}

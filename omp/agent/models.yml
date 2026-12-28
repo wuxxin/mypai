@@ -18,6 +18,8 @@ providers:
           cacheWrite: 0
         contextWindow: 240384
         maxTokens: 65536
+        compat:
+          alwaysSendMaxTokens: true
         thinking:
           mode: effort
           efforts: ["low", "medium", "xhigh"]
@@ -32,6 +34,8 @@ providers:
           cacheWrite: 0
         contextWindow: 16384
         maxTokens: 4096
+        compat:
+          alwaysSendMaxTokens: true
       - id: image
         name: image
         api: openai-images

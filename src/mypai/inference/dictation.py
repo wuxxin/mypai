@@ -37,6 +37,27 @@ DEFAULT_DICTATION_STT_MODEL = DEFAULT_STT_MODEL
 DEFAULT_REPORTED_STT_MODEL = "parakeet-tdt-0.6b-v3"
 DEFAULT_DICTATION_CLEANUP_MODEL = DEFAULT_TINY_MODEL
 DEFAULT_DICTATION_CLEANUP_TIMEOUT = 15.0
+DEFAULT_DICTATION_MAX_TOKENS_MIN = 256
+DEFAULT_DICTATION_MAX_TOKENS_CAP = 4096
+
+
+def compute_cleanup_max_tokens(raw_text: str) -> int:
+    """Return an explicit bounded ``max_tokens`` budget for dictation cleanup."""
+    return max(
+        DEFAULT_DICTATION_MAX_TOKENS_MIN,
+        min(DEFAULT_DICTATION_MAX_TOKENS_CAP, len(raw_text) * 2 + 128),
+    )
+
+
+def normalize_tiny_chat_url(tiny_url: str) -> str:
+    """Resolve ``/v1/chat/completions`` cleanly without doubling ``/v1`` or hitting bare ``/v1``."""
+    root = tiny_url.strip().rstrip("/")
+    if root.endswith("/v1/chat/completions"):
+        return root
+    if root.endswith("/v1"):
+        root = root[:-3]
+    return f"{root}/v1/chat/completions"
+
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _THINK_OPEN_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
@@ -273,8 +294,8 @@ async def cleanup_transcript(
     if not enabled:
         return stripped, 0, True
 
-    target = f"{tiny_url.rstrip('/')}/v1/chat/completions"
-    max_tokens = max(256, min(4096, len(stripped) * 2 + 128))
+    target = normalize_tiny_chat_url(tiny_url)
+    max_tokens = compute_cleanup_max_tokens(stripped)
     payload: dict[str, Any] = {
         "model": model,
         "messages": build_cleanup_messages(

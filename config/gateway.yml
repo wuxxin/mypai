@@ -55,7 +55,7 @@ decisions:
       runner: direct_llm
       model: chat
       reasoning_effort: medium
-      max_tokens: 2048
+      max_tokens: 8192
       timeout_seconds: 90.0
       prompt_file: ~/.omp/agent/prompts/judges/review-judge.md
     policy-judge:
@@ -148,7 +148,16 @@ decisions:
       origin_type: terminal_escalate
       risk_levels: [low, normal]
       mode: human_only
-    # General Dagu HITL steps attach local policy-judge advisory notes without auto-completing.
+    # General Dagu HITL steps delegate low/normal gates to policy-judge while AFK/DND
+    # (high-confidence only; high-risk NEVER delegates via hard safety floor);
+    # active, mobile, or unknown/stale presence falls through to advisory notes without auto-completing.
+    - kind: dagu_hitl
+      dag_name: "*"
+      risk_levels: [low, normal]
+      when_presence: [afk, dnd]
+      mode: delegate
+      judge: policy-judge
+      require_high_confidence: true
     - kind: dagu_hitl
       dag_name: "*"
       risk_levels: [low, normal]

@@ -14,6 +14,7 @@ import fnmatch
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -54,8 +55,14 @@ MAX_PREFERENCES_CHARS = 4_000
 MAX_GOALS_CHARS = 3_000
 MAX_ARTIFACT_EXCERPT_CHARS = 16_000
 MAX_REASON_CHARS = 2_000
+MAX_JUDGE_OUTPUT_TOKENS = 32_768
 
-DECISION_VERDICT_JSON_SCHEMA: dict[str, Any] = {
+_VERDICT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"decision", "confidence", "reason", "cited_rule", "answer", "inputs", "checks"}
+)
+_FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+
+REVIEW_JUDGE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "decision": {
@@ -79,6 +86,15 @@ DECISION_VERDICT_JSON_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["decision", "confidence", "reason"],
+}
+
+# Default structured schema for review-judge drops additionalProperties: False so Strata
+# never fails constrained decoding on benign extra keys (e.g. checks_note).
+DECISION_VERDICT_JSON_SCHEMA: dict[str, Any] = REVIEW_JUDGE_JSON_SCHEMA
+
+# Strict closed schema enforced for policy-judge tool_agent runs and strict validation.
+POLICY_JUDGE_JSON_SCHEMA: dict[str, Any] = {
+    **REVIEW_JUDGE_JSON_SCHEMA,
     "additionalProperties": False,
 }
 
@@ -221,16 +237,83 @@ def _fail_closed_verdict(
     )
 
 
+def _extract_verdict_json_candidate(raw: str) -> str:
+    """Extract a single unambiguous JSON verdict string, tolerating one fenced block or wrapper prose."""
+    cleaned = strip_code_fence(raw)
+    if not cleaned:
+        return ""
+    if cleaned.startswith("{") or cleaned.startswith("["):
+        return cleaned
+
+    fenced_blocks = [
+        blk.strip() for blk in _FENCED_BLOCK_RE.findall(raw) if blk.strip().startswith("{")
+    ]
+    if len(fenced_blocks) == 1:
+        return fenced_blocks[0]
+    if len(fenced_blocks) > 1:
+        return cleaned
+
+    # Fallback: scan for a single unambiguous top-level JSON object embedded in prose.
+    decoder = json.JSONDecoder()
+    found: list[str] = []
+    idx = 0
+    n = len(cleaned)
+    while idx < n:
+        brace = cleaned.find("{", idx)
+        if brace < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(cleaned, brace)
+        except json.JSONDecodeError:
+            idx = brace + 1
+            continue
+        if isinstance(obj, dict):
+            found.append(cleaned[brace:end])
+            if len(found) > 1:
+                return cleaned
+        idx = max(end, brace + 1)
+    if len(found) == 1:
+        return found[0]
+    return cleaned
+
+
+def _extract_finish_reason(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        reason = choices[0].get("finish_reason")
+        if isinstance(reason, str):
+            return reason.strip().lower()
+    return ""
+
+
+def _is_schema_relax_retryable_http_error(exc: httpx.HTTPStatusError) -> bool:
+    status = exc.response.status_code
+    body_low = (exc.response.text or "").lower()
+    if status == 502:
+        return True
+    if "structured_output_failed" in body_low:
+        return True
+    if status in (400, 422) and any(
+        tok in body_low
+        for tok in ("structured_output", "json_schema", "grammar", "additionalproperties")
+    ):
+        return True
+    return False
+
+
 def parse_decision_verdict(
     raw: str,
     *,
     is_ask: bool = False,
     require_cited_rule_for_ask: bool = True,
+    strict_schema: bool = False,
     model: str = "",
     duration_ms: int = 0,
 ) -> DecisionVerdict:
     """Parse strict JSON verdict from a judge; fails closed to ``escalate_human`` on any defect."""
-    cleaned = strip_code_fence(raw)
+    cleaned = _extract_verdict_json_candidate(raw)
     if not cleaned:
         return _fail_closed_verdict(
             "Judge returned empty output (fail-closed escalation).",
@@ -252,6 +335,16 @@ def parse_decision_verdict(
             model=model,
             duration_ms=duration_ms,
         )
+
+    if strict_schema:
+        extra_keys = sorted(set(parsed.keys()) - _VERDICT_ALLOWED_KEYS)
+        if extra_keys:
+            return _fail_closed_verdict(
+                f"Judge verdict contained unexpected key(s) {extra_keys!r} (fail-closed escalation).",
+                model=model,
+                duration_ms=duration_ms,
+                checks=["fail_closed", "strict_schema_extra_keys"],
+            )
 
     raw_decision = parsed.get("decision")
     decision_str = str(raw_decision).strip().lower() if isinstance(raw_decision, str) else ""
@@ -275,10 +368,27 @@ def parse_decision_verdict(
         )
 
     cited_raw = parsed.get("cited_rule")
+    if cited_raw is not None and not isinstance(cited_raw, str):
+        if strict_schema:
+            return _fail_closed_verdict(
+                "Judge verdict 'cited_rule' must be a string or null (fail-closed escalation).",
+                model=model,
+                duration_ms=duration_ms,
+                checks=["fail_closed", "strict_schema_type_error"],
+            )
     cited_rule = (
         str(cited_raw).strip()[:400] if isinstance(cited_raw, str) and cited_raw.strip() else None
     )
+
     ans_raw = parsed.get("answer")
+    if ans_raw is not None and not isinstance(ans_raw, str):
+        if strict_schema:
+            return _fail_closed_verdict(
+                "Judge verdict 'answer' must be a string or null (fail-closed escalation).",
+                model=model,
+                duration_ms=duration_ms,
+                checks=["fail_closed", "strict_schema_type_error"],
+            )
     answer = str(ans_raw).strip()[:2000] if isinstance(ans_raw, str) and ans_raw.strip() else None
 
     inputs_raw = parsed.get("inputs")
@@ -296,6 +406,13 @@ def parse_decision_verdict(
     checks: list[str] = []
     if isinstance(checks_raw, list):
         for item in checks_raw[:20]:
+            if strict_schema and not isinstance(item, str):
+                return _fail_closed_verdict(
+                    "Judge verdict 'checks' items must be strings (fail-closed escalation).",
+                    model=model,
+                    duration_ms=duration_ms,
+                    checks=["fail_closed", "strict_schema_type_error"],
+                )
             text = str(item).strip()
             if text:
                 checks.append(text[:200])
@@ -626,6 +743,7 @@ class DecisionEngine:
                 req.kind in ("dagu_hitl", "board_triage") or req.origin_type == "board"
             ),
         )
+        base_max_tokens = min(int(judge_cfg.max_tokens), MAX_JUDGE_OUTPUT_TOKENS)
         body: dict[str, Any] = {
             "model": model_name,
             "messages": [
@@ -633,18 +751,77 @@ class DecisionEngine:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.1,
-            "max_tokens": int(judge_cfg.max_tokens),
+            "max_tokens": base_max_tokens,
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
                     "name": "DecisionVerdict",
                     "strict": False,
-                    "schema": DECISION_VERDICT_JSON_SCHEMA,
+                    "schema": REVIEW_JUDGE_JSON_SCHEMA,
                 },
             },
         }
         if judge_cfg.reasoning_effort is not None:
             body["reasoning_effort"] = judge_cfg.reasoning_effort
+
+        async def _call_relaxed(
+            router: RouterClient,
+            *,
+            trigger_reason: str,
+            bump_budget: bool,
+        ) -> DecisionVerdict:
+            relaxed_body: dict[str, Any] = {
+                "model": model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.1,
+                "max_tokens": (
+                    min(MAX_JUDGE_OUTPUT_TOKENS, max(base_max_tokens * 2, 8192))
+                    if bump_budget
+                    else base_max_tokens
+                ),
+            }
+            if judge_cfg.reasoning_effort is not None:
+                relaxed_body["reasoning_effort"] = (
+                    "low"
+                    if (bump_budget and judge_cfg.reasoning_effort in ("medium", "high"))
+                    else judge_cfg.reasoning_effort
+                )
+            remaining = max(0.5, timeout_s - (time.monotonic() - t0))
+            log.warning(
+                "DecisionEngine direct_llm judge %s retrying with relaxed schema (%s; max_tokens=%d)",
+                judge_name,
+                trigger_reason,
+                relaxed_body["max_tokens"],
+            )
+            payload_retry, resolved_retry_header = await asyncio.wait_for(
+                router.chat_completions(relaxed_body, timeout=remaining),
+                timeout=remaining,
+            )
+            retry_text = extract_openai_choice_text(payload_retry)
+            retry_model = (
+                resolved_retry_header
+                or str(payload_retry.get("model") or model_name).strip()
+                or model_name
+            )
+            ms_retry = int(round((time.monotonic() - t0) * 1000.0))
+            verdict = parse_decision_verdict(
+                retry_text,
+                is_ask=(req.kind == "ask"),
+                require_cited_rule_for_ask=require_cited_rule_for_ask,
+                model=retry_model,
+                duration_ms=ms_retry,
+            )
+            retry_tag = (
+                "schema_relax_retry"
+                if "fail_closed" not in verdict.checks
+                else "schema_relax_retry_failed"
+            )
+            if retry_tag not in verdict.checks:
+                verdict = verdict.model_copy(update={"checks": [*verdict.checks, retry_tag]})
+            return verdict
 
         try:
             async with RouterClient(
@@ -653,22 +830,40 @@ class DecisionEngine:
                 timeout=timeout_s,
                 client=self._http_client,
             ) as router:
-                payload, resolved_header = await asyncio.wait_for(
-                    router.chat_completions(body, timeout=timeout_s),
-                    timeout=timeout_s,
+                try:
+                    payload, resolved_header = await asyncio.wait_for(
+                        router.chat_completions(body, timeout=timeout_s),
+                        timeout=timeout_s,
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if _is_schema_relax_retryable_http_error(exc):
+                        return await _call_relaxed(
+                            router,
+                            trigger_reason=f"http_{exc.response.status_code}",
+                            bump_budget=False,
+                        )
+                    raise
+
+                raw_text = extract_openai_choice_text(payload)
+                finish_reason = _extract_finish_reason(payload)
+                if not raw_text.strip() and finish_reason == "length":
+                    return await _call_relaxed(
+                        router,
+                        trigger_reason="empty_finish_reason_length",
+                        bump_budget=True,
+                    )
+
+                resolved_model = (
+                    resolved_header or str(payload.get("model") or model_name).strip() or model_name
                 )
-            raw_text = extract_openai_choice_text(payload)
-            resolved_model = (
-                resolved_header or str(payload.get("model") or model_name).strip() or model_name
-            )
-            ms = int(round((time.monotonic() - t0) * 1000.0))
-            return parse_decision_verdict(
-                raw_text,
-                is_ask=(req.kind == "ask"),
-                require_cited_rule_for_ask=require_cited_rule_for_ask,
-                model=resolved_model,
-                duration_ms=ms,
-            )
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                return parse_decision_verdict(
+                    raw_text,
+                    is_ask=(req.kind == "ask"),
+                    require_cited_rule_for_ask=require_cited_rule_for_ask,
+                    model=resolved_model,
+                    duration_ms=ms,
+                )
         except (TimeoutError, httpx.TimeoutException):
             ms = int(round((time.monotonic() - t0) * 1000.0))
             log.warning(
@@ -739,7 +934,7 @@ class DecisionEngine:
         cmd.extend(
             [
                 "--output-schema",
-                json.dumps(DECISION_VERDICT_JSON_SCHEMA, separators=(",", ":")),
+                json.dumps(POLICY_JUDGE_JSON_SCHEMA, separators=(",", ":")),
             ]
         )
         cmd.extend(judge_cfg.extra_args)
@@ -802,6 +997,7 @@ class DecisionEngine:
             raw_text,
             is_ask=(req.kind == "ask"),
             require_cited_rule_for_ask=require_cited_rule_for_ask,
+            strict_schema=True,
             model=judge_name,
             duration_ms=ms,
         )
@@ -1026,6 +1222,9 @@ __all__ = [
     "DecisionEvaluation",
     "DecisionRequest",
     "DecisionVerdict",
+    "MAX_JUDGE_OUTPUT_TOKENS",
+    "POLICY_JUDGE_JSON_SCHEMA",
+    "REVIEW_JUDGE_JSON_SCHEMA",
     "derive_presence_state",
     "parse_decision_verdict",
 ]

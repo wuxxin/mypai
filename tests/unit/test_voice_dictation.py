@@ -140,6 +140,24 @@ def test_dictation_helpers() -> None:
     src = (REPO_ROOT / "src" / "mypai" / "inference" / "dictation.py").read_text(encoding="utf-8")
     assert "You are a fast, deterministic speech-to-text dictation cleaner." not in src
 
+    # Bug #4/#5 regression: explicit bounded max_tokens and clean /v1 URL normalization
+    from mypai.inference.dictation import compute_cleanup_max_tokens, normalize_tiny_chat_url
+
+    assert compute_cleanup_max_tokens("hi") == 256
+    assert compute_cleanup_max_tokens("x" * 10000) == 4096
+    assert (
+        normalize_tiny_chat_url("http://127.0.0.1:20081")
+        == "http://127.0.0.1:20081/v1/chat/completions"
+    )
+    assert (
+        normalize_tiny_chat_url("http://127.0.0.1:21080/v1/")
+        == "http://127.0.0.1:21080/v1/chat/completions"
+    )
+    assert (
+        normalize_tiny_chat_url("http://127.0.0.1:21080/v1/chat/completions")
+        == "http://127.0.0.1:21080/v1/chat/completions"
+    )
+
 
 def test_router_dictations_happy_path_and_vocabulary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -19,9 +19,9 @@ import logging
 import math
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mypai.gateway.config import PimConfig
 from mypai.gateway.schemas import PimSummaryResponse, PimUiSnapshotResponse
@@ -39,6 +39,22 @@ _EU_DATETIME_FORMATS: tuple[str, ...] = (
 KNOWN_PIM_ERROR_SOURCES: frozenset[str] = frozenset(
     {"calendar", "contacts", "mail", "snapshot", "sync"}
 )
+_INACTIVE_EVENT_STATUSES: frozenset[str] = frozenset({"cancelled", "canceled", "declined"})
+
+
+def _parse_date_only(raw: str) -> date | None:
+    text = raw.strip()
+    if _DATE_ONLY_ISO_RE.fullmatch(text):
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+    if _DATE_ONLY_EU_RE.fullmatch(text):
+        try:
+            return datetime.strptime(text, "%d.%m.%Y").date()
+        except ValueError:
+            return None
+    return None
 
 
 def _sanitize_error_sources(errors: dict[str, str]) -> list[str]:
@@ -121,10 +137,22 @@ class ParsedPimEvent:
     all_day: bool
     start_dt: datetime | None
     end_dt: datetime | None
+    busy: bool = True
 
     @property
     def fingerprint(self) -> str:
         return event_fingerprint(self.calendar, self.start, self.title)
+
+    @property
+    def canonical_key(self) -> str:
+        """Timestamp-normalized key deduplicating identical events formatted as Z vs +00:00."""
+        start_key = self.start_dt.isoformat() if self.start_dt is not None else self.start
+        return event_fingerprint(self.calendar, start_key, self.title)
+
+    def local_start_date(self, tz: tzinfo) -> date | None:
+        if self.start_dt is not None:
+            return self.start_dt.astimezone(tz).date()
+        return _parse_date_only(self.start)
 
     def to_ui_dict(self) -> dict[str, Any]:
         return {
@@ -164,6 +192,11 @@ def _parse_event(raw: Any, *, default_tz: tzinfo) -> ParsedPimEvent | None:
     raw_all_day = raw.get("all-day") if "all-day" in raw else raw.get("all_day")
     all_day = _parse_bool_flag(raw_all_day) or (bool(start_raw) and _is_date_only(start_raw))
 
+    status_raw = str(raw.get("status") or raw.get("partstat") or "").strip().lower()
+    transp_raw = str(raw.get("transparency") or raw.get("transp") or "").strip().lower()
+    is_free = _parse_bool_flag(raw.get("free")) or transp_raw in ("transparent", "free")
+    busy = (status_raw not in _INACTIVE_EVENT_STATUSES) and (not is_free)
+
     start_dt = None if all_day else _parse_datetime(start_raw, default_tz=default_tz)
     end_dt = None if all_day else _parse_datetime(end_raw, default_tz=default_tz)
     if start_dt is not None and end_dt is None:
@@ -178,6 +211,7 @@ def _parse_event(raw: Any, *, default_tz: tzinfo) -> ParsedPimEvent | None:
         all_day=all_day,
         start_dt=start_dt,
         end_dt=end_dt,
+        busy=busy,
     )
 
 
@@ -417,29 +451,30 @@ class PimSnapshotReader:
             ev for item in raw_upcoming if (ev := _parse_event(item, default_tz=eff_tz)) is not None
         ]
 
-        # Active meeting: non-all-day events satisfying start <= now < end (dedup across today + upcoming)
-        active_by_fp: dict[str, ParsedPimEvent] = {}
+        # Active meeting: busy non-all-day events satisfying start <= now < end (dedup across today + upcoming)
+        active_by_key: dict[str, ParsedPimEvent] = {}
         for ev in (*today_events, *upcoming_events):
             if (
-                not ev.all_day
+                ev.busy
+                and not ev.all_day
                 and ev.start_dt is not None
                 and ev.end_dt is not None
                 and ev.start_dt <= cur < ev.end_dt
-                and ev.fingerprint not in active_by_fp
+                and ev.canonical_key not in active_by_key
             ):
-                active_by_fp[ev.fingerprint] = ev
-        active_candidates = sorted(active_by_fp.values(), key=lambda e: e.start_dt or cur)
+                active_by_key[ev.canonical_key] = ev
+        active_candidates = sorted(active_by_key.values(), key=lambda e: e.start_dt or cur)
         active_event = active_candidates[0] if active_candidates else None
         in_meeting = active_event is not None
 
-        # Next upcoming non-all-day event (preferring today, falling back to upcoming)
-        future_by_fp: dict[str, ParsedPimEvent] = {}
+        # Next upcoming busy non-all-day event (preferring today, falling back to upcoming)
+        future_by_key: dict[str, ParsedPimEvent] = {}
         for ev in (*today_events, *upcoming_events):
-            if ev.all_day or ev.start_dt is None:
+            if not ev.busy or ev.all_day or ev.start_dt is None:
                 continue
-            if ev.start_dt > cur and ev.fingerprint not in future_by_fp:
-                future_by_fp[ev.fingerprint] = ev
-        future_events = sorted(future_by_fp.values(), key=lambda e: e.start_dt or cur)
+            if ev.start_dt > cur and ev.canonical_key not in future_by_key:
+                future_by_key[ev.canonical_key] = ev
+        future_events = sorted(future_by_key.values(), key=lambda e: e.start_dt or cur)
         next_event = future_events[0] if future_events else None
         next_event_in_minutes: int | None = None
         if next_event is not None and next_event.start_dt is not None:
@@ -556,23 +591,26 @@ class PimSnapshotReader:
             return []
 
         cur = _normalize_now(now)
-        lead = int(lead_minutes if lead_minutes is not None else self._cfg.reminder_lead_minutes)
+        lead = max(
+            1, int(lead_minutes if lead_minutes is not None else self._cfg.reminder_lead_minutes)
+        )
         earliest = cur - timedelta(minutes=2)
         latest = cur + timedelta(minutes=lead)
 
         candidates: list[PimReminderCandidate] = []
-        seen_fps: set[str] = set()
+        seen_keys: set[str] = set()
         for ev in (*st.today, *st.upcoming):
-            if ev.all_day or ev.start_dt is None:
+            if not ev.busy or ev.all_day or ev.start_dt is None:
                 continue
             if ev.end_dt is not None and ev.end_dt > ev.start_dt and cur >= ev.end_dt:
                 continue
             if not (earliest <= ev.start_dt <= latest):
                 continue
-            fp = ev.fingerprint
-            if fp in seen_fps:
+            canon = ev.canonical_key
+            if canon in seen_keys:
                 continue
-            seen_fps.add(fp)
+            seen_keys.add(canon)
+            fp = ev.fingerprint
             delta_s = (ev.start_dt - cur).total_seconds()
             mins = max(0, int(math.ceil(delta_s / 60.0))) if delta_s > 0 else 0
             candidates.append(
@@ -589,10 +627,167 @@ class PimSnapshotReader:
         candidates.sort(key=lambda c: (c.minutes_until, c.start, c.title))
         return candidates
 
+    def ritual_context(
+        self,
+        *,
+        ritual: Literal["morning", "evening"] = "morning",
+        now: datetime | None = None,
+        max_events: int = 10,
+        max_unread_mail: int = 8,
+    ) -> dict[str, Any]:
+        """Build structured PIM agenda + unread mail context for ConversationStarter rituals."""
+        return build_ritual_pim_context(
+            self,
+            ritual=ritual,
+            now=now,
+            max_events=max_events,
+            max_unread_mail=max_unread_mail,
+        )
+
+
+def _format_event_brief_line(ev: ParsedPimEvent, *, tz: tzinfo) -> str:
+    if ev.all_day:
+        time_label = "all-day"
+    elif ev.start_dt is not None:
+        start_local = ev.start_dt.astimezone(tz).strftime("%H:%M")
+        if ev.end_dt is not None and ev.end_dt > ev.start_dt:
+            end_local = ev.end_dt.astimezone(tz).strftime("%H:%M")
+            time_label = f"{start_local}–{end_local}"
+        else:
+            time_label = start_local
+    else:
+        time_label = ev.start or "TBD"
+    parts = [f"- **{time_label}** {ev.title}"]
+    meta: list[str] = []
+    if ev.calendar:
+        meta.append(ev.calendar)
+    if ev.location:
+        meta.append(ev.location)
+    if meta:
+        parts.append(f"({', '.join(meta)})")
+    return " ".join(parts)
+
+
+def build_ritual_pim_context(
+    reader: PimSnapshotReader,
+    *,
+    ritual: Literal["morning", "evening"] = "morning",
+    now: datetime | None = None,
+    max_events: int = 10,
+    max_unread_mail: int = 8,
+) -> dict[str, Any]:
+    """Build structured zero-LLM PIM briefing context for morning/evening ConversationStarter rituals.
+
+    Includes today's agenda, tomorrow's agenda, and unread mail envelopes (titles, times,
+    calendars, locations, and mail subject/sender/date only — never raw descriptions or bodies).
+    """
+    st = reader._compute_state(now=now)
+    cur = _normalize_now(now)
+    eff_tz = reader._effective_tz()
+    today_date = cur.astimezone(eff_tz).date()
+    tomorrow_date = today_date + timedelta(days=1)
+
+    ev_cap = max(1, int(max_events))
+    mail_cap = max(1, int(max_unread_mail))
+
+    def _sort_key(ev: ParsedPimEvent) -> tuple[int, datetime, str]:
+        return (0 if ev.all_day else 1, ev.start_dt or cur, ev.title.lower())
+
+    today_by_key: dict[str, ParsedPimEvent] = {}
+    for ev in st.today:
+        if ev.busy and ev.canonical_key not in today_by_key:
+            today_by_key[ev.canonical_key] = ev
+    for ev in st.upcoming:
+        if ev.busy and ev.local_start_date(eff_tz) == today_date:
+            today_by_key.setdefault(ev.canonical_key, ev)
+    today_sorted = sorted(today_by_key.values(), key=_sort_key)[:ev_cap]
+
+    tomorrow_by_key: dict[str, ParsedPimEvent] = {}
+    for ev in st.upcoming:
+        if ev.busy and ev.local_start_date(eff_tz) == tomorrow_date:
+            tomorrow_by_key.setdefault(ev.canonical_key, ev)
+    tomorrow_sorted = sorted(tomorrow_by_key.values(), key=_sort_key)[:ev_cap]
+
+    unread_items: list[dict[str, Any]] = [
+        {
+            "id": str(env.get("id") or ""),
+            "subject": str(env.get("subject") or "(no subject)"),
+            "from": str(env.get("from") or ""),
+            "date": str(env.get("date") or ""),
+        }
+        for env in st.envelopes
+        if env.get("unread")
+    ][:mail_cap]
+
+    md_lines: list[str] = []
+    if not st.configured:
+        md_lines.append("_PIM snapshot not configured._")
+    else:
+        status_flags: list[str] = []
+        if st.stale:
+            status_flags.append("stale snapshot")
+        if st.degraded:
+            status_flags.append(f"degraded: {', '.join(st.error_sources) or 'error'}")
+        if status_flags:
+            md_lines.append(f"_Notice: {'; '.join(status_flags)}._")
+
+        def _append_agenda_section(heading: str, events: list[ParsedPimEvent]) -> None:
+            md_lines.append(f"#### {heading}")
+            if events:
+                md_lines.extend(_format_event_brief_line(ev, tz=eff_tz) for ev in events)
+            else:
+                md_lines.append("- None scheduled.")
+
+        if ritual == "evening":
+            _append_agenda_section("Tomorrow's Agenda", tomorrow_sorted)
+            if today_sorted:
+                _append_agenda_section("Today's Events", today_sorted)
+        else:
+            _append_agenda_section("Today's Agenda", today_sorted)
+            if tomorrow_sorted:
+                _append_agenda_section("Tomorrow Preview", tomorrow_sorted)
+
+        md_lines.append(f"#### Unread Mail ({st.unread_count})")
+        if not st.mail_configured:
+            md_lines.append("- Mail not configured.")
+        elif unread_items:
+            for item in unread_items:
+                sender = f" — {item['from']}" if item["from"] else ""
+                md_lines.append(f"- {item['subject']}{sender}")
+            if st.unread_count > len(unread_items):
+                md_lines.append(f"- _(+{st.unread_count - len(unread_items)} more unread)_")
+        elif st.unread_count > 0:
+            md_lines.append(f"- {st.unread_count} unread message(s).")
+        else:
+            md_lines.append("- Inbox clear.")
+
+    return {
+        "ritual": ritual,
+        "configured": st.configured,
+        "stale": st.stale,
+        "degraded": st.degraded,
+        "generated_at": st.generated_at,
+        "in_meeting": st.in_meeting,
+        "active_event": st.active_event.to_ui_dict() if st.active_event is not None else None,
+        "next_event": st.next_event.to_ui_dict() if st.next_event is not None else None,
+        "next_event_in_minutes": st.next_event_in_minutes,
+        "today_events": [ev.to_ui_dict() for ev in today_sorted],
+        "tomorrow_events": [ev.to_ui_dict() for ev in tomorrow_sorted],
+        "upcoming_count": len(st.upcoming),
+        "mail": {
+            "configured": st.mail_configured,
+            "unread_count": st.unread_count,
+            "unread_items": unread_items,
+        },
+        "errors": dict(st.errors),
+        "markdown": "\n".join(md_lines),
+    }
+
 
 __all__ = [
     "ParsedPimEvent",
     "PimReminderCandidate",
     "PimSnapshotReader",
+    "build_ritual_pim_context",
     "event_fingerprint",
 ]
