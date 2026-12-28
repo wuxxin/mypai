@@ -1461,3 +1461,223 @@ async def test_gsconnect_connected_idle_never_false_in_call_vs_real_telephony() 
     assert monitor.snapshot.call_state == "talking"
 
     await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_gsconnect_in_call_cancel_disconnect_authoritative_idle_and_mutecall_removal() -> (
+    None
+):
+    """Phase 21 GSConnect IN CALL regression: isCancel, end states, disconnect, and stale clear."""
+    # 1. KDE Connect / GSConnect isCancel=True packets and call-end tokens ALWAYS clear to idle
+    for end_payload in (
+        {"event": "ringing", "isCancel": True, "call_id": "c-1"},
+        {"event": "talking", "isCancel": Variant("b", True), "call_id": "c-1"},
+        {"CallState": "talking", "is_cancel": True},
+        {"event": "missedCall", "call_id": "c-2"},
+        {"event": "disconnected"},
+        {"event": "ended"},
+        {"event": "hangup"},
+        {"event": "rejected"},
+        {"event": "declined"},
+        {"event": "cancelled"},
+    ):
+        assert parse_telephony_state(end_payload) == ("idle", None), (
+            f"Expected idle for {end_payload!r}"
+        )
+
+    # 2. Disconnected devices NEVER report active call in summarize_mobile_presence or collect_gsconnect_devices
+    path_phone = f"{GSCONNECT_OBJECT_PATH}/Device/phone_drop"
+    disconnected_snap = summarize_mobile_presence(
+        {
+            "available": True,
+            "connected_count": 0,
+            "devices": [
+                {
+                    "id": "phone_drop",
+                    "name": "Pixel 9",
+                    "type": "phone",
+                    "connected": False,
+                    "reachable": False,
+                    "paired": True,
+                    "call_state": "talking",
+                    "call_id": "stale-call",
+                }
+            ],
+        },
+        telephony_by_id={"phone_drop": ("talking", "stale-call")},
+    )
+    assert disconnected_snap.phone_call_active is False
+    assert disconnected_snap.call_state == "idle"
+    assert disconnected_snap.call_id is None
+
+    bus_offline = _EventFakeSessionBus(
+        managed_objects={
+            path_phone: {
+                **_device_entry(
+                    dev_id="phone_drop", name="Pixel 9", dev_type="phone", connected=False
+                ),
+                GSCONNECT_TELEPHONY_INTERFACE: {
+                    "CallState": Variant("s", "talking"),
+                    "CallId": Variant("s", "stale-2"),
+                },
+            }
+        }
+    )
+    collected = await collect_gsconnect_devices(bus=bus_offline, include_telephony=True)
+    assert collected["devices"][0]["phone_call_active"] is False
+    assert collected["devices"][0]["call_state"] == "idle"
+
+    # 3. Authoritative Describe('telephony')='idle' clears stale call state on monitor.refresh()
+    bus = _EventFakeSessionBus(
+        managed_objects={
+            path_phone: _device_entry(
+                dev_id="phone_drop", name="Pixel 9", dev_type="phone", connected=True
+            )
+        },
+        battery_by_path={path_phone: _battery_action(charging=False, level=80)},
+        telephony_by_path={path_phone: (True, "s", [Variant("s", "idle")])},
+    )
+    monitor = GSConnectMonitor()
+    await monitor.start(bus=bus)
+
+    # Start talking via signal
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {"CallState": Variant("s", "talking"), "CallId": Variant("s", "call-99")},
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is True
+    assert monitor.snapshot.call_state == "talking"
+
+    # Authoritative refresh() reporting idle MUST clear stale talking state
+    await monitor.refresh()
+    assert monitor.snapshot.phone_call_active is False
+    assert monitor.snapshot.call_state == "idle"
+    assert monitor.snapshot.call_id is None
+
+    # 4. isCancel signal clears active talking state cleanly
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {"event": Variant("s", "talking"), "call_id": Variant("s", "call-100")},
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is True
+
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[
+                GSCONNECT_TELEPHONY_INTERFACE,
+                {
+                    "event": Variant("s", "talking"),
+                    "isCancel": Variant("b", True),
+                    "call_id": Variant("s", "call-100"),
+                },
+                [],
+            ],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is False
+    assert monitor.snapshot.call_state == "idle"
+
+    # 5. muteCall action removal & invalidated CallState property both clear stale call state
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=GTK_ACTIONS_INTERFACE,
+            member="Changed",
+            path=path_phone,
+            body=[[], {"muteCall": True}, {}, {}],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is True
+    assert monitor.snapshot.call_state == "ringing"
+
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=GTK_ACTIONS_INTERFACE,
+            member="Changed",
+            path=path_phone,
+            body=[["muteCall"], {}, {}, {}],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is False
+    assert monitor.snapshot.call_state == "idle"
+
+    # Invalidated CallState on PropertiesChanged clears active call
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[GSCONNECT_TELEPHONY_INTERFACE, {"CallState": Variant("s", "talking")}, []],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is True
+
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[GSCONNECT_TELEPHONY_INTERFACE, {}, ["CallState"]],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is False
+    assert monitor.snapshot.call_state == "idle"
+
+    # Device disconnect clears active call immediately
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[GSCONNECT_TELEPHONY_INTERFACE, {"CallState": Variant("s", "talking")}, []],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is True
+
+    bus.emit_signal(
+        SimpleNamespace(
+            message_type=MessageType.SIGNAL,
+            interface=PROPERTIES_INTERFACE,
+            member="PropertiesChanged",
+            path=path_phone,
+            body=[GSCONNECT_DEVICE_INTERFACE, {"Connected": Variant("b", False)}, []],
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert monitor.snapshot.phone_call_active is False
+    assert monitor.snapshot.call_state == "idle"
+    await monitor.stop()

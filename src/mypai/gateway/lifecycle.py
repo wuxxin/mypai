@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
@@ -61,6 +61,38 @@ class LifecycleEngine:
 
     def set_pim(self, pim: Any) -> None:
         self._pim = pim
+
+    def build_ritual_pim_context(
+        self,
+        *,
+        ritual: Literal["morning", "evening"] = "morning",
+        now: datetime | None = None,
+        max_events: int = 10,
+        max_unread_mail: int = 8,
+    ) -> dict[str, Any] | None:
+        """Build structured PIM context for morning/evening ConversationStarter rituals."""
+        if self._pim is None or not self._cfg.pim.enabled:
+            return None
+        from mypai.gateway.pim import PimSnapshotReader, build_ritual_pim_context
+
+        if isinstance(self._pim, PimSnapshotReader):
+            return build_ritual_pim_context(
+                self._pim,
+                ritual=ritual,
+                now=now,
+                max_events=max_events,
+                max_unread_mail=max_unread_mail,
+            )
+        ritual_fn = getattr(self._pim, "ritual_context", None)
+        if callable(ritual_fn):
+            res = ritual_fn(
+                ritual=ritual,
+                now=now,
+                max_events=max_events,
+                max_unread_mail=max_unread_mail,
+            )
+            return res if isinstance(res, dict) else None
+        return None
 
     @property
     def running(self) -> bool:
@@ -179,6 +211,13 @@ class LifecycleEngine:
             except Exception:
                 log.warning("Lifecycle PIM presence sync failed", exc_info=True)
                 calendar_untrusted = True
+                if self._presence is not None:
+                    changed = self._presence.update_meeting_state(
+                        False,
+                        quiet_presence=self._cfg.pim.in_meeting_quiet_presence,
+                    )
+                    if changed:
+                        self._publish("presence", self._presence.snapshot(cur))
 
         # 2. Deterministic calendar reminders (concise title + time + calendar/location only)
         if (
@@ -246,7 +285,11 @@ class LifecycleEngine:
                     urgency="normal",
                     source="pim-calendar",
                     idempotency_key=f"pim-reminder:{fp}",
-                    metadata={"pim_event_fingerprint": fp},
+                    metadata={
+                        "pim_event_fingerprint": fp,
+                        "minutes_until": mins_until,
+                        "reminder_lead_minutes": int(self._cfg.pim.reminder_lead_minutes),
+                    },
                 )
                 reminded_map[fp] = iso_utc(cur) or cur.isoformat()
                 dirty = True

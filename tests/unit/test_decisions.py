@@ -692,3 +692,243 @@ def test_read_lifeos_context_rejects_symlinked_intermediate_directories(tmp_path
 
     # Control: real non-symlink tree reads cleanly
     assert _read_lifeos_context(real_lifeos) == ("REAL_PREFS", "REAL_GOALS")
+
+
+@pytest.mark.asyncio
+async def test_review_judge_max_tokens_schema_relax_retry_and_extra_keys() -> None:
+    """Bug #1 regression: review-judge >=8192 (cap <=32768), no additionalProperties:False, relax retry."""
+    from pydantic import ValidationError
+
+    from mypai.gateway.decisions import POLICY_JUDGE_JSON_SCHEMA, REVIEW_JUDGE_JSON_SCHEMA
+
+    cfg = _gateway_config_from_repo()
+    assert cfg.decisions.judges["review-judge"].max_tokens == 8192
+    assert "additionalProperties" not in REVIEW_JUDGE_JSON_SCHEMA
+    assert POLICY_JUDGE_JSON_SCHEMA.get("additionalProperties") is False
+
+    # Config cap allows up to 32768 and rejects > 32768
+    ok_judge = DecisionJudgeConfig(
+        runner="direct_llm",
+        model="chat",
+        max_tokens=32768,
+        prompt_file=PROMPTS_ROOT / "judges" / "review-judge.md",
+    )
+    assert ok_judge.max_tokens == 32768
+    with pytest.raises(ValidationError):
+        DecisionJudgeConfig(
+            runner="direct_llm",
+            model="chat",
+            max_tokens=32769,
+            prompt_file=PROMPTS_ROOT / "judges" / "review-judge.md",
+        )
+
+    # 1. HTTP 502 structured_output_failed -> automatic schema-relax retry without response_format
+    calls_502: list[dict[str, Any]] = []
+
+    def _handler_502(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls_502.append(body)
+        if len(calls_502) == 1:
+            return httpx.Response(502, text='{"error":"structured_output_failed"}')
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "decision": "approve",
+                                    "confidence": "high",
+                                    "reason": "Clean diff after relaxed retry",
+                                    "checks": ["diff_ok"],
+                                    "checks_note": "extra benign field allowed",
+                                }
+                            )
+                        },
+                    }
+                ]
+            },
+            headers={RESOLVED_MODEL_HEADER: "qwen3.8-flash-next"},
+        )
+
+    async with _make_mock_router_client(_handler_502) as client:
+        engine = DecisionEngine(cfg, http_client=client, prompts_dir=PROMPTS_ROOT)
+        ev_502 = await engine.evaluate(
+            DecisionRequest(
+                kind="approval",
+                source="board:plan",
+                origin_type="board",
+                step_name="plan_review",
+                risk_level="low",
+                title="Plan retry test",
+            )
+        )
+
+    assert len(calls_502) == 2
+    assert calls_502[0]["max_tokens"] == 8192
+    assert "response_format" in calls_502[0]
+    assert "additionalProperties" not in calls_502[0]["response_format"]["json_schema"]["schema"]
+    assert "response_format" not in calls_502[1]
+    assert ev_502.auto_resolved is True
+    assert ev_502.verdict is not None
+    assert ev_502.verdict.decision == "approve"
+    assert "schema_relax_retry" in ev_502.verdict.checks
+
+    # 2. Empty content with finish_reason=length -> automatic schema-relax retry with bumped max_tokens & low reasoning
+    calls_len: list[dict[str, Any]] = []
+
+    def _handler_length(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls_len.append(body)
+        if len(calls_len) == 1:
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "length", "message": {"content": ""}}]},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "decision": "revise",
+                                    "confidence": "high",
+                                    "reason": "Missing unit test coverage",
+                                    "checks": ["tests_checked"],
+                                }
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    async with _make_mock_router_client(_handler_length) as client:
+        engine = DecisionEngine(cfg, http_client=client, prompts_dir=PROMPTS_ROOT)
+        ev_len = await engine.evaluate(
+            DecisionRequest(
+                kind="approval",
+                source="board:plan",
+                origin_type="board",
+                step_name="plan_review",
+                risk_level="low",
+                title="Length retry test",
+            )
+        )
+
+    assert len(calls_len) == 2
+    assert calls_len[1]["max_tokens"] == 16384
+    assert calls_len[1]["reasoning_effort"] == "low"
+    assert "response_format" not in calls_len[1]
+    assert ev_len.auto_resolved is True
+    assert ev_len.verdict is not None
+    assert ev_len.verdict.decision == "revise"
+    assert "schema_relax_retry" in ev_len.verdict.checks
+
+
+@pytest.mark.asyncio
+async def test_policy_judge_strict_schema_and_dagu_hitl_afk_delegation() -> None:
+    """Unlocked #1 + policy-judge strict validation: AFK/DND dagu_hitl delegation & strict JSON checks."""
+    cfg = _gateway_config_from_repo()
+
+    # Strict parser rejects extra keys and non-string cited_rule/checks items, extracts single fenced block
+    extracted = parse_decision_verdict(
+        'Checked PREFERENCES.md.\n```json\n{"decision":"approve","confidence":"high","reason":"Safe","checks":["ok"]}\n```',
+        strict_schema=True,
+    )
+    assert extracted.decision == "approve"
+    assert extracted.confidence == "high"
+
+    bad_extra = parse_decision_verdict(
+        json.dumps(
+            {
+                "decision": "approve",
+                "confidence": "high",
+                "reason": "Safe",
+                "unexpected_key": True,
+            }
+        ),
+        strict_schema=True,
+    )
+    assert bad_extra.decision == "escalate_human"
+    assert "strict_schema_extra_keys" in bad_extra.checks
+
+    bad_type = parse_decision_verdict(
+        json.dumps(
+            {
+                "decision": "approve",
+                "confidence": "high",
+                "reason": "Safe",
+                "cited_rule": 42,
+            }
+        ),
+        strict_schema=True,
+    )
+    assert bad_type.decision == "escalate_human"
+    assert "strict_schema_type_error" in bad_type.checks
+
+    # Unlocked #1: non-high-risk dagu_hitl delegates while AFK/DND, never on high risk or active presence
+    async def _approve_tool(_cmd: list[str], _sla: float) -> str:
+        return json.dumps(
+            {
+                "decision": "approve",
+                "confidence": "high",
+                "reason": "Bounded workflow step approved while AFK",
+                "cited_rule": "USER/CONFIG/PREFERENCES.md#workflows",
+                "checks": ["policy_ok"],
+            }
+        )
+
+    engine = DecisionEngine(cfg, tool_runner=_approve_tool, prompts_dir=PROMPTS_ROOT)
+
+    for pres_val in ("afk", "dnd"):
+        ev_afk = await engine.evaluate(
+            DecisionRequest(
+                kind="dagu_hitl",
+                source="workflow:hitl-smoke",
+                origin_type="workflow",
+                dag_name="hitl-smoke",
+                risk_level="normal",
+                presence_state=cast(Any, pres_val),
+                title="Confirm routine workflow gate",
+            )
+        )
+        assert ev_afk.policy_mode == "delegate"
+        assert ev_afk.judge_name == "policy-judge"
+        assert ev_afk.auto_resolved is True
+
+    # High-risk dagu_hitl while AFK -> NEVER delegates (hard floor -> human_only)
+    ev_high = await engine.evaluate(
+        DecisionRequest(
+            kind="dagu_hitl",
+            source="workflow:deploy-prod",
+            origin_type="workflow",
+            dag_name="deploy-prod",
+            risk_level="high",
+            presence_state="afk",
+            title="Production destructive migration",
+        )
+    )
+    assert ev_high.policy_mode == "human_only"
+    assert ev_high.auto_resolved is False
+
+    # Stale AFK presence -> falls through to advisory (never auto-resolves)
+    ev_stale = await engine.evaluate(
+        DecisionRequest(
+            kind="dagu_hitl",
+            source="workflow:hitl-smoke",
+            origin_type="workflow",
+            dag_name="hitl-smoke",
+            risk_level="normal",
+            presence_state="afk",
+            presence_stale=True,
+            title="Confirm step with stale presence",
+        )
+    )
+    assert ev_stale.policy_mode == "advisory"
+    assert ev_stale.auto_resolved is False

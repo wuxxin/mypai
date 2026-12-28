@@ -490,3 +490,37 @@ def test_llm_call_prevents_gui_caller_type_leak_and_forwards_parent_call_id_and_
     finally:
         gw.shutdown()
         gw.server_close()
+
+
+def test_llm_call_local_enforces_explicit_default_max_tokens_by_role(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Bug #4 regression: llm-call --local ALWAYS sets explicit max_tokens even when flag omitted."""
+    monkeypatch.setenv("LOCAL_ROUTER_BASE_URL", "http://mock-router:21080/v1")
+    monkeypatch.delenv("MYPAI_GATEWAY_TOKEN", raising=False)
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/chat/completions"
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "chat",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+
+    client = _mock_sync_client(handler)
+    assert llm_call.main(["--local", "default chat prompt"], http_client=client) == 0
+    assert llm_call.main(["--local", "--role", "tiny", "tiny prompt"], http_client=client) == 0
+    assert (
+        llm_call.main(["--local", "--max-tokens", "512", "explicit cap"], http_client=client) == 0
+    )
+    capsys.readouterr()
+
+    assert seen_bodies[0]["max_tokens"] == llm_call.DEFAULT_LOCAL_MAX_TOKENS_BY_ROLE["chat"]
+    assert seen_bodies[1]["max_tokens"] == llm_call.DEFAULT_LOCAL_MAX_TOKENS_BY_ROLE["tiny"]
+    assert seen_bodies[2]["max_tokens"] == 512

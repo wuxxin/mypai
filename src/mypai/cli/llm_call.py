@@ -47,6 +47,20 @@ from mypai.http_clients import (
 VALID_ROLES: frozenset[str] = frozenset({"chat", "fast", "tiny"})
 VALID_RUNNERS: frozenset[str] = frozenset({"agy", "omp"})
 MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MiB
+DEFAULT_LOCAL_MAX_TOKENS_BY_ROLE: dict[str, int] = {
+    "chat": 8192,
+    "fast": 2048,
+    "tiny": 2048,
+}
+DEFAULT_LOCAL_MAX_TOKENS = 4096
+
+
+def resolve_local_max_tokens(explicit: int | None, role: str) -> int:
+    """Resolve an explicit output-token budget for local-router completions (never omitted)."""
+    if explicit is not None:
+        return int(explicit)
+    return DEFAULT_LOCAL_MAX_TOKENS_BY_ROLE.get(role.strip().lower(), DEFAULT_LOCAL_MAX_TOKENS)
+
 
 _USAGE = """Usage: llm-call --local|--cloud [options] [prompt | -]
 
@@ -494,11 +508,10 @@ def _run_local(
     body: dict[str, Any] = {
         "model": target_model,
         "messages": messages,
+        "max_tokens": resolve_local_max_tokens(opts.max_tokens, opts.role),
     }
     if opts.temperature is not None:
         body["temperature"] = opts.temperature
-    if opts.max_tokens is not None:
-        body["max_tokens"] = opts.max_tokens
     if schema is not None:
         schema_name = str(schema.get("title") or "response").strip() or "response"
         body["response_format"] = {

@@ -310,7 +310,7 @@ class DecisionJudgeConfig(BaseModel):
     timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
     model: str | None = None
     reasoning_effort: Literal["minimal", "low", "medium", "high"] | None = None
-    max_tokens: int = Field(default=2048, ge=256, le=8192)
+    max_tokens: int = Field(default=2048, ge=256, le=32768)
     command: list[str] = Field(default_factory=list)
     cwd: Path | None = None
     extra_args: list[str] = Field(default_factory=list)
