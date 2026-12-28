@@ -67,6 +67,7 @@ DEFAULT_SILENCE_MS = 600
 VAD_WINDOW_SAMPLES = 512  # 32 ms at 16 kHz (required by Silero VAD)
 MAX_INPUT_AUDIO_BYTES = DEFAULT_SAMPLE_RATE_IN * 2 * 60  # 60s PCM16 cap
 MAX_HISTORY_MESSAGES = 20
+DEFAULT_REALTIME_MAX_TOKENS = 1024
 
 VOICE_ASSISTANT_PROMPT_ASSET = "voice-assistant.md"
 
@@ -367,6 +368,7 @@ class RealtimeVoiceConfig:
     silence_ms: int = DEFAULT_SILENCE_MS
     sample_rate_in: int = DEFAULT_SAMPLE_RATE_IN
     sample_rate_out: int = DEFAULT_SAMPLE_RATE_OUT
+    max_tokens: int = DEFAULT_REALTIME_MAX_TOKENS
     client_id: str = "voice-realtime"
 
 
@@ -607,6 +609,7 @@ class RealtimeVoiceSession:
         chat_payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
+            "max_tokens": self._cfg.max_tokens,
             "stream": True,
             "temperature": 0.4,
             "chat_template_kwargs": {"enable_thinking": False},

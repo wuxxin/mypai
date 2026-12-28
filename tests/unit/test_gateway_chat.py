@@ -1763,6 +1763,7 @@ async def test_chat_memory_summary_uses_tiny_zero_thinking_and_strips_think() ->
     assert raw is not None
     assert len(seen_payloads) == 1
     assert seen_payloads[0]["model"] == "tiny"
+    assert seen_payloads[0]["max_tokens"] == 1024
     assert seen_payloads[0]["reasoning_effort"] == "none"
     assert seen_payloads[0]["reasoning_budget"] == 0
     assert seen_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}

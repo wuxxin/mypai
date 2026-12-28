@@ -207,8 +207,10 @@ def test_unlock3_board_dedup_triage_dag_yaml_and_non_destructive_contract() -> N
     if bash_bin:
         for step in steps:
             if isinstance(step, dict) and isinstance(step.get("run"), str):
-                sanitized = step["run"].replace(
-                    "${consts.PRINCIPAL_GATEWAY}", "${PRINCIPAL_GATEWAY}"
+                sanitized = (
+                    step["run"]
+                    .replace("${consts.PRINCIPAL_GATEWAY}", "${PRINCIPAL_GATEWAY}")
+                    .replace("${consts.LOCAL_ROUTER}", "${LOCAL_ROUTER}")
                 )
                 proc = subprocess.run(
                     [bash_bin, "-n"],

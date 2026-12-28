@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for base64 RPC frames
+DEFAULT_FRICTION_DISTILL_MAX_TOKENS = 2048
+DEFAULT_SESSION_SUMMARY_MAX_TOKENS = 1024
 STATE_KEY_FRICTION_CAPTURE = "chat_friction_capture_enabled"
 
 ChatChannelName = Literal["webui", "gnome-webview", "signal"]
@@ -535,6 +537,7 @@ async def distill_session_friction_and_issues(
             url,
             json={
                 "model": model,
+                "max_tokens": DEFAULT_FRICTION_DISTILL_MAX_TOKENS,
                 "temperature": 0.1,
                 "reasoning_effort": "none",
                 "reasoning_budget": 0,
@@ -640,6 +643,7 @@ async def summarize_transcript_via_router(
             url,
             json={
                 "model": model,
+                "max_tokens": DEFAULT_SESSION_SUMMARY_MAX_TOKENS,
                 "temperature": 0.2,
                 "reasoning_effort": "none",
                 "reasoning_budget": 0,

@@ -370,6 +370,7 @@ def test_local_media_briefing_solo_and_dialogue_and_dag_wiring(
     assert capsys.readouterr().out.strip() == str(out_mp3.resolve())
     assert out_mp3.read_bytes() == b"ID3_FAKE_BRIEFING_AUDIO"
     assert chat_requests[-1]["model"] == "chat"
+    assert chat_requests[-1]["max_tokens"] == 2048
     assert chat_requests[-1]["chat_template_kwargs"]["enable_thinking"] is False
     assert tts_requests[-1]["model"] == "tts"
     assert tts_requests[-1]["voice"] == "af_heart"

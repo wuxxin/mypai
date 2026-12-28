@@ -34,6 +34,7 @@ from mypai.media_client import (
 from mypai.prompts import render_prompt_asset
 
 DEFAULT_BRIEFING_CHAT_MODEL = "chat"
+DEFAULT_BRIEFING_MAX_TOKENS = 2048
 DEFAULT_CLI_STT_MODEL = "stt"
 DEFAULT_CLI_TTS_MODEL = "tts"
 DEFAULT_CLI_EMBED_MODEL = "embedding"
@@ -445,6 +446,7 @@ async def _run_briefing(
             style=style,
             voices=voices,
         ),
+        "max_tokens": DEFAULT_BRIEFING_MAX_TOKENS,
         "temperature": 0.3,
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
