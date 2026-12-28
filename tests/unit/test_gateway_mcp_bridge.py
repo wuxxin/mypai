@@ -874,3 +874,44 @@ async def test_gateway_media_xberg_desktop_sound_and_mpris_routes(
             json={"sound": "alert"},
         )
         assert off.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_peers_list_serializes_datetime_from_turn_telemetry(tmp_path: Path) -> None:
+    """GET /v1/peers normalizes datetime objects returned by db.list_turn_telemetry."""
+
+    class _DatetimeTelemetryDb:
+        async def list_turn_telemetry(
+            self, *, source: str | None = None, limit: int = 20
+        ) -> list[dict[str, Any]]:
+            return [
+                {
+                    "call_id": "CL-01a2bb00-0000-7000-8000-000000000001",
+                    "source": source or "agy:interactive",
+                    "status": "running",
+                    "model": "gemini-4-neon-high",
+                    "started_at": datetime(2026, 12, 28, 2, 45, 0, tzinfo=timezone.utc),
+                    "finished_at": datetime(2026, 12, 28, 2, 46, 0, tzinfo=timezone.utc),
+                }
+            ]
+
+    ctx = _FakeGatewayContext(daemon_dir=tmp_path / "daemon", sessions=_FakeSessionManager())
+    ctx.db = cast(Any, _DatetimeTelemetryDb())
+    hub = GatewayMeshHub(
+        tmp_path / "daemon",
+        home_dir=tmp_path,
+        host_process_scanner=lambda: asyncio.sleep(0, result=[]),
+        pulse_health_fn=lambda: asyncio.sleep(0, result={"reachable": False}),
+    )
+    app = _build_test_app(ctx, mesh_hub=hub)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        resp = await client.get("/v1/peers", headers={"Authorization": "Bearer tok-admin"})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert isinstance(data.get("agents"), list)
+        gui_agents = [a for a in data["agents"] if a.get("type") == "interactive-gui"]
+        assert gui_agents
+        assert isinstance(gui_agents[0].get("created_at"), str)

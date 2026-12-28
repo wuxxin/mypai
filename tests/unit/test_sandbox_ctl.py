@@ -2487,3 +2487,81 @@ def test_run_ephemeral_parser_preserves_named_sandbox_run(
     # Help output documents ephemeral privileged worker syntax
     assert sctl.main(["sandbox-ctl", "--help"]) == 0
     assert "mypai-priv-<uuid>.service" in capsys.readouterr().out
+
+
+def test_cmd_install_refreshes_runtime_secrets_before_restart(
+    isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cmd_install refreshes RAM-only runtime secrets before restarting systemd targets."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "demo.yml").write_text(
+        sctl._yaml_dump(
+            {
+                "schema_version": 2,
+                "name": "demo",
+                "engine": "bwrap",
+                "secrets_wait_unlock": 45,
+                "targets": {"demo": {"description": "Demo Stack"}},
+                "services": {
+                    "demo-gw": {
+                        "enabled": True,
+                        "cmd": "/usr/bin/true",
+                        "secrets": {"MYPAI_TOKEN_ADMIN": "kpxc://mypai/admin.localhost"},
+                        "unit": {"part_of": ["demo.target"], "wanted_by": ["demo.target"]},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    events: list[tuple[str, Any]] = []
+
+    class _Ok:
+        returncode = 0
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> _Ok:
+        if cmd[:2] == ["systemctl", "--user"]:
+            events.append(("systemctl", cmd[2:]))
+        return _Ok()
+
+    def _fake_secret_export(
+        app_name: str,
+        *,
+        export_all: bool = False,
+        refresh: bool = False,
+        wait_unlock_s: float = 0.0,
+        **_kwargs: Any,
+    ) -> int:
+        events.append(("secret-export", (app_name, export_all, refresh, wait_unlock_s)))
+        return 0
+
+    monkeypatch.setattr(sctl, "is_systemd_running", lambda: True)
+    monkeypatch.setattr(sctl.subprocess, "run", _fake_run)
+    monkeypatch.setattr(sctl, "cmd_secret_export", _fake_secret_export)
+
+    assert sctl.cmd_install(["demo", "--no-git-config", "--new-config-from", str(src_dir)]) == 0
+    sec_idx = next(i for i, e in enumerate(events) if e[0] == "secret-export")
+    restart_idx = next(
+        i for i, e in enumerate(events) if e[0] == "systemctl" and e[1][0] == "restart"
+    )
+    assert sec_idx < restart_idx
+    assert events[sec_idx] == ("secret-export", ("demo", True, True, 45.0))
+
+    # --no-start skips refreshing secrets and stops targets instead
+    events.clear()
+    assert (
+        sctl.cmd_install(
+            ["demo", "--no-git-config", "--no-start", "--new-config-from", str(src_dir)]
+        )
+        == 0
+    )
+    assert not any(e[0] == "secret-export" for e in events)
+    assert any(e == ("systemctl", ["stop", "demo.target"]) for e in events)
+
+    # Secret refresh failure aborts before restarting services
+    events.clear()
+    monkeypatch.setattr(sctl, "cmd_secret_export", lambda *_a, **_kw: 1)
+    assert sctl.cmd_install(["demo", "--no-git-config", "--new-config-from", str(src_dir)]) == 1
+    assert not any(e[0] == "systemctl" and e[1][0] == "restart" for e in events)

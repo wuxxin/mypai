@@ -63,11 +63,15 @@ async def _run_agy_call_probe(
         }
     t0 = time.monotonic()
     try:
+        from mypai.gateway.role_auth import sanitize_child_gateway_env
+
+        probe_env = sanitize_child_gateway_env(role="limited")
         proc = await asyncio.create_subprocess_exec(
             agy_bin,
             "--probe",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=probe_env,
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)

@@ -58,6 +58,7 @@ MAX_DROPDOWN_HEIGHT_RATIO = 0.95
 DEFAULT_PANEL_HEIGHT_PX = 32
 DEFAULT_REMINT_COOLDOWN_SECONDS = 3.0
 DEFAULT_MAX_CONSECUTIVE_REMINTS = 3
+INITIAL_PRELOAD_RETRY_DELAYS_SECONDS: tuple[int, ...] = (1, 2, 3, 5, 8, 10, 15, 15)
 
 DROPDOWN_GTK_CSS = """
 window.mypai-dropdown-window {
@@ -133,6 +134,7 @@ __all__ = [
     "DropdownGeometry",
     "DropdownSandboxForbiddenError",
     "FOCUS_TARGET_TO_NEXT",
+    "INITIAL_PRELOAD_RETRY_DELAYS_SECONDS",
     "MAX_DROPDOWN_HEIGHT_RATIO",
     "MIN_DROPDOWN_HEIGHT_RATIO",
     "NavigationDecision",
@@ -727,6 +729,8 @@ def run_dropdown_daemon(
             self._dbus_reg_id: int = 0
             self._bus_owner_id: int = 0
             self._loaded_initial: bool = False
+            self._preload_retry_idx: int = 0
+            self._preload_retry_source_id: int = 0
 
         def _apply_css(self) -> None:
             display = Gdk.Display.get_default()
@@ -762,25 +766,62 @@ def run_dropdown_daemon(
             )
             self._window.set_default_size(geom.width, geom.height)
 
-        def _load_authenticated_url(self, focus_target: str = "chat") -> None:
+        def _cancel_preload_retry(self) -> None:
+            if self._preload_retry_source_id:
+                with contextlib.suppress(Exception):
+                    GLib.source_remove(self._preload_retry_source_id)
+                self._preload_retry_source_id = 0
+
+        def _load_authenticated_url(
+            self, focus_target: str = "chat", *, load_fallback: bool = False
+        ) -> bool:
             if self._webview is None:
-                return
+                return False
             try:
                 auth_url = controller.mint_launch_url(focus_target)
             except DropdownAuthError as exc:
                 log.warning("Dropdown ticket mint failed: %s", exc)
-                fallback = f"{controller.gateway_url}{build_dropdown_next_path(focus_target)}"
-                self._webview.load_uri(fallback)
-                return
+                if load_fallback:
+                    fallback = f"{controller.gateway_url}{build_dropdown_next_path(focus_target)}"
+                    self._webview.load_uri(fallback)
+                return False
+            self._cancel_preload_retry()
+            self._loaded_initial = True
             self._webview.load_uri(auth_url)
+            return True
+
+        def _schedule_preload_retry(self, focus_target: str = "chat") -> bool:
+            if self._loaded_initial or self._preload_retry_source_id:
+                return False
+            if self._preload_retry_idx >= len(INITIAL_PRELOAD_RETRY_DELAYS_SECONDS):
+                return False
+            delay = INITIAL_PRELOAD_RETRY_DELAYS_SECONDS[self._preload_retry_idx]
+            self._preload_retry_idx += 1
+
+            def _retry_cb() -> bool:
+                self._preload_retry_source_id = 0
+                if self._loaded_initial:
+                    return False
+                if not self._load_authenticated_url(focus_target, load_fallback=False):
+                    if not self._schedule_preload_retry(focus_target) and self._webview is not None:
+                        fallback = (
+                            f"{controller.gateway_url}{build_dropdown_next_path(focus_target)}"
+                        )
+                        self._webview.load_uri(fallback)
+                return False
+
+            if hasattr(GLib, "timeout_add_seconds"):
+                self._preload_retry_source_id = int(GLib.timeout_add_seconds(delay, _retry_cb))
+                return True
+            return False
 
         def _on_ui_show(self, focus_target: str) -> None:
             if self._window is None:
                 return
             self._apply_monitor_size()
             if not self._loaded_initial:
-                self._loaded_initial = True
-                self._load_authenticated_url(focus_target)
+                if not self._load_authenticated_url(focus_target, load_fallback=True):
+                    self._schedule_preload_retry(focus_target)
             elif self._webview is not None:
                 js = build_focus_dispatch_js(focus_target)
                 with contextlib.suppress(Exception):
@@ -989,15 +1030,17 @@ def run_dropdown_daemon(
             )
             self._register_dbus()
 
-            # Preload Unified Chat immediately in background so first toggle is <30ms
-            self._loaded_initial = True
-            self._load_authenticated_url("chat")
+            # Preload Unified Chat immediately in background so first toggle is <30ms;
+            # if Gateway is still binding :22085 during mypai.target restart, retry cleanly.
+            if not self._load_authenticated_url("chat", load_fallback=False):
+                self._schedule_preload_retry("chat")
             if start_visible:
                 controller.show("chat")
             else:
                 window.set_visible(False)
 
         def do_shutdown(self) -> None:
+            self._cancel_preload_retry()
             if self._dbus_conn is not None and self._dbus_reg_id:
                 with contextlib.suppress(Exception):
                     self._dbus_conn.unregister_object(self._dbus_reg_id)

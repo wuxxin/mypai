@@ -478,7 +478,13 @@ def main(argv: list[str] | None = None) -> None:
         cfg.config_file = resolved_cfg
 
     app = build_app(cfg)
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=args.log_level)
+    uvicorn.run(
+        app,
+        host=cfg.host,
+        port=cfg.port,
+        log_level=args.log_level,
+        timeout_graceful_shutdown=5,
+    )
 
 
 if __name__ == "__main__":

@@ -4128,6 +4128,17 @@ def apply_host_seeds(
     return copied
 
 
+def _has_enabled_unit_secrets(cfg: SandboxConfig) -> bool:
+    """Return True if any enabled helper or service in *cfg* declares runtime secrets."""
+    for hlp in cfg.helpers.values():
+        if hlp.enabled and merge_env({}, hlp.secrets):
+            return True
+    for svc in cfg.services.values():
+        if svc.enabled and merge_env(cfg.secrets, svc.secrets):
+            return True
+    return False
+
+
 def cmd_install(args: list[str]) -> int:
     """Install sandbox directories, YAML config, binary stubs, units, desktops, and hooks."""
     no_seeds = False
@@ -4302,6 +4313,19 @@ def cmd_install(args: list[str]) -> int:
                 for unit in start_units:
                     subprocess.run(["systemctl", "--user", "stop", unit], check=False)
             else:
+                if _has_enabled_unit_secrets(cfg):
+                    sec_rc = cmd_secret_export(
+                        cfg.name,
+                        export_all=True,
+                        refresh=True,
+                        wait_unlock_s=float(cfg.secrets_wait_unlock),
+                    )
+                    if sec_rc != 0:
+                        print(
+                            f"Error: failed to refresh runtime secrets for '{cfg.name}' before restart.",
+                            file=sys.stderr,
+                        )
+                        return sec_rc
                 for unit in start_units:
                     subprocess.run(["systemctl", "--user", "restart", unit], check=False)
     print(f"Installed sandbox '{cfg.name}' (config: {yml_target}, home: {profile.persistent_home})")

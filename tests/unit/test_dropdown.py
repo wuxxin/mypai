@@ -598,3 +598,157 @@ def test_bin_mypai_dropdown_executable_and_help(tmp_path: Path) -> None:
     assert "--toggle" in proc.stdout
     assert "--wish" in proc.stdout
     assert "--voice-live" in proc.stdout
+
+
+def test_run_dropdown_daemon_retries_initial_preload_when_gateway_booting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Gateway is still binding :22085 on startup, dropdown retries ticket mint instead of sticking."""
+    monkeypatch.delenv("SANDBOX", raising=False)
+    monkeypatch.delenv("SANDBOX_NAME", raising=False)
+
+    loaded_uris: list[str] = []
+    scheduled_timers: list[tuple[int, Any]] = []
+    attempts = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ConnectError("Connection refused", request=request)
+        return httpx.Response(200, json={"url": "http://127.0.0.1:22085/ui/auth?ticket=retry-ok"})
+
+    class _FakeWebView:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.uri = ""
+
+        def get_settings(self) -> Any:
+            return SimpleNamespace(
+                set_enable_media_stream=lambda _v: None,
+                set_enable_webaudio=lambda _v: None,
+                set_enable_developer_extras=lambda _v: None,
+                set_enable_write_console_messages_to_stdout=lambda _v: None,
+            )
+
+        def connect(self, _sig: str, _cb: Any) -> None:
+            return None
+
+        def load_uri(self, uri: str) -> None:
+            self.uri = uri
+            loaded_uris.append(uri)
+
+    class _FakeWindow:
+        def __init__(self, **_kwargs: Any) -> None:
+            return None
+
+        def set_title(self, _t: str) -> None:
+            return None
+
+        def set_decorated(self, _v: bool) -> None:
+            return None
+
+        def add_css_class(self, _c: str) -> None:
+            return None
+
+        def set_child(self, _c: Any) -> None:
+            return None
+
+        def set_default_size(self, _w: int, _h: int) -> None:
+            return None
+
+        def set_visible(self, _v: bool) -> None:
+            return None
+
+        def present(self) -> None:
+            return None
+
+        def connect(self, _s: str, _cb: Any) -> None:
+            return None
+
+    class _FakeApp:
+        def __init__(self, **_kwargs: Any) -> None:
+            return None
+
+        def hold(self) -> None:
+            return None
+
+        def do_activate(self) -> None:
+            return None
+
+        def do_shutdown(self) -> None:
+            return None
+
+        def run(self, _argv: list[str]) -> int:
+            self.do_activate()
+            return 0
+
+    fake_mods = {
+        "gi": SimpleNamespace(require_version=lambda *_a: None),
+        "gi.repository.Gtk": SimpleNamespace(
+            Application=_FakeApp,
+            ApplicationWindow=_FakeWindow,
+            CssProvider=lambda: SimpleNamespace(load_from_string=lambda _s: None),
+            StyleContext=SimpleNamespace(add_provider_for_display=lambda *_a: None),
+            STYLE_PROVIDER_PRIORITY_APPLICATION=600,
+        ),
+        "gi.repository.Gdk": SimpleNamespace(
+            Display=SimpleNamespace(get_default=lambda: None),
+        ),
+        "gi.repository.Gio": SimpleNamespace(
+            ApplicationFlags=SimpleNamespace(FLAGS_NONE=0),
+            BusType=SimpleNamespace(SESSION=2),
+            BusNameOwnerFlags=SimpleNamespace(REPLACE=1),
+            DBusNodeInfo=SimpleNamespace(
+                new_for_xml=lambda _xml: SimpleNamespace(interfaces=[SimpleNamespace()])
+            ),
+            bus_own_name=lambda *_a: 1,
+            bus_unown_name=lambda _id: None,
+        ),
+        "gi.repository.GLib": SimpleNamespace(
+            Variant=lambda sig, val: (sig, val),
+            timeout_add_seconds=lambda delay, cb: (
+                scheduled_timers.append((delay, cb)),
+                len(scheduled_timers),
+            )[1],
+            source_remove=lambda _sid: True,
+        ),
+        "gi.repository.WebKit": SimpleNamespace(
+            NetworkSession=SimpleNamespace(new_ephemeral=lambda: SimpleNamespace()),
+            UserContentManager=lambda: SimpleNamespace(
+                register_script_message_handler=lambda _n: True,
+                connect=lambda _s, _cb: None,
+            ),
+            WebView=_FakeWebView,
+            UserMediaPermissionRequest=object,
+            PolicyDecisionType=SimpleNamespace(
+                NAVIGATION_ACTION=0, NEW_WINDOW_ACTION=1, RESPONSE=2
+            ),
+        ),
+    }
+    orig_import = dd_mod.importlib.import_module
+    monkeypatch.setattr(
+        dd_mod.importlib,
+        "import_module",
+        lambda name: fake_mods[name] if name in fake_mods else orig_import(name),
+    )
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://127.0.0.1:22085",
+    )
+    ctrl = DropdownController(
+        gateway_url="http://127.0.0.1:22085",
+        token="tok-bridge",
+        http_client=client,
+    )
+    assert run_dropdown_daemon(ctrl, start_visible=False) == 0
+    assert attempts == 1
+    assert loaded_uris == []
+    assert len(scheduled_timers) == 1
+    assert scheduled_timers[0][0] == dd_mod.INITIAL_PRELOAD_RETRY_DELAYS_SECONDS[0]
+
+    # Fire scheduled retry once Gateway is ready
+    assert scheduled_timers[0][1]() is False
+    assert attempts == 2
+    assert loaded_uris == ["http://127.0.0.1:22085/ui/auth?ticket=retry-ok"]
+    client.close()

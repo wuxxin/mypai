@@ -14,6 +14,7 @@ import base64
 import binascii
 import logging
 import tempfile
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -154,6 +155,19 @@ def _normalize_bridge_result(res: Any) -> tuple[int, dict[str, Any]]:
     return 200, {"ok": True, "result": res}
 
 
+def _json_safe(value: Any) -> Any:
+    """Recursively normalize DB/runtime values (e.g. datetime/date) for JSONResponse."""
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, tuple):
+        return [_json_safe(v) for v in value]
+    return value
+
+
 def _map_media_exception(action: str, exc: Exception) -> JSONResponse:
     if isinstance(exc, FileNotFoundError):
         return JSONResponse(
@@ -264,7 +278,7 @@ def build_mcp_bridge_routes(
             return []
         try:
             rows = await ctx.db.list_turn_telemetry(source="agy:interactive", limit=20)
-            return [dict(r) for r in rows if isinstance(r, dict)]
+            return [_json_safe(dict(r)) for r in rows if isinstance(r, dict)]
         except Exception:
             return []
 
@@ -283,7 +297,7 @@ def build_mcp_bridge_routes(
         role = _caller_role(request)
         hub = _get_hub()
         payload = await hub.policy_summary(role)
-        return JSONResponse(payload, headers=NO_STORE_HEADERS)
+        return JSONResponse(_json_safe(payload), headers=NO_STORE_HEADERS)
 
     async def peers_list(request: Request) -> JSONResponse:
         role = _caller_role(request)
@@ -298,7 +312,7 @@ def build_mcp_bridge_routes(
             include_host_procs=ctx.probe_external_overview,
             include_pulse=ctx.probe_external_overview,
         )
-        return JSONResponse(payload, headers=NO_STORE_HEADERS)
+        return JSONResponse(_json_safe(payload), headers=NO_STORE_HEADERS)
 
     async def peers_send(request: Request) -> JSONResponse:
         role = _caller_role(request)

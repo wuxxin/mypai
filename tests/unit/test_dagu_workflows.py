@@ -344,8 +344,17 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
     cfg_text = cfg_text.replace("~/.local/share/dagu/data", str(tmp_path / "data"))
     cfg_path.write_text(cfg_text, encoding="utf-8")
 
+    import os
+
+    dagu_test_env = {
+        **os.environ,
+        "MYPAI_GATEWAY_TOKEN": "dagu-dry-run-token",
+        "DAGU_AUTH_BASIC_USERNAME": os.environ.get("DAGU_AUTH_BASIC_USERNAME") or "test",
+        "DAGU_AUTH_BASIC_PASSWORD": os.environ.get("DAGU_AUTH_BASIC_PASSWORD") or "test",
+    }
     validate_proc = subprocess.run(
         [dagu_bin, "validate", "-c", str(cfg_path), str(dagu_copy / "dags")],
+        env=dagu_test_env,
         capture_output=True,
         text=True,
         check=False,
@@ -365,9 +374,7 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
         ("lifeos-security-hygiene.yaml", []),
         ("hillclimb-local.yaml", ["--", "TARGET=prompt-tuning", "BUDGET=3"]),
     ]
-    import os
-
-    dry_env = {**os.environ, "MYPAI_GATEWAY_TOKEN": "dagu-dry-run-token"}
+    dry_env = dagu_test_env
     for dag_name, extra_args in dry_cases:
         dry_proc = subprocess.run(
             [

@@ -390,6 +390,7 @@ async def test_headless_agy_probe_cache_and_health_surface(
 
     ov_mod.reset_headless_agy_probe_cache()
     calls = {"count": 0}
+    captured_envs: list[dict[str, str]] = []
 
     class _FakeProc:
         returncode = 0
@@ -402,8 +403,13 @@ async def test_headless_agy_probe_cache_and_health_surface(
 
     async def _fake_exec(*args: Any, **kwargs: Any) -> _FakeProc:
         calls["count"] += 1
+        if isinstance(kwargs.get("env"), dict):
+            captured_envs.append(kwargs["env"])
         return _FakeProc()
 
+    monkeypatch.setenv("MYPAI_TOKEN_ADMIN", "secret-admin-tok")
+    monkeypatch.setenv("MYPAI_TOKEN_LIMITED", "secret-limited-tok")
+    monkeypatch.setenv("DAGU_AUTH_BASIC_PASSWORD", "secret-dagu-pw")
     monkeypatch.setattr(ov_mod.shutil, "which", lambda name: "/usr/bin/agy-call")
     monkeypatch.setattr(ov_mod.asyncio, "create_subprocess_exec", _fake_exec)
 
@@ -415,6 +421,11 @@ async def test_headless_agy_probe_cache_and_health_surface(
     assert second["ok"] is True
     assert second["cached"] is True
     assert calls["count"] == 1
+    assert len(captured_envs) == 1
+    assert captured_envs[0].get("MYPAI_GATEWAY_TOKEN") == "secret-limited-tok"
+    assert "MYPAI_TOKEN_ADMIN" not in captured_envs[0]
+    assert "MYPAI_TOKEN_LIMITED" not in captured_envs[0]
+    assert "DAGU_AUTH_BASIC_PASSWORD" not in captured_envs[0]
     cached = ov_mod.get_cached_headless_agy_probe()
     assert cached["ok"] is True
     assert cached["cached"] is True

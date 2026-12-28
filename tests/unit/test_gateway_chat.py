@@ -318,6 +318,7 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
     env = dict(os.environ)
     env["SANDBOX"] = "mypai"
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["XDG_DATA_HOME"] = str(tmp_path / "xdg_data")
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
     env["LIFEOS_DIR"] = str(lifeos_dir)
     env["LIFEOS_CWD"] = str(lifeos_cwd)
@@ -378,7 +379,8 @@ with open({str(capture_file)!r}, "w", encoding="utf-8") as out:
     cap2 = json.loads(capture_file.read_text(encoding="utf-8"))
     assert cap2["args"][:4] == ["--cwd", str(caller_cwd), "--config", str(lifeos_cfg)]
     assert "--mode=rpc" not in cap2["args"]
-    assert "--model=test" in cap2["args"]
+    model_idx = cap2["args"].index("--model")
+    assert cap2["args"][model_idx + 1] == "test"
     assert cap2["OMP_VOICE"] is None
 
     # Missing lifeos-config.yml fails clearly (no silent fallback)

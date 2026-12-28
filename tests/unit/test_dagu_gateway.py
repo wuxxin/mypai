@@ -464,8 +464,16 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
             ),
             encoding="utf-8",
         )
+        import os
+
+        validate_env = {
+            **os.environ,
+            "DAGU_AUTH_BASIC_USERNAME": os.environ.get("DAGU_AUTH_BASIC_USERNAME") or "test",
+            "DAGU_AUTH_BASIC_PASSWORD": os.environ.get("DAGU_AUTH_BASIC_PASSWORD") or "test",
+        }
         res = subprocess.run(
             [dagu_bin, "validate", "-c", str(tmp_cfg), str(dags_dir)],
+            env=validate_env,
             capture_output=True,
             text=True,
         )

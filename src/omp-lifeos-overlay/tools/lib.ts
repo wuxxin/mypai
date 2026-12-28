@@ -354,11 +354,27 @@ export interface PrivacyHit {
   tag: string;
 }
 
+const GENERIC_CI_USERS = new Set([
+  "runner",
+  "root",
+  "ubuntu",
+  "ci",
+  "github",
+  "actions",
+  "vscode",
+  "codespace",
+  "node",
+  "user",
+  "admin",
+  "build",
+  "builder",
+]);
+
 export function scanOverlayPrivacy(
   overlayRoot: string = OVERLAY_ROOT,
   extraDenyTerms: string[] = [],
 ): PrivacyHit[] {
-  const user = process.env.USER ?? "";
+  const user = (process.env.USER ?? "").trim();
   const home = homedir();
   const patterns: Array<[RegExp, string]> = [
     [/\bsk-[A-Za-z0-9]{16,}/g, "secret:sk-"],
@@ -367,7 +383,7 @@ export function scanOverlayPrivacy(
   if (home && home.length > 5) {
     patterns.push([new RegExp(home.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`), "g"), "path:home"]);
   }
-  if (user && user.length >= 3) {
+  if (user && user.length >= 3 && !GENERIC_CI_USERS.has(user.toLowerCase())) {
     patterns.push([new RegExp(`\\b${user.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)}\\b`, "g"), "user:env"]);
   }
   for (const term of extraDenyTerms) {

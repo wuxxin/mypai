@@ -6352,4 +6352,5 @@ if __name__ == "__main__":
         port=port,
         log_level=eff_log_level,
         access_log=(eff_log_level == "debug"),
+        timeout_graceful_shutdown=5,
     )
