@@ -17,6 +17,7 @@ import fcntl
 import getpass
 import glob
 import json
+import math
 import os
 import re
 import secrets as _secrets
@@ -27,7 +28,9 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+import urllib.parse
+import uuid
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
@@ -3163,6 +3166,393 @@ def run_sandbox(
     return subprocess.run(["bwrap", *bwrap_args, "--", *cmd], env=sub_env, check=False).returncode
 
 
+PRIV_UNIT_PREFIX = "mypai-priv-"
+_VALID_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_VALID_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def scrub_secrets_text(text: str, secret_values: Iterable[str]) -> str:
+    """Redact resolved secret values (plus URL/base64-encoded variants) from captured output."""
+    if not text:
+        return text
+    needles: set[str] = set()
+    for raw in secret_values:
+        if not raw:
+            continue
+        needles.add(raw)
+        if len(raw) >= 4:
+            url_enc = urllib.parse.quote(raw, safe="")
+            if url_enc and url_enc != raw:
+                needles.add(url_enc)
+            b64_enc = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+            if b64_enc:
+                needles.add(b64_enc)
+    if not needles:
+        return text
+    out = text
+    for needle in sorted(needles, key=len, reverse=True):
+        if needle in out:
+            out = out.replace(needle, "[REDACTED]")
+    return out
+
+
+def build_privileged_ephemeral_properties(
+    *,
+    mounts: list[str] | None = None,
+    profile_name: str | None = None,
+    timeout_s: float | None = None,
+    workdir: str | None = None,
+    ssh_auth: bool = False,
+    no_network: bool = False,
+) -> list[str]:
+    """Build strict systemd-run -p hardening properties for an ephemeral privileged worker.
+
+    Secret values are NEVER included here; callers pass them strictly via parent env +
+    value-less ``--setenv=KEY`` so they never touch disk or appear on ``/proc/<pid>/cmdline``.
+    """
+    home = host_home()
+    host_run = f"/run/user/{host_uid()}"
+    xdg_run = os.environ.get("XDG_RUNTIME_DIR") or host_run
+    parsed_mounts = [parse_extra_mount(m) for m in (mounts or [])]
+    eff_workdir = resolve_path(workdir) if workdir else ""
+    if not eff_workdir:
+        rw_dirs = [m.dst for m in parsed_mounts if not m.ro]
+        eff_workdir = rw_dirs[0] if rw_dirs else "/tmp"
+
+    props: list[str] = [
+        "Type=exec",
+        "PrivateTmp=yes",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectProc=invisible",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        f"TemporaryFileSystem={home}",
+        f"WorkingDirectory={eff_workdir}",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectControlGroups=yes",
+        "ProtectClock=yes",
+        "ProtectHostname=yes",
+        "LockPersonality=yes",
+        "RestrictSUIDSGID=yes",
+        "KeyringMode=private",
+        "RestrictRealtime=yes",
+        "PrivateDevices=yes",
+        "PrivateIPC=yes",
+        "UMask=0077",
+        "InaccessiblePaths=-/run/dbus/system_bus_socket",
+        _format_systemd_env("HOME", home),
+        "Environment=SANDBOX=mypai-priv",
+        "Environment=SANDBOX_ENGINE=systemd",
+        "Environment=SANDBOX_PRIV_EPHEMERAL=1",
+    ]
+
+    if profile_name:
+        props.append(f"Description=MyPAI Privileged Ephemeral Worker ({profile_name})")
+        props.append(_format_systemd_env("SANDBOX_PRIV_PROFILE", profile_name))
+    else:
+        props.append("Description=MyPAI Privileged Ephemeral Worker")
+
+    cur_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin")
+    local_bin = f"{home}/.local/bin"
+    if local_bin not in cur_path.split(":"):
+        cur_path = f"{local_bin}:{cur_path}"
+    props.append(_format_systemd_env("PATH", cur_path))
+
+    if timeout_s is not None:
+        props.append(f"RuntimeMaxSec={max(1, int(math.ceil(timeout_s)))}s")
+
+    if no_network:
+        props.append("PrivateNetwork=yes")
+
+    ssh_sock = find_ssh_agent_socket() if ssh_auth else None
+    runtime_dirs = _dedup_list([p for p in (host_run, xdg_run) if p])
+    props.append("UnsetEnvironment=XDG_RUNTIME_DIR")
+    for rt_dir in runtime_dirs:
+        has_rt_mount = (ssh_sock is not None and is_under(ssh_sock, rt_dir)) or any(
+            is_under(spec.dst, rt_dir) for spec in parsed_mounts
+        )
+        if has_rt_mount:
+            if os.path.isdir(rt_dir):
+                props.append(f"TemporaryFileSystem={rt_dir}")
+        else:
+            props.append(f"InaccessiblePaths=-{rt_dir}")
+
+    if ssh_sock:
+        props.append(_format_systemd_env("SSH_AUTH_SOCK", ssh_sock))
+        props.append(f"BindPaths=-{ssh_sock}:{ssh_sock}")
+
+    for spec in parsed_mounts:
+        key = "BindReadOnlyPaths" if spec.ro else "BindPaths"
+        opt_prefix = "-" if spec.optional else ""
+        props.append(f"{key}={opt_prefix}{spec.src}:{spec.dst}")
+
+    return props
+
+
+def run_privileged_ephemeral(
+    cmd: list[str],
+    *,
+    secrets_map: dict[str, str] | None = None,
+    mounts: list[str] | None = None,
+    profile_name: str | None = None,
+    timeout_s: float | None = None,
+    workdir: str | None = None,
+    ssh_auth: bool = False,
+    no_network: bool = False,
+    wait_unlock_s: float = 0.0,
+) -> int:
+    """Execute a single command inside a transient ``mypai-priv-<uuid>.service`` systemd unit.
+
+    Secrets are resolved strictly in memory via ``SecretResolver`` (KeePassXC BrowserServer /
+    env / cmd) and forwarded exclusively via parent environment + value-less
+    ``systemd-run --user --setenv=KEY`` flags. Captured stdout/stderr are scrubbed of all
+    resolved secret values before writing to the caller.
+    """
+    if not cmd:
+        print("Error: privileged ephemeral run requires a command after '--'.", file=sys.stderr)
+        return 1
+    if profile_name is not None and not _VALID_PROFILE_NAME_RE.fullmatch(profile_name):
+        print(f"Error: Invalid privileged profile name '{profile_name}'.", file=sys.stderr)
+        return 1
+    if timeout_s is not None and (not math.isfinite(timeout_s) or timeout_s <= 0):
+        print(f"Error: --timeout must be a positive number, got {timeout_s!r}.", file=sys.stderr)
+        return 1
+    if not is_systemd_running():
+        print(
+            "Error: systemd user manager is not reachable; privileged ephemeral workers require systemd-run.",
+            file=sys.stderr,
+        )
+        return 1
+
+    clean_secrets: dict[str, str] = {}
+    for k, v in (secrets_map or {}).items():
+        if not _VALID_ENV_KEY_RE.fullmatch(k):
+            print(f"Error: Invalid secret environment key '{k}'.", file=sys.stderr)
+            return 1
+        clean_secrets[k] = v
+
+    try:
+        if clean_secrets:
+            with SecretResolver(wait_unlock_s=wait_unlock_s) as resolver:
+                resolved_secrets = resolver.resolve_map(clean_secrets)
+        else:
+            resolved_secrets = {}
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    unit_name = f"{PRIV_UNIT_PREFIX}{uuid.uuid4().hex[:16]}.service"
+    props = build_privileged_ephemeral_properties(
+        mounts=mounts,
+        profile_name=profile_name,
+        timeout_s=timeout_s,
+        workdir=workdir,
+        ssh_auth=ssh_auth,
+        no_network=no_network,
+    )
+
+    sub_env = dict(os.environ)
+    if resolved_secrets:
+        sub_env.update(resolved_secrets)
+
+    full_cmd: list[str] = [
+        "systemd-run",
+        "--user",
+        f"--unit={unit_name}",
+        "--pipe",
+        "--wait",
+        "--collect",
+        "--quiet",
+        "--expand-environment=no",
+    ]
+    for k in sorted(resolved_secrets):
+        full_cmd.append(f"--setenv={k}")
+    for prop in props:
+        full_cmd.extend(["-p", prop])
+    full_cmd.append("--")
+    full_cmd.extend(cmd)
+
+    secret_vals = list(resolved_secrets.values())
+    try:
+        proc = subprocess.run(
+            full_cmd,
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        subprocess.run(
+            ["systemctl", "--user", "stop", unit_name],
+            capture_output=True,
+            check=False,
+        )
+        raw_out = (
+            exc.stdout.decode("utf-8", errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        raw_err = (
+            exc.stderr.decode("utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        if raw_out:
+            sys.stdout.write(scrub_secrets_text(raw_out, secret_vals))
+        if raw_err:
+            sys.stderr.write(scrub_secrets_text(raw_err, secret_vals))
+        sys.stderr.write(f"Error: Privileged unit '{unit_name}' timed out after {timeout_s}s.\n")
+        return 124
+    finally:
+        for k in resolved_secrets:
+            sub_env.pop(k, None)
+        resolved_secrets.clear()
+
+    if proc.stdout:
+        sys.stdout.write(scrub_secrets_text(proc.stdout, secret_vals))
+    if proc.stderr:
+        sys.stderr.write(scrub_secrets_text(proc.stderr, secret_vals))
+    return int(proc.returncode)
+
+
+def _parse_privileged_ephemeral_run_args(
+    rest: list[str],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse ``sandbox-ctl run --secret ... [--profile ...] [--mount ...] [--timeout ...] -- <cmd...>``.
+
+    Returns ``(parsed_kwargs, None)`` when *rest* matches the ephemeral privileged syntax
+    (no ``<sandboxid>`` before ``--``), ``(None, error_msg)`` on malformed ephemeral flags,
+    or ``(None, None)`` when *rest* targets the standard named-sandbox ``run <sandboxid>`` form.
+    """
+    if "--" not in rest:
+        return None, None
+    sep_idx = rest.index("--")
+    head = rest[:sep_idx]
+    cmd = rest[sep_idx + 1 :]
+
+    mounts: list[str] = []
+    secrets_map: dict[str, str] = {}
+    profile_name: str | None = None
+    timeout_s: float | None = None
+    workdir: str | None = None
+    wait_unlock_s: float = 0.0
+    ssh_auth = False
+    no_network = False
+    pos: list[str] = []
+    forbidden_flags: list[str] = []
+    unknown_flags: list[str] = []
+
+    i = 0
+    while i < len(head):
+        tok = head[i]
+        if tok == "--secret":
+            if i + 1 >= len(head):
+                return None, "Error: --secret requires KEY=URI."
+            k, v = _parse_secret_flag(head[i + 1])
+            secrets_map[k] = v
+            i += 2
+            continue
+        if tok.startswith("--secret="):
+            k, v = _parse_secret_flag(tok.split("=", 1)[1])
+            secrets_map[k] = v
+        elif tok == "--profile":
+            if i + 1 >= len(head):
+                return None, "Error: --profile requires a name."
+            profile_name = head[i + 1]
+            i += 2
+            continue
+        elif tok.startswith("--profile="):
+            profile_name = tok.split("=", 1)[1]
+        elif tok == "--mount":
+            if i + 1 >= len(head):
+                return None, "Error: --mount requires a mount specification."
+            mounts.append(head[i + 1])
+            i += 2
+            continue
+        elif tok.startswith("--mount="):
+            mounts.append(tok.split("=", 1)[1])
+        elif tok == "--timeout":
+            if i + 1 >= len(head):
+                return None, "Error: --timeout requires a numeric value in seconds."
+            try:
+                timeout_s = float(head[i + 1])
+            except ValueError:
+                return None, f"Error: Invalid --timeout value '{head[i + 1]}'."
+            i += 2
+            continue
+        elif tok.startswith("--timeout="):
+            raw_t = tok.split("=", 1)[1]
+            try:
+                timeout_s = float(raw_t)
+            except ValueError:
+                return None, f"Error: Invalid --timeout value '{raw_t}'."
+        elif tok == "--workdir":
+            if i + 1 >= len(head):
+                return None, "Error: --workdir requires a path."
+            workdir = head[i + 1]
+            i += 2
+            continue
+        elif tok.startswith("--workdir="):
+            workdir = tok.split("=", 1)[1]
+        elif tok == "--wait-unlock":
+            if i + 1 >= len(head):
+                return None, "Error: --wait-unlock requires seconds."
+            try:
+                wait_unlock_s = float(head[i + 1])
+            except ValueError:
+                return None, f"Error: Invalid --wait-unlock value '{head[i + 1]}'."
+            i += 2
+            continue
+        elif tok.startswith("--wait-unlock="):
+            raw_w = tok.split("=", 1)[1]
+            try:
+                wait_unlock_s = float(raw_w)
+            except ValueError:
+                return None, f"Error: Invalid --wait-unlock value '{raw_w}'."
+        elif tok == "--ssh-auth":
+            ssh_auth = True
+        elif tok == "--no-network":
+            no_network = True
+        elif tok in ("--sudo", "--admin", "--all-access"):
+            forbidden_flags.append(tok)
+        elif tok.startswith("-"):
+            unknown_flags.append(tok)
+        else:
+            pos.append(tok)
+        i += 1
+
+    if pos:
+        # Positional <sandboxid> supplied before '--' -> standard named-sandbox run.
+        return None, None
+
+    if forbidden_flags:
+        return None, f"Error: {forbidden_flags[0]} is forbidden in privileged ephemeral run."
+    if unknown_flags:
+        return None, f"Error: Unknown flag '{unknown_flags[0]}' for privileged ephemeral run."
+
+    if not cmd:
+        return None, "Error: privileged ephemeral run requires a command after '--'."
+
+    return (
+        {
+            "cmd": cmd,
+            "secrets_map": secrets_map,
+            "mounts": mounts,
+            "profile_name": profile_name,
+            "timeout_s": timeout_s,
+            "workdir": workdir,
+            "ssh_auth": ssh_auth,
+            "no_network": no_network,
+            "wait_unlock_s": wait_unlock_s,
+        },
+        None,
+    )
+
+
 def _unit_manifest_path(app_name: str) -> Path:
     """Return path to JSON manifest tracking generated systemd units for app_name."""
     return systemd_user_dir() / f".sandbox-ctl-{app_name}.units.json"
@@ -4726,6 +5116,9 @@ def main(argv: list[str] | None = None) -> int:
             "  --pipe | --pty                    Force pipe or PTY mode (default: auto-TTY)\n"
             "  --mount <host>:<sandbox>[:ro|rw]  (repeatable)\n"
             "  --secret KEY=<uri>                (repeatable)\n"
+            "  --timeout <sec>                   (ephemeral privileged run)\n"
+            "Privileged ephemeral worker (transient mypai-priv-<uuid>.service):\n"
+            "  sandbox-ctl run --secret KEY=kpxc://... [--profile <name>] [--mount ...] [--timeout <sec>] -- <cmd...>\n"
             "Additional flags on hotrun/hotshell:\n"
             "  --sudo | --all-access"
         )
@@ -4864,6 +5257,18 @@ def main(argv: list[str] | None = None) -> int:
         return subprocess.run(
             ["journalctl", "--user", *u_flags, "-f", *extra_args], check=False
         ).returncode
+
+    if sub == "run":
+        try:
+            priv_kwargs, priv_err = _parse_privileged_ephemeral_run_args(rest)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if priv_err is not None:
+            print(priv_err, file=sys.stderr)
+            return 1
+        if priv_kwargs is not None:
+            return run_privileged_ephemeral(**priv_kwargs)
 
     cli_mounts, cli_secrets, flags, cli_profile, pos = _extract_common_flags(rest)
     if not pos:

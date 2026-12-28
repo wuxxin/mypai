@@ -22,10 +22,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote
 
 import httpx
@@ -49,6 +49,13 @@ from mypai.defaults import (
 from mypai.desktop.attention_gui import DesktopVoiceNoteController, VoiceNoteCaptureResult
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
 from mypai.desktop.dictation import (
+    DBUS_BUS_NAME,
+    DBUS_INTERFACE,
+    DBUS_OBJECT_PATH,
+    MPRIS_BUS_PREFIX,
+    MPRIS_OBJECT_PATH,
+    MPRIS_PLAYER_INTERFACE,
+    PROPERTIES_INTERFACE,
     DictationController,
     DictationResult,
     DictationTranscriptionClient,
@@ -87,6 +94,55 @@ from mypai.desktop.tray import RoutingMode, StatusNotifierTray, TrayCallbacks
 log = logging.getLogger("mypai.desktop.bridge")
 
 VALID_NOTIFICATION_KINDS: frozenset[str] = frozenset({"inform", "ask", "approval"})
+VALID_MEDIA_ACTIONS: frozenset[str] = frozenset(
+    {"play_pause", "play", "pause", "next", "previous", "status", "rescan"}
+)
+_MIC_MODE_LOOKUP: dict[str, MicRecordingMode] = {
+    "idle": "idle",
+    "dictation": "dictation",
+    "voice_note": "voice_note",
+    "live_voice": "live_voice",
+    "passive_coach": "passive_coach",
+}
+VALID_MIC_RECORDING_MODES: frozenset[str] = frozenset(_MIC_MODE_LOOKUP.keys())
+MicRecordingMode = Literal["idle", "dictation", "voice_note", "live_voice", "passive_coach"]
+MusicPlaybackStatus = Literal["playing", "paused", "stopped"]
+
+ALLOWED_DESKTOP_SOUNDS: dict[str, tuple[str, ...]] = {
+    "bell": ("bell.oga", "bell.ogg", "bell.wav"),
+    "chime": ("complete.oga", "bell.oga", "message.oga"),
+    "complete": ("complete.oga", "complete.ogg", "bell.oga"),
+    "done": ("complete.oga", "bell.oga"),
+    "success": ("complete.oga", "bell.oga"),
+    "message": ("message.oga", "message-new-instant.oga", "bell.oga"),
+    "notification": ("message.oga", "message-new-instant.oga", "bell.oga"),
+    "attention": ("message-new-instant.oga", "message.oga", "bell.oga"),
+    "info": ("dialog-information.oga", "message.oga", "bell.oga"),
+    "warning": ("dialog-warning.oga", "bell.oga"),
+    "alert": ("dialog-warning.oga", "alarm-clock-elapsed.oga", "bell.oga"),
+    "urgent": ("alarm-clock-elapsed.oga", "dialog-warning.oga", "bell.oga"),
+    "alarm": ("alarm-clock-elapsed.oga", "bell.oga"),
+    "error": ("dialog-error.oga", "dialog-warning.oga", "bell.oga"),
+    "click": ("audio-volume-change.oga", "bell.oga"),
+}
+ALLOWED_SOUND_EXTENSIONS: frozenset[str] = frozenset(
+    {".wav", ".oga", ".ogg", ".flac", ".mp3", ".opus", ".m4a"}
+)
+_MPRIS_ACTION_TO_DBUS_METHOD: dict[str, str] = {
+    "play_pause": "PlayPause",
+    "play": "Play",
+    "pause": "Pause",
+    "next": "Next",
+    "previous": "Previous",
+}
+_MPRIS_ACTION_TO_PLAYERCTL: dict[str, str] = {
+    "play_pause": "play-pause",
+    "play": "play",
+    "pause": "pause",
+    "next": "next",
+    "previous": "previous",
+}
+_SAFE_PLAYER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES = 50 * 1024 * 1024
 _SAFE_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _SAFE_ATTACHMENT_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -94,16 +150,163 @@ _CD_FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*(?:[A-Za-z0-9_-]+''|utf-8''
 _CD_FILENAME_RE = re.compile(r'filename\s*=\s*(?:"([^"]+)"|([^;\s]+))', re.I)
 
 __all__ = [
+    "ALLOWED_DESKTOP_SOUNDS",
+    "ALLOWED_SOUND_EXTENSIONS",
     "DesktopBridgeService",
     "DesktopDbusBackend",
     "DesktopPresenceSnapshot",
     "TrackedNotification",
+    "VALID_MEDIA_ACTIONS",
+    "VALID_MIC_RECORDING_MODES",
     "VALID_NOTIFICATION_KINDS",
+    "compute_top_bar_led_state",
     "create_bridge_app",
+    "default_allowed_sound_roots",
     "main",
+    "resolve_desktop_bridge_token",
     "sanitize_desktop_attachment_name",
     "write_callback_token",
 ]
+
+
+def resolve_desktop_bridge_token(*, env: Mapping[str, str] | None = None) -> str:
+    """Resolve Phase 21 role-bound desktop-bridge token with clear token-first precedence.
+
+    Precedence: ``MYPAI_TOKEN_DESKTOP_BRIDGE`` -> ``MYPAI_GATEWAY_TOKEN``.
+    Returns empty string when neither role-bound token is configured so Wave 1A
+    deployments can fall back cleanly to legacy ``callback.token`` / ``PRINCIPAL_GATEWAY_TOKEN``.
+    """
+    source = os.environ if env is None else env
+    for key in ("MYPAI_TOKEN_DESKTOP_BRIDGE", "MYPAI_GATEWAY_TOKEN"):
+        val = (source.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _unwrap_dbus_variant(value: Any) -> Any:
+    while hasattr(value, "signature") and hasattr(value, "value"):
+        value = value.value
+    return value
+
+
+def _normalize_music_status(raw: str | None) -> MusicPlaybackStatus:
+    clean = str(raw or "").strip().lower()
+    if clean == "playing":
+        return "playing"
+    if clean == "paused":
+        return "paused"
+    return "stopped"
+
+
+def _clean_mpris_player_name(bus_or_name: str) -> str:
+    name = str(bus_or_name or "").strip()
+    if name.startswith(MPRIS_BUS_PREFIX):
+        name = name[len(MPRIS_BUS_PREFIX) :]
+    if ".instance" in name:
+        name = name.split(".instance", 1)[0]
+    return name.strip()
+
+
+def _empty_media_status() -> dict[str, Any]:
+    return {"status": "stopped", "player": "", "title": "", "artist": ""}
+
+
+def default_allowed_sound_roots(*, extra_roots: Sequence[Path] = ()) -> list[Path]:
+    """Return allowlisted read-only host roots for ``play_sound(file_path=...)``."""
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    xdg_run = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    roots = [
+        (xdg_data / "mypai" / "sounds").expanduser().resolve(),
+        (xdg_data / "sounds").expanduser().resolve(),
+        Path("/usr/share/sounds").resolve(),
+        (xdg_run / "mypai").expanduser().resolve(),
+    ]
+    for extra in extra_roots:
+        res = extra.expanduser().resolve()
+        if res not in roots:
+            roots.append(res)
+    return roots
+
+
+def compute_top_bar_led_state(
+    *,
+    attention_count: int = 0,
+    urgent_count: int = 0,
+    routing_mode: RoutingMode = "auto",
+    desktop_dnd: bool = False,
+    mic_recording: Mapping[str, Any] | None = None,
+    desktop_music: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build strictly non-PII LED state payload for the upcoming GNOME top-bar indicator.
+
+    Zero PII invariant: never includes message text, sender names, or music track titles/artists.
+    """
+    mic_active = bool((mic_recording or {}).get("active", False))
+    raw_mic_mode = str((mic_recording or {}).get("mode") or "idle").strip().lower()
+    mic_mode = raw_mic_mode if raw_mic_mode in VALID_MIC_RECORDING_MODES else "idle"
+    if not mic_active:
+        mic_mode = "idle"
+    music_status = _normalize_music_status(str((desktop_music or {}).get("status") or "stopped"))
+    dnd = bool(desktop_dnd or routing_mode == "dnd")
+    att = max(0, int(attention_count))
+    urg = max(0, int(urgent_count))
+
+    if mic_active:
+        state = "recording"
+        color = "indigo"
+        pulse = True
+    elif urg > 0:
+        state = "urgent"
+        color = "rose"
+        pulse = True
+    elif dnd:
+        state = "dnd"
+        color = "amber"
+        pulse = False
+    elif att > 0:
+        state = "attention"
+        color = "amber"
+        pulse = False
+    else:
+        state = "idle"
+        color = "slate"
+        pulse = False
+
+    return {
+        "state": state,
+        "color": color,
+        "pulse": pulse,
+        "attention_count": att,
+        "urgent_count": urg,
+        "mic_active": mic_active,
+        "mic_mode": mic_mode,
+        "music_status": music_status,
+        "dnd": dnd,
+        "routing_mode": routing_mode,
+    }
+
+
+async def _default_bridge_command(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        return 124, "", f"Command timed out after {timeout}s"
+    return (
+        int(proc.returncode or 0),
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+    )
 
 
 @dataclass
@@ -184,6 +387,7 @@ class DesktopBridgeService:
         *,
         gateway_url: str = DEFAULT_GATEWAY_URL,
         gateway_token: str = "",
+        desktop_bridge_token: str = "",
         callback_token: str = "",
         afk_threshold_ms: int = DEFAULT_DESKTOP_IDLE_AFK_SECONDS * 1000,
         dbus_backend: DesktopDbusBackend | None = None,
@@ -195,6 +399,13 @@ class DesktopBridgeService:
         wish_dialog_launcher: Callable[[Path | None, str], Any] | None = None,
         biofeedback_launcher: Callable[[], Any] | None = None,
         device_action_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        media_command_runner: Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
+        | None = None,
+        sound_command_runner: Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
+        | None = None,
+        which: Callable[[str], str | None] = shutil.which,
+        allowed_sound_roots: Sequence[Path] | None = None,
+        presence_refresh_interval_seconds: float = 15.0,
         http_client: httpx.AsyncClient | None = None,
         system_ops: SystemOpsManager | None = None,
         attachments_dir: Path | None = None,
@@ -213,9 +424,19 @@ class DesktopBridgeService:
         self._router_base_url = normalize_router_base_url(
             router_base_url or DEFAULT_ROUTER_BASE_URL
         )
-        self._gateway_token = gateway_token
-        self._callback_token = callback_token or gateway_token
+        self._desktop_bridge_token = desktop_bridge_token.strip()
+        self._gateway_token = gateway_token.strip()
+        self._callback_token = callback_token.strip()
         self._callback_token_path = callback_token_path
+        self._media_cmd_runner = media_command_runner or _default_bridge_command
+        self._sound_cmd_runner = sound_command_runner or _default_bridge_command
+        self._which = which
+        self._allowed_sound_roots = (
+            [p.expanduser().resolve() for p in allowed_sound_roots]
+            if allowed_sound_roots is not None
+            else None
+        )
+        self._presence_refresh_interval_seconds = max(0.0, float(presence_refresh_interval_seconds))
         self._afk_threshold_ms = max(1_000, int(afk_threshold_ms))
         self._dbus = dbus_backend or DesktopDbusBackend(
             afk_threshold_ms=self._afk_threshold_ms,
@@ -303,6 +524,8 @@ class DesktopBridgeService:
 
         self._presence = DesktopPresenceSnapshot(connected=False)
         self._mobile_presence = MobilePresenceSnapshot(available=False)
+        self._desktop_music: dict[str, Any] = _empty_media_status()
+        self._mic_mode_override: MicRecordingMode = "idle"
         self._last_pushed: dict[str, Any] | None = None
         self._last_pushed_mobile: dict[str, Any] | None = None
         self._notifications: dict[int, TrackedNotification] = {}
@@ -310,6 +533,8 @@ class DesktopBridgeService:
         self._open_dialog_procs: dict[str, asyncio.subprocess.Process] = {}
         self._open_dialog_tasks: dict[str, asyncio.Task[None]] = {}
         self._startup_sync_task: asyncio.Task[None] | None = None
+        self._presence_refresh_task: asyncio.Task[None] | None = None
+        self._bg_presence_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def presence(self) -> DesktopPresenceSnapshot:
@@ -347,6 +572,67 @@ class DesktopBridgeService:
     def attachments_dir(self) -> Path:
         return self._attachments_dir
 
+    @property
+    def active_auth_token(self) -> str:
+        """Return effective Gateway Bearer token (Phase 21 role-bound token first)."""
+        return self._desktop_bridge_token or self._callback_token or self._gateway_token
+
+    @property
+    def desktop_music(self) -> dict[str, Any]:
+        return dict(self._desktop_music)
+
+    def mic_recording_state(self) -> dict[str, Any]:
+        """Return structured microphone recording state matching Phase 21 §6 contract."""
+        if getattr(self._dictation, "recording", False):
+            return {"active": True, "mode": "dictation"}
+        if getattr(self._voice_note, "recording", False):
+            return {"active": True, "mode": "voice_note"}
+        if self._mic_mode_override != "idle":
+            return {"active": True, "mode": self._mic_mode_override}
+        return {"active": False, "mode": "idle"}
+
+    def set_mic_recording_mode(self, mode: str) -> dict[str, Any]:
+        """Update external microphone recording mode (e.g. ``live_voice``, ``passive_coach``)."""
+        norm = str(mode or "idle").strip().lower()
+        typed_mode = _MIC_MODE_LOOKUP.get(norm)
+        if typed_mode is None:
+            raise ValueError(
+                f"Invalid mic_recording mode {mode!r}; expected one of {', '.join(sorted(VALID_MIC_RECORDING_MODES))}"
+            )
+        self._mic_mode_override = typed_mode
+        self._tray.update_state(recording=bool(self.mic_recording_state()["active"]))
+        self._schedule_presence_push()
+        return self.mic_recording_state()
+
+    def desktop_presence_payload(self) -> dict[str, Any]:
+        """Return full desktop presence payload enriched with ``desktop_music`` and ``mic_recording``."""
+        return {
+            **self._presence.to_dict(),
+            "desktop_music": dict(self._desktop_music),
+            "mic_recording": self.mic_recording_state(),
+        }
+
+    def top_bar_led_state(self) -> dict[str, Any]:
+        """Return strictly non-PII LED status payload for the upcoming GNOME top-bar indicator."""
+        ts = self._tray.state
+        return compute_top_bar_led_state(
+            attention_count=ts.attention_count,
+            urgent_count=ts.urgent_count,
+            routing_mode=ts.routing_mode,
+            desktop_dnd=self._presence.dnd or ts.desktop_dnd,
+            mic_recording=self.mic_recording_state(),
+            desktop_music=self._desktop_music,
+        )
+
+    def _schedule_presence_push(self) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = asyncio.create_task(self._push_presence())
+        self._bg_presence_tasks.add(task)
+        task.add_done_callback(self._bg_presence_tasks.discard)
+
     async def _dbus_add_match(self, rule: str) -> bool:
         add_match = getattr(self._dbus, "add_match", None)
         if callable(add_match):
@@ -360,9 +646,11 @@ class DesktopBridgeService:
 
     def _on_dictation_recording_changed(self, recording: bool) -> None:
         self._tray.update_state(recording=recording)
+        self._schedule_presence_push()
 
     def _on_voice_note_recording_changed(self, recording: bool) -> None:
         self._tray.update_state(voice_note_recording=recording)
+        self._schedule_presence_push()
 
     async def _send_local_dictation_notice(self, title: str, body: str) -> None:
         """Send a subtle host-local desktop notice for dictation/voice-note status or errors."""
@@ -497,6 +785,24 @@ class DesktopBridgeService:
                 self._retry_initial_presence_push(),
                 name="desktop-bridge-initial-presence-sync",
             )
+        if self._presence_refresh_interval_seconds > 0:
+            self._presence_refresh_task = asyncio.create_task(
+                self._periodic_presence_refresh_loop(),
+                name="desktop-bridge-presence-refresh",
+            )
+
+    async def _periodic_presence_refresh_loop(self) -> None:
+        """Periodically refresh MPRIS music state and push desktop presence deltas to Gateway."""
+        interval = max(0.2, self._presence_refresh_interval_seconds)
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                with contextlib.suppress(Exception):
+                    await self.get_media_status()
+                with contextlib.suppress(Exception):
+                    await self._push_presence()
+        except asyncio.CancelledError:
+            return
 
     async def _retry_initial_presence_push(
         self, delays: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
@@ -522,6 +828,16 @@ class DesktopBridgeService:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._startup_sync_task
             self._startup_sync_task = None
+        if self._presence_refresh_task is not None:
+            self._presence_refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._presence_refresh_task
+            self._presence_refresh_task = None
+        for task in list(self._bg_presence_tasks):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._bg_presence_tasks.clear()
         for req_id in list(self._open_dialog_procs):
             await self.close_dialog(req_id)
 
@@ -549,8 +865,17 @@ class DesktopBridgeService:
             self._http_client = None
 
     def _auth_headers(self) -> dict[str, str]:
-        token = self._callback_token or self._gateway_token
+        token = self.active_auth_token
         return {"Authorization": f"Bearer {token}"} if token else {}
+
+    def _apply_child_auth_env(self, env: dict[str, str]) -> None:
+        """Inject Phase 21 role-bound token (and Wave 1A callback path compat) for host helpers."""
+        env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
+        if self._desktop_bridge_token:
+            env["MYPAI_TOKEN_DESKTOP_BRIDGE"] = self._desktop_bridge_token
+            env["MYPAI_GATEWAY_TOKEN"] = self._desktop_bridge_token
+        if self._callback_token_path is not None:
+            env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
 
     async def _gateway_get(self, path: str) -> dict[str, Any] | None:
         if self._http_client is None:
@@ -613,17 +938,425 @@ class DesktopBridgeService:
         return self._presence
 
     async def _push_presence(self, *, force: bool = False) -> None:
-        snap = self._presence.to_dict()
+        snap = self.desktop_presence_payload()
         changed = self._last_pushed is None or (
             snap["active"] != self._last_pushed.get("active")
             or snap["locked"] != self._last_pushed.get("locked")
             or snap["dnd"] != self._last_pushed.get("dnd")
             or snap["connected"] != self._last_pushed.get("connected")
+            or snap["desktop_music"] != self._last_pushed.get("desktop_music")
+            or snap["mic_recording"] != self._last_pushed.get("mic_recording")
         )
         if force or changed:
             res = await self._gateway_post("/v1/presence/desktop", snap)
             if res is not None:
                 self._last_pushed = snap
+
+    async def _list_mpris_players_dbus(self, bus: Any) -> list[tuple[str, dict[str, Any]]]:
+        """Inspect active D-Bus MPRIS players and return ``[(bus_name, status_dict), ...]``."""
+        from dbus_fast import Message, MessageFlag, MessageType
+
+        list_msg = Message(
+            destination=DBUS_BUS_NAME,
+            path=DBUS_OBJECT_PATH,
+            interface=DBUS_INTERFACE,
+            member="ListNames",
+            flags=MessageFlag.NO_AUTOSTART,
+        )
+        reply = await asyncio.wait_for(bus.call(list_msg), timeout=2.0)
+        if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
+            return []
+        body = getattr(reply, "body", None) or []
+        names = body[0] if body and isinstance(body[0], (list, tuple)) else []
+        mpris_names = [
+            str(n) for n in names if isinstance(n, str) and n.startswith(MPRIS_BUS_PREFIX)
+        ]
+
+        results: list[tuple[str, dict[str, Any]]] = []
+        for player_bus in mpris_names:
+            try:
+                status_msg = Message(
+                    destination=player_bus,
+                    path=MPRIS_OBJECT_PATH,
+                    interface=PROPERTIES_INTERFACE,
+                    member="Get",
+                    signature="ss",
+                    body=[MPRIS_PLAYER_INTERFACE, "PlaybackStatus"],
+                    flags=MessageFlag.NO_AUTOSTART,
+                )
+                s_reply = await asyncio.wait_for(bus.call(status_msg), timeout=2.0)
+                if getattr(s_reply, "message_type", None) != MessageType.METHOD_RETURN:
+                    continue
+                s_body = getattr(s_reply, "body", None) or []
+                norm_status = _normalize_music_status(
+                    str(_unwrap_dbus_variant(s_body[0]) if s_body else "stopped")
+                )
+
+                title = ""
+                artist = ""
+                meta_msg = Message(
+                    destination=player_bus,
+                    path=MPRIS_OBJECT_PATH,
+                    interface=PROPERTIES_INTERFACE,
+                    member="Get",
+                    signature="ss",
+                    body=[MPRIS_PLAYER_INTERFACE, "Metadata"],
+                    flags=MessageFlag.NO_AUTOSTART,
+                )
+                with contextlib.suppress(Exception):
+                    m_reply = await asyncio.wait_for(bus.call(meta_msg), timeout=2.0)
+                    if getattr(m_reply, "message_type", None) == MessageType.METHOD_RETURN:
+                        m_body = getattr(m_reply, "body", None) or []
+                        meta = _unwrap_dbus_variant(m_body[0]) if m_body else {}
+                        if isinstance(meta, dict):
+                            raw_title = _unwrap_dbus_variant(meta.get("xesam:title"))
+                            if isinstance(raw_title, str):
+                                title = raw_title.strip()
+                            raw_artist = _unwrap_dbus_variant(meta.get("xesam:artist"))
+                            if isinstance(raw_artist, (list, tuple)):
+                                artist = ", ".join(
+                                    str(_unwrap_dbus_variant(a)).strip()
+                                    for a in raw_artist
+                                    if str(_unwrap_dbus_variant(a)).strip()
+                                )
+                            elif isinstance(raw_artist, str):
+                                artist = raw_artist.strip()
+
+                results.append(
+                    (
+                        player_bus,
+                        {
+                            "status": norm_status,
+                            "player": _clean_mpris_player_name(player_bus),
+                            "title": title,
+                            "artist": artist,
+                        },
+                    )
+                )
+            except Exception:
+                continue
+        return results
+
+    @staticmethod
+    def _pick_best_media_player(
+        entries: Sequence[tuple[str, dict[str, Any]]],
+        *,
+        preferred_player: str | None = None,
+    ) -> tuple[str, dict[str, Any]] | None:
+        if not entries:
+            return None
+        if preferred_player:
+            target = preferred_player.strip().lower()
+            for bus_name, info in entries:
+                short = str(info.get("player") or "").lower()
+                if target in (bus_name.lower(), short):
+                    return bus_name, info
+            return None
+        priority = {"playing": 0, "paused": 1, "stopped": 2}
+        return min(
+            entries,
+            key=lambda item: priority.get(str(item[1].get("status") or "stopped"), 2),
+        )
+
+    async def get_media_status(self, *, player: str | None = None) -> dict[str, Any]:
+        """Return ``{status, player, title, artist}`` cleanly even when no MPRIS player runs."""
+        if (
+            player is not None
+            and player.strip()
+            and not _SAFE_PLAYER_NAME_RE.fullmatch(player.strip())
+        ):
+            raise ValueError(f"Invalid MPRIS player name: {player!r}")
+        clean_player = player.strip() if isinstance(player, str) and player.strip() else None
+
+        bus = getattr(self._dbus, "bus", None)
+        if bus is not None and hasattr(bus, "call"):
+            try:
+                entries = await self._list_mpris_players_dbus(bus)
+                picked = self._pick_best_media_player(entries, preferred_player=clean_player)
+                snap = dict(picked[1]) if picked is not None else _empty_media_status()
+                if clean_player is None:
+                    self._desktop_music = snap
+                return snap
+            except Exception as exc:
+                log.debug("D-Bus MPRIS status query failed: %s", exc)
+
+        playerctl = self._which("playerctl")
+        if playerctl:
+            cmd = [playerctl]
+            if clean_player:
+                cmd.extend(["-p", clean_player])
+            else:
+                cmd.append("--all-players")
+            cmd.extend(
+                ["metadata", "--format", "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}"]
+            )
+            try:
+                rc, stdout, _stderr = await self._media_cmd_runner(cmd, 3.0)
+                if rc == 0 and stdout.strip():
+                    parsed: list[tuple[str, dict[str, Any]]] = []
+                    for line in stdout.splitlines():
+                        if not line.strip():
+                            continue
+                        parts = line.split("\t")
+                        while len(parts) < 4:
+                            parts.append("")
+                        st = _normalize_music_status(parts[0])
+                        pl = _clean_mpris_player_name(parts[1])
+                        parsed.append(
+                            (
+                                pl,
+                                {
+                                    "status": st,
+                                    "player": pl,
+                                    "title": parts[2].strip(),
+                                    "artist": parts[3].strip(),
+                                },
+                            )
+                        )
+                    picked = self._pick_best_media_player(parsed, preferred_player=clean_player)
+                    snap = dict(picked[1]) if picked is not None else _empty_media_status()
+                    if clean_player is None:
+                        self._desktop_music = snap
+                    return snap
+            except Exception as exc:
+                log.debug("playerctl status query failed: %s", exc)
+
+        snap = _empty_media_status()
+        if clean_player is None:
+            self._desktop_music = snap
+        return snap
+
+    async def media_control(self, action: str, *, player: str | None = None) -> dict[str, Any]:
+        """Execute an allowlisted MPRIS action without crashing when no player is running."""
+        norm_action = str(action or "").strip().lower().replace("-", "_")
+        if norm_action not in VALID_MEDIA_ACTIONS:
+            raise ValueError(
+                f"Unsupported media action {action!r}; allowed: {', '.join(sorted(VALID_MEDIA_ACTIONS))}"
+            )
+        clean_player = player.strip() if isinstance(player, str) and player.strip() else None
+        if clean_player is not None and not _SAFE_PLAYER_NAME_RE.fullmatch(clean_player):
+            raise ValueError(f"Invalid MPRIS player name: {player!r}")
+
+        if norm_action == "status":
+            status = await self.get_media_status(player=clean_player)
+            await self._push_presence()
+            return {"ok": True, "action": "status", **status}
+
+        if norm_action == "rescan":
+            mpc = self._which("mpc")
+            mpc_updated = False
+            if mpc:
+                with contextlib.suppress(Exception):
+                    rc_mpc, _o, _e = await self._media_cmd_runner([mpc, "update"], 5.0)
+                    mpc_updated = rc_mpc == 0
+            status = await self.get_media_status(player=clean_player)
+            await self._push_presence()
+            return {
+                "ok": True,
+                "action": "rescan",
+                "rescanned": True,
+                "mpc_updated": mpc_updated,
+                **status,
+            }
+
+        bus = getattr(self._dbus, "bus", None)
+        if bus is not None and hasattr(bus, "call"):
+            try:
+                from dbus_fast import Message, MessageFlag, MessageType
+
+                entries = await self._list_mpris_players_dbus(bus)
+                picked = self._pick_best_media_player(entries, preferred_player=clean_player)
+                if picked is None:
+                    self._desktop_music = _empty_media_status()
+                    await self._push_presence()
+                    return {
+                        "ok": False,
+                        "no_player": True,
+                        "action": norm_action,
+                        "error": "No active MPRIS media player found",
+                        **_empty_media_status(),
+                    }
+                target_bus = picked[0]
+                method = _MPRIS_ACTION_TO_DBUS_METHOD[norm_action]
+                msg = Message(
+                    destination=target_bus,
+                    path=MPRIS_OBJECT_PATH,
+                    interface=MPRIS_PLAYER_INTERFACE,
+                    member=method,
+                    flags=MessageFlag.NO_AUTOSTART,
+                )
+                reply = await asyncio.wait_for(bus.call(msg), timeout=2.0)
+                if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
+                    err_name = str(getattr(reply, "error_name", "") or "MPRIS call failed")
+                    return {
+                        "ok": False,
+                        "action": norm_action,
+                        "error": err_name,
+                        **picked[1],
+                    }
+                status = await self.get_media_status(player=clean_player)
+                await self._push_presence()
+                return {"ok": True, "action": norm_action, **status}
+            except Exception as exc:
+                log.debug("D-Bus MPRIS action %s failed: %s", norm_action, exc)
+
+        playerctl = self._which("playerctl")
+        if playerctl:
+            verb = _MPRIS_ACTION_TO_PLAYERCTL[norm_action]
+            cmd = [playerctl]
+            if clean_player:
+                cmd.extend(["-p", clean_player])
+            cmd.append(verb)
+            rc, _out, err = await self._media_cmd_runner(cmd, 4.0)
+            if rc != 0:
+                err_low = err.lower()
+                if "no player" in err_low or "could not" in err_low or not err.strip():
+                    self._desktop_music = _empty_media_status()
+                    await self._push_presence()
+                    return {
+                        "ok": False,
+                        "no_player": True,
+                        "action": norm_action,
+                        "error": err.strip() or "No active MPRIS media player found",
+                        **_empty_media_status(),
+                    }
+                return {
+                    "ok": False,
+                    "action": norm_action,
+                    "error": err.strip() or f"playerctl exited rc={rc}",
+                    **self._desktop_music,
+                }
+            status = await self.get_media_status(player=clean_player)
+            await self._push_presence()
+            return {"ok": True, "action": norm_action, **status}
+
+        self._desktop_music = _empty_media_status()
+        await self._push_presence()
+        return {
+            "ok": False,
+            "no_player": True,
+            "action": norm_action,
+            "error": "No active MPRIS media player found (D-Bus/playerctl unavailable)",
+            **_empty_media_status(),
+        }
+
+    def _resolve_sound_target(
+        self,
+        *,
+        sound: str | None = None,
+        file_path: str | None = None,
+    ) -> tuple[Path, str]:
+        """Resolve an allowlisted sound name or validated audio file path under safe roots."""
+        clean_sound = sound.strip().lower() if isinstance(sound, str) and sound.strip() else None
+        clean_path = file_path.strip() if isinstance(file_path, str) and file_path.strip() else None
+        if not clean_sound and not clean_path:
+            raise ValueError("play_sound requires either 'sound' or 'file_path'")
+
+        allowed_roots = (
+            self._allowed_sound_roots
+            if self._allowed_sound_roots is not None
+            else default_allowed_sound_roots()
+        )
+
+        if clean_path is not None:
+            if "\x00" in clean_path or "\n" in clean_path or "\r" in clean_path:
+                raise ValueError("Invalid characters in sound file_path")
+            cand = Path(os.path.expandvars(clean_path)).expanduser()
+            if not cand.is_absolute():
+                raise ValueError("Sound file_path must be an absolute path")
+            resolved = cand.resolve()
+            if not any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots):
+                raise ValueError(
+                    f"Sound file_path is outside allowed audio directories: {clean_path}"
+                )
+            if resolved.suffix.lower() not in ALLOWED_SOUND_EXTENSIONS:
+                raise ValueError(f"Unsupported sound file extension: {resolved.suffix or '(none)'}")
+            if not resolved.is_file():
+                raise ValueError(f"Sound file does not exist: {resolved}")
+            return resolved, clean_sound or resolved.stem
+
+        assert clean_sound is not None
+        candidates = ALLOWED_DESKTOP_SOUNDS.get(clean_sound)
+        if candidates is None:
+            allowed = ", ".join(sorted(ALLOWED_DESKTOP_SOUNDS))
+            raise ValueError(f"Unknown sound name '{sound}'; allowed: {allowed}")
+
+        search_dirs: list[Path] = []
+        for root in allowed_roots:
+            search_dirs.append(root)
+            stereo = root / "freedesktop" / "stereo"
+            if stereo not in search_dirs:
+                search_dirs.append(stereo)
+
+        for fname in candidates:
+            for directory in search_dirs:
+                probe = directory / fname
+                try:
+                    res = probe.resolve()
+                except OSError:
+                    continue
+                if res.is_file() and any(res.is_relative_to(r) for r in allowed_roots):
+                    return res, clean_sound
+
+        raise FileNotFoundError(
+            f"No installed audio asset found for allowlisted sound '{clean_sound}'"
+        )
+
+    async def play_sound(
+        self,
+        *,
+        sound: str | None = None,
+        file_path: str | None = None,
+        volume: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Play an allowlisted desktop sound or validated audio file via ``pw-play`` / ``paplay``."""
+        eff_vol: float | None = None
+        if volume is not None:
+            if isinstance(volume, bool) or not isinstance(volume, (int, float)):
+                raise ValueError("volume must be a number between 0.0 and 1.5")
+            eff_vol = float(volume)
+            if not (0.0 <= eff_vol <= 1.5):
+                raise ValueError("volume must be between 0.0 and 1.5")
+
+        try:
+            target_path, label = self._resolve_sound_target(sound=sound, file_path=file_path)
+        except FileNotFoundError as exc:
+            return 404, {"ok": False, "error": str(exc)}
+
+        pw_play = self._which("pw-play")
+        paplay = self._which("paplay")
+        if pw_play:
+            player_bin = "pw-play"
+            cmd = [pw_play]
+            if eff_vol is not None:
+                cmd.extend(["--volume", f"{eff_vol:.3f}"])
+            cmd.append(str(target_path))
+        elif paplay:
+            player_bin = "paplay"
+            cmd = [paplay]
+            if eff_vol is not None:
+                pa_vol = max(0, min(98304, int(round(eff_vol * 65536))))
+                cmd.extend(["--volume", str(pa_vol)])
+            cmd.append(str(target_path))
+        else:
+            return 503, {"ok": False, "error": "Neither pw-play nor paplay is installed on host"}
+
+        rc, _out, err = await self._sound_cmd_runner(cmd, 10.0)
+        if rc != 0:
+            return 502, {
+                "ok": False,
+                "player": player_bin,
+                "sound": label,
+                "file_path": str(target_path),
+                "error": err.strip() or f"{player_bin} exited with status {rc}",
+            }
+        return 200, {
+            "ok": True,
+            "player": player_bin,
+            "sound": label,
+            "file_path": str(target_path),
+            "volume": eff_vol,
+        }
 
     def _active_attachment_paths(self, *, exclude_nid: int | None = None) -> set[Path]:
         active: set[Path] = set()
@@ -1105,9 +1838,7 @@ class DesktopBridgeService:
                 return {"ok": True, "launched": True}
 
             env = dict(os.environ)
-            env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
-            if self._callback_token_path is not None:
-                env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
+            self._apply_child_auth_env(env)
             src_dir = str(Path(__file__).resolve().parent.parent.parent)
             existing_py = env.get("PYTHONPATH", "")
             if src_dir not in existing_py.split(":"):
@@ -1167,9 +1898,7 @@ class DesktopBridgeService:
             return await self._capture_runner()
 
         env = dict(os.environ)
-        env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
-        if self._callback_token_path is not None:
-            env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
+        self._apply_child_auth_env(env)
         src_dir = str(Path(__file__).resolve().parent.parent.parent)
         existing_py = env.get("PYTHONPATH", "")
         if src_dir not in existing_py.split(":"):
@@ -1265,9 +1994,7 @@ class DesktopBridgeService:
             return {"ok": bool(launch_res.get("ok")), "path": raw_path, **launch_res}
 
         env = dict(os.environ)
-        env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
-        if self._callback_token_path is not None:
-            env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
+        self._apply_child_auth_env(env)
         src_dir = str(Path(__file__).resolve().parent.parent.parent)
         existing_py = env.get("PYTHONPATH", "")
         if src_dir not in existing_py.split(":"):
@@ -1337,9 +2064,7 @@ class DesktopBridgeService:
                 return {"ok": True, "launched": True}
 
             env = dict(os.environ)
-            env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
-            if self._callback_token_path is not None:
-                env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
+            self._apply_child_auth_env(env)
             src_dir = str(Path(__file__).resolve().parent.parent.parent)
             existing_py = env.get("PYTHONPATH", "")
             if src_dir not in existing_py.split(":"):
@@ -1385,11 +2110,14 @@ class DesktopBridgeService:
                     trigger_error = "'bun' executable not found on PATH"
                 else:
                     env = dict(os.environ)
-                    env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
+                    self._apply_child_auth_env(env)
                     env.setdefault("LIFEOS_DIR", str(lifeos_dir))
                     env.setdefault("LIFEOS_CWD", str(default_lifeos_cwd()))
-                    tok = self._gateway_token or resolve_gateway_token()
+                    tok = (
+                        self._desktop_bridge_token or self._gateway_token or resolve_gateway_token()
+                    )
                     if tok:
+                        env.setdefault("MYPAI_GATEWAY_TOKEN", tok)
                         env["PRINCIPAL_GATEWAY_TOKEN"] = tok
                     await asyncio.create_subprocess_exec(
                         bun_bin,
@@ -1600,13 +2328,27 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
                 "dbus_connected": service.presence.connected,
                 "active_notifications": len(service.active_notifications),
                 "system_ops_enabled": service.system_ops.enabled,
-                "presence": service.presence.to_dict(),
+                "presence": service.desktop_presence_payload(),
                 "mobile_presence": service.mobile_presence.to_dict(),
+                "desktop_music": service.desktop_music,
+                "mic_recording": service.mic_recording_state(),
+                "led_state": service.top_bar_led_state(),
             }
         )
 
     async def get_presence(_request: Request) -> JSONResponse:
-        return JSONResponse(service.presence.to_dict())
+        return JSONResponse(service.desktop_presence_payload())
+
+    async def get_led_state(_request: Request) -> JSONResponse:
+        return JSONResponse(service.top_bar_led_state())
+
+    async def get_media_status_route(_request: Request) -> JSONResponse:
+        player = _request.query_params.get("player")
+        try:
+            res = await service.get_media_status(player=player)
+            return JSONResponse(res)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     async def get_mobile_presence(_request: Request) -> JSONResponse:
         return JSONResponse(service.mobile_presence.to_dict())
@@ -1863,10 +2605,100 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         )
         return JSONResponse(res, status_code=rc)
 
+    async def post_privileged_run(request: Request) -> JSONResponse:
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
+        profile = str(body.get("profile") or "").strip()
+        raw_args = body.get("args")
+        if raw_args is None:
+            args_list: list[str] = []
+        elif isinstance(raw_args, list) and all(isinstance(a, str) for a in raw_args):
+            args_list = list(raw_args)
+        else:
+            return JSONResponse(
+                {"ok": False, "error": "'args' must be a list of strings"},
+                status_code=400,
+            )
+        digest = str(body.get("digest") or "").strip()
+        approval_id = str(body.get("approval_id") or "").strip()
+        raw_timeout = body.get("timeout_seconds")
+        timeout_seconds: float | None = None
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                return JSONResponse(
+                    {"ok": False, "error": "'timeout_seconds' must be numeric"},
+                    status_code=400,
+                )
+            timeout_seconds = float(raw_timeout)
+        try:
+            res = await service.system_ops.execute_privileged_profile(
+                profile=profile,
+                args=args_list,
+                expected_digest=digest,
+                approval_id=approval_id,
+                timeout_seconds=timeout_seconds,
+            )
+            status_code = 504 if res.get("timed_out") else 200
+            return JSONResponse(res, status_code=status_code)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def post_media_control(request: Request) -> JSONResponse:
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
+        action = str(body.get("action") or "").strip()
+        raw_player = body.get("player")
+        player = str(raw_player) if raw_player is not None else None
+        try:
+            res = await service.media_control(action, player=player)
+            return JSONResponse(res, status_code=200)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def post_play_sound(request: Request) -> JSONResponse:
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
+        raw_sound = body.get("sound")
+        raw_file = body.get("file_path")
+        sound = str(raw_sound) if raw_sound is not None else None
+        file_path = str(raw_file) if raw_file is not None else None
+        volume = body.get("volume")
+        try:
+            rc, res = await service.play_sound(
+                sound=sound,
+                file_path=file_path,
+                volume=volume,
+            )
+            return JSONResponse(res, status_code=rc)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/presence/mobile", get_mobile_presence, methods=["GET"]),
+        Route("/v1/led-state", get_led_state, methods=["GET"]),
+        Route("/v1/media/status", get_media_status_route, methods=["GET"]),
+        Route("/v1/media/control", post_media_control, methods=["POST"]),
+        Route("/v1/media/sound", post_play_sound, methods=["POST"]),
+        Route("/v1/privileged/run", post_privileged_run, methods=["POST"]),
         Route("/v1/mypai", get_mypai, methods=["GET"]),
         Route("/v1/proc", get_proc, methods=["GET"]),
         Route("/v1/inference-host", get_inference_host, methods=["GET"]),
@@ -1918,8 +2750,17 @@ def main(argv: list[str] | None = None) -> int:
     if sock_path.exists():
         sock_path.unlink()
 
-    token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
-    cb_path, cb_token = write_callback_token(sock_path)
+    role_token = resolve_desktop_bridge_token()
+    legacy_token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
+    cb_path: Path | None = None
+    cb_token = ""
+    if not role_token:
+        # Wave 1A graceful compatibility fallback until Wave 1B removes callback.token.
+        cb_path, cb_token = write_callback_token(sock_path)
+    else:
+        env_cb_path = os.environ.get("MYPAI_BRIDGE_CALLBACK_TOKEN_PATH", "").strip()
+        if env_cb_path:
+            cb_path = Path(env_cb_path).expanduser()
     sys_ops = SystemOpsManager(
         enabled=bool(args.enable_system_ops),
         upgrade_source=Path(args.upgrade_source) if args.upgrade_source else None,
@@ -1927,7 +2768,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     service = DesktopBridgeService(
         gateway_url=args.gateway_url,
-        gateway_token=token,
+        desktop_bridge_token=role_token,
+        gateway_token=legacy_token,
         callback_token=cb_token,
         callback_token_path=cb_path,
         afk_threshold_ms=args.afk_seconds * 1000,

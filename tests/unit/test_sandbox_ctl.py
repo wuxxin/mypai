@@ -2448,3 +2448,42 @@ def test_optional_secrets_skip_missing_and_fail_closed_on_locked_or_required(
     # Explicit --refresh re-queries KeePassXC to pick up newly created optional entries
     sctl._export_unit_secrets(resolver, runtime_dir, "svc.env", secrets_map, refresh=True)
     assert call_count == 2
+
+
+def test_run_ephemeral_parser_preserves_named_sandbox_run(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ephemeral privileged run parser never hijacks named-sandbox `run <sandboxid> ...` calls."""
+    # Named sandbox with `--gui` and `--` returns (None, None) -> falls through to standard run
+    parsed_named, err_named = sctl._parse_privileged_ephemeral_run_args(
+        ["--gui", "mypai", "--", "ls", "-la"]
+    )
+    assert parsed_named is None
+    assert err_named is None
+
+    # No `--` returns (None, None) -> standard run
+    parsed_plain, err_plain = sctl._parse_privileged_ephemeral_run_args(["mypai", "echo", "hi"])
+    assert parsed_plain is None
+    assert err_plain is None
+
+    # Ephemeral form without <sandboxid> parses cleanly
+    parsed_priv, err_priv = sctl._parse_privileged_ephemeral_run_args(
+        [
+            "--secret",
+            "GH_TOKEN=kpxc://mypai/mypai@github.com",
+            "--profile",
+            "git-push",
+            "--",
+            "git",
+            "push",
+        ]
+    )
+    assert err_priv is None
+    assert parsed_priv is not None
+    assert parsed_priv["profile_name"] == "git-push"
+    assert parsed_priv["secrets_map"] == {"GH_TOKEN": "kpxc://mypai/mypai@github.com"}
+    assert parsed_priv["cmd"] == ["git", "push"]
+
+    # Help output documents ephemeral privileged worker syntax
+    assert sctl.main(["sandbox-ctl", "--help"]) == 0
+    assert "mypai-priv-<uuid>.service" in capsys.readouterr().out

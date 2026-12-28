@@ -252,3 +252,92 @@ class DesktopBridgeClient:
             payload,
             timeout=timeout,
         )
+
+    async def run_privileged(
+        self,
+        *,
+        profile: str,
+        args: list[str],
+        digest: str,
+        approval_id: str,
+        timeout_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """Execute an approved pre-declared privileged profile via host ``POST /v1/privileged/run``."""
+        eff_timeout = max(1.0, float(timeout_seconds))
+        status, data = await self._post_with_status(
+            "/v1/privileged/run",
+            {
+                "profile": profile,
+                "args": list(args),
+                "digest": digest,
+                "approval_id": approval_id,
+                "timeout_seconds": eff_timeout,
+            },
+            timeout=eff_timeout + 15.0,
+        )
+        out = dict(data)
+        out.setdefault("status_code", status)
+        if status >= 400:
+            out["ok"] = False
+        return out
+
+    async def media_control(
+        self,
+        action: str,
+        *,
+        player: str | None = None,
+    ) -> dict[str, Any]:
+        """Control desktop MPRIS media playback via host ``POST /v1/media/control``."""
+        payload: dict[str, Any] = {"action": action}
+        if player is not None and player.strip():
+            payload["player"] = player.strip()
+        status, data = await self._post_with_status(
+            "/v1/media/control",
+            payload,
+            timeout=10.0,
+        )
+        out = dict(data)
+        out.setdefault("status_code", status)
+        if status >= 400:
+            out["ok"] = False
+        return out
+
+    async def play_sound(
+        self,
+        *,
+        sound: str | None = None,
+        file_path: str | None = None,
+        volume: float | None = None,
+    ) -> dict[str, Any]:
+        """Play an allowlisted desktop sound or validated audio file via host ``POST /v1/media/sound``."""
+        payload: dict[str, Any] = {}
+        if sound is not None:
+            payload["sound"] = sound
+        if file_path is not None:
+            payload["file_path"] = file_path
+        if volume is not None:
+            payload["volume"] = float(volume)
+        status, data = await self._post_with_status(
+            "/v1/media/sound",
+            payload,
+            timeout=15.0,
+        )
+        out = dict(data)
+        out.setdefault("status_code", status)
+        if status >= 400:
+            out["ok"] = False
+        return out
+
+    async def get_media_status(self) -> dict[str, Any]:
+        """Query desktop MPRIS playback status via host ``GET /v1/media/status``."""
+        res = await self._get("/v1/media/status", timeout=5.0)
+        if not isinstance(res, dict):
+            return {"status": "stopped", "player": "", "title": "", "artist": ""}
+        raw_status = str(res.get("status") or "stopped").strip().lower()
+        status = raw_status if raw_status in ("playing", "paused", "stopped") else "stopped"
+        return {
+            "status": status,
+            "player": str(res.get("player") or ""),
+            "title": str(res.get("title") or ""),
+            "artist": str(res.get("artist") or ""),
+        }
