@@ -1405,9 +1405,17 @@ class KeePassXCClient:
             self._recv_buf.extend(chunk)
 
     def _check_error(self, resp: dict[str, Any], action: str) -> None:
-        if "error" in resp or "errorCode" in resp or resp.get("success") == "false":
-            code = str(resp.get("errorCode") or "")
-            err = str(resp.get("error") or f"KeePassXC '{action}' failed")
+        success_val = resp.get("success")
+        err_raw = str(resp.get("error") or "").strip()
+        code = str(resp.get("errorCode") or "").strip()
+        if (
+            success_val in ("true", True)
+            and err_raw.lower() in ("", "success")
+            and code in ("", "0")
+        ):
+            return
+        if "error" in resp or "errorCode" in resp or success_val in ("false", False):
+            err = err_raw or f"KeePassXC '{action}' failed"
             if _is_kpxc_locked_error(err, code):
                 self._verified_assoc = None
                 raise KeystoreLockedError(f"{err} (code {code})" if code else err)
