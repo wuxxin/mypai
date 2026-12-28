@@ -226,3 +226,22 @@ export function findPeakActiveRegion(
   }
   return peak;
 }
+
+/**
+ * Per Phase 21 §2.4 Display Justification Contract:
+ * Hide the 0-5 WellTrack pain scale legend when Today = 0 · Pain-Free
+ * (zero active regions with level > 0), revealing it only on hover/active focus
+ * or whenever any body region has level > 0.
+ */
+export function shouldShowPainScaleLegend(
+  opts: {
+    activeRegions: readonly BioFeedbackBodyEntry[];
+    painFreeToday: boolean | null | undefined;
+    hoveredOrFocused?: boolean;
+  },
+): boolean {
+  if (opts.hoveredOrFocused) return true;
+  if (opts.activeRegions.some((r) => r.level > 0)) return true;
+  if (opts.painFreeToday === true) return false;
+  return false;
+}

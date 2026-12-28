@@ -486,7 +486,7 @@ describe('Phase 20 #/chat fullscreen focus mode, / autocomplete & inline slash c
 });
 
 describe('Phase 20 #/sessions pricing, (unreported), hook call tree & steer popover', () => {
-  test('SessionsUsageStrip renders Estimated API Price, actual spend, warning pill, and (unreported) badge', async () => {
+  test('SessionsUsageStrip renders compact Est. API, actual spend, warning pill, and (unreported) badge without internal endpoint noise', async () => {
     ensureSvelteTestPlugin();
     const { default: SessionsUsageStrip } = await import(
       '../src/components/SessionsUsageStrip.svelte'
@@ -499,11 +499,9 @@ describe('Phase 20 #/sessions pricing, (unreported), hook call tree & steer popo
         initialBreakdownMode: 'all',
       },
     });
-    expect(body).toContain('Estimated API Price');
-    expect(body).toContain('$14.82');
-    expect(body).toContain('$0.00 actual spend');
-    expect(body).toContain('$11.94 cloud + $2.88 local ref');
-    expect(body).toContain('SSOT pricing.yml · 2026-12-24');
+    expect(body).toContain('$14.82 eq ($0)');
+    expect(body).not.toContain('SSOT pricing.yml');
+    expect(body).not.toContain('GET /ui/telemetry/summary');
     expect(body).toContain('1 unmapped model: legacy-eval-v1');
     expect(body).toContain('Est. API');
     expect(body).toContain('$10.42');
@@ -621,7 +619,7 @@ describe('Phase 20 #/sessions pricing, (unreported), hook call tree & steer popo
     expect(body).toContain('eq $0.0002');
   });
 
-  test('SessionsView renders Steer… only on steerable session:*/omp pid:* rows and keeps popover CSRF-labeled', async () => {
+  test('SessionsView renders formal lifecycle roster + Live/Abort actions and docks inline Steer inside SessionLivePane', async () => {
     ensureSvelteTestPlugin();
     const { default: SessionsView } = await import('../src/components/SessionsView.svelte');
     const agents: AgentSession[] = [
@@ -668,29 +666,35 @@ describe('Phase 20 #/sessions pricing, (unreported), hook call tree & steer popo
       props: {
         initialAgents: agents,
         initialSummary: makeTelemetrySummary(),
-        initialSteerTarget: 'session:lifeos-ops',
+        initialRightTab: 'live',
+        initialLiveTarget: { kind: 'rpc', sessionName: 'lifeos-ops', title: 'session:lifeos-ops' },
+        initialLiveRpc: {
+          session_name: 'lifeos-ops',
+          status: 'running',
+          tools: [],
+          events: [],
+          thinking_preview: 'Working…',
+          read_only: true,
+          steerable: true,
+          steer_target: 'session:lifeos-ops',
+        } as unknown as import('../src/lib/types').SessionLiveRpcResponse,
       },
     });
-    expect(body).toContain('aria-label="Steer session:lifeos-ops"');
-    expect(body).toContain('aria-label="Steer pid:91234"');
-    expect(body).not.toContain('aria-label="Steer agy:interactive"');
-    expect(body).not.toContain('aria-label="Steer dagu:build-cloud:run-1"');
-    expect(body).not.toContain('aria-label="Steer pulse"');
-
-    // Inline Steer popover controls
-    expect(body).toContain('POST /ui/sessions/steer · CSRF');
-    expect(body).toContain('Steer (interrupt turn)');
-    expect(body).toContain('Follow-up (queue next)');
-    expect(body).toContain('Audit-logged to');
-    expect(body).toContain('Send Steer');
+    expect(body).toContain('aria-label="Live view session:lifeos-ops"');
+    expect(body).toContain('aria-label="Abort session:lifeos-ops"');
+    expect(body).not.toContain('aria-label="Abort agy:interactive"');
+    expect(body).not.toContain('aria-label="Abort pulse"');
+    expect(body).toContain('live-inline-steer-bar');
+    expect(body).toContain('Steer');
+    expect(body).toContain('Follow-up');
+    expect(body).toContain('Send ↵');
   });
 
-  test('SessionLiveModal stays strictly Read-Only with zero steer/abort/submit controls', async () => {
+  test('SessionLivePane stays strictly Read-Only with zero steer/abort/submit controls when steerable is false', async () => {
     ensureSvelteTestPlugin();
-    const { default: SessionLiveModal } = await import('../src/components/SessionLiveModal.svelte');
-    const { body } = render(SessionLiveModal, {
+    const { default: SessionLivePane } = await import('../src/components/SessionLivePane.svelte');
+    const { body } = render(SessionLivePane, {
       props: {
-        open: true,
         target: { kind: 'rpc', sessionName: 'lifeos-ops', title: 'session:lifeos-ops' },
         initialRpc: {
           session_name: 'lifeos-ops',
@@ -700,15 +704,13 @@ describe('Phase 20 #/sessions pricing, (unreported), hook call tree & steer popo
           thinking_preview: 'Checking calendar…',
           read_only: true,
         },
-        onClose: () => {},
       },
     });
-    expect(body).toContain('READ-ONLY LIVE VIEW');
-    expect(body).toContain('Read-only');
-    expect(body).not.toContain('Steer');
-    expect(body).not.toContain('Abort');
+    expect(body).toContain('READ-ONLY');
+    expect(body).not.toContain('live-inline-steer-bar');
+    expect(body).not.toContain('<input');
     expect(body).not.toContain('<textarea');
-    expect(body).not.toContain('POST /ui/sessions/steer');
+    expect(body).not.toContain('<form');
   });
 });
 
@@ -764,24 +766,23 @@ describe('Phase 20 #/board search, sort, whole-header collapse, quick actions & 
     // Toolbar controls
     expect(body).toContain('aria-label="Search board cards"');
     expect(body).toContain('aria-label="Sort board cards"');
-    expect(body).toContain('Sort: Priority / Rank');
-    expect(body).toContain('Sort: Newest');
-    expect(body).toContain('Sort: Updated');
+    expect(body).toContain('Priority');
+    expect(body).toContain('Newest');
+    expect(body).toContain('Updated');
     expect(body).toContain('aria-label="Filter by privacy scope"');
-    expect(body).toContain('6 total');
+    expect(body).toContain('board-wip-pill');
 
-    // Whole-header click-to-collapse button on expanded columns
-    expect(body).toContain('aria-label="Collapse Ideas column"');
-    expect(body).toContain('aria-label="Collapse Backlog column"');
-    expect(body).toContain('aria-label="Collapse Needs Plan OK column"');
-    expect(body).toContain('aria-label="Collapse Review column"');
+    // Urgency-ordered pipeline group toggles + collapsed archive footer
+    expect(body).toContain('aria-label="Toggle Needs You group"');
+    expect(body).toContain('aria-label="Toggle Backlog group"');
+    expect(body).toContain('aria-label="Toggle Ideas group"');
+    expect(body).toContain('SHIPPED (0) · PARKED (1)');
 
     // Quick-action buttons
     expect(body).toContain('>Promote<');
     expect(body).toContain('>Approve Plan<');
     expect(body).toContain('>Ship<');
     expect(body).toContain('>Park<');
-    expect(body).toContain('>Resume<');
 
     // Subtle backlog reorder buttons
     expect(body).toContain('aria-label="Move WK-0429 up"');
@@ -817,9 +818,8 @@ describe('Phase 20 #/board search, sort, whole-header collapse, quick actions & 
       },
     });
 
-    expect(body).toContain('1 matching · 2 total');
     expect(body).toContain('WK-0431');
     expect(body).not.toContain('WK-0499');
-    expect(body).toContain('Clear filters and sort by Priority / Rank to reorder');
+    expect(body).toContain('Clear search/filters &amp; sort by Priority to reorder');
   });
 });

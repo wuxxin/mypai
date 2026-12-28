@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onMount, untrack } from 'svelte';
+  import type { BioHistoryFilter } from '../lib/biofeedback';
   import { fmtClockTime, fmtRelativeTime, fmtShortDateTime } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type {
@@ -11,28 +13,65 @@
   import BioFeedbackPanel from './BioFeedbackPanel.svelte';
 
   interface Props {
+    wide?: boolean;
+    halfPane?: 'left' | 'right';
+    onHalfPaneChange?: (pane: 'left' | 'right') => void;
+    bioFocused?: boolean;
+    onDiscussItem?: (ctx: { kind: string; id: string; title: string; summary?: string }) => void;
     initialSubTab?: PimSubTab;
     initialPim?: PimUiSnapshotResponse | null;
     initialBioFeedback?: BioFeedbackUiSnapshotResponse | null;
     initialBioFeedbackError?: string | null;
+    initialBioHistoryFilter?: BioHistoryFilter;
   }
 
   let {
+    wide = true,
+    halfPane: halfPaneProp,
+    onHalfPaneChange,
+    bioFocused = false,
+    onDiscussItem,
     initialSubTab,
     initialPim,
     initialBioFeedback,
     initialBioFeedbackError = null,
+    initialBioHistoryFilter = 'all',
   }: Props = $props();
 
-  const activeSubTab = $derived<PimSubTab>(initialSubTab ?? appStore.pimTab);
+  const isBioFocused = $derived(
+    bioFocused || initialSubTab === 'bio' || appStore.pimTab === 'bio',
+  );
+
+  let internalHalfPane = $state<'left' | 'right'>(
+    untrack(() => (bioFocused || initialSubTab === 'bio' || appStore.pimTab === 'bio' ? 'right' : 'left')),
+  );
+
+  $effect(() => {
+    if (isBioFocused && !wide && !halfPaneProp) {
+      internalHalfPane = 'right';
+    }
+  });
+
+  onMount(() => {
+    if (initialPim === undefined && !appStore.pim && !appStore.pimLoading) {
+      void appStore.refreshPim();
+    }
+    if (initialBioFeedback === undefined && !appStore.bioFeedback && !appStore.bioFeedbackLoading) {
+      void appStore.refreshBioFeedback();
+    }
+  });
+
+  const activeHalfPane = $derived<'left' | 'right'>(halfPaneProp ?? internalHalfPane);
   const pim = $derived(initialPim !== undefined ? initialPim : appStore.pim);
   const bioData = $derived(
     initialBioFeedback !== undefined ? initialBioFeedback : appStore.bioFeedback,
   );
   const bioError = $derived(initialBioFeedbackError ?? appStore.bioFeedbackError);
+
   const todayEvents = $derived(pim?.calendar?.today ?? []);
   const upcomingEvents = $derived(pim?.calendar?.upcoming ?? []);
   const envelopes = $derived(pim?.mail?.envelopes ?? []);
+  const unreadCount = $derived(pim?.mail?.unread_count ?? 0);
   const errorMap = $derived<Record<string, string>>(pim?.errors ?? {});
   const errorEntries = $derived(Object.entries(errorMap));
   const isDegraded = $derived(
@@ -42,6 +81,11 @@
   const syncError = $derived(errorMap.sync ?? null);
   const mailError = $derived(errorMap.mail ?? errorMap.snapshot ?? null);
   const contactsError = $derived(errorMap.contacts ?? null);
+
+  function setHalfPane(next: 'left' | 'right'): void {
+    internalHalfPane = next;
+    onHalfPaneChange?.(next);
+  }
 
   function eventTitle(ev: PimCalendarEvent): string {
     return ev.title || ev.summary || '(Untitled event)';
@@ -63,469 +107,436 @@
     return end ? `${start} – ${end}` : start;
   }
 
+  function sameEvent(a: PimCalendarEvent | null | undefined, b: PimCalendarEvent): boolean {
+    if (!a) return false;
+    return (
+      eventTitle(a) === eventTitle(b) &&
+      String(eventStartRef(a) ?? '') === String(eventStartRef(b) ?? '')
+    );
+  }
+
+  // Fold Active/Up-Next directly into Today list to eliminate duplicate cards
+  const foldedTodayRows = $derived.by(() => {
+    const out: Array<{
+      ev: PimCalendarEvent;
+      highlight: 'now' | 'next' | null;
+      inMinutes: number | null;
+    }> = [];
+    const seen = new Set<string>();
+    const add = (
+      ev: PimCalendarEvent,
+      highlight: 'now' | 'next' | null,
+      inMinutes: number | null = null,
+    ) => {
+      const key = `${eventTitle(ev)}::${String(eventStartRef(ev) ?? '')}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ ev, highlight, inMinutes });
+    };
+
+    if (pim?.active_event) {
+      add(pim.active_event, 'now');
+    }
+    if (pim?.next_event && !sameEvent(pim.active_event, pim.next_event)) {
+      add(pim.next_event, 'next', pim.next_event_in_minutes ?? null);
+    }
+    for (const ev of todayEvents) {
+      add(ev, null);
+    }
+    return out;
+  });
+
   function mailIsUnread(env: PimMailEnvelope): boolean {
     if (typeof env.unread === 'boolean') return env.unread;
     if (typeof env.seen === 'boolean') return !env.seen;
     return false;
   }
 
-  function handleRefresh(): void {
-    if (activeSubTab === 'bio') {
-      void appStore.refreshBioFeedback();
-    } else {
-      void appStore.refreshPim();
+  function handleDiscussPim(): void {
+    const summaryParts: string[] = [];
+    if (unreadCount > 0) summaryParts.push(`${unreadCount} unread mail`);
+    if (todayEvents.length > 0) summaryParts.push(`${todayEvents.length} events today`);
+    if (onDiscussItem) {
+      onDiscussItem({
+        kind: 'pim',
+        id: 'pim-today',
+        title: 'Today Agenda & Inbox',
+        summary: summaryParts.join(' · ') || 'Review today agenda and mail',
+      });
+      return;
+    }
+    appStore.navigate('chat');
+  }
+
+  function handleWindowKeydown(ev: KeyboardEvent): void {
+    if (!wide && ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      setHalfPane(activeHalfPane === 'left' ? 'right' : 'left');
     }
   }
 </script>
 
-<section class="mx-auto max-w-6xl space-y-5">
-  <!-- Header with Segmented Sub-Tabs (Agenda & Mail | Bio-Feedback) -->
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <div>
-      <div class="flex flex-wrap items-center gap-2">
-        <h1 class="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-          Personal Information (PIM)
-        </h1>
-        <span
-          class="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-slate-700 uppercase dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-300"
-        >
-          Read-Only · Cookie-Only
-        </span>
-        {#if activeSubTab === 'bio'}
-          <span
-            class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-300"
-          >
-            #/bio
-          </span>
-        {/if}
-      </div>
-      <p class="text-xs text-slate-600 dark:text-slate-400">
-        {#if activeSubTab === 'bio'}
-          Zero-LLM local snapshot of Mind/Mood (<code>State.ts</code>) and Body/Pain (WellTrack 0–5 model) · {bioData?.day_start || '05:00'} day boundary.
-        {:else}
-          Zero-LLM local calendar agenda and inbox envelope headers via authenticated session.
-        {/if}
-      </p>
-    </div>
+<svelte:window onkeydown={handleWindowKeydown} />
 
-    <div class="flex flex-wrap items-center gap-2 text-xs">
-      <!-- Segmented Sub-Tab Switch -->
+<!-- Read-Only Mail Inbox + Today Agenda (Left 50%) & Bio-Feedback (Right 50%) -->
+<section
+  data-testid="pim-bio-5050-view"
+  class="flex h-full min-h-0 flex-col gap-2 overflow-hidden"
+>
+  {#if !wide}
+    <!-- Half-Screen (<1180px) Pane Toggle -->
+    <div class="flex shrink-0 items-center justify-between gap-2">
       <div
         role="tablist"
-        aria-label="PIM sections"
-        class="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-slate-900"
+        aria-label="PIM and Bio-Feedback panes"
+        class="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900"
       >
-        <a
-          href="#/pim"
+        <button
+          type="button"
           role="tab"
-          aria-selected={activeSubTab === 'agenda'}
-          onclick={(e) => {
-            e.preventDefault();
-            appStore.navigateToPimTab('agenda');
-          }}
-          class="rounded-md px-3 py-1 font-medium transition {activeSubTab === 'agenda'
-            ? 'bg-white text-sky-700 shadow-xs ring-1 ring-slate-200/80 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
+          aria-selected={activeHalfPane === 'left'}
+          onclick={() => setHalfPane('left')}
+          class="rounded-md px-3 py-1 font-medium transition {activeHalfPane === 'left'
+            ? 'bg-sky-600 text-white'
             : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
         >
-          Agenda &amp; Mail
-        </a>
-        <a
-          href="#/bio"
+          PIM
+        </button>
+        <button
+          type="button"
           role="tab"
-          aria-selected={activeSubTab === 'bio'}
-          onclick={(e) => {
-            e.preventDefault();
-            appStore.navigateToPimTab('bio');
-          }}
-          class="rounded-md px-3 py-1 font-medium transition {activeSubTab === 'bio'
-            ? 'bg-white text-sky-700 shadow-xs ring-1 ring-slate-200/80 dark:bg-sky-500/20 dark:text-sky-200 dark:ring-sky-400/40'
+          aria-selected={activeHalfPane === 'right'}
+          onclick={() => setHalfPane('right')}
+          class="rounded-md px-3 py-1 font-medium transition {activeHalfPane === 'right'
+            ? 'bg-sky-600 text-white'
             : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
         >
           Bio-Feedback
-        </a>
-      </div>
-
-      {#if activeSubTab === 'agenda'}
-        {#if isDegraded}
-          <span
-            data-testid="pim-degraded-badge"
-            class="rounded-full border border-rose-500/50 bg-rose-500/15 px-2.5 py-1 font-semibold text-rose-800 dark:text-rose-200"
-          >
-            Degraded{errorEntries.length > 0 ? ` (${errorEntries.length})` : ''}
-          </span>
-        {/if}
-        {#if pim?.stale}
-          <span
-            class="rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-800 dark:text-amber-200"
-          >
-            Snapshot Stale
-          </span>
-        {/if}
-        {#if pim?.in_meeting}
-          <span
-            class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-800 dark:text-amber-200"
-          >
-            In Meeting
-          </span>
-        {/if}
-        {#if pim?.generated_at}
-          <span class="text-[11px] text-slate-600 dark:text-slate-400">
-            Updated {fmtRelativeTime(pim.generated_at)}
-          </span>
-        {/if}
-      {/if}
-
-      <button
-        type="button"
-        onclick={handleRefresh}
-        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-      >
-        {(activeSubTab === 'bio' ? appStore.bioFeedbackLoading : appStore.pimLoading)
-          ? 'Refreshing…'
-          : 'Refresh'}
-      </button>
-
-      {#if activeSubTab === 'bio'}
-        <button
-          type="button"
-          disabled={appStore.bioCheckinBusy}
-          onclick={() => void appStore.startBioFeedbackCheckin()}
-          class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
-        >
-          {appStore.bioCheckinBusy ? 'Starting…' : '+ Start Check-In (Super+Shift+Y)'}
         </button>
-      {/if}
-    </div>
-  </div>
-
-  {#if activeSubTab === 'bio'}
-    <BioFeedbackPanel
-      data={bioData}
-      loading={appStore.bioFeedbackLoading}
-      error={bioError}
-    />
-  {:else if appStore.pimError}
-    <div class="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-200">
-      {appStore.pimError}
-    </div>
-  {:else if pim && !pim.configured && !isDegraded}
-    <div class="rounded-xl border border-dashed border-slate-300 bg-white/70 p-10 text-center dark:border-slate-800 dark:bg-slate-900/40">
-      <div class="text-sm font-medium text-slate-800 dark:text-slate-200">
-        PIM snapshot not configured
-      </div>
-      <p class="mt-1 text-xs text-slate-600 dark:text-slate-400">
-        Waiting for local-pim to publish <code>$LIFEOS_CWD/PIM/state/latest.json</code>.
-      </p>
-    </div>
-  {:else if pim}
-    <!-- Active / Next Meeting Highlight -->
-    {#if pim.active_event || pim.next_event}
-      <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {#if pim.active_event}
-          <div class="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
-            <div class="text-[11px] font-semibold tracking-wide text-amber-800 uppercase dark:text-amber-300">
-              Happening Now
-            </div>
-            <div class="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {eventTitle(pim.active_event)}
-            </div>
-            <div class="mt-1 text-xs text-amber-900/80 dark:text-amber-100/80">
-              {eventTimeRange(pim.active_event)}
-              {#if pim.active_event.calendar}
-                · {pim.active_event.calendar}
-              {/if}
-              {#if pim.active_event.location}
-                · {pim.active_event.location}
-              {/if}
-            </div>
-          </div>
-        {/if}
-
-        {#if pim.next_event}
-          <div class="rounded-xl border border-sky-500/35 bg-sky-500/10 p-4">
-            <div class="flex items-center justify-between">
-              <span class="text-[11px] font-semibold tracking-wide text-sky-700 uppercase dark:text-sky-300">
-                Up Next
-              </span>
-              {#if pim.next_event_in_minutes !== null && pim.next_event_in_minutes !== undefined}
-                <span class="rounded-full bg-sky-500/20 px-2 py-0.5 font-mono text-[11px] text-sky-800 dark:text-sky-200">
-                  in {pim.next_event_in_minutes}m
-                </span>
-              {/if}
-            </div>
-            <div class="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {eventTitle(pim.next_event)}
-            </div>
-            <div class="mt-1 text-xs text-sky-900/80 dark:text-sky-100/80">
-              {eventTimeRange(pim.next_event)}
-              {#if pim.next_event.calendar}
-                · {pim.next_event.calendar}
-              {/if}
-              {#if pim.next_event.location}
-                · {pim.next_event.location}
-              {/if}
-            </div>
-          </div>
-        {/if}
-      </div>
-    {/if}
-
-    {#if isDegraded}
-      <div
-        role="alert"
-        data-testid="pim-degraded-banner"
-        class="rounded-xl border border-rose-500/45 bg-rose-500/10 p-3.5 text-xs text-rose-900 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-100"
-      >
-        <div class="font-semibold">
-          PIM sync degraded — one or more sources could not be refreshed
-        </div>
-        {#if errorEntries.length > 0}
-          <ul class="mt-1.5 space-y-1">
-            {#each errorEntries as [source, msg] (source)}
-              <li>
-                <span class="font-mono font-semibold uppercase">{source}:</span>
-                <span class="ml-1">{msg}</span>
-              </li>
-            {/each}
-          </ul>
-        {:else}
-          <p class="mt-1">
-            Snapshot reported a degraded state without detailed source messages.
-          </p>
-        {/if}
-        <p class="mt-2 text-[11px] opacity-85">
-          Run <code>local-pim doctor</code> locally to verify configs and KeePassXC credentials.
-        </p>
-      </div>
-    {/if}
-
-    <!-- Two-Column Agenda + Read-Only Inbox -->
-    <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
-      <!-- Agenda Panel -->
-      <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/75">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Agenda</h2>
-            {#if calendarError}
-              <span
-                data-testid="pim-calendar-error-badge"
-                class="rounded-full border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-800 dark:text-rose-200"
-              >
-                Calendar Error
-              </span>
-            {:else if syncError}
-              <span
-                data-testid="pim-sync-degraded-badge"
-                class="rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-200"
-              >
-                Sync Degraded
-              </span>
-            {:else if pim.calendar?.configured === false}
-              <span class="text-[11px] text-slate-500 dark:text-slate-400">Not configured</span>
-            {/if}
-          </div>
-          {#if !calendarError && pim.calendar?.configured !== false}
-            <span class="text-[11px] text-slate-600 dark:text-slate-400">
-              {todayEvents.length} today · {upcomingEvents.length} next 7d
-            </span>
-          {/if}
-        </div>
-
-        {#if calendarError}
-          <div
-            data-testid="pim-calendar-error"
-            class="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-800 dark:text-rose-200"
-          >
-            <strong>Calendar unavailable:</strong> {calendarError}
-          </div>
-        {:else if syncError}
-          <div
-            data-testid="pim-sync-warning"
-            class="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-900 dark:text-amber-200"
-          >
-            <strong>CalDAV sync degraded:</strong> {syncError} — showing last locally cached calendar data.
-          </div>
-        {/if}
-
-        <div class="space-y-4">
-          <!-- Today -->
-          <div>
-            <h3 class="mb-2 text-[11px] font-semibold tracking-wide text-slate-600 uppercase dark:text-slate-400">
-              Today
-            </h3>
-            {#if todayEvents.length === 0}
-              <p class="rounded-lg border border-dashed border-slate-300 py-4 text-center text-xs text-slate-500 dark:border-slate-800">
-                {#if calendarError}
-                  Calendar data could not be loaded due to a sync/read error.
-                {:else if syncError}
-                  No cached events for today while CalDAV sync is degraded.
-                {:else if pim.calendar?.configured === false}
-                  Calendar is not configured yet (<code>khal.conf</code>).
-                {:else}
-                  No events scheduled for today.
-                {/if}
-              </p>
-            {:else}
-              <div class="space-y-2">
-                {#each todayEvents as ev, idx (idx)}
-                  <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/70">
-                    <div class="flex items-start justify-between gap-2">
-                      <span class="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                        {eventTitle(ev)}
-                      </span>
-                      <span class="shrink-0 font-mono text-[11px] text-sky-700 dark:text-sky-300">
-                        {eventTimeRange(ev)}
-                      </span>
-                    </div>
-                    <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
-                      {#if ev.calendar}
-                        <span class="rounded bg-slate-200 px-1.5 py-0.2 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                          {ev.calendar}
-                        </span>
-                      {/if}
-                      {#if ev.location}
-                        <span>📍 {ev.location}</span>
-                      {/if}
-                    </div>
-                  </div>
-                {/each}
-              </div>
-            {/if}
-          </div>
-
-          <!-- Next 7 Days -->
-          <div>
-            <h3 class="mb-2 text-[11px] font-semibold tracking-wide text-slate-600 uppercase dark:text-slate-400">
-              Next 7 Days
-            </h3>
-            {#if upcomingEvents.length === 0}
-              <p class="rounded-lg border border-dashed border-slate-300 py-4 text-center text-xs text-slate-500 dark:border-slate-800">
-                {#if calendarError}
-                  Upcoming events unavailable due to a calendar error.
-                {:else if syncError}
-                  No cached upcoming events while CalDAV sync is degraded.
-                {:else if pim.calendar?.configured === false}
-                  Calendar is not configured yet.
-                {:else}
-                  No upcoming events in the next 7 days.
-                {/if}
-              </p>
-            {:else}
-              <div class="space-y-1.5">
-                {#each upcomingEvents as ev, idx (idx)}
-                  <div
-                    class="flex items-start justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800/80 dark:bg-slate-950/50"
-                  >
-                    <div class="min-w-0">
-                      <div class="truncate font-medium text-slate-800 dark:text-slate-200">
-                        {eventTitle(ev)}
-                      </div>
-                      <div class="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
-                        {ev.calendar ?? 'Calendar'}{ev.location ? ` · ${ev.location}` : ''}
-                      </div>
-                    </div>
-                    <span class="shrink-0 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                      {ev.all_day ? fmtShortDateTime(eventStartRef(ev)).split(',')[0] : fmtShortDateTime(eventStartRef(ev))}
-                    </span>
-                  </div>
-                {/each}
-              </div>
-            {/if}
-          </div>
-        </div>
-      </div>
-
-      <!-- Inbox Panel (Strictly Read-Only — ZERO action buttons) -->
-      <div class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/75">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Inbox</h2>
-            {#if mailError}
-              <span
-                data-testid="pim-mail-error-badge"
-                class="rounded-full border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-800 dark:text-rose-200"
-              >
-                Mail Error
-              </span>
-            {:else if pim.mail?.configured === false}
-              <span class="text-[11px] text-slate-500 dark:text-slate-400">Not configured</span>
-            {:else}
-              <span
-                class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-200"
-              >
-                {pim.mail?.unread_count ?? 0} unread
-              </span>
-            {/if}
-          </div>
-          {#if contactsError}
-            <span
-              data-testid="pim-contacts-error-badge"
-              class="rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-200"
-              title={contactsError}
-            >
-              Contacts error
-            </span>
-          {:else if pim.contacts?.count}
-            <span class="text-[11px] text-slate-600 dark:text-slate-400">{pim.contacts.count} contacts</span>
-          {/if}
-        </div>
-
-        {#if mailError}
-          <div
-            data-testid="pim-mail-error"
-            class="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-800 dark:text-rose-200"
-          >
-            <strong>Mail unavailable:</strong> {mailError}
-          </div>
-        {/if}
-
-        {#if envelopes.length === 0}
-          <p class="rounded-lg border border-dashed border-slate-300 py-8 text-center text-xs text-slate-500 dark:border-slate-800">
-            {#if mailError}
-              Inbox envelopes could not be fetched due to an IMAP error.
-            {:else if pim.mail?.configured === false}
-              Mail is not configured yet (<code>himalaya.toml</code>).
-            {:else}
-              No recent mail envelopes in snapshot.
-            {/if}
-          </p>
-        {:else}
-          <div class="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 dark:divide-slate-800/80 dark:border-slate-800 dark:bg-slate-950/60">
-            {#each envelopes as env, idx (env.id ?? idx)}
-              <div class="px-3.5 py-2.5">
-                <div class="flex items-start justify-between gap-2">
-                  <div class="flex min-w-0 items-center gap-2">
-                    {#if mailIsUnread(env)}
-                      <span
-                        class="h-2 w-2 shrink-0 rounded-full bg-sky-500 dark:bg-sky-400"
-                        title="Unread"
-                      ></span>
-                    {/if}
-                    <span
-                      class="truncate text-xs {mailIsUnread(env)
-                        ? 'font-semibold text-slate-900 dark:text-slate-100'
-                        : 'font-medium text-slate-700 dark:text-slate-300'}"
-                    >
-                      {env.subject || '(No subject)'}
-                    </span>
-                  </div>
-                  <span class="shrink-0 text-[11px] text-slate-500">
-                    {fmtShortDateTime(env.date ?? env.received_at)}
-                  </span>
-                </div>
-                <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
-                  <span class="truncate">{env.from || env.sender || 'Unknown sender'}</span>
-                  {#if env.folder || env.mailbox}
-                    <span class="shrink-0 rounded bg-slate-200 px-1.5 py-0.2 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-                      {env.folder || env.mailbox}
-                    </span>
-                  {/if}
-                </div>
-              </div>
-            {/each}
-          </div>
-        {/if}
       </div>
     </div>
   {/if}
+
+  <div class="grid min-h-0 flex-1 gap-2.5 overflow-hidden {wide ? 'grid-cols-2' : 'grid-cols-1'}">
+    <!-- LEFT 50%: PIM (Upper Passive Read-Only Mail Inbox -> Lower Interactive Agenda) -->
+    {#if wide || activeHalfPane === 'left'}
+      <div
+        data-testid="pim-left-pane"
+        class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85"
+      >
+        {#if appStore.pimError}
+          <div class="m-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-200">
+            {appStore.pimError}
+          </div>
+        {:else if pim && !pim.configured && !isDegraded}
+          <div class="flex flex-1 flex-col items-center justify-center p-6 text-center">
+            <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              PIM not configured
+            </div>
+            <p class="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              Calendar and mail snapshots will appear here once synced.
+            </p>
+          </div>
+        {:else if pim}
+          <!-- UPPER HALF: Strictly Read-Only Mail Inbox (zero mutating buttons) -->
+          <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+              <div class="flex items-center gap-2">
+                <h2 class="text-[11px] font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+                  PIM · Mail Inbox
+                </h2>
+                {#if mailError}
+                  <span
+                    data-testid="pim-mail-error-badge"
+                    class="rounded-full border border-rose-500/45 bg-rose-500/15 px-2 py-0.2 text-[10px] font-semibold text-rose-800 dark:text-rose-200"
+                  >
+                    Mail Error
+                  </span>
+                {:else if unreadCount > 0}
+                  <span
+                    data-testid="pim-unread-badge"
+                    class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.2 text-[10px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-200"
+                  >
+                    {unreadCount} unread
+                  </span>
+                {/if}
+              </div>
+
+              {#if contactsError}
+                <span
+                  data-testid="pim-contacts-error-badge"
+                  class="rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.2 text-[10px] font-semibold text-amber-800 dark:text-amber-200"
+                  title={contactsError}
+                >
+                  Contacts error
+                </span>
+              {/if}
+            </div>
+
+            {#if mailError}
+              <div
+                data-testid="pim-mail-error"
+                class="mx-3 mt-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-800 dark:text-rose-200"
+              >
+                <strong>Mail unavailable:</strong> {mailError}
+              </div>
+            {/if}
+
+            <div class="thin-scroll min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
+              {#if envelopes.length === 0}
+                <p class="rounded-lg border border-dashed border-slate-200 py-6 text-center text-xs text-slate-500 dark:border-slate-800">
+                  {#if mailError}
+                    Inbox envelopes unavailable due to IMAP error.
+                  {:else if pim.mail?.configured === false}
+                    Mail source not configured.
+                  {:else}
+                    No recent mail envelopes.
+                  {/if}
+                </p>
+              {:else}
+                <div class="divide-y divide-slate-200/75 dark:divide-slate-800/70">
+                  {#each envelopes as env, idx (env.id ?? idx)}
+                    <div class="py-2">
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="flex min-w-0 items-center gap-1.5">
+                          {#if mailIsUnread(env)}
+                            <span
+                              class="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500 dark:bg-sky-400"
+                              title="Unread"
+                            ></span>
+                          {/if}
+                          <span
+                            class="truncate text-xs {mailIsUnread(env)
+                              ? 'font-semibold text-slate-900 dark:text-slate-100'
+                              : 'font-medium text-slate-700 dark:text-slate-300'}"
+                          >
+                            {env.subject || '(No subject)'}
+                          </span>
+                        </div>
+                        <span class="shrink-0 font-mono text-[10px] text-slate-500">
+                          {fmtShortDateTime(env.date ?? env.received_at)}
+                        </span>
+                      </div>
+                      <div class="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span class="truncate">{env.from || env.sender || 'Unknown sender'}</span>
+                        {#if env.folder || env.mailbox}
+                          <span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.2 font-mono text-[9px] uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                            {env.folder || env.mailbox}
+                          </span>
+                        {/if}
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          </div>
+
+          <!-- LOWER HALF: Today & Upcoming Agenda + Interactive Action Bar -->
+          <div class="flex min-h-0 flex-1 flex-col border-t border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/35">
+            <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 px-3 py-2 dark:border-slate-800">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <h2 class="text-[11px] font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+                  Today &amp; Upcoming Agenda
+                </h2>
+                {#if pim.in_meeting}
+                  <span class="rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.2 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                    In Meeting
+                  </span>
+                {:else if pim.next_event_in_minutes !== null && pim.next_event_in_minutes !== undefined}
+                  <span class="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.2 text-[10px] font-semibold text-sky-700 dark:text-sky-200">
+                    Up Next in {pim.next_event_in_minutes}m
+                  </span>
+                {/if}
+                {#if isDegraded}
+                  <span
+                    data-testid="pim-degraded-badge"
+                    class="rounded-full border border-rose-500/50 bg-rose-500/15 px-2 py-0.2 text-[10px] font-semibold text-rose-800 dark:text-rose-200"
+                  >
+                    Degraded{errorEntries.length > 0 ? ` (${errorEntries.length})` : ''}
+                  </span>
+                {/if}
+                {#if pim.stale}
+                  <span class="rounded-full border border-amber-500/50 bg-amber-500/15 px-2 py-0.2 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                    Stale
+                  </span>
+                {/if}
+                {#if calendarError}
+                  <span
+                    data-testid="pim-calendar-error-badge"
+                    class="rounded-full border border-rose-500/45 bg-rose-500/15 px-2 py-0.2 text-[10px] font-semibold text-rose-800 dark:text-rose-200"
+                  >
+                    Calendar Error
+                  </span>
+                {:else if syncError}
+                  <span
+                    data-testid="pim-sync-degraded-badge"
+                    class="rounded-full border border-amber-500/45 bg-amber-500/15 px-2 py-0.2 text-[10px] font-semibold text-amber-800 dark:text-amber-200"
+                  >
+                    Sync Degraded
+                  </span>
+                {/if}
+              </div>
+
+              {#if !calendarError && pim.calendar?.configured !== false}
+                <span class="text-[10px] text-slate-500 dark:text-slate-400">
+                  {todayEvents.length} today · {upcomingEvents.length} next 7d
+                </span>
+              {/if}
+            </div>
+
+            <div class="thin-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+              {#if isDegraded}
+                <div
+                  role="alert"
+                  data-testid="pim-degraded-banner"
+                  class="rounded-lg border border-rose-500/45 bg-rose-500/10 p-2.5 text-xs text-rose-900 dark:text-rose-100"
+                >
+                  <div class="font-semibold">PIM sync degraded</div>
+                  {#if errorEntries.length > 0}
+                    <ul class="mt-1 space-y-0.5 text-[11px]">
+                      {#each errorEntries as [source, msg] (source)}
+                        <li>
+                          <span class="font-mono font-semibold uppercase">{source}:</span>
+                          <span class="ml-1">{msg}</span>
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if calendarError}
+                <div
+                  data-testid="pim-calendar-error"
+                  class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-800 dark:text-rose-200"
+                >
+                  <strong>Calendar unavailable:</strong> {calendarError}
+                </div>
+              {:else if syncError}
+                <div
+                  data-testid="pim-sync-warning"
+                  class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-900 dark:text-amber-200"
+                >
+                  <strong>CalDAV sync degraded:</strong> {syncError}
+                </div>
+              {/if}
+
+              <!-- Folded Active/Up-Next + Today Events -->
+              {#if foldedTodayRows.length === 0}
+                <p class="rounded-lg border border-dashed border-slate-200 py-4 text-center text-xs text-slate-500 dark:border-slate-800">
+                  {#if calendarError}
+                    Calendar events unavailable due to sync error.
+                  {:else if syncError}
+                    No cached events for today while CalDAV sync is degraded.
+                  {:else if pim.calendar?.configured === false}
+                    Calendar source not configured.
+                  {:else}
+                    No events scheduled for today.
+                  {/if}
+                </p>
+              {:else}
+                <div class="space-y-1.5">
+                  {#each foldedTodayRows as { ev, highlight, inMinutes }, idx (idx)}
+                    <div
+                      class="rounded-lg border px-3 py-2 {highlight === 'now'
+                        ? 'border-amber-500/55 bg-amber-500/10 dark:bg-amber-950/25'
+                        : highlight === 'next'
+                          ? 'border-sky-500/55 bg-sky-500/10 dark:bg-sky-950/25'
+                          : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/75'}"
+                    >
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="min-w-0">
+                          <div class="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {eventTitle(ev)}
+                          </div>
+                          <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                            {#if ev.calendar}
+                              <span>{ev.calendar}</span>
+                            {/if}
+                            {#if ev.location}
+                              <span>· 📍 {ev.location}</span>
+                            {/if}
+                          </div>
+                        </div>
+                        <span class="shrink-0 font-mono text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                          {eventTimeRange(ev)}{#if highlight === 'next' && inMinutes !== null} (in {inMinutes}m){/if}
+                        </span>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+
+              <!-- Compact Next 7 Days Rows -->
+              {#if upcomingEvents.length > 0}
+                <div class="space-y-1 border-t border-slate-200/80 pt-2 dark:border-slate-800/80">
+                  {#each upcomingEvents as ev, idx (idx)}
+                    <div class="flex items-center justify-between gap-2 rounded-md border border-slate-200/80 bg-white/80 px-2.5 py-1.5 text-xs dark:border-slate-800/70 dark:bg-slate-900/60">
+                      <span class="shrink-0 font-mono text-[10px] text-slate-500">
+                        {ev.all_day ? fmtShortDateTime(eventStartRef(ev)).split(',')[0] : fmtShortDateTime(eventStartRef(ev))}
+                      </span>
+                      <span class="min-w-0 flex-1 truncate font-medium text-slate-800 dark:text-slate-200">
+                        {eventTitle(ev)}
+                      </span>
+                      {#if ev.calendar}
+                        <span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.2 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                          {ev.calendar}
+                        </span>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+
+            <!-- Bottom Interactive PIM Action Bar -->
+            <div class="flex shrink-0 items-center justify-between gap-2 border-t border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/90">
+              <span class="text-[11px] text-slate-500 dark:text-slate-400">
+                {#if pim.generated_at}
+                  Updated {fmtRelativeTime(pim.generated_at)}
+                {:else}
+                  PIM Snapshot
+                {/if}
+              </span>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onclick={handleDiscussPim}
+                  class="rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-700 hover:bg-sky-500/20 dark:text-sky-200"
+                >
+                  Discuss in Chat
+                </button>
+                <button
+                  type="button"
+                  onclick={() => void appStore.refreshPim()}
+                  class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  {appStore.pimLoading ? 'Refreshing…' : '↻ Refresh PIM'}
+                </button>
+              </div>
+            </div>
+          </div>
+        {:else}
+          <div class="flex flex-1 items-center justify-center p-6 text-xs text-slate-500 dark:text-slate-400">
+            Loading PIM…
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- RIGHT 50%: Bio-Feedback (Upper 14-Day History -> Lower Current Mind & Body State) -->
+    {#if wide || activeHalfPane === 'right'}
+      <BioFeedbackPanel
+        data={bioData}
+        loading={appStore.bioFeedbackLoading}
+        error={bioError}
+        focused={wide && isBioFocused}
+        initialHistoryFilter={initialBioHistoryFilter}
+        checkinBusy={appStore.bioCheckinBusy}
+        onRefresh={() => void appStore.refreshBioFeedback()}
+        onStartCheckin={() => void appStore.startBioFeedbackCheckin()}
+      />
+    {/if}
+  </div>
 </section>

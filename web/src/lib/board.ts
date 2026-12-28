@@ -731,3 +731,120 @@ export function isSafeExternalUrl(url: string | null | undefined): boolean {
     return false;
   }
 }
+
+export type BoardPipelineGroupKey =
+  | 'needs_you'
+  | 'in_flight'
+  | 'backlog'
+  | 'ideas'
+  | 'shipped'
+  | 'parked';
+
+export type BoardInspectorTab = 'overview' | 'plan' | 'diff' | 'run' | 'routing';
+
+export interface BoardInspectorTabDef {
+  key: BoardInspectorTab;
+  hotkey: string;
+  label: string;
+}
+
+export const BOARD_INSPECTOR_TABS: readonly BoardInspectorTabDef[] = [
+  { key: 'overview', hotkey: '1', label: 'Overview' },
+  { key: 'plan', hotkey: '2', label: 'Plan' },
+  { key: 'diff', hotkey: '3', label: 'Diff & Proofs' },
+  { key: 'run', hotkey: '4', label: 'Run Log' },
+  { key: 'routing', hotkey: '5', label: 'Routing' },
+] as const;
+
+export function resolvePipelineGroup(
+  card: Pick<BoardCard, 'status' | 'plan_approved' | 'needs_plan_approval'>,
+): BoardPipelineGroupKey {
+  const col = resolveCardColumn(card);
+  if (col === 'review' || col === 'needs_plan_approval') return 'needs_you';
+  if (
+    col === 'planning' ||
+    col === 'planned' ||
+    col === 'building' ||
+    col === 'verifying' ||
+    col === 'approved_to_ship'
+  ) {
+    return 'in_flight';
+  }
+  if (col === 'backlog') return 'backlog';
+  if (col === 'ideas') return 'ideas';
+  if (col === 'shipped') return 'shipped';
+  return 'parked';
+}
+
+export function defaultInspectorTabForCard(
+  card: Pick<BoardCard, 'status' | 'plan_approved' | 'needs_plan_approval'>,
+): BoardInspectorTab {
+  const col = resolveCardColumn(card);
+  if (col === 'review') return 'diff';
+  if (col === 'needs_plan_approval' || col === 'planned') return 'plan';
+  if (col === 'planning' || col === 'building' || col === 'verifying' || col === 'approved_to_ship') {
+    return 'run';
+  }
+  return 'overview';
+}
+
+export function groupCardsForPipeline(
+  cards: readonly BoardCard[],
+  opts?: {
+    scopeFilter?: 'all' | BoardPrivacyScope;
+    searchQuery?: string;
+    sortMode?: 'priority' | 'newest' | 'updated';
+  },
+): Record<BoardPipelineGroupKey, BoardCard[]> {
+  const scopeFilter = opts?.scopeFilter ?? 'all';
+  const normalizedQuery = String(opts?.searchQuery ?? '').trim().toLowerCase();
+  const sortMode = opts?.sortMode ?? 'priority';
+
+  const groups: Record<BoardPipelineGroupKey, BoardCard[]> = {
+    needs_you: [],
+    in_flight: [],
+    backlog: [],
+    ideas: [],
+    shipped: [],
+    parked: [],
+  };
+
+  for (const card of cards) {
+    if (scopeFilter !== 'all' && card.privacy_scope !== scopeFilter) continue;
+    if (normalizedQuery) {
+      const hay = `${card.short_id ?? ''} ${card.id ?? ''} ${card.title ?? ''} ${card.description ?? ''}`.toLowerCase();
+      if (!hay.includes(normalizedQuery)) continue;
+    }
+    groups[resolvePipelineGroup(card)].push(card);
+  }
+
+  for (const list of Object.values(groups)) {
+    list.sort((a, b) => {
+      if (sortMode === 'newest') {
+        return String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''));
+      }
+      if (sortMode === 'updated') {
+        return String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''));
+      }
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''));
+    });
+  }
+
+  return groups;
+}
+
+export function formatCompactWip(wip: Record<string, number> | null | undefined): string {
+  const w = wip ?? {};
+  const localActive = (w.local_planning ?? 0) + (w.local_building ?? 0) + (w.local_verifying ?? 0);
+  const localCap = Math.max(
+    1,
+    (w.local_planning_cap ?? 1) + (w.local_building_cap ?? 0),
+  );
+  const cloudActive = (w.cloud_planning ?? 0) + (w.cloud_building ?? 0) + (w.cloud_verifying ?? 0);
+  const cloudCap = Math.max(
+    1,
+    (w.cloud_planning_cap ?? 2) + (w.cloud_building_cap ?? 0),
+  );
+  return `L ${localActive}/${localCap} · C ${cloudActive}/${cloudCap}`;
+}

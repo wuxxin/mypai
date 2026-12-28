@@ -1,0 +1,598 @@
+<script lang="ts">
+  import { tick } from 'svelte';
+  import { ApiError, fetchSessionLiveDagu, fetchSessionLiveRpc } from '../lib/api';
+  import { clockStore } from '../lib/clock.svelte';
+  import { fmtRelativeTime, fmtShortDateTime } from '../lib/format';
+  import { appStore } from '../lib/store.svelte';
+  import { resolveLivePayloadSteerability } from '../lib/telemetry';
+  import type {
+    SessionLiveDaguResponse,
+    SessionLiveRpcResponse,
+    SessionLiveTarget,
+    SessionSteerMode,
+  } from '../lib/types';
+  import { abortLiveSession } from '../lib/weekly';
+
+  interface Props {
+    target: SessionLiveTarget | null;
+    fullscreen?: boolean;
+    initialDagu?: SessionLiveDaguResponse | null;
+    initialRpc?: SessionLiveRpcResponse | null;
+    onToggleFullscreen?: () => void;
+    onSessionChanged?: () => void;
+  }
+
+  let {
+    target,
+    fullscreen = false,
+    initialDagu = null,
+    initialRpc = null,
+    onToggleFullscreen,
+    onSessionChanged,
+  }: Props = $props();
+
+  let daguData = $state<SessionLiveDaguResponse | null>(null);
+  let rpcData = $state<SessionLiveRpcResponse | null>(null);
+  let loading = $state<boolean>(false);
+  let error = $state<string | null>(null);
+  let autoScroll = $state<boolean>(true);
+  let lastTargetKey = $state<string>('');
+  let thinkingEl = $state<HTMLPreElement | null>(null);
+
+  // Optional Inline Steer + Abort Bar state (rendered strictly when server steerable === true)
+  let steerMode = $state<SessionSteerMode>('steer');
+  let steerMessage = $state<string>('');
+  let steerBusy = $state<boolean>(false);
+  let abortBusy = $state<boolean>(false);
+  let actionFeedback = $state<{ tone: 'ok' | 'bad'; text: string } | null>(null);
+
+  const effectiveDagu = $derived(target?.kind === 'dagu' ? (daguData ?? initialDagu) : null);
+  const effectiveRpc = $derived.by(() => {
+    if (target?.kind !== 'rpc') return null;
+    return rpcData ?? initialRpc ?? appStore.sessionLiveMap[target.sessionName] ?? null;
+  });
+
+  // Live SSE overlay for RPC tools/thinking while preserving server steerability fields
+  const mergedRpc = $derived.by(() => {
+    if (target?.kind !== 'rpc') return null;
+    const base = effectiveRpc;
+    const live = appStore.sessionLiveMap[target.sessionName];
+    if (!base && !live) return null;
+    if (!live) return base;
+    if (!base) return live;
+    return {
+      ...base,
+      ...live,
+      // Preserve server-computed steerability fields if SSE delta omitted them
+      steerable:
+        (live as unknown as Record<string, unknown>).steerable ??
+        (base as unknown as Record<string, unknown>).steerable,
+      steer_target:
+        (live as unknown as Record<string, unknown>).steer_target ??
+        (base as unknown as Record<string, unknown>).steer_target,
+      lifecycle_state:
+        (live as unknown as Record<string, unknown>).lifecycle_state ??
+        (base as unknown as Record<string, unknown>).lifecycle_state,
+      stall_reason:
+        (live as unknown as Record<string, unknown>).stall_reason ??
+        (base as unknown as Record<string, unknown>).stall_reason,
+    } as SessionLiveRpcResponse & Record<string, unknown>;
+  });
+
+  const targetTitle = $derived.by(() => {
+    if (!target) return 'No target selected';
+    if (target.kind === 'dagu') return target.title || `dagu:${target.dagName}/${target.runId}`;
+    return target.title || `session:${target.sessionName}`;
+  });
+
+  const activePayloadRecord = $derived<Record<string, unknown> | null>(
+    target?.kind === 'dagu'
+      ? ((effectiveDagu as unknown as Record<string, unknown>) ?? null)
+      : ((mergedRpc as unknown as Record<string, unknown>) ?? null),
+  );
+
+  const steerability = $derived(
+    target
+      ? resolveLivePayloadSteerability(target.kind, activePayloadRecord)
+      : { steerable: false, steerTarget: null },
+  );
+
+  const liveStatus = $derived(
+    String(
+      activePayloadRecord?.lifecycle_state ??
+        (target?.kind === 'dagu' ? effectiveDagu?.status : mergedRpc?.status) ??
+        '',
+    ).trim(),
+  );
+
+  const stallReason = $derived(
+    typeof activePayloadRecord?.stall_reason === 'string' && activePayloadRecord.stall_reason.trim()
+      ? activePayloadRecord.stall_reason.trim()
+      : null,
+  );
+
+  async function loadTarget(t: SessionLiveTarget): Promise<void> {
+    loading = true;
+    error = null;
+    try {
+      if (t.kind === 'dagu') {
+        daguData = await fetchSessionLiveDagu(t.dagName, t.runId);
+      } else {
+        const snap = await fetchSessionLiveRpc(t.sessionName);
+        rpcData = snap;
+        appStore.setSessionLiveSnapshot(t.sessionName, snap);
+      }
+    } catch (err) {
+      error =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Failed to load live session';
+    } finally {
+      loading = false;
+    }
+  }
+
+  $effect(() => {
+    if (!target) {
+      lastTargetKey = '';
+      daguData = null;
+      rpcData = null;
+      error = null;
+      actionFeedback = null;
+      return;
+    }
+    const key =
+      target.kind === 'dagu'
+        ? `dagu:${target.dagName}:${target.runId}:${Boolean(initialDagu)}`
+        : `rpc:${target.sessionName}:${Boolean(initialRpc)}`;
+    if (key === lastTargetKey) return;
+    lastTargetKey = key;
+    actionFeedback = null;
+    if (target.kind === 'dagu' && initialDagu) {
+      daguData = initialDagu;
+      return;
+    }
+    if (target.kind === 'rpc' && initialRpc) {
+      rpcData = initialRpc;
+      appStore.setSessionLiveSnapshot(target.sessionName, initialRpc);
+      return;
+    }
+    void loadTarget(target);
+  });
+
+  $effect(() => {
+    const previewLen = mergedRpc?.thinking_preview?.length ?? 0;
+    if (autoScroll && previewLen > 0 && thinkingEl) {
+      void tick().then(() => {
+        if (thinkingEl && autoScroll) {
+          thinkingEl.scrollTop = thinkingEl.scrollHeight;
+        }
+      });
+    }
+  });
+
+  function handleThinkingScroll(): void {
+    if (!thinkingEl) return;
+    const dist = thinkingEl.scrollHeight - thinkingEl.scrollTop - thinkingEl.clientHeight;
+    autoScroll = dist <= 32;
+  }
+
+  async function submitSteer(ev?: Event): Promise<void> {
+    if (ev) ev.preventDefault();
+    if (!steerability.steerable || !steerability.steerTarget || !steerMessage.trim() || steerBusy) {
+      return;
+    }
+    steerBusy = true;
+    actionFeedback = null;
+    try {
+      const res = await appStore.steerLiveSession(
+        steerability.steerTarget,
+        steerMessage.trim(),
+        steerMode,
+      );
+      if (res.ok) {
+        actionFeedback = {
+          tone: 'ok',
+          text: res.detail || `Sent ${steerMode} to ${steerability.steerTarget}`,
+        };
+        steerMessage = '';
+        onSessionChanged?.();
+      } else {
+        actionFeedback = {
+          tone: 'bad',
+          text: res.error || `Failed to steer ${steerability.steerTarget}`,
+        };
+      }
+    } finally {
+      steerBusy = false;
+    }
+  }
+
+  async function triggerAbort(): Promise<void> {
+    if (!steerability.steerable || !steerability.steerTarget || abortBusy) return;
+    abortBusy = true;
+    actionFeedback = null;
+    try {
+      const res = await abortLiveSession(steerability.steerTarget);
+      if (res.ok) {
+        const msg = `Aborted ${res.target}`;
+        actionFeedback = { tone: 'ok', text: msg };
+        appStore.pushToast(msg, 'ok');
+        onSessionChanged?.();
+        if (target) void loadTarget(target);
+      } else {
+        const msg = res.error || `Failed to abort ${steerability.steerTarget}`;
+        actionFeedback = { tone: 'bad', text: msg };
+        appStore.pushToast(msg, 'bad');
+      }
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Failed to abort session';
+      actionFeedback = { tone: 'bad', text: msg };
+      appStore.pushToast(msg, 'bad');
+    } finally {
+      abortBusy = false;
+    }
+  }
+
+  function statusBadgeClasses(status: string | null | undefined): string {
+    const st = String(status ?? '').toLowerCase();
+    if (st === 'running' || st === 'active' || st === 'busy') {
+      return 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200';
+    }
+    if (st === 'stalled' || st === 'error' || st === 'failed' || st === 'aborted') {
+      return 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-200';
+    }
+    if (st === 'waiting') {
+      return 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200';
+    }
+    if (st === 'done' || st === 'completed' || st === 'success' || st === 'succeeded') {
+      return 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200';
+    }
+    return 'border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300';
+  }
+
+  function formatMs(ms: number | null | undefined): string {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return '';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+</script>
+
+<div data-testid="session-live-pane" class="flex h-full min-h-0 flex-col overflow-hidden">
+  {#if !target}
+    <div class="flex flex-1 flex-col items-center justify-center p-6 text-center">
+      <div class="text-xs font-semibold text-slate-700 dark:text-slate-300">
+        Select a live session or workflow run
+      </div>
+      <p class="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+        Click [Live] on any active session or workflow in the roster to stream tools and output here.
+      </p>
+    </div>
+  {:else}
+    <!-- Live Header Strip -->
+    <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+      <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+        <span
+          class="h-2 w-2 shrink-0 rounded-full {liveStatus.toLowerCase() === 'running'
+            ? 'animate-pulse bg-emerald-400'
+            : liveStatus.toLowerCase() === 'stalled'
+              ? 'animate-pulse bg-rose-500'
+              : 'bg-slate-400'}"
+        ></span>
+        <code class="truncate font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+          {targetTitle}
+        </code>
+        {#if liveStatus}
+          <span class="rounded border px-1.5 py-0.2 text-[10px] font-semibold uppercase {statusBadgeClasses(liveStatus)}">
+            {liveStatus}
+          </span>
+        {/if}
+        {#if !steerability.steerable}
+          <span
+            data-testid="live-readonly-badge"
+            class="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.2 text-[10px] font-semibold tracking-wide text-slate-600 uppercase dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+          >
+            READ-ONLY
+          </span>
+        {/if}
+      </div>
+
+      <div class="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          onclick={() => (autoScroll = !autoScroll)}
+          aria-pressed={autoScroll}
+          class="rounded border px-2 py-0.5 text-[10px] font-medium transition {autoScroll
+            ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200'
+            : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'}"
+        >
+          Auto ↓
+        </button>
+        <button
+          type="button"
+          disabled={loading}
+          onclick={() => void loadTarget(target)}
+          class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+        >
+          {loading ? '…' : '↻'}
+        </button>
+        {#if onToggleFullscreen}
+          <button
+            type="button"
+            onclick={onToggleFullscreen}
+            aria-pressed={fullscreen}
+            class="rounded border px-2 py-0.5 text-[10px] font-medium transition {fullscreen
+              ? 'border-sky-500 bg-sky-600 text-white'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'}"
+          >
+            {fullscreen ? '↙ 50/50' : '⤢ Fullscreen'}
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    {#if stallReason}
+      <div class="shrink-0 border-b border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-[11px] font-medium text-rose-800 dark:text-rose-200">
+        Watchdog stall detected: <code class="font-mono">{stallReason}</code>
+      </div>
+    {/if}
+
+    {#if error}
+      <div role="alert" class="m-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-200">
+        {error}
+      </div>
+    {:else if loading && !effectiveDagu && !mergedRpc}
+      <div class="flex flex-1 items-center justify-center p-6 text-xs text-slate-500 dark:text-slate-400">
+        Loading live stream…
+      </div>
+    {:else if target.kind === 'dagu' && effectiveDagu}
+      <!-- DAGU WORKFLOW LIVE VIEW (Always Read-Only; Fullscreen splits Steps Left / Log Tail Right) -->
+      <div
+        class="min-h-0 flex-1 overflow-hidden p-3 {fullscreen
+          ? 'grid grid-cols-1 gap-3 lg:grid-cols-2'
+          : 'thin-scroll space-y-3 overflow-y-auto'}"
+      >
+        <div class="flex min-h-0 flex-col gap-2 {fullscreen ? 'overflow-y-auto thin-scroll' : ''}">
+          <div class="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2 text-[11px] sm:grid-cols-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <div>
+              <div class="text-[9px] font-semibold text-slate-500 uppercase">DAG</div>
+              <div class="truncate font-mono text-slate-900 dark:text-slate-100">{effectiveDagu.dag_name}</div>
+            </div>
+            <div>
+              <div class="text-[9px] font-semibold text-slate-500 uppercase">Run</div>
+              <div class="truncate font-mono text-slate-900 dark:text-slate-100">{effectiveDagu.run_id}</div>
+            </div>
+            <div>
+              <div class="text-[9px] font-semibold text-slate-500 uppercase">Started</div>
+              <div class="text-slate-700 dark:text-slate-300" title={fmtShortDateTime(effectiveDagu.started_at)}>
+                {fmtRelativeTime(effectiveDagu.started_at, clockStore.nowMs)}
+              </div>
+            </div>
+            <div>
+              <div class="text-[9px] font-semibold text-slate-500 uppercase">Finished</div>
+              <div class="text-slate-700 dark:text-slate-300">
+                {effectiveDagu.finished_at ? fmtRelativeTime(effectiveDagu.finished_at, clockStore.nowMs) : 'Running'}
+              </div>
+            </div>
+          </div>
+
+          {#if effectiveDagu.error}
+            <div class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-200">
+              {effectiveDagu.error}
+            </div>
+          {/if}
+
+          <div class="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+            Steps ({effectiveDagu.steps.length})
+          </div>
+          {#if effectiveDagu.steps.length === 0}
+            <p class="text-xs text-slate-500">No step output captured yet.</p>
+          {:else}
+            <div class="space-y-2">
+              {#each effectiveDagu.steps as step (step.name)}
+                <div class="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950/75">
+                  <div class="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-900/70">
+                    <div class="flex items-center gap-2">
+                      <code class="font-semibold text-slate-900 dark:text-slate-100">{step.name}</code>
+                      <span class="rounded border px-1.5 py-0.2 text-[9px] font-semibold uppercase {statusBadgeClasses(step.status)}">
+                        {step.status}
+                      </span>
+                    </div>
+                    {#if step.started_at}
+                      <span class="text-[10px] text-slate-500">
+                        {fmtRelativeTime(step.started_at, clockStore.nowMs)}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if !fullscreen}
+                    <div class="p-2.5">
+                      {#if step.log_tail}
+                        <pre class="thin-scroll max-h-52 overflow-auto rounded bg-slate-50 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-800 dark:bg-slate-900 dark:text-slate-200">{step.log_tail}</pre>
+                      {:else}
+                        <p class="text-[11px] text-slate-500">No log output yet.</p>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        {#if fullscreen}
+          <div class="thin-scroll flex min-h-0 flex-col gap-2 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/75">
+            <div class="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+              Combined Step Log Tail
+            </div>
+            {#each effectiveDagu.steps as step (step.name)}
+              {#if step.log_tail}
+                <div>
+                  <div class="mb-1 font-mono text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                    {step.name}
+                  </div>
+                  <pre class="rounded border border-slate-200 bg-white p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">{step.log_tail}</pre>
+                </div>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+    {:else if target.kind === 'rpc' && mergedRpc}
+      <!-- RPC LIVE VIEW (50/50 stacked; Fullscreen splits Tools Left 50% + Thinking Right 50%) -->
+      <div
+        class="min-h-0 flex-1 overflow-hidden p-3 {fullscreen
+          ? 'grid grid-cols-1 gap-3 lg:grid-cols-2'
+          : 'flex flex-col gap-3'}"
+      >
+        <!-- Tools / Steps -->
+        <div
+          class="flex min-h-0 flex-col gap-1.5 {fullscreen ? 'overflow-hidden' : 'max-h-[42%] shrink-0 overflow-hidden'}"
+        >
+          <div class="flex items-center justify-between text-[10px] font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+            <span>Live Tools ({mergedRpc.tools.length})</span>
+          </div>
+          <div class="thin-scroll min-h-0 flex-1 space-y-1.5 overflow-y-auto">
+            {#if mergedRpc.tools.length === 0}
+              <p class="rounded-lg border border-dashed border-slate-200 px-3 py-2 text-xs text-slate-500 dark:border-slate-800">
+                No active or recent tool calls.
+              </p>
+            {:else}
+              {#each mergedRpc.tools as tool (tool.id)}
+                <div
+                  class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs {String(
+                    tool.status,
+                  ).toLowerCase() === 'running'
+                    ? 'border-sky-500/45 bg-sky-500/10 text-sky-900 dark:text-sky-100'
+                    : String(tool.status).toLowerCase() === 'error'
+                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                      : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'}"
+                >
+                  <div class="flex min-w-0 items-center gap-1.5">
+                    <span
+                      class="h-1.5 w-1.5 shrink-0 rounded-full {String(tool.status).toLowerCase() === 'running'
+                        ? 'animate-pulse bg-sky-400'
+                        : String(tool.status).toLowerCase() === 'error'
+                          ? 'bg-rose-400'
+                          : 'bg-emerald-400'}"
+                    ></span>
+                    <code class="font-mono text-[11px] font-semibold">{tool.name}</code>
+                    {#if tool.preview}
+                      <span class="truncate font-mono text-[10px] opacity-80">{tool.preview}</span>
+                    {/if}
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1.5 font-mono text-[10px]">
+                    {#if tool.duration_ms !== null && tool.duration_ms !== undefined}
+                      <span class="opacity-80">{formatMs(tool.duration_ms)}</span>
+                    {/if}
+                    <span class="font-semibold uppercase">{tool.status}</span>
+                  </div>
+                </div>
+              {/each}
+            {/if}
+          </div>
+        </div>
+
+        <!-- Thinking / Stream Preview -->
+        <div class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden">
+          <div class="text-[10px] font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+            Live Thinking / Stream Preview
+          </div>
+          <pre
+            bind:this={thinkingEl}
+            onscroll={handleThinkingScroll}
+            class="thin-scroll min-h-0 flex-1 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-slate-800 dark:border-slate-800 dark:bg-slate-950/90 dark:text-slate-200"
+          >{mergedRpc.thinking_preview || 'No thinking preview buffered yet.'}</pre>
+        </div>
+      </div>
+
+      <!-- Optional Inline Steer + Abort Bar (STRICTLY gated on server-computed steerable && steerTarget) -->
+      {#if steerability.steerable && steerability.steerTarget}
+        <form
+          data-testid="live-inline-steer-bar"
+          onsubmit={submitSteer}
+          aria-label={`Steer ${steerability.steerTarget}`}
+          class="shrink-0 space-y-1.5 border-t border-slate-200 bg-slate-50/90 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/90"
+        >
+          {#if actionFeedback}
+            <div
+              role="status"
+              class="rounded border px-2 py-1 text-[11px] {actionFeedback.tone === 'ok'
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                : 'border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200'}"
+            >
+              {actionFeedback.text}
+            </div>
+          {/if}
+
+          <div class="flex items-center gap-1.5">
+            <div
+              role="group"
+              aria-label="Steer delivery mode"
+              class="inline-flex shrink-0 rounded-md border border-slate-200 bg-white p-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+            >
+              <button
+                type="button"
+                onclick={() => (steerMode = 'steer')}
+                aria-pressed={steerMode === 'steer'}
+                class="rounded px-2 py-0.5 font-medium transition {steerMode === 'steer'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
+              >
+                Steer
+              </button>
+              <button
+                type="button"
+                onclick={() => (steerMode = 'follow_up')}
+                aria-pressed={steerMode === 'follow_up'}
+                class="rounded px-2 py-0.5 font-medium transition {steerMode === 'follow_up'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
+              >
+                Follow-up
+              </button>
+            </div>
+
+            <input
+              type="text"
+              maxlength="4000"
+              aria-label={`Steer message for ${steerability.steerTarget}`}
+              bind:value={steerMessage}
+              placeholder={`Steer ${steerability.steerTarget}…`}
+              class="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder-slate-500"
+            />
+
+            <button
+              type="button"
+              disabled={abortBusy}
+              onclick={() => void triggerAbort()}
+              aria-label={`Abort ${steerability.steerTarget}`}
+              class="shrink-0 rounded-md border border-rose-500/50 bg-rose-500/15 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-500/25 disabled:opacity-45 dark:text-rose-200"
+            >
+              {abortBusy ? '…' : '■ Abort'}
+            </button>
+
+            <button
+              type="submit"
+              disabled={steerBusy || !steerMessage.trim()}
+              class="shrink-0 rounded-md bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-45"
+            >
+              {steerBusy ? '…' : 'Send ↵'}
+            </button>
+          </div>
+        </form>
+      {/if}
+    {:else}
+      <div class="flex flex-1 items-center justify-center p-6 text-xs text-slate-500 dark:text-slate-400">
+        No live session data available.
+      </div>
+    {/if}
+  {/if}
+</div>

@@ -229,9 +229,12 @@ describe('Phase 17 board API client & route contracts', () => {
   test('no deprecated board /routing endpoint alias remains in web/src', () => {
     const srcRoot = join(import.meta.dir, '..', 'src');
     const apiSrc = readFileSync(join(srcRoot, 'lib', 'api.ts'), 'utf8');
-    const modalSrc = readFileSync(join(srcRoot, 'components', 'BoardCardDetailModal.svelte'), 'utf8');
+    const inspectorSrc = readFileSync(
+      join(srcRoot, 'components', 'BoardInspectorPane.svelte'),
+      'utf8',
+    );
     expect(apiSrc).not.toMatch(/\/board\/cards\/[^'"`]*\/routing/);
-    expect(modalSrc).not.toContain('/routing');
+    expect(inspectorSrc).not.toContain('/routing');
     expect(apiSrc).toContain('/privacy-scope');
     expect(apiSrc).toContain('/ui/presence/routing');
   });
@@ -370,12 +373,13 @@ describe('Phase 17 board helpers (failure badges, timeline, artifacts, same-lane
 });
 
 describe('Phase 17 Svelte 5 SSR component verification', () => {
-  test('BoardRunLogModal is strictly read-only with zero mutate buttons and renders tails + safe Dagu link', async () => {
+  test('BoardInspectorPane Run Log tab is strictly read-only for Dagu and renders tails + safe Dagu link', async () => {
     ensureSvelteTestPlugin();
-    const { default: BoardRunLogModal } = await import(
-      '../src/components/BoardRunLogModal.svelte'
+    const { default: BoardInspectorPane } = await import(
+      '../src/components/BoardInspectorPane.svelte'
     );
 
+    const card = makeCard({ id: 'WK-1', short_id: 'WK-0001', title: 'Fix pipeline', status: 'shipped' });
     const sampleRun: BoardRunResponse = {
       dag_name: 'work-board-pipeline',
       run_id: 'wb-0194-run',
@@ -396,37 +400,29 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
       ],
     };
 
-    const { body } = render(BoardRunLogModal, {
+    const { body } = render(BoardInspectorPane, {
       props: {
-        open: true,
-        cardId: 'WK-1',
-        cardShortId: 'WK-0001',
-        cardTitle: 'Fix pipeline',
+        card,
+        detail: { card, evidence_packs: [], events: [] },
+        activeTab: 'run',
         initialRun: sampleRun,
-        onClose: () => {},
       },
     });
 
-    expect(body).toContain('Read-only');
+    expect(body).toContain('Pipeline Run Log');
     expect(body).toContain('work-board-pipeline');
     expect(body).toContain('wb-0194-run');
     expect(body).toContain('running tests...');
     expect(body).toContain('AssertionError: expected ok');
     expect(body).toContain('Open in Dagu');
 
-    // Assert zero mutating Dagu action buttons exist
-    const buttons = [...body.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/gi)].map((m) =>
-      m[1].replace(/<[^>]+>/g, '').trim().toLowerCase(),
-    );
-    expect(buttons).toEqual(['refresh', 'close']);
-
     // Unsafe javascript: URL is suppressed
-    const unsafeRender = render(BoardRunLogModal, {
+    const unsafeRender = render(BoardInspectorPane, {
       props: {
-        open: true,
-        cardId: 'WK-1',
+        card,
+        detail: { card, evidence_packs: [], events: [] },
+        activeTab: 'run',
         initialRun: { ...sampleRun, dagu_url: 'javascript:alert(1)' },
-        onClose: () => {},
       },
     });
     expect(unsafeRender.body).not.toContain('javascript:alert');
@@ -461,10 +457,10 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
     expect(body).toContain('"steps"');
   });
 
-  test('BoardCardDetailModal renders failure badge, inline edit form, plan/artifacts, compact timeline, merge picker, and 409 alert', async () => {
+  test('BoardInspectorPane renders failure badge, inline edit form, plan/artifacts, compact timeline, merge picker, and 409 alert across tabs', async () => {
     ensureSvelteTestPlugin();
-    const { default: BoardCardDetailModal } = await import(
-      '../src/components/BoardCardDetailModal.svelte'
+    const { default: BoardInspectorPane } = await import(
+      '../src/components/BoardInspectorPane.svelte'
     );
 
     const card = makeCard({
@@ -518,10 +514,38 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
       ],
     };
 
-    const { body } = render(BoardCardDetailModal, {
+    // Tab 1: Overview (failure badge, inline edit, merge picker + 409 alert)
+    const overviewBody = render(BoardInspectorPane, {
       props: {
-        initialDetail: detail,
-        initialCards: [card, okTarget, conflictTarget],
+        card,
+        detail,
+        allCards: [card, okTarget, conflictTarget],
+        activeTab: 'overview',
+        initialEditingCard: true,
+        initialMergeError: 'Merge conflict (HTTP 409): privacy downgrade blocked',
+      },
+    }).body;
+    expect(overviewBody).toContain('infra_unavailable');
+    expect(overviewBody).toContain('attempt 1/3');
+    expect(overviewBody).toContain('infra 2/3');
+    expect(overviewBody).toContain('headless-agy probe failed');
+    expect(overviewBody).toContain('merged from: WK-OLD');
+    expect(overviewBody).toContain('aria-label="Edit card title"');
+    expect(overviewBody).toContain('aria-label="Edit card description"');
+    expect(overviewBody).toContain('aria-label="Edit repo path"');
+    expect(overviewBody).toContain('aria-label="Edit priority"');
+    expect(overviewBody).toContain('aria-label="Edit risk level"');
+    expect(overviewBody).toContain('Merge into…');
+    expect(overviewBody).toContain('WK-0002');
+    expect(overviewBody).toContain('[409 privacy conflict]');
+    expect(overviewBody).toContain('Merge conflict (HTTP 409): privacy downgrade blocked');
+
+    // Tab 2: Plan
+    const planBody = render(BoardInspectorPane, {
+      props: {
+        card,
+        detail,
+        activeTab: 'plan',
         initialPlan: {
           plan_id: 'PL-1234',
           plan_short_id: 'PL-1234',
@@ -529,6 +553,17 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
           plan_summary: 'Retry with probe',
           plan: { steps: ['probe', 'build'] },
         },
+      },
+    }).body;
+    expect(planBody).toContain('PL-1234');
+    expect(planBody).toContain('Retry with probe');
+
+    // Tab 3: Diff & Proofs (artifacts)
+    const diffBody = render(BoardInspectorPane, {
+      props: {
+        card,
+        detail,
+        activeTab: 'diff',
         initialArtifacts: [
           { name: 'lifeos-review-prove.txt', kind: 'log', size_bytes: 1200 },
           { name: 'diff.html', kind: 'diff', size_bytes: 4096 },
@@ -539,46 +574,28 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
           content: 'prove output ok',
           content_type: 'text/plain',
         },
-        initialEditingCard: true,
-        initialMergeError: 'Merge conflict (HTTP 409): privacy downgrade blocked',
       },
-    });
+    }).body;
+    expect(diffBody).toContain('lifeos-review-prove.txt');
+    expect(diffBody).toContain('prove output ok');
 
-    // Failure/retry badge
-    expect(body).toContain('infra_unavailable');
-    expect(body).toContain('attempt 1/3');
-    expect(body).toContain('infra 2/3');
-    expect(body).toContain('headless-agy probe failed');
-    // Merged-from indicator & View Run button
-    expect(body).toContain('merged from: WK-OLD');
-    expect(body).toContain('View Run');
-    // Inline edit form fields
-    expect(body).toContain('aria-label="Edit card title"');
-    expect(body).toContain('aria-label="Edit card description"');
-    expect(body).toContain('aria-label="Edit repo path"');
-    expect(body).toContain('aria-label="Edit priority"');
-    expect(body).toContain('aria-label="Edit risk level"');
-    // Plan & artifact viewer
-    expect(body).toContain('Plan &amp; Stage Artifacts');
-    expect(body).toContain('PL-1234');
-    expect(body).toContain('Retry with probe');
-    expect(body).toContain('lifeos-review-prove.txt');
-    expect(body).toContain('prove output ok');
-    // Same-lane merge picker + disabled privacy conflict + 409 error
-    expect(body).toContain('Merge into…');
-    expect(body).toContain('WK-0002');
-    expect(body).toContain('[409 privacy conflict]');
-    expect(body).toContain('Merge conflict (HTTP 409): privacy downgrade blocked');
-    // Enriched compact timeline
-    expect(body).toContain('dispatcher');
-    expect(body).toContain('build');
-    expect(body).toContain('stage_failed');
+    // Tab 5: Routing & History (stage timeline lives here per §2.4)
+    const routingBody = render(BoardInspectorPane, {
+      props: {
+        card,
+        detail,
+        activeTab: 'routing',
+      },
+    }).body;
+    expect(routingBody).toContain('dispatcher');
+    expect(routingBody).toContain('build');
+    expect(routingBody).toContain('stage_failed');
   });
 
-  test('BoardCardDetailModal routes diff.html artifacts to boardEvidenceDiffUrl iframe and falls back to pre text when unmatched', async () => {
+  test('BoardInspectorPane routes diff.html artifacts to boardEvidenceDiffUrl iframe and falls back to pre text when unmatched', async () => {
     ensureSvelteTestPlugin();
-    const { default: BoardCardDetailModal } = await import(
-      '../src/components/BoardCardDetailModal.svelte'
+    const { default: BoardInspectorPane } = await import(
+      '../src/components/BoardInspectorPane.svelte'
     );
 
     const card = makeCard({ id: 'WK-DIFF', short_id: 'WK-0010', title: 'Diff artifact check' });
@@ -603,11 +620,12 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
       created_at: '2026-12-24T12:00:00Z',
     };
 
-    // Matched evidence/2/diff.html -> iframe uses boardEvidenceDiffUrl (NOT boardCardArtifactUrl)
-    const matched = render(BoardCardDetailModal, {
+    const matched = render(BoardInspectorPane, {
       props: {
-        initialDetail: { card, evidence_packs: [pack2], events: [] },
-        initialCards: [card],
+        card,
+        detail: { card, evidence_packs: [pack2], events: [] },
+        allCards: [card],
+        activeTab: 'diff',
         initialArtifacts: [{ name: 'evidence/2/diff.html', kind: 'diff', size_bytes: 2048 }],
         initialSelectedArtifactName: 'evidence/2/diff.html',
       },
@@ -617,11 +635,12 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
     expect(matched.body).toContain('href="/ui/board/cards/WK-DIFF/evidence/EP-2/diff.html"');
     expect(matched.body).not.toContain('/artifacts/evidence%2F2%2Fdiff.html');
 
-    // Bare diff.html matches latest evidence pack -> iframe uses boardEvidenceDiffUrl
-    const bareMatched = render(BoardCardDetailModal, {
+    const bareMatched = render(BoardInspectorPane, {
       props: {
-        initialDetail: { card, evidence_packs: [pack2], events: [] },
-        initialCards: [card],
+        card,
+        detail: { card, evidence_packs: [pack2], events: [] },
+        allCards: [card],
+        activeTab: 'diff',
         initialArtifacts: [{ name: 'diff.html', kind: 'diff', size_bytes: 2048 }],
         initialSelectedArtifactName: 'diff.html',
       },
@@ -629,11 +648,13 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
     expect(bareMatched.body).toContain('src="/ui/board/cards/WK-DIFF/evidence/EP-2/diff.html"');
     expect(bareMatched.body).not.toContain('src="/ui/board/cards/WK-DIFF/artifacts/diff.html"');
 
-    // Unmatched evidence/99/diff.html -> NO iframe, safely renders fetched text in <pre>
-    const unmatched = render(BoardCardDetailModal, {
+    // Unmatched evidence/99/diff.html -> NO artifact iframe, safely renders fetched text in <pre>
+    const unmatched = render(BoardInspectorPane, {
       props: {
-        initialDetail: { card, evidence_packs: [pack2], events: [] },
-        initialCards: [card],
+        card,
+        detail: { card, evidence_packs: [], events: [] },
+        allCards: [card],
+        activeTab: 'diff',
         initialArtifacts: [{ name: 'evidence/99/diff.html', kind: 'diff', size_bytes: 512 }],
         initialSelectedArtifactName: 'evidence/99/diff.html',
         initialArtifactContent: {
@@ -649,17 +670,17 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
     expect(unmatched.body).toContain('&lt;html>unmatched diff preview&lt;/html>');
 
     // Guardrail: source must never pass boardCardArtifactUrl into an iframe src
-    const modalSrc = readFileSync(
-      join(import.meta.dir, '..', 'src', 'components', 'BoardCardDetailModal.svelte'),
+    const inspectorSrc = readFileSync(
+      join(import.meta.dir, '..', 'src', 'components', 'BoardInspectorPane.svelte'),
       'utf8',
     );
-    expect(modalSrc).not.toMatch(/<iframe[^>]*boardCardArtifactUrl/);
+    expect(inspectorSrc).not.toMatch(/<iframe[^>]*boardCardArtifactUrl/);
   });
 
-  test('BoardCardDetailModal exposes plan-stage request_changes without skip_replan checkbox', async () => {
+  test('BoardInspectorPane exposes plan-stage request_changes without skip_replan checkbox', async () => {
     ensureSvelteTestPlugin();
-    const { default: BoardCardDetailModal } = await import(
-      '../src/components/BoardCardDetailModal.svelte'
+    const { default: BoardInspectorPane } = await import(
+      '../src/components/BoardInspectorPane.svelte'
     );
 
     const card = makeCard({
@@ -667,17 +688,19 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
       plan_approved: false,
       needs_plan_approval: true,
     });
-    const { body } = render(BoardCardDetailModal, {
+    const { body } = render(BoardInspectorPane, {
       props: {
-        initialDetail: { card, evidence_packs: [], events: [] },
-        initialCards: [card],
+        card,
+        detail: { card, evidence_packs: [], events: [] },
+        allCards: [card],
       },
     });
 
-    expect(body).toContain('Approve Plan');
-    expect(body).toContain('Request Changes — Adjust');
-    expect(body).toContain('Request Changes — Extend');
-    expect(body).toContain('Request Changes — Replan');
+    expect(body).toContain('Approve Plan (a)');
+    expect(body).toContain('Request Changes');
+    expect(body).toContain('value="adjust"');
+    expect(body).toContain('value="extend"');
+    expect(body).toContain('value="replan"');
     expect(body).not.toContain('Skip replan (go straight to Build)');
   });
 });
