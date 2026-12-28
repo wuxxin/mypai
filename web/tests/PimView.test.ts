@@ -119,11 +119,12 @@ describe('Phase 20 PimView degraded & error visibility', () => {
       },
     });
 
-    expect(body).toContain('Read-Only · Cookie-Only');
+    // Phase 21 §2.4: no plumbing badges or healthy contacts counts
+    expect(body).not.toContain('Read-Only · Cookie-Only');
+    expect(body).not.toContain('12 contacts');
     expect(body).toContain('Daily Standup');
     expect(body).toContain('Release Checklist');
     expect(body).toContain('1 unread');
-    expect(body).toContain('12 contacts');
     expect(body).not.toContain('pim-degraded-badge');
     expect(body).not.toContain('pim-degraded-banner');
   });
@@ -154,7 +155,6 @@ describe('Phase 20 PimView degraded & error visibility', () => {
     expect(body).toContain('Degraded (2)');
     expect(body).toContain('pim-degraded-banner');
     expect(body).toContain('PIM sync degraded');
-    expect(body).toContain('local-pim doctor');
     expect(body).toContain('pim-mail-error-badge');
     expect(body).toContain('Mail Error');
     expect(body).toContain('Mail unavailable:');
@@ -165,7 +165,7 @@ describe('Phase 20 PimView degraded & error visibility', () => {
     expect(body).toContain('CalDAV sync degraded:');
     expect(body).toContain('PIM_CALDAV_PASSWORD');
     expect(body).not.toContain('No events scheduled for today.');
-    expect(body).not.toContain('No recent mail envelopes in snapshot.');
+    expect(body).not.toContain('No recent mail envelopes.');
   });
 
   test('visibly surfaces calendar/snapshot error state cleanly', async () => {

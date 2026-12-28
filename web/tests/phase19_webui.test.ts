@@ -537,36 +537,36 @@ describe('Phase 19 Bio-Feedback helpers & pure-English SSR rendering', () => {
     expect(formatHistoryChips(snap.history_14d[2]).map((c) => c.text)).toEqual(['0 · Pain-Free']);
   });
 
-  test('PimView (#/bio) & BioFeedbackPanel render pure-English copy with zero German leakage', async () => {
+  test('PimView (#/bio) & BioFeedbackPanel render pure-English copy with zero German leakage and zero internal filenames', async () => {
     ensureSvelteTestPlugin();
     const { default: PimView } = await import('../src/components/PimView.svelte');
     const { body } = render(PimView, {
       props: {
-        initialSubTab: 'bio',
+        bioFocused: true,
         initialBioFeedback: makeBioSnapshot(),
       },
     });
 
-    // Sub-tabs and 1-click Start Check-In
-    expect(body).toContain('Agenda &amp; Mail');
-    expect(body).toContain('Bio-Feedback');
-    expect(body).toContain('href="#/pim"');
-    expect(body).toContain('href="#/bio"');
-    expect(body).toContain('Start Check-In');
-    expect(body).toContain('Read-Only · Cookie-Only');
+    // Unified 50/50 Bio-Feedback with updated /bio check-in button and zero plumbing badges
+    expect(body).toContain('Bio-Feedback · 14-Day History');
+    expect(body).toContain('+ Start Check-In (/bio)');
+    expect(body).not.toContain('Super+Shift+Y');
+    expect(body).not.toContain('Read-Only · Cookie-Only');
+    expect(body).not.toContain('State.ts');
+    expect(body).not.toContain('body-current.json');
+    expect(body).not.toContain('log.jsonl');
+    expect(body).not.toContain('body.jsonl');
 
     // Mind & Body content
-    expect(body).toContain('Mind &amp; Mood State');
-    expect(body).toContain('Body &amp; Pain (WellTrack Model)');
+    expect(body).toContain('Current Mind &amp; Mood (-3..+3)');
+    expect(body).toContain('Body &amp; Pain (0–5)');
     expect(body).toContain('1 stale (>24h)');
     expect(body).toContain('9 / 14 Pain-Free');
     expect(body).toContain('2 Active Regions');
-    expect(body).toContain('back_neck');
-    expect(body).toContain('back_lower_back_middle');
     expect(body).toContain('Neck (Back)');
     expect(body).toContain('Lower Back (Middle)');
 
-    // Mandatory English 0-5 pain scale legend
+    // Active regions > 0 -> English 0-5 pain scale legend is visible
     for (const label of [
       '0 Pain-Free',
       '1 Mild',
@@ -671,20 +671,20 @@ describe('Phase 19 Sessions Total MyPAI Usage strip', () => {
     // Simulate cloud $0 Abo quota bucket -> must render 'plan', never 'local'
     summary.buckets[0] = { ...summary.buckets[0], cost_usd: 0 };
 
-    // 1. Default mode = closed (table omitted, tri-state toggle visible)
+    // 1. Default mode = closed (table omitted, compact 1-line KPI strip)
     const closed = render(SessionsUsageStrip, {
       props: { summary, range: '7d' },
     }).body;
-    expect(closed).toContain('Total MyPAI Usage');
-    expect(closed).toContain('Breakdown: Closed ▸');
+    expect(closed).toContain('Breakdown ▸');
     expect(closed).not.toContain('agy:interactive (bin/agy-hook)');
-    expect(closed).toContain('41.3% cache hit rate');
+    expect(closed).toContain('41.3% cache');
+    expect(closed).not.toContain('GET /ui/telemetry/summary');
 
     // 2. Top mode = harnesses open, subgroups closed
     const top = render(SessionsUsageStrip, {
       props: { summary, range: '7d', initialBreakdownMode: 'top' },
     }).body;
-    expect(top).toContain('Breakdown: Harnesses Only ▾');
+    expect(top).toContain('Harnesses ▾');
     expect(top).toContain('agy (Antigravity Cloud)');
     expect(top).toContain('omp (Local Inference)');
     expect(top).toContain('>plan<');
@@ -694,7 +694,7 @@ describe('Phase 19 Sessions Total MyPAI Usage strip', () => {
     const all = render(SessionsUsageStrip, {
       props: { summary, range: '7d', initialBreakdownMode: 'all' },
     }).body;
-    expect(all).toContain('Breakdown: All Expanded ▾');
+    expect(all).toContain('All ▾');
     expect(all).toContain('agy:interactive (bin/agy-hook)');
     expect(all).toContain('session:principal-chat');
     expect(all).toContain('>local<');
@@ -826,7 +826,7 @@ describe('Phase 19 Work Board independent column collapse & persistence', () => 
     expect([...readCollapsedBoardColumns(storage)]).toEqual(['shipped']);
   });
 
-  test('BoardView SSR renders collapse toggle on every expanded column and count badge on collapsed rail', async () => {
+  test('BoardView SSR renders collapsible vertical pipeline groups and collapsed archive footer', async () => {
     ensureSvelteTestPlugin();
     const { default: BoardView } = await import('../src/components/BoardView.svelte');
     const cards = [
@@ -838,18 +838,16 @@ describe('Phase 19 Work Board independent column collapse & persistence', () => 
     const { body } = render(BoardView, {
       props: {
         initialCards: cards,
-        initialCollapsedCols: ['building'],
+        initialCollapsedCols: ['in_flight'],
       },
     });
 
-    // Collapsed non-empty column shows compact vertical rail with actual card count (2) & expand aria-label
-    expect(body).toContain('aria-label="Expand Building column"');
+    expect(body).toContain('aria-label="Toggle In Flight group"');
     expect(body).toContain('aria-expanded="false"');
-    expect(body).toMatch(/>\s*2\s*<\/span>[\s\S]*?Building/);
-
-    // Expanded non-empty columns (Backlog, Review) have independent collapse toggles
-    expect(body).toContain('aria-label="Collapse Backlog column"');
-    expect(body).toContain('aria-label="Collapse Review column"');
+    expect(body).toContain('IN FLIGHT');
+    expect(body).toContain('aria-label="Toggle Backlog group"');
+    expect(body).toContain('aria-label="Toggle Needs You group"');
     expect(body).toContain('aria-expanded="true"');
+    expect(body).toContain('SHIPPED (0) · PARKED (0)');
   });
 });

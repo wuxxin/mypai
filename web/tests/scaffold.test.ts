@@ -45,10 +45,10 @@ describe('Phase 13 SPA CSP & security invariants', () => {
     }
   });
 
-  test('BoardCardDetailModal renders diff.html inside sandbox="allow-scripts" iframe', () => {
-    const modal = readFileSync(join(SRC_ROOT, 'components', 'BoardCardDetailModal.svelte'), 'utf-8');
-    expect(modal).toContain('sandbox="allow-scripts"');
-    expect(modal).toContain('boardEvidenceDiffUrl');
+  test('BoardInspectorPane renders diff.html inside sandbox="allow-scripts" iframe', () => {
+    const inspector = readFileSync(join(SRC_ROOT, 'components', 'BoardInspectorPane.svelte'), 'utf-8');
+    expect(inspector).toContain('sandbox="allow-scripts"');
+    expect(inspector).toContain('boardEvidenceDiffUrl');
   });
 
   test('PimView is strictly read-only (zero reply/delete/flag/compose mutation controls)', () => {

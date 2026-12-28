@@ -1,56 +1,87 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import {
-    BOARD_COLUMNS,
+    BOARD_INSPECTOR_TABS,
+    formatCompactWip,
     formatStageRouteSummary,
     getCardFailureBadge,
     getCardWaitBadge,
-    getColumnWaitSummary,
-    groupCardsByColumn,
-    readCollapsedBoardColumns,
-    shouldCompactBoardColumn,
-    toggleCollapsedBoardColumn,
-    writeCollapsedBoardColumns,
-    type BoardColumnKey,
+    groupCardsForPipeline,
+    resolveCardColumn,
+    type BoardInspectorTab,
+    type BoardPipelineGroupKey,
   } from '../lib/board';
+  import {
+    CALIBRATION_OUTCOMES,
+    OUTCOME_LABELS,
+    PHASE14_FLIP_MIN_PRECISION,
+    PHASE14_FLIP_MIN_SAMPLES,
+    summarizeCalibration,
+  } from '../lib/calibration';
   import { clockStore } from '../lib/clock.svelte';
-  import { fmtRelativeTime } from '../lib/format';
+  import { fmtDuration, fmtRelativeTime } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import type {
     BoardCard,
+    BoardCardDetailResponse,
     BoardParkReason,
     BoardPrivacyScope,
     BoardRiskLevel,
   } from '../lib/types';
-  import BoardCardDetailModal from './BoardCardDetailModal.svelte';
-  import ValidityCalibrationPanel from './ValidityCalibrationPanel.svelte';
+  import BoardInspectorPane from './BoardInspectorPane.svelte';
+  import Modal from './Modal.svelte';
 
   export type BoardSortMode = 'priority' | 'newest' | 'updated';
 
   interface Props {
+    wide?: boolean;
+    halfPane?: 'left' | 'right';
+    onHalfPaneChange?: (pane: 'left' | 'right') => void;
+    inspectorFullscreen?: boolean;
+    onInspectorFullscreenChange?: (open: boolean) => void;
+    onDiscussItem?: (ctx: { kind: string; id: string; title: string; summary?: string }) => void;
     initialCards?: BoardCard[];
     initialCollapsedCols?: string[];
     initialSearch?: string;
     initialSort?: BoardSortMode;
     initialScope?: 'all' | BoardPrivacyScope;
+    initialSubTab?: 'queue' | 'calibration';
+    initialSelectedCardId?: string | null;
+    initialDetail?: BoardCardDetailResponse | null;
+    initialInspectorTab?: BoardInspectorTab;
   }
 
   let {
+    wide = true,
+    halfPane: halfPaneProp,
+    onHalfPaneChange,
+    inspectorFullscreen: fullscreenProp,
+    onInspectorFullscreenChange,
+    onDiscussItem,
     initialCards,
     initialCollapsedCols,
     initialSearch,
     initialSort,
     initialScope,
+    initialSubTab = 'queue',
+    initialSelectedCardId = null,
+    initialDetail = null,
+    initialInspectorTab,
   }: Props = $props();
 
-  let subTab = $state<'kanban' | 'calibration'>('kanban');
+  let subTab = $state<'queue' | 'calibration'>(untrack(() => initialSubTab));
   let searchQuery = $state<string>(untrack(() => initialSearch ?? ''));
   let sortMode = $state<BoardSortMode>(untrack(() => initialSort ?? 'priority'));
   let scopeFilter = $state<'all' | BoardPrivacyScope>(untrack(() => initialScope ?? 'all'));
   let showNewCardModal = $state<boolean>(false);
-  let showEmptyColumns = $state<boolean>(false);
-  let expandedEmptyCols = $state<Record<string, boolean>>({});
-  let collapsedCols = $state<Set<string>>(readCollapsedBoardColumns());
+  let archiveExpanded = $state<boolean>(false);
+  let collapsedGroups = $state<Set<BoardPipelineGroupKey>>(
+    untrack(() => new Set((initialCollapsedCols ?? []) as BoardPipelineGroupKey[])),
+  );
+  let internalHalfPane = $state<'left' | 'right'>('left');
+  let internalFullscreen = $state<boolean>(false);
+  let inspectorTab = $state<BoardInspectorTab | undefined>(untrack(() => initialInspectorTab));
+  let selectedIdLocal = $state<string | null>(untrack(() => initialSelectedCardId));
   let reordering = $state<boolean>(false);
   let busyCardId = $state<string | null>(null);
   let pendingConfirm = $state<{
@@ -58,13 +89,6 @@
     action: 'ship' | 'park';
     parkReason: BoardParkReason;
   } | null>(null);
-  const nowMs = $derived(clockStore.nowMs);
-
-  $effect(() => {
-    if (initialCollapsedCols) {
-      collapsedCols = new Set(initialCollapsedCols);
-    }
-  });
 
   // New card form state
   let newTitle = $state<string>('');
@@ -75,141 +99,143 @@
   let newRepoPath = $state<string>('');
   let creating = $state<boolean>(false);
 
+  const nowMs = $derived(clockStore.nowMs);
+  const activeHalfPane = $derived<'left' | 'right'>(halfPaneProp ?? internalHalfPane);
+  const isFullscreen = $derived<boolean>(fullscreenProp ?? internalFullscreen);
   const cards = $derived(initialCards ?? appStore.overview?.board?.cards ?? []);
   const wip = $derived(appStore.overview?.board?.wip ?? {});
-
+  const wipPill = $derived(formatCompactWip(wip));
   const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
 
-  const searchFilteredCards = $derived.by(() => {
-    if (!normalizedQuery) return cards;
-    return cards.filter((card) => {
-      const hay = `${card.short_id ?? ''} ${card.id ?? ''} ${card.title ?? ''} ${card.description ?? ''}`.toLowerCase();
-      return hay.includes(normalizedQuery);
-    });
-  });
-
-  const baseGrouped = $derived(groupCardsByColumn(searchFilteredCards, scopeFilter));
-
-  const grouped = $derived.by(() => {
-    if (sortMode === 'priority') return baseGrouped;
-    const next = { ...baseGrouped } as Record<BoardColumnKey, BoardCard[]>;
-    for (const key of Object.keys(baseGrouped) as BoardColumnKey[]) {
-      const copy = baseGrouped[key].slice();
-      if (sortMode === 'newest') {
-        copy.sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')));
-      } else {
-        copy.sort((a, b) => String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? '')));
-      }
-      next[key] = copy;
-    }
-    return next;
-  });
-
-  const matchingCount = $derived.by(() => {
-    let total = 0;
-    for (const list of Object.values(grouped)) {
-      total += list.length;
-    }
-    return total;
-  });
+  const pipeline = $derived(
+    groupCardsForPipeline(cards, {
+      scopeFilter,
+      searchQuery,
+      sortMode,
+    }),
+  );
 
   const canReorderBacklog = $derived(
     !normalizedQuery && scopeFilter === 'all' && sortMode === 'priority',
   );
 
-  const visibleColumns = $derived(
-    BOARD_COLUMNS.filter((col) => !col.hideWhenEmpty || grouped[col.key].length > 0),
+  const visibleOrder = $derived<BoardCard[]>([
+    ...pipeline.needs_you,
+    ...pipeline.in_flight,
+    ...pipeline.backlog,
+    ...pipeline.ideas,
+    ...(archiveExpanded ? [...pipeline.shipped, ...pipeline.parked] : []),
+  ]);
+
+  const effectiveSelectedId = $derived.by<string | null>(() => {
+    const candidate = selectedIdLocal ?? appStore.selectedBoardCardId;
+    if (candidate && cards.some((c) => c.id === candidate)) return candidate;
+    return visibleOrder[0]?.id ?? cards[0]?.id ?? null;
+  });
+
+  const selectedCard = $derived<BoardCard | null>(
+    effectiveSelectedId ? (cards.find((c) => c.id === effectiveSelectedId) ?? null) : null,
   );
-  const effectiveCollapsedCols = $derived(
-    initialCollapsedCols ? new Set(initialCollapsedCols) : collapsedCols,
-  );
-  const compactColMap = $derived(
-    Object.fromEntries(
-      visibleColumns.map((col) => [
-        col.key,
-        shouldCompactBoardColumn(col.key, grouped[col.key].length, {
-          showAllEmpty: showEmptyColumns,
-          expandedEmptyCols,
-          collapsedCols: effectiveCollapsedCols,
-        }),
-      ]),
-    ),
-  );
-  const visibleColumnRows = $derived(
-    visibleColumns.map((col) => ({
-      col,
-      count: grouped[col.key].length,
-      isCompact: compactColMap[col.key],
-      isRunning: columnIsRunning(col.key),
-      wait: columnWaitMap[col.key],
-    })),
-  );
+
   const cardWaitMap = $derived(
     Object.fromEntries(cards.map((card) => [card.id, getCardWaitBadge(card, nowMs)])),
-  );
-  const columnWaitMap = $derived(
-    Object.fromEntries(
-      visibleColumns.map((col) => [
-        col.key,
-        getColumnWaitSummary(col.key, grouped[col.key], nowMs),
-      ]),
-    ),
   );
   const cardFailureMap = $derived(
     Object.fromEntries(cards.map((card) => [card.id, getCardFailureBadge(card, { nowMs })])),
   );
 
-  function collapseColumn(colKey: string): void {
-    const next = toggleCollapsedBoardColumn(collapsedCols, colKey);
-    if (!next.has(colKey)) {
-      next.add(colKey);
+  const needsYouRows = $derived(
+    pipeline.needs_you.map((card) => ({
+      card,
+      isReview: resolveCardColumn(card) === 'review',
+      isSelected: effectiveSelectedId === card.id,
+      wait: cardWaitMap[card.id],
+      fail: cardFailureMap[card.id],
+    })),
+  );
+  const inFlightRows = $derived(
+    pipeline.in_flight.map((card) => ({
+      card,
+      isSelected: effectiveSelectedId === card.id,
+    })),
+  );
+  const backlogRows = $derived(
+    pipeline.backlog.map((card, idx) => ({
+      card,
+      idx,
+      isSelected: effectiveSelectedId === card.id,
+    })),
+  );
+  const ideasRows = $derived(
+    pipeline.ideas.map((card) => ({
+      card,
+      isSelected: effectiveSelectedId === card.id,
+    })),
+  );
+
+  // Calibration data (50/50 split sub-mode)
+  const calData = $derived(appStore.calibration);
+  const calSummary = $derived(summarizeCalibration(calData));
+
+  $effect(() => {
+    if (!initialDetail && effectiveSelectedId && effectiveSelectedId !== appStore.selectedBoardCardId) {
+      if (!initialCards) {
+        void appStore.openBoardCard(effectiveSelectedId);
+      }
     }
-    collapsedCols = next;
-    writeCollapsedBoardColumns(next);
+  });
+
+  function setHalfPane(next: 'left' | 'right'): void {
+    internalHalfPane = next;
+    onHalfPaneChange?.(next);
   }
 
-  function expandColumn(colKey: string, cardCount: number): void {
-    if (collapsedCols.has(colKey)) {
-      const next = toggleCollapsedBoardColumn(collapsedCols, colKey);
-      collapsedCols = next;
-      writeCollapsedBoardColumns(next);
-    }
-    if (cardCount === 0) {
-      expandedEmptyCols = {
-        ...expandedEmptyCols,
-        [colKey]: true,
-      };
-    }
+  function setFullscreen(next: boolean): void {
+    internalFullscreen = next;
+    onInspectorFullscreenChange?.(next);
   }
 
-  function handleNewCardKeydown(ev: KeyboardEvent): void {
-    if (
-      ev.key === 'Escape' &&
-      showNewCardModal &&
-      !appStore.selectedBoardCardId &&
-      !appStore.planModalOpen
-    ) {
-      showNewCardModal = false;
-    } else if (ev.key === 'Escape' && pendingConfirm) {
-      pendingConfirm = null;
+  function toggleGroup(key: BoardPipelineGroupKey): void {
+    const next = new Set(collapsedGroups);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    collapsedGroups = next;
+  }
+
+  function selectCard(card: BoardCard, tab?: BoardInspectorTab): void {
+    selectedIdLocal = card.id;
+    inspectorTab = tab;
+    if (!initialCards) {
+      void appStore.openBoardCard(card.id);
+    }
+    if (!wide) {
+      setHalfPane('right');
     }
   }
 
-  function handleNewCardBackdropClick(ev: MouseEvent): void {
-    if (ev.target === ev.currentTarget) {
-      showNewCardModal = false;
+  function handleDiscussCard(card: BoardCard): void {
+    if (onDiscussItem) {
+      onDiscussItem({
+        kind: 'board_card',
+        id: card.short_id,
+        title: card.title,
+        summary: card.description,
+      });
+      return;
     }
+    appStore.setReplyInform({
+      inform_id: card.short_id,
+      title: `${card.short_id} · ${card.title}`,
+      body: card.description,
+    });
   }
 
-  const RUNNING_COLUMNS = new Set(['planning', 'building', 'verifying']);
-
-  function columnIsRunning(colKey: keyof typeof grouped): boolean {
-    return RUNNING_COLUMNS.has(colKey) && grouped[colKey].length > 0;
-  }
-
-  function isRunningCard(status: string): boolean {
-    const norm = String(status ?? '').toLowerCase();
-    return norm === 'planning' || norm === 'building' || norm === 'verifying' || norm === 'shipping';
+  function formatElapsedSince(iso: string | null | undefined): string {
+    if (!iso) return '0s';
+    const ts = Date.parse(iso);
+    if (Number.isNaN(ts)) return '—';
+    const secs = Math.max(0, (nowMs - ts) / 1000);
+    return fmtDuration(secs);
   }
 
   async function runQuickPromote(cardId: string): Promise<void> {
@@ -242,6 +268,12 @@
     }
   }
 
+  function requestConfirm(cardId: string, action: 'ship' | 'park', status: string): void {
+    const defaultReason: BoardParkReason =
+      status === 'review' ? 'paused-in-review' : status === 'ideas' ? 'someday' : 'blocked';
+    pendingConfirm = { cardId, action, parkReason: defaultReason };
+  }
+
   async function runConfirmedAction(): Promise<void> {
     const act = pendingConfirm;
     if (!act || busyCardId) return;
@@ -258,15 +290,9 @@
     }
   }
 
-  function requestConfirm(cardId: string, action: 'ship' | 'park', colKey: BoardColumnKey): void {
-    const defaultReason: BoardParkReason =
-      colKey === 'review' ? 'paused-in-review' : colKey === 'ideas' ? 'someday' : 'blocked';
-    pendingConfirm = { cardId, action, parkReason: defaultReason };
-  }
-
-  async function moveBacklogCard(colKey: BoardColumnKey, index: number, delta: -1 | 1): Promise<void> {
-    if (!canReorderBacklog || reordering || colKey !== 'backlog') return;
-    const list = grouped.backlog;
+  async function moveBacklogCard(index: number, delta: -1 | 1): Promise<void> {
+    if (!canReorderBacklog || reordering) return;
+    const list = pipeline.backlog;
     const targetIdx = index + delta;
     if (targetIdx < 0 || targetIdx >= list.length) return;
     const orderedIds = list.map((c) => c.id);
@@ -308,628 +334,961 @@
       creating = false;
     }
   }
+
+  function isEditableElement(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  }
+
+  function handleWindowKeydown(ev: KeyboardEvent): void {
+    if (ev.key === 'Escape') {
+      if (showNewCardModal) {
+        showNewCardModal = false;
+        return;
+      }
+      if (pendingConfirm) {
+        pendingConfirm = null;
+        return;
+      }
+      if (isFullscreen) {
+        setFullscreen(false);
+        return;
+      }
+      if (!wide && activeHalfPane === 'right') {
+        setHalfPane('left');
+      }
+      return;
+    }
+
+    if (ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+      const key = ev.key.toLowerCase();
+      if (key === 'f' && subTab === 'queue' && selectedCard) {
+        ev.preventDefault();
+        setFullscreen(!isFullscreen);
+        return;
+      }
+      if (key === 's' && !wide) {
+        ev.preventDefault();
+        setHalfPane(activeHalfPane === 'left' ? 'right' : 'left');
+        return;
+      }
+      const tabIdx = ['1', '2', '3', '4', '5'].indexOf(key);
+      if (tabIdx >= 0 && subTab === 'queue') {
+        ev.preventDefault();
+        inspectorTab = BOARD_INSPECTOR_TABS[tabIdx].key;
+        return;
+      }
+    }
+
+    if (isEditableElement(ev.target) || ev.altKey || ev.ctrlKey || ev.metaKey || subTab !== 'queue') {
+      return;
+    }
+
+    const key = ev.key.toLowerCase();
+    if (key === 'w' || ev.key === 'ArrowUp') {
+      if (visibleOrder.length === 0) return;
+      ev.preventDefault();
+      const idx = visibleOrder.findIndex((c) => c.id === effectiveSelectedId);
+      const next = visibleOrder[Math.max(0, (idx <= 0 ? 1 : idx) - 1)];
+      if (next) selectCard(next);
+    } else if (key === 's' || ev.key === 'ArrowDown') {
+      if (visibleOrder.length === 0) return;
+      ev.preventDefault();
+      const idx = visibleOrder.findIndex((c) => c.id === effectiveSelectedId);
+      const next = visibleOrder[Math.min(visibleOrder.length - 1, idx + 1)];
+      if (next) selectCard(next);
+    } else if ((key === 'e' || ev.key === 'Enter') && selectedCard && !wide && activeHalfPane === 'left') {
+      ev.preventDefault();
+      setHalfPane('right');
+    } else if (key === 'a' && selectedCard) {
+      const col = resolveCardColumn(selectedCard);
+      if (col === 'needs_plan_approval') {
+        ev.preventDefault();
+        void runQuickApprovePlan(selectedCard.id);
+      } else if (col === 'review') {
+        ev.preventDefault();
+        requestConfirm(selectedCard.id, 'ship', selectedCard.status);
+      }
+    }
+  }
+
+  function cellHeatClass(count: number, maxCell: number, isAligned: boolean): string {
+    if (count === 0) return 'text-slate-400 dark:text-slate-600';
+    const ratio = maxCell > 0 ? count / maxCell : 0;
+    if (isAligned) {
+      return ratio > 0.5
+        ? 'bg-emerald-500/20 font-semibold text-emerald-900 dark:text-emerald-100'
+        : 'bg-emerald-500/10 font-medium text-emerald-800 dark:text-emerald-200';
+    }
+    return ratio > 0.5
+      ? 'bg-amber-500/20 font-semibold text-amber-900 dark:text-amber-100'
+      : 'bg-amber-500/10 font-medium text-amber-800 dark:text-amber-200';
+  }
+
+  function verdictTone(verdict: string): string {
+    if (verdict === 'approve') {
+      return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200';
+    }
+    if (verdict === 'revise') {
+      return 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200';
+    }
+    return 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200';
+  }
+
+  const showLeftPane = $derived(!isFullscreen && (wide || activeHalfPane === 'left'));
+  const showRightPane = $derived(isFullscreen || wide || activeHalfPane === 'right');
 </script>
 
-<section class="space-y-4">
-  <!-- Header Bar -->
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <div class="flex flex-wrap items-center gap-3">
-      <div>
-        <h1 class="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-          Hybrid Work Board
-        </h1>
-        <p class="text-xs text-slate-600 dark:text-slate-400">
-          Privacy-scoped Local/Cloud lifecycle pipeline &amp; quick dogfooding controls.
-        </p>
-      </div>
+<svelte:window onkeydown={handleWindowKeydown} />
 
-      <!-- Sub-tab toggle -->
-      <div class="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900">
-        <button
-          type="button"
-          onclick={() => (subTab = 'kanban')}
-          class="rounded-md px-3 py-1 font-medium transition {subTab === 'kanban'
-            ? 'bg-white text-sky-700 shadow-xs dark:bg-sky-500/20 dark:text-sky-100'
-            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
-        >
-          Board ({cards.length})
-        </button>
-        <button
-          type="button"
-          onclick={() => {
-            subTab = 'calibration';
-            void appStore.refreshCalibration();
-          }}
-          class="rounded-md px-3 py-1 font-medium transition {subTab === 'calibration'
-            ? 'bg-white text-sky-700 shadow-xs dark:bg-sky-500/20 dark:text-sky-100'
-            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
-        >
-          Validity Calibration
-        </button>
-      </div>
-    </div>
-
-    <div class="flex flex-wrap items-center gap-2">
-      <!-- WIP telemetry badges -->
-      <div class="hidden items-center gap-1.5 text-[11px] text-slate-600 xl:flex dark:text-slate-400">
-        <span class="rounded-full border border-slate-200 bg-white px-2 py-0.5 dark:border-slate-800 dark:bg-slate-900">
-          Local P:{wip.local_planning ?? 0}/{wip.local_planning_cap ?? 1} · B:{wip.local_building ?? 0}/{wip.local_building_cap ?? 1}
-        </span>
-        <span class="rounded-full border border-slate-200 bg-white px-2 py-0.5 dark:border-slate-800 dark:bg-slate-900">
-          Cloud P:{wip.cloud_planning ?? 0}/{wip.cloud_planning_cap ?? 2} · B:{wip.cloud_building ?? 0}/{wip.cloud_building_cap ?? 2} · V:{wip.cloud_verifying ?? 0}/{wip.cloud_verifying_cap ?? 2}
-        </span>
-      </div>
-
-      {#if subTab === 'kanban'}
-        <button
-          type="button"
-          onclick={() => (showNewCardModal = true)}
-          class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
-        >
-          + New Card
-        </button>
-      {/if}
-    </div>
-  </div>
-
+<section
+  data-testid="board-5050-view"
+  class="flex h-full min-h-0 flex-col gap-2 overflow-hidden"
+>
   {#if subTab === 'calibration'}
-    <ValidityCalibrationPanel />
-  {:else}
-    <!-- Compact Search / Sort / Scope Toolbar -->
-    <div class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 shadow-xs dark:border-slate-800 dark:bg-slate-900/80">
-      <div class="relative min-w-[200px] flex-1">
-        <span
-          class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[11px] font-semibold text-sky-700 dark:text-sky-300"
-          aria-hidden="true"
-        >
-          Search
-        </span>
-        <input
-          type="search"
-          aria-label="Search board cards"
-          bind:value={searchQuery}
-          placeholder="Filter by WK- ID, title, or summary…"
-          class="w-full rounded-lg border border-slate-300 bg-slate-50 py-1.5 pr-7 pl-14 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
-        />
-        {#if searchQuery}
-          <button
-            type="button"
-            onclick={() => (searchQuery = '')}
-            aria-label="Clear search"
-            class="absolute top-1/2 right-2 -translate-y-1/2 text-xs text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
-          >
-            ✕
-          </button>
-        {/if}
-      </div>
-
-      <select
-        aria-label="Sort board cards"
-        bind:value={sortMode}
-        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-      >
-        <option value="priority">Sort: Priority / Rank</option>
-        <option value="newest">Sort: Newest</option>
-        <option value="updated">Sort: Updated</option>
-      </select>
-
-      <select
-        aria-label="Filter by privacy scope"
-        bind:value={scopeFilter}
-        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
-      >
-        <option value="all">Scope: All Scopes</option>
-        <option value="private_required">Scope: Private Only</option>
-        <option value="non_private">Scope: Non-Private Hybrid</option>
-      </select>
-
-      <button
-        type="button"
-        onclick={() => (showEmptyColumns = !showEmptyColumns)}
-        aria-pressed={showEmptyColumns}
-        title={showEmptyColumns ? 'Auto-compact empty columns' : 'Expand all empty columns'}
-        class="rounded-lg border px-2.5 py-1.5 text-xs font-medium transition {showEmptyColumns
-          ? 'border-sky-500/60 bg-sky-500/10 text-sky-700 dark:bg-sky-500/20 dark:text-sky-200'
-          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800'}"
-      >
-        {showEmptyColumns ? 'Compact Empty' : 'Show Empty'}
-      </button>
-
-      <span class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] font-medium text-sky-700 dark:bg-sky-500/15 dark:text-sky-300">
-        {matchingCount === cards.length
-          ? `${cards.length} total`
-          : `${matchingCount} matching · ${cards.length} total`}
-      </span>
-    </div>
-
-    <!-- Horizontal Scrollable Kanban Columns -->
-    <div class="thin-scroll flex gap-3 overflow-x-auto pb-4">
-      {#each visibleColumnRows as { col, count, isCompact, isRunning, wait } (col.key)}
-        {#if isCompact}
-          <button
-            type="button"
-            onclick={() => expandColumn(col.key, count)}
-            title={`Expand ${col.label} column (${count})`}
-            aria-label={`Expand ${col.label} column`}
-            aria-expanded="false"
-            class="flex min-h-[220px] w-[52px] shrink-0 flex-col items-center justify-between rounded-xl border px-1 py-3 transition {isRunning
-              ? 'border-emerald-500/50 bg-emerald-500/[0.06] text-emerald-700 hover:border-emerald-400 dark:text-emerald-300'
-              : wait?.severity === 'rose'
-                ? 'border-rose-500/60 bg-rose-500/[0.06] text-rose-700 hover:border-rose-400 dark:text-rose-300'
-                : wait?.severity === 'amber'
-                  ? 'border-amber-500/60 bg-amber-500/[0.06] text-amber-800 hover:border-amber-400 dark:text-amber-300'
-                  : 'border-slate-200 bg-slate-100/65 text-slate-500 hover:border-sky-500/50 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-800/80 dark:bg-slate-900/45 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:bg-slate-900 dark:hover:text-slate-200'}"
-          >
-            <span
-              class="rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold {isRunning
-                ? 'border border-emerald-500/50 bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-                : wait?.severity === 'rose'
-                  ? 'bg-rose-500/20 text-rose-700 dark:text-rose-200'
-                  : wait?.severity === 'amber'
-                    ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
-                    : 'bg-slate-200/90 text-slate-600 dark:bg-slate-800 dark:text-slate-400'}"
-            >
-              {count}
-            </span>
-            <span class="my-2 [writing-mode:vertical-rl] rotate-180 whitespace-nowrap text-[11px] font-medium tracking-wide">
-              {col.label}
-            </span>
-            <span class="text-[11px] font-semibold opacity-75">+</span>
-          </button>
-        {:else}
-        <div
-          class="flex w-72 shrink-0 flex-col rounded-xl border {columnIsRunning(col.key)
-            ? 'border-emerald-500/50 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06]'
-            : columnWaitMap[col.key]?.severity === 'rose'
-              ? 'border-rose-500/60 bg-rose-500/[0.04] dark:bg-rose-500/[0.06]'
-              : columnWaitMap[col.key]?.severity === 'amber'
-                ? 'border-amber-500/60 bg-amber-500/[0.04] dark:bg-amber-500/[0.06]'
-                : 'border-slate-200 bg-slate-100/75 dark:border-slate-800/90 dark:bg-slate-900/60'}"
-        >
-          <!-- Whole-header click-to-collapse button -->
-          <button
-            type="button"
-            onclick={() => collapseColumn(col.key)}
-            title={`Click to collapse ${col.label} column`}
-            aria-label={`Collapse ${col.label} column`}
-            aria-expanded="true"
-            class="flex w-full items-center justify-between gap-2 rounded-t-xl border-b border-slate-200/90 px-3 py-2.5 text-left transition hover:bg-slate-200/55 dark:border-slate-800/80 dark:hover:bg-slate-800/55"
-          >
-            <span class="inline-flex min-w-0 items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
-              {#if columnIsRunning(col.key)}
-                <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"></span>
-              {/if}
-              <span class="truncate">{col.label}</span>
-              {#if col.key === 'backlog'}
-                <span class="shrink-0 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0 text-[9px] font-medium text-sky-700 dark:text-sky-300">
-                  reorder ↑↓
-                </span>
-              {/if}
-            </span>
-            <div class="flex shrink-0 items-center gap-1.5">
-              {#if columnWaitMap[col.key]}
-                <span
-                  class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold {columnWaitMap[
-                    col.key
-                  ]?.severity === 'rose'
-                    ? 'border-rose-500/60 bg-rose-500/15 text-rose-800 dark:border-rose-400/50 dark:bg-rose-500/25 dark:text-rose-200'
-                    : 'border-amber-500/60 bg-amber-500/15 text-amber-800 dark:border-amber-400/50 dark:bg-amber-500/25 dark:text-amber-200'}"
-                >
-                  <span
-                    class="h-1.5 w-1.5 rounded-full {columnWaitMap[col.key]?.severity === 'rose'
-                      ? 'animate-pulse bg-rose-500 dark:bg-rose-400'
-                      : 'bg-amber-500 dark:bg-amber-400'}"
-                  ></span>
-                  <span>{columnWaitMap[col.key]?.label}</span>
-                </span>
-              {/if}
-              <span
-                class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold {columnIsRunning(col.key)
-                  ? 'border border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 dark:text-emerald-300'
-                  : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'}"
+    <!-- Calibration 50/50 Sub-Mode -->
+    <div
+      class="grid min-h-0 flex-1 gap-2.5 overflow-hidden {wide ? 'grid-cols-2' : 'grid-cols-1'}"
+    >
+      <!-- Left 50%: KPIs & Verdict Agreement Matrix -->
+      {#if wide || activeHalfPane === 'left'}
+        <div class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85">
+          <div class="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                onclick={() => (subTab = 'queue')}
+                class="rounded-md border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
-                {grouped[col.key].length}
+                ← Pipeline
+              </button>
+              <span class="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Validity Calibration
               </span>
-              <span class="px-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400" aria-hidden="true">
-                −
+              {#if calData?.auto_approve_low_risk}
+                <span class="rounded-full border border-emerald-500/50 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-200">
+                  Auto-Approve ON
+                </span>
+              {:else}
+                <span class="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                  Shadow Mode
+                </span>
+              {/if}
+            </div>
+            <div class="flex items-center gap-1.5">
+              {#if !wide}
+                <button
+                  type="button"
+                  onclick={() => setHalfPane('right')}
+                  class="rounded-md border border-sky-500/45 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-200"
+                >
+                  Verdicts ▸
+                </button>
+              {/if}
+              <button
+                type="button"
+                onclick={() => void appStore.refreshCalibration()}
+                class="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                {appStore.calibrationLoading ? '…' : '↻'}
+              </button>
+            </div>
+          </div>
+
+          <div class="thin-scroll min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+            <div class="grid grid-cols-2 gap-2">
+              <div class="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div class="text-[10px] font-semibold text-slate-500 uppercase">Evaluated</div>
+                <div class="mt-0.5 font-mono text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  {calData?.totals.evaluated ?? 0}
+                </div>
+                <div class="text-[10px] text-slate-500">
+                  {calData?.totals.decided ?? 0} decided · {calData?.totals.undecided ?? 0} pending
+                </div>
+              </div>
+
+              <div class="rounded-lg border border-emerald-500/35 bg-emerald-500/5 p-2.5 dark:bg-emerald-950/20">
+                <div class="text-[10px] font-semibold text-emerald-700 uppercase dark:text-emerald-300">
+                  Low-Risk Precision
+                </div>
+                <div class="mt-0.5 font-mono text-lg font-semibold text-emerald-700 dark:text-emerald-300">
+                  {calSummary.lowRiskPrecisionPct !== null ? `${calSummary.lowRiskPrecisionPct}%` : '—'}
+                </div>
+                <div class="text-[10px] text-slate-500">
+                  {calData?.low_risk_approve.shipped ?? 0} shipped / {calData?.low_risk_approve.overridden ?? 0} overridden
+                </div>
+              </div>
+
+              <div class="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div class="text-[10px] font-semibold text-slate-500 uppercase">Auto-Approved</div>
+                <div class="mt-0.5 font-mono text-lg font-semibold text-sky-700 dark:text-sky-300">
+                  {calData?.totals.auto_approved ?? 0}
+                </div>
+                <div class="text-[10px] text-slate-500">
+                  {calData?.low_risk_approve.total ?? 0} low-risk approve
+                </div>
+              </div>
+
+              <div class="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div class="text-[10px] font-semibold text-slate-500 uppercase">Flip Gate</div>
+                <div
+                  class="mt-1 text-xs font-semibold {calSummary.flipReady
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-amber-700 dark:text-amber-300'}"
+                >
+                  {calSummary.flipReady ? 'Ready to Enable' : 'Collecting Data'}
+                </div>
+                <div class="text-[10px] text-slate-500">
+                  ≥{PHASE14_FLIP_MIN_SAMPLES} decided · ≥{Math.round(PHASE14_FLIP_MIN_PRECISION * 100)}%
+                </div>
+              </div>
+            </div>
+
+            <div class="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
+              <div class="border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-semibold text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                Verdict × Principal Outcome Matrix
+              </div>
+              <table class="w-full text-left text-xs">
+                <thead class="border-b border-slate-200 bg-slate-50/60 text-[10px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/40">
+                  <tr>
+                    <th class="px-2.5 py-1.5">Verdict</th>
+                    {#each CALIBRATION_OUTCOMES as outcome (outcome)}
+                      <th class="px-2 py-1.5 text-right">{OUTCOME_LABELS[outcome]}</th>
+                    {/each}
+                    <th class="px-2.5 py-1.5 text-right">Total</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200 dark:divide-slate-800/70">
+                  {#each calSummary.rows as row (row.verdict)}
+                    <tr>
+                      <td class="px-2.5 py-1.5">
+                        <span class="rounded-full border px-1.5 py-0.2 text-[10px] font-medium {verdictTone(row.verdict)}">
+                          {row.label}
+                        </span>
+                      </td>
+                      {#each CALIBRATION_OUTCOMES as outcome (outcome)}
+                        <td
+                          class="px-2 py-1.5 text-right font-mono text-[11px] {cellHeatClass(
+                            row.counts[outcome],
+                            calSummary.maxCell,
+                            (row.verdict === 'approve' && outcome === 'shipped') ||
+                              (row.verdict === 'revise' && outcome !== 'shipped'),
+                          )}"
+                        >
+                          {row.counts[outcome]}
+                        </td>
+                      {/each}
+                      <td class="px-2.5 py-1.5 text-right font-mono text-[11px] font-semibold">
+                        {row.total}
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      {/if}
+
+      <!-- Right 50%: Per-Card Verdict Audit Rows -->
+      {#if wide || activeHalfPane === 'right'}
+        <div class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85">
+          <div class="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+            <div class="flex items-center gap-2">
+              {#if !wide}
+                <button
+                  type="button"
+                  onclick={() => setHalfPane('left')}
+                  class="rounded-md border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  ← Matrix
+                </button>
+              {/if}
+              <span class="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Verdict Audit Rows ({calData?.recent.length ?? 0})
               </span>
             </div>
-          </button>
+          </div>
 
-          <div class="thin-scroll flex max-h-[calc(100vh-270px)] flex-col gap-2 overflow-y-auto p-2.5">
-            {#if grouped[col.key].length === 0}
-              <div class="rounded-lg border border-dashed border-slate-300 py-6 text-center text-[11px] text-slate-500 dark:border-slate-800/80">
-                Empty
-              </div>
+          <div class="thin-scroll min-h-0 flex-1 overflow-y-auto p-2.5">
+            {#if !calData || calData.recent.length === 0}
+              <p class="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                No evaluated evidence packs recorded yet.
+              </p>
             {:else}
-              {#each grouped[col.key] as card, idx (card.id)}
-                <div
-                  class="group rounded-lg border p-3 text-left transition {isRunningCard(card.status)
-                    ? 'border-emerald-500/60 bg-white ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.22)] hover:border-emerald-400 dark:bg-slate-950/90'
-                    : cardWaitMap[card.id]?.severity === 'rose'
-                      ? 'border-rose-500/70 bg-rose-50/60 ring-1 ring-rose-500/35 shadow-[0_0_12px_rgba(244,63,94,0.18)] hover:border-rose-500 dark:border-rose-500/60 dark:bg-rose-950/25 dark:ring-rose-400/35 dark:hover:border-rose-400'
-                      : cardWaitMap[card.id]?.severity === 'amber'
-                        ? 'border-amber-500/70 bg-amber-50/60 ring-1 ring-amber-400/40 shadow-[0_0_12px_rgba(245,158,11,0.16)] hover:border-amber-500 dark:border-amber-500/60 dark:bg-amber-950/20 dark:ring-amber-400/30 dark:hover:border-amber-400'
-                        : 'border-slate-200 bg-white hover:border-sky-500/50 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950/80 dark:hover:bg-slate-900'}"
-                >
-                  <!-- Top Metadata + Optional Backlog Reorder Controls -->
-                  <div class="flex items-center justify-between gap-1.5">
-                    <div class="flex min-w-0 items-center gap-1.5">
-                      {#if isRunningCard(card.status)}
-                        <span
-                          class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
-                          title="Stage running"
-                        ></span>
-                      {/if}
-                      <code class="text-[11px] font-semibold text-sky-700 dark:text-sky-300">
-                        {card.short_id}
-                      </code>
-                      <span
-                        class="rounded-full border px-1.5 py-0.2 text-[9px] font-semibold {card.privacy_scope ===
-                        'private_required'
-                          ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:bg-sky-500/15 dark:text-sky-200'
-                          : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:bg-violet-500/15 dark:text-violet-200'}"
-                      >
-                        {card.privacy_scope === 'private_required' ? 'PRIVATE' : 'HYBRID'}
-                      </span>
-                    </div>
-
-                    {#if col.key === 'backlog'}
-                      <div class="flex shrink-0 items-center gap-0.5">
-                        <span class="mr-1 font-mono text-[10px] text-slate-400">#{idx + 1}</span>
-                        <button
-                          type="button"
-                          disabled={!canReorderBacklog || reordering || idx === 0}
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            void moveBacklogCard(col.key, idx, -1);
-                          }}
-                          aria-label={`Move ${card.short_id} up`}
-                          title={canReorderBacklog
-                            ? 'Move up in backlog (POST /ui/board/reorder)'
-                            : 'Clear filters and sort by Priority / Rank to reorder'}
-                          class="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-300 bg-slate-50 text-[10px] text-slate-700 hover:bg-slate-200 disabled:opacity-35 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                        >
-                          ↑
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!canReorderBacklog || reordering || idx === grouped[col.key].length - 1}
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            void moveBacklogCard(col.key, idx, 1);
-                          }}
-                          aria-label={`Move ${card.short_id} down`}
-                          title={canReorderBacklog
-                            ? 'Move down in backlog (POST /ui/board/reorder)'
-                            : 'Clear filters and sort by Priority / Rank to reorder'}
-                          class="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-300 bg-slate-50 text-[10px] text-slate-700 hover:bg-slate-200 disabled:opacity-35 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                        >
-                          ↓
-                        </button>
-                      </div>
-                    {/if}
-                  </div>
-
-                  <!-- Clickable Card Body to Open Detail Modal -->
+              <div class="space-y-1.5">
+                {#each calData.recent as entry (entry.pack_id)}
                   <button
                     type="button"
-                    onclick={() => void appStore.openBoardCard(card.id)}
-                    class="mt-1.5 block w-full text-left"
+                    onclick={() => {
+                      subTab = 'queue';
+                      selectedIdLocal = entry.card_id;
+                      void appStore.openBoardCard(entry.card_id);
+                    }}
+                    class="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-left text-xs transition hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/60"
                   >
-                    <div class="line-clamp-2 text-xs font-semibold text-slate-900 group-hover:text-slate-950 dark:text-slate-100 dark:group-hover:text-white">
-                      {card.title}
-                    </div>
-
-                    {#if card.description}
-                      <p class="mt-1 line-clamp-2 text-[11px] text-slate-600 dark:text-slate-400">
-                        {card.description}
-                      </p>
-                    {/if}
-
-                    {#if cardWaitMap[card.id]}
-                      <div class="mt-2">
-                        <span
-                          class="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold {cardWaitMap[
-                            card.id
-                          ]?.severity === 'rose'
-                            ? 'border-rose-500/50 bg-rose-500/15 text-rose-800 dark:border-rose-400/50 dark:bg-rose-500/20 dark:text-rose-200'
-                            : 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:border-amber-400/50 dark:bg-amber-500/20 dark:text-amber-200'}"
-                        >
-                          <span
-                            class="h-1.5 w-1.5 rounded-full {cardWaitMap[card.id]?.severity === 'rose'
-                              ? 'animate-pulse bg-rose-500 dark:bg-rose-400'
-                              : 'bg-amber-500 dark:bg-amber-400'}"
-                          ></span>
-                          <span>{cardWaitMap[card.id]?.label}</span>
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-1.5">
+                        <code class="font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                          {entry.card_short_id}
+                        </code>
+                        <span class="truncate font-medium text-slate-900 dark:text-slate-100">
+                          {entry.title}
                         </span>
                       </div>
-                    {/if}
-
-                    {#if cardFailureMap[card.id]}
-                      <div
-                        class="mt-2 space-y-1 rounded-md border px-2 py-1 text-[10px] {cardFailureMap[
-                          card.id
-                        ]?.tone === 'violet'
-                          ? 'border-violet-500/40 bg-violet-500/10 text-violet-800 dark:text-violet-200'
-                          : cardFailureMap[card.id]?.tone === 'amber'
-                            ? 'border-amber-500/45 bg-amber-500/10 text-amber-800 dark:text-amber-200'
-                            : 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200'}"
-                      >
-                        <div class="flex flex-wrap items-center justify-between gap-1 font-semibold">
-                          <code class="font-mono text-[10px]">{cardFailureMap[card.id]?.label}</code>
-                          <span class="font-mono opacity-90">
-                            {cardFailureMap[card.id]?.attemptText}{#if cardFailureMap[card.id]?.retryText} · {cardFailureMap[card.id]?.retryText}{/if}
-                          </span>
-                        </div>
-                        {#if cardFailureMap[card.id]?.backoffText}
-                          <div class="font-mono text-[9px] opacity-85">{cardFailureMap[card.id]?.backoffText}</div>
-                        {/if}
-                        {#if cardFailureMap[card.id]?.snippet}
-                          <div class="line-clamp-2 text-[10px] opacity-90">{cardFailureMap[card.id]?.snippet}</div>
-                        {/if}
+                      <div class="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+                        <span class="font-mono">{entry.pack_short_id}</span>
+                        <span>· {entry.confidence}</span>
+                        <span>· {fmtRelativeTime(entry.created_at, nowMs)}</span>
                       </div>
-                    {/if}
-
-                    <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-600 dark:text-slate-400">
-                      <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700 dark:bg-slate-800/90 dark:text-slate-300">
-                        {formatStageRouteSummary(card)}
+                    </div>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <span class="rounded-full border px-2 py-0.5 text-[10px] font-semibold {verdictTone(entry.verdict)}">
+                        {entry.verdict}
                       </span>
-                      {#if isRunningCard(card.status)}
-                        <span
-                          class="rounded-full border border-emerald-500/60 bg-emerald-500/20 px-1.5 py-0.2 font-semibold text-emerald-700 dark:text-emerald-300"
-                        >
-                          {card.status}
-                        </span>
-                      {/if}
-                      {#if card.risk_level === 'high'}
-                        <span class="rounded bg-rose-500/15 px-1.5 py-0.5 font-semibold text-rose-700 dark:bg-rose-500/20 dark:text-rose-200">
-                          HIGH
-                        </span>
-                      {/if}
-                      {#if card.revision_count > 0}
-                        <span class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-800 dark:text-amber-200">
-                          rev {card.revision_count}
-                        </span>
-                      {/if}
-                      {#if (card.merged_from_ids?.length ?? 0) > 0}
-                        <span class="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-800 dark:text-sky-200">
-                          +{card.merged_from_ids?.length} merged
-                        </span>
-                      {/if}
-                    </div>
-
-                    <div class="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">
-                      <span>p{card.priority}</span>
-                      <span>{fmtRelativeTime(card.updated_at)}</span>
+                      <span class="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[10px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                        {entry.principal_outcome ?? 'pending'}
+                      </span>
                     </div>
                   </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        </div>
+      {/if}
+    </div>
+  {:else}
+    <!-- Primary 50/50 Split: Left Pipeline Queue | Right Live Card Inspector -->
+    <div
+      class="grid min-h-0 flex-1 gap-2.5 overflow-hidden {wide && !isFullscreen
+        ? 'grid-cols-2'
+        : 'grid-cols-1'}"
+    >
+      {#if showLeftPane}
+        <div
+          data-testid="board-pipeline-queue"
+          class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85"
+        >
+          <!-- Slim 1-Row Inline Toolbar (Zero Top Page Banner) -->
+          <div class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-slate-200 px-2.5 py-2 dark:border-slate-800">
+            <div class="relative min-w-[130px] flex-1">
+              <input
+                type="search"
+                aria-label="Search board cards"
+                bind:value={searchQuery}
+                placeholder="Filter WK- ID, title, summary…"
+                class="w-full rounded-md border border-slate-300 bg-slate-50 py-1 pr-6 pl-2.5 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
+              />
+              {#if searchQuery}
+                <button
+                  type="button"
+                  onclick={() => (searchQuery = '')}
+                  aria-label="Clear search"
+                  class="absolute top-1/2 right-1.5 -translate-y-1/2 text-[11px] text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                >
+                  ✕
+                </button>
+              {/if}
+            </div>
 
-                  <!-- Inline Quick-Action Bar -->
-                  {#if col.key !== 'shipped'}
-                    <div class="mt-2 border-t border-slate-200/80 pt-2 dark:border-slate-800/80">
-                      {#if pendingConfirm && pendingConfirm.cardId === card.id}
-                        <div class="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
-                          {#if pendingConfirm.action === 'park'}
-                            <select
-                              aria-label="Park reason"
-                              value={pendingConfirm.parkReason}
-                              onchange={(e) => {
-                                if (pendingConfirm) {
-                                  pendingConfirm = {
-                                    ...pendingConfirm,
-                                    parkReason: (e.currentTarget as HTMLSelectElement).value as BoardParkReason,
-                                  };
-                                }
-                              }}
-                              class="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            <!-- All | Priv | Hyb Scope Toggle -->
+            <div
+              role="group"
+              aria-label="Filter by privacy scope"
+              class="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px] dark:border-slate-800 dark:bg-slate-950"
+            >
+              {#each [
+                { key: 'all', label: 'All' },
+                { key: 'private_required', label: 'Priv' },
+                { key: 'non_private', label: 'Hyb' },
+              ] as const as opt (opt.key)}
+                <button
+                  type="button"
+                  onclick={() => (scopeFilter = opt.key)}
+                  aria-pressed={scopeFilter === opt.key}
+                  class="rounded px-1.5 py-0.5 font-medium transition {scopeFilter === opt.key
+                    ? 'bg-sky-600 text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'}"
+                >
+                  {opt.label}
+                </button>
+              {/each}
+            </div>
+
+            <!-- Compact Sort Selector -->
+            <select
+              aria-label="Sort board cards"
+              bind:value={sortMode}
+              class="rounded-md border border-slate-300 bg-white px-1.5 py-1 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            >
+              <option value="priority">Priority</option>
+              <option value="newest">Newest</option>
+              <option value="updated">Updated</option>
+            </select>
+
+            <!-- Always-Visible WIP Pill -->
+            <span
+              data-testid="board-wip-pill"
+              title="Local & Cloud Work-In-Progress slots"
+              class="rounded-md border border-slate-200 bg-slate-100 px-2 py-1 font-mono text-[10px] font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
+            >
+              {wipPill}
+            </span>
+
+            <button
+              type="button"
+              onclick={() => {
+                subTab = 'calibration';
+                void appStore.refreshCalibration();
+              }}
+              class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Calib
+            </button>
+
+            <button
+              type="button"
+              onclick={() => (showNewCardModal = true)}
+              class="rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500"
+            >
+              + New
+            </button>
+          </div>
+
+          <!-- Urgency-Ordered Vertical Pipeline Groups (Zero Horizontal Scroll) -->
+          <div class="thin-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto p-2.5">
+            <!-- 1. NEEDS YOU -->
+            <div data-group="needs_you" class="space-y-1.5">
+              <button
+                type="button"
+                onclick={() => toggleGroup('needs_you')}
+                aria-expanded={!collapsedGroups.has('needs_you')}
+                aria-label="Toggle Needs You group"
+                class="flex w-full items-center justify-between px-1 py-0.5 text-left"
+              >
+                <span class="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-amber-700 uppercase dark:text-amber-300">
+                  <span>{collapsedGroups.has('needs_you') ? '▸' : '▾'}</span>
+                  <span>NEEDS YOU</span>
+                  <span class="rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px]">
+                    {pipeline.needs_you.length}
+                  </span>
+                </span>
+              </button>
+
+              {#if !collapsedGroups.has('needs_you')}
+                {#if pipeline.needs_you.length === 0}
+                  <div class="rounded-lg border border-dashed border-slate-200 px-3 py-2 text-[11px] text-slate-500 dark:border-slate-800">
+                    Nothing waiting for your decision.
+                  </div>
+                {:else}
+                  {#each needsYouRows as { card, isReview, isSelected, wait, fail } (card.id)}
+                    <div
+                      class="rounded-lg border px-3 py-2 transition {isSelected
+                        ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500/35 dark:bg-sky-500/15'
+                        : wait?.severity === 'rose'
+                          ? 'border-rose-500/55 bg-rose-50/50 dark:bg-rose-950/20'
+                          : isReview
+                            ? 'border-emerald-500/45 bg-emerald-500/[0.04] dark:bg-emerald-950/15'
+                            : 'border-amber-500/45 bg-amber-500/[0.04] dark:bg-amber-950/15'}"
+                    >
+                      <div class="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onclick={() => selectCard(card, isReview ? 'diff' : 'plan')}
+                          class="min-w-0 flex-1 text-left"
+                        >
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <code class="font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                              {card.short_id}
+                            </code>
+                            <span
+                              class="rounded border px-1.5 py-0.2 text-[9px] font-semibold uppercase {isReview
+                                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+                                : 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200'}"
                             >
-                              <option value="someday">someday</option>
-                              <option value="blocked">blocked</option>
-                              <option value="paused-in-review">paused</option>
-                            </select>
-                          {:else}
-                            <span class="font-semibold text-emerald-700 dark:text-emerald-300">
-                              Ship {card.short_id}?
+                              {isReview ? 'VERIFY REVIEW' : 'PLAN REVIEW'}
                             </span>
+                            <span
+                              class="rounded border px-1.5 py-0.2 text-[9px] font-semibold {card.privacy_scope === 'private_required'
+                                ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-200'
+                                : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-200'}"
+                            >
+                              {card.privacy_scope === 'private_required' ? 'PRIVATE' : 'HYBRID'}
+                            </span>
+                            {#if card.risk_level === 'high'}
+                              <span class="rounded bg-rose-500/15 px-1.5 py-0.2 text-[9px] font-semibold text-rose-700 dark:text-rose-200">
+                                HIGH
+                              </span>
+                            {/if}
+                            {#if card.revision_count > 0}
+                              <span class="rounded bg-amber-500/15 px-1.5 py-0.2 text-[9px] font-semibold text-amber-800 dark:text-amber-200">
+                                rev {card.revision_count}
+                              </span>
+                            {/if}
+                          </div>
+                          <div class="mt-1 truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {card.title}
+                          </div>
+                          <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                            <span class="font-mono">{formatStageRouteSummary(card)}</span>
+                            <span>· {fmtRelativeTime(card.updated_at, nowMs)}</span>
+                            {#if wait?.severity === 'rose'}
+                              <span class="font-semibold text-rose-700 dark:text-rose-300">· {wait.label}</span>
+                            {/if}
+                          </div>
+                          {#if fail}
+                            <div class="mt-1 truncate font-mono text-[10px] text-rose-700 dark:text-rose-300">
+                              {fail.label} ({fail.attemptText}){fail.snippet ? ` · ${fail.snippet}` : ''}
+                            </div>
                           {/if}
-                          <div class="flex items-center gap-1">
+                        </button>
+
+                        <div class="flex shrink-0 items-center gap-1">
+                          {#if pendingConfirm && pendingConfirm.cardId === card.id}
                             <button
                               type="button"
                               disabled={busyCardId === card.id}
                               onclick={() => void runConfirmedAction()}
-                              class="rounded px-2 py-0.5 font-semibold text-white transition disabled:opacity-50 {pendingConfirm.action === 'ship'
-                                ? 'bg-emerald-600 hover:bg-emerald-500'
-                                : 'bg-slate-600 hover:bg-slate-500'}"
+                              class="rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500"
                             >
                               Confirm
                             </button>
                             <button
                               type="button"
                               onclick={() => (pendingConfirm = null)}
-                              class="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              class="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-600 dark:border-slate-700 dark:text-slate-300"
                             >
                               Cancel
                             </button>
-                          </div>
+                          {:else if isReview}
+                            <button
+                              type="button"
+                              disabled={busyCardId === card.id}
+                              onclick={() => requestConfirm(card.id, 'ship', card.status)}
+                              class="rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-200"
+                            >
+                              Ship
+                            </button>
+                            <button
+                              type="button"
+                              onclick={() => selectCard(card, 'diff')}
+                              class="rounded border border-sky-500/50 bg-sky-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-500"
+                            >
+                              Inspect ▸
+                            </button>
+                          {:else}
+                            <button
+                              type="button"
+                              disabled={busyCardId === card.id}
+                              onclick={() => void runQuickApprovePlan(card.id)}
+                              class="rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-200"
+                            >
+                              Approve Plan
+                            </button>
+                          {/if}
                         </div>
-                      {:else}
+                      </div>
+                    </div>
+                  {/each}
+                {/if}
+              {/if}
+            </div>
+
+            <!-- 2. IN FLIGHT -->
+            <div data-group="in_flight" class="space-y-1.5">
+              <button
+                type="button"
+                onclick={() => toggleGroup('in_flight')}
+                aria-expanded={!collapsedGroups.has('in_flight')}
+                aria-label="Toggle In Flight group"
+                class="flex w-full items-center justify-between px-1 py-0.5 text-left"
+              >
+                <span class="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-emerald-700 uppercase dark:text-emerald-300">
+                  <span>{collapsedGroups.has('in_flight') ? '▸' : '▾'}</span>
+                  <span>IN FLIGHT</span>
+                  <span class="rounded-full bg-emerald-500/20 px-1.5 py-0.2 font-mono text-[10px]">
+                    {pipeline.in_flight.length}
+                  </span>
+                </span>
+              </button>
+
+              {#if !collapsedGroups.has('in_flight') && pipeline.in_flight.length > 0}
+                {#each inFlightRows as { card, isSelected } (card.id)}
+                  <div
+                    class="rounded-lg border px-3 py-2 transition {isSelected
+                      ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500/35 dark:bg-sky-500/15'
+                      : 'border-emerald-500/40 bg-emerald-500/[0.04] dark:bg-emerald-950/15'}"
+                  >
+                    <div class="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onclick={() => selectCard(card, 'run')}
+                        class="min-w-0 flex-1 text-left"
+                      >
                         <div class="flex flex-wrap items-center gap-1.5">
-                          {#if col.key === 'ideas'}
+                          <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                          <code class="font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                            {card.short_id}
+                          </code>
+                          <span class="rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.2 text-[9px] font-semibold text-emerald-700 uppercase dark:text-emerald-200">
+                            {card.status.replace(/_/g, ' ')}
+                          </span>
+                          <span class="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.2 text-[9px] font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            {card.privacy_scope === 'private_required' ? 'PRIVATE' : 'HYBRID'}
+                          </span>
+                        </div>
+                        <div class="mt-1 truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {card.title}
+                        </div>
+                        <div class="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                          <span>{formatStageRouteSummary(card)}</span>
+                          {#if card.active_dagu_dag}
+                            <span>· {card.active_dagu_dag}</span>
+                          {/if}
+                          <span>· elapsed {formatElapsedSince(card.stage_started_at ?? card.updated_at)}</span>
+                          {#if card.attempt_count > 0}
+                            <span>· attempt {card.attempt_count}</span>
+                          {/if}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onclick={() => selectCard(card, 'run')}
+                        class="shrink-0 rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:border-sky-500/50 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        Live Log ↗
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+
+            <!-- 3. BACKLOG -->
+            <div data-group="backlog" class="space-y-1.5">
+              <button
+                type="button"
+                onclick={() => toggleGroup('backlog')}
+                aria-expanded={!collapsedGroups.has('backlog')}
+                aria-label="Toggle Backlog group"
+                class="flex w-full items-center justify-between px-1 py-0.5 text-left"
+              >
+                <span class="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+                  <span>{collapsedGroups.has('backlog') ? '▸' : '▾'}</span>
+                  <span>BACKLOG</span>
+                  <span class="rounded-full bg-sky-500/15 px-1.5 py-0.2 font-mono text-[10px]">
+                    {pipeline.backlog.length}
+                  </span>
+                </span>
+              </button>
+
+              {#if !collapsedGroups.has('backlog') && pipeline.backlog.length > 0}
+                {#each backlogRows as { card, idx, isSelected } (card.id)}
+                  <div
+                    class="rounded-lg border px-3 py-2 transition {isSelected
+                      ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500/35 dark:bg-sky-500/15'
+                      : 'border-slate-200 bg-slate-50/70 hover:border-sky-500/40 dark:border-slate-800 dark:bg-slate-950/60'}"
+                  >
+                    <div class="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onclick={() => selectCard(card, 'overview')}
+                        class="min-w-0 flex-1 text-left"
+                      >
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <code class="font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                            {card.short_id}
+                          </code>
+                          <span class="font-mono text-[10px] text-slate-500">#{idx + 1} · p{card.priority}</span>
+                          <span class="rounded border px-1.5 py-0.2 text-[9px] font-semibold {card.privacy_scope === 'private_required'
+                            ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-200'
+                            : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-200'}">
+                            {card.privacy_scope === 'private_required' ? 'PRIVATE' : 'HYBRID'}
+                          </span>
+                        </div>
+                        <div class="mt-0.5 truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {card.title}
+                        </div>
+                        <div class="mt-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                          {formatStageRouteSummary(card)} · {fmtRelativeTime(card.updated_at, nowMs)}
+                        </div>
+                      </button>
+
+                      <div class="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={!canReorderBacklog || reordering || idx === 0}
+                          onclick={() => void moveBacklogCard(idx, -1)}
+                          aria-label={`Move ${card.short_id} up`}
+                          title={canReorderBacklog ? 'Move up in backlog' : 'Clear search/filters & sort by Priority to reorder'}
+                          class="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-300 bg-white text-[10px] text-slate-700 hover:bg-slate-100 disabled:opacity-35 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!canReorderBacklog || reordering || idx === pipeline.backlog.length - 1}
+                          onclick={() => void moveBacklogCard(idx, 1)}
+                          aria-label={`Move ${card.short_id} down`}
+                          title={canReorderBacklog ? 'Move down in backlog' : 'Clear search/filters & sort by Priority to reorder'}
+                          class="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-300 bg-white text-[10px] text-slate-700 hover:bg-slate-100 disabled:opacity-35 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                        >
+                          ↓
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+
+            <!-- 4. IDEAS -->
+            {#if pipeline.ideas.length > 0}
+              <div data-group="ideas" class="space-y-1.5">
+                <button
+                  type="button"
+                  onclick={() => toggleGroup('ideas')}
+                  aria-expanded={!collapsedGroups.has('ideas')}
+                  aria-label="Toggle Ideas group"
+                  class="flex w-full items-center justify-between px-1 py-0.5 text-left"
+                >
+                  <span class="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-slate-600 uppercase dark:text-slate-400">
+                    <span>{collapsedGroups.has('ideas') ? '▸' : '▾'}</span>
+                    <span>IDEAS</span>
+                    <span class="rounded-full bg-slate-200 px-1.5 py-0.2 font-mono text-[10px] dark:bg-slate-800">
+                      {pipeline.ideas.length}
+                    </span>
+                  </span>
+                </button>
+
+                {#if !collapsedGroups.has('ideas')}
+                  {#each ideasRows as { card, isSelected } (card.id)}
+                    <div
+                      class="rounded-lg border px-3 py-2 transition {isSelected
+                        ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500/35 dark:bg-sky-500/15'
+                        : 'border-slate-200 bg-slate-50/70 hover:border-sky-500/40 dark:border-slate-800 dark:bg-slate-950/60'}"
+                    >
+                      <div class="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onclick={() => selectCard(card, 'overview')}
+                          class="min-w-0 flex-1 text-left"
+                        >
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <code class="font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                              {card.short_id}
+                            </code>
+                            <span class="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.2 text-[9px] font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                              IDEA
+                            </span>
+                            <span class="rounded border px-1.5 py-0.2 text-[9px] font-semibold {card.privacy_scope === 'private_required'
+                              ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-200'
+                              : 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-200'}">
+                              {card.privacy_scope === 'private_required' ? 'PRIVATE' : 'HYBRID'}
+                            </span>
+                          </div>
+                          <div class="mt-0.5 truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {card.title}
+                          </div>
+                          <div class="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                            source: {card.source} · {fmtRelativeTime(card.updated_at, nowMs)}
+                          </div>
+                        </button>
+
+                        <div class="flex shrink-0 items-center gap-1">
+                          {#if pendingConfirm && pendingConfirm.cardId === card.id}
+                            <button
+                              type="button"
+                              disabled={busyCardId === card.id}
+                              onclick={() => void runConfirmedAction()}
+                              class="rounded bg-slate-700 px-2 py-0.5 text-[10px] font-semibold text-white"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onclick={() => (pendingConfirm = null)}
+                              class="rounded border border-slate-300 px-1.5 py-0.5 text-[10px]"
+                            >
+                              Cancel
+                            </button>
+                          {:else}
                             <button
                               type="button"
                               disabled={busyCardId === card.id}
                               onclick={() => void runQuickPromote(card.id)}
-                              class="rounded-md border border-sky-500/45 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-700 transition hover:bg-sky-500/25 disabled:opacity-50 dark:bg-sky-500/20 dark:text-sky-200"
+                              class="rounded border border-sky-500/45 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-500/25 dark:text-sky-200"
                             >
                               Promote
                             </button>
                             <button
                               type="button"
                               disabled={busyCardId === card.id}
-                              onclick={() => requestConfirm(card.id, 'park', col.key)}
-                              class="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-200 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                            >
-                              Park
-                            </button>
-                          {:else if col.key === 'needs_plan_approval'}
-                            <button
-                              type="button"
-                              disabled={busyCardId === card.id}
-                              onclick={() => void runQuickApprovePlan(card.id)}
-                              class="rounded-md border border-emerald-500/50 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/25 disabled:opacity-50 dark:bg-emerald-500/20 dark:text-emerald-200"
-                            >
-                              Approve Plan
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyCardId === card.id}
-                              onclick={() => requestConfirm(card.id, 'park', col.key)}
-                              class="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-200 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                            >
-                              Park
-                            </button>
-                          {:else if col.key === 'review'}
-                            <button
-                              type="button"
-                              disabled={busyCardId === card.id}
-                              onclick={() => requestConfirm(card.id, 'ship', col.key)}
-                              class="rounded-md border border-emerald-500/50 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-500/25 disabled:opacity-50 dark:bg-emerald-500/20 dark:text-emerald-200"
-                            >
-                              Ship
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyCardId === card.id}
-                              onclick={() => requestConfirm(card.id, 'park', col.key)}
-                              class="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-200 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                            >
-                              Park
-                            </button>
-                          {:else if col.key === 'parked'}
-                            <button
-                              type="button"
-                              disabled={busyCardId === card.id}
-                              onclick={() => void runQuickResume(card.id)}
-                              class="rounded-md border border-sky-500/45 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-700 transition hover:bg-sky-500/25 disabled:opacity-50 dark:bg-sky-500/20 dark:text-sky-200"
-                            >
-                              Resume
-                            </button>
-                          {:else}
-                            <button
-                              type="button"
-                              onclick={() => void appStore.openBoardCard(card.id)}
-                              class="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                            >
-                              Open
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyCardId === card.id}
-                              onclick={() => requestConfirm(card.id, 'park', col.key)}
-                              class="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-200 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                              onclick={() => requestConfirm(card.id, 'park', card.status)}
+                              class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
                             >
                               Park
                             </button>
                           {/if}
                         </div>
-                      {/if}
+                      </div>
                     </div>
-                  {/if}
-                </div>
-              {/each}
+                  {/each}
+                {/if}
+              </div>
             {/if}
+
+            <!-- 5. Collapsed SHIPPED · PARKED Archive Footer -->
+            <div class="pt-1">
+              <button
+                type="button"
+                data-testid="board-archive-toggle"
+                onclick={() => (archiveExpanded = !archiveExpanded)}
+                aria-expanded={archiveExpanded}
+                class="flex w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-left text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-400 dark:hover:bg-slate-900"
+              >
+                <span>
+                  {archiveExpanded ? '▾' : '▸'} SHIPPED ({pipeline.shipped.length}) · PARKED ({pipeline.parked.length})
+                </span>
+              </button>
+
+              {#if archiveExpanded}
+                <div class="mt-1.5 space-y-1.5">
+                  {#each pipeline.parked as card (card.id)}
+                    <div class="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-2.5 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-950/50">
+                      <button
+                        type="button"
+                        onclick={() => selectCard(card, 'overview')}
+                        class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <code class="font-mono text-[10px] text-slate-500">{card.short_id}</code>
+                        <span class="rounded bg-slate-200 px-1 text-[9px] font-semibold text-slate-600 uppercase dark:bg-slate-800 dark:text-slate-400">
+                          {card.park_reason || 'parked'}
+                        </span>
+                        <span class="truncate text-slate-700 dark:text-slate-300">{card.title}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyCardId === card.id}
+                        onclick={() => void runQuickResume(card.id)}
+                        class="shrink-0 rounded border border-sky-500/45 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-200"
+                      >
+                        Resume
+                      </button>
+                    </div>
+                  {/each}
+                  {#each pipeline.shipped as card (card.id)}
+                    <button
+                      type="button"
+                      onclick={() => selectCard(card, 'diff')}
+                      class="flex w-full items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.03] px-2.5 py-1.5 text-left text-xs hover:border-emerald-500/50"
+                    >
+                      <div class="flex min-w-0 items-center gap-1.5">
+                        <code class="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">{card.short_id}</code>
+                        <span class="truncate text-slate-700 dark:text-slate-300">{card.title}</span>
+                      </div>
+                      <span class="shrink-0 text-[10px] text-slate-500">
+                        {fmtRelativeTime(card.updated_at, nowMs)}
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
           </div>
         </div>
-        {/if}
-      {/each}
+      {/if}
+
+      {#if showRightPane}
+        <BoardInspectorPane
+          card={selectedCard}
+          detail={initialDetail}
+          allCards={cards}
+          loading={appStore.boardCardDetailLoading}
+          {wide}
+          fullscreen={isFullscreen}
+          activeTab={inspectorTab}
+          onTabChange={(t) => (inspectorTab = t)}
+          onToggleFullscreen={() => setFullscreen(!isFullscreen)}
+          onBack={() => setHalfPane('left')}
+          onDiscuss={handleDiscussCard}
+        />
+      {/if}
     </div>
   {/if}
-</section>
 
-<svelte:window onkeydown={handleNewCardKeydown} />
-
-<!-- Card Detail Drawer/Modal -->
-<BoardCardDetailModal />
-
-<!-- New Card Modal -->
-{#if showNewCardModal}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="new-card-title"
-    tabindex="-1"
-    onclick={handleNewCardBackdropClick}
-    onkeydown={handleNewCardKeydown}
-    class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm dark:bg-slate-950/80"
+  <!-- New Card Modal (reusable Modal primitive) -->
+  <Modal
+    open={showNewCardModal}
+    onClose={() => (showNewCardModal = false)}
+    ariaLabel="Create Work Board card"
+    maxWidthClass="max-w-lg"
   >
-    <form
-      onsubmit={submitNewCard}
-      class="w-full max-w-lg space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
-    >
+    {#snippet header()}
       <div class="flex items-center justify-between">
-        <h2 id="new-card-title" class="text-sm font-semibold text-slate-900 dark:text-slate-100">
-          Create Board Card
-        </h2>
+        <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">New Work Board Card</h2>
         <button
           type="button"
           onclick={() => (showNewCardModal = false)}
-          class="text-xs text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+          class="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-white"
         >
           ✕
         </button>
       </div>
+    {/snippet}
 
-      <label class="block space-y-1 text-xs">
+    <form onsubmit={submitNewCard} class="space-y-3 text-xs">
+      <label class="block space-y-1">
         <span class="font-medium text-slate-700 dark:text-slate-300">Title</span>
         <input
           type="text"
           required
           bind:value={newTitle}
-          placeholder="Concise task title"
-          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          placeholder="Concise task title…"
+          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
         />
       </label>
 
-      <label class="block space-y-1 text-xs">
-        <span class="font-medium text-slate-700 dark:text-slate-300">Description (Markdown)</span>
+      <label class="block space-y-1">
+        <span class="font-medium text-slate-700 dark:text-slate-300">Description</span>
         <textarea
           rows="4"
           required
           bind:value={newDescription}
-          placeholder="Goal, acceptance criteria, and constraints…"
-          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          placeholder="Scope, goals, acceptance criteria…"
+          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
         ></textarea>
       </label>
 
-      <div class="grid grid-cols-3 gap-2 text-xs">
+      <div class="grid grid-cols-3 gap-2">
         <label class="space-y-1">
           <span class="font-medium text-slate-700 dark:text-slate-300">Privacy Scope</span>
           <select
             bind:value={newScope}
-            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           >
             <option value="private_required">Private (Local)</option>
-            <option value="non_private">Non-Private</option>
+            <option value="non_private">Hybrid (Cloud)</option>
           </select>
         </label>
-
         <label class="space-y-1">
-          <span class="font-medium text-slate-700 dark:text-slate-300">Initial Column</span>
+          <span class="font-medium text-slate-700 dark:text-slate-300">Initial Lane</span>
           <select
             bind:value={newStatus}
-            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           >
             <option value="backlog">Backlog</option>
             <option value="ideas">Ideas</option>
           </select>
         </label>
-
         <label class="space-y-1">
-          <span class="font-medium text-slate-700 dark:text-slate-300">Risk Level</span>
+          <span class="font-medium text-slate-700 dark:text-slate-300">Risk</span>
           <select
             bind:value={newRisk}
-            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
           >
             <option value="low">Low</option>
             <option value="high">High</option>
@@ -937,32 +1296,32 @@
         </label>
       </div>
 
-      <label class="block space-y-1 text-xs">
-        <span class="font-medium text-slate-700 dark:text-slate-300">Repo Path (optional)</span>
+      <label class="block space-y-1">
+        <span class="font-medium text-slate-700 dark:text-slate-300">Repository Path (optional)</span>
         <input
           type="text"
           bind:value={newRepoPath}
           placeholder="/path/to/repo"
-          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
         />
       </label>
 
-      <div class="flex justify-end gap-2 pt-2">
+      <div class="flex justify-end gap-2 pt-1">
         <button
           type="button"
           onclick={() => (showNewCardModal = false)}
-          class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
         >
           Cancel
         </button>
         <button
           type="submit"
           disabled={creating}
-          class="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+          class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
         >
           {creating ? 'Creating…' : 'Create Card'}
         </button>
       </div>
     </form>
-  </div>
-{/if}
+  </Modal>
+</section>

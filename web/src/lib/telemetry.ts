@@ -694,3 +694,182 @@ export function flattenTelemetryBuckets(
   walk(buckets, 0, '');
   return out;
 }
+
+export type FormalLifecycleState =
+  | 'running'
+  | 'idle'
+  | 'waiting'
+  | 'standby'
+  | 'stalled'
+  | 'aborted'
+  | 'finished';
+
+const FORMAL_LIFECYCLE_SET = new Set<string>([
+  'running',
+  'idle',
+  'waiting',
+  'standby',
+  'stalled',
+  'aborted',
+  'finished',
+]);
+
+export function resolveFormalLifecycleState(
+  ag: Partial<AgentSession> & Record<string, unknown>,
+): FormalLifecycleState {
+  const rawLc = String(ag.lifecycle_state ?? '').trim().toLowerCase();
+  if (FORMAL_LIFECYCLE_SET.has(rawLc)) {
+    return rawLc as FormalLifecycleState;
+  }
+  if (typeof ag.stall_reason === 'string' && ag.stall_reason.trim().length > 0) {
+    return 'stalled';
+  }
+  const st = String(ag.status ?? '').trim().toLowerCase();
+  if (st === 'stalled') return 'stalled';
+  if (st === 'aborted' || st === 'cancelled') return 'aborted';
+  if (st === 'finished' || st === 'done' || st === 'completed' || st === 'succeeded') {
+    return 'finished';
+  }
+  if (st === 'waiting' || st === 'blocked') return 'waiting';
+  if (st === 'standby' || st === 'asleep' || st === 'stopped' || st === 'offline') {
+    return 'standby';
+  }
+  if (Boolean(ag.busy) || st === 'running' || st === 'busy' || st === 'working') {
+    return 'running';
+  }
+  return 'idle';
+}
+
+export interface SessionSteerability {
+  steerable: boolean;
+  steerTarget: string | null;
+}
+
+/**
+ * Strictly honor server-computed `steerable` & `steer_target` when provided by Wave 1 Gateway;
+ * fall back conservatively only for legacy test fixtures that omit those fields.
+ */
+export function resolveSessionSteerability(
+  ag: Partial<AgentSession> & Record<string, unknown>,
+): SessionSteerability {
+  if (typeof ag.steerable === 'boolean') {
+    const rawTarget = typeof ag.steer_target === 'string' ? ag.steer_target.trim() : '';
+    if (ag.steerable && rawTarget) {
+      return { steerable: true, steerTarget: rawTarget };
+    }
+    return { steerable: false, steerTarget: null };
+  }
+
+  const lc = resolveFormalLifecycleState(ag);
+  if (lc === 'standby' || lc === 'finished' || lc === 'aborted') {
+    return { steerable: false, steerTarget: null };
+  }
+  const status = String(ag.status ?? '').toLowerCase();
+  if (['stopped', 'offline', 'dead', 'disabled'].includes(status)) {
+    return { steerable: false, steerTarget: null };
+  }
+
+  const id = String(ag.id ?? '').trim();
+  const source = String(ag.source ?? '').trim();
+  const type = String(ag.type ?? '').trim().toLowerCase();
+  const title = String(ag.title ?? '').trim().toLowerCase();
+  const combined = `${id} ${source} ${type} ${title}`.toLowerCase();
+
+  if (
+    id.startsWith('agy:') ||
+    id.startsWith('dagu:') ||
+    type === 'workflow' ||
+    source.startsWith('dagu:') ||
+    source.toLowerCase() === 'pulse' ||
+    id.toLowerCase() === 'pulse' ||
+    type === 'cloud' ||
+    combined.includes('non-steerable')
+  ) {
+    return { steerable: false, steerTarget: null };
+  }
+
+  if (id.startsWith('session:')) {
+    return { steerable: true, steerTarget: id };
+  }
+  if (type === 'rpc') {
+    const name = source.startsWith('session:')
+      ? source.slice('session:'.length).trim()
+      : id.replace(/^session:/, '').trim();
+    return name ? { steerable: true, steerTarget: `session:${name}` } : { steerable: false, steerTarget: null };
+  }
+  if (id.startsWith('pid:') && !combined.includes('agy')) {
+    return { steerable: true, steerTarget: id };
+  }
+  if (
+    typeof ag.pid === 'number' &&
+    ag.pid > 0 &&
+    (type === 'interactive-terminal' || source.toLowerCase().includes('omp') || title.includes('omp'))
+  ) {
+    return { steerable: true, steerTarget: `pid:${ag.pid}` };
+  }
+  return { steerable: false, steerTarget: null };
+}
+
+/**
+ * Strictly enforce server-computed steerability on Live View payloads (`/ui/sessions/live/*`).
+ * Dagu workflow runs are ALWAYS non-steerable; RPC payloads must explicitly set
+ * `steerable === true` and a non-empty `steer_target` to enable the inline Steer Bar.
+ */
+export function resolveLivePayloadSteerability(
+  kind: 'dagu' | 'rpc',
+  payload: Record<string, unknown> | null | undefined,
+): SessionSteerability {
+  if (kind === 'dagu' || !payload) {
+    return { steerable: false, steerTarget: null };
+  }
+  const steerable = payload.steerable === true;
+  const target = typeof payload.steer_target === 'string' ? payload.steer_target.trim() : '';
+  if (steerable && target) {
+    return { steerable: true, steerTarget: target };
+  }
+  return { steerable: false, steerTarget: null };
+}
+
+/**
+ * Resolve managed `session:<name>` abort target for `POST /ui/sessions/abort`.
+ */
+export function resolveSessionAbortTarget(
+  ag: Partial<AgentSession> & Record<string, unknown>,
+): string | null {
+  const lc = resolveFormalLifecycleState(ag);
+  if (lc !== 'running' && lc !== 'stalled' && lc !== 'waiting') {
+    return null;
+  }
+  const id = String(ag.id ?? '').trim();
+  const source = String(ag.source ?? '').trim();
+  const type = String(ag.type ?? '').trim().toLowerCase();
+  if (
+    id.startsWith('agy:') ||
+    id.startsWith('dagu:') ||
+    type === 'workflow' ||
+    id.toLowerCase() === 'pulse'
+  ) {
+    return null;
+  }
+  if (id.startsWith('session:')) return id;
+  if (type === 'rpc') {
+    const name = source.startsWith('session:')
+      ? source.slice('session:'.length).trim()
+      : id.replace(/^session:/, '').trim();
+    return name ? `session:${name}` : null;
+  }
+  return null;
+}
+
+export function extractSessionContextMeta(
+  ag: Partial<AgentSession> & Record<string, unknown>,
+): { contextTokens: number | null; maxContextTokens: number | null } {
+  const ctx = typeof ag.context_tokens === 'number' && Number.isFinite(ag.context_tokens)
+    ? ag.context_tokens
+    : null;
+  const maxCtx =
+    typeof ag.max_context_tokens === 'number' && Number.isFinite(ag.max_context_tokens)
+      ? ag.max_context_tokens
+      : null;
+  return { contextTokens: ctx, maxContextTokens: maxCtx };
+}

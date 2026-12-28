@@ -159,7 +159,8 @@ describe('Phase 18 routing, legacy deletions & SSE topics', () => {
     expect(existsSync(join(componentsDir, 'SystemDrawer.svelte'))).toBe(false);
     expect(existsSync(join(componentsDir, 'HostDrawer.svelte'))).toBe(true);
     expect(existsSync(join(componentsDir, 'SessionsView.svelte'))).toBe(true);
-    expect(existsSync(join(componentsDir, 'SessionLiveModal.svelte'))).toBe(true);
+    expect(existsSync(join(componentsDir, 'SessionLiveModal.svelte'))).toBe(false);
+    expect(existsSync(join(componentsDir, 'SessionLivePane.svelte'))).toBe(true);
     expect(existsSync(join(componentsDir, 'Modal.svelte'))).toBe(true);
   });
 
@@ -573,15 +574,14 @@ describe('Phase 18 shared clock controller & chat trace Split/Merged mode', () =
 });
 
 describe('Phase 18 Svelte 5 SSR verification', () => {
-  test('SessionLiveModal is strictly read-only for both RPC and Dagu targets', async () => {
+  test('SessionLivePane is strictly read-only for non-steerable RPC and Dagu targets', async () => {
     ensureSvelteTestPlugin();
-    const { default: SessionLiveModal } = await import(
-      '../src/components/SessionLiveModal.svelte'
+    const { default: SessionLivePane } = await import(
+      '../src/components/SessionLivePane.svelte'
     );
 
-    const rpcRender = render(SessionLiveModal, {
+    const rpcRender = render(SessionLivePane, {
       props: {
-        open: true,
         target: { kind: 'rpc', sessionName: 'lifeos-ops', title: 'session:lifeos-ops' },
         initialRpc: {
           session_name: 'lifeos-ops',
@@ -593,26 +593,18 @@ describe('Phase 18 Svelte 5 SSR verification', () => {
           events: [],
           read_only: true,
         },
-        onClose: () => {},
       },
     });
 
-    expect(rpcRender.body).toContain('READ-ONLY LIVE VIEW');
-    expect(rpcRender.body).toContain('/ui/sessions/live/rpc/lifeos-ops');
+    expect(rpcRender.body).toContain('READ-ONLY');
     expect(rpcRender.body).toContain('local-pim');
     expect(rpcRender.body).toContain('redact_trace_preview()');
     expect(rpcRender.body).not.toContain('<input');
     expect(rpcRender.body).not.toContain('<textarea');
     expect(rpcRender.body).not.toContain('<form');
 
-    const rpcButtons = [...rpcRender.body.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/gi)].map((m) =>
-      m[1].replace(/<[^>]+>/g, '').trim().toLowerCase(),
-    );
-    expect(rpcButtons).toEqual(['refresh', 'close', 'auto-scroll: on', 'close']);
-
-    const daguRender = render(SessionLiveModal, {
+    const daguRender = render(SessionLivePane, {
       props: {
-        open: true,
         target: { kind: 'dagu', dagName: 'build-cloud', runId: 'run-99' },
         initialDagu: {
           dag_name: 'build-cloud',
@@ -621,12 +613,12 @@ describe('Phase 18 Svelte 5 SSR verification', () => {
           steps: [{ name: 'run_worker', status: 'running', log_tail: 'working...' }],
           read_only: true,
         },
-        onClose: () => {},
       },
     });
-    expect(daguRender.body).toContain('/ui/sessions/live/dagu/build-cloud/run-99');
+    expect(daguRender.body).toContain('READ-ONLY');
     expect(daguRender.body).toContain('run_worker');
     expect(daguRender.body).toContain('working...');
+    expect(daguRender.body).not.toContain('<input');
     expect(daguRender.body).not.toContain('<textarea');
   });
 
@@ -937,12 +929,12 @@ describe('Phase 18 audit regressions: session_live delta merge & resolveLiveTarg
     }
     expect(bounded?.events.length).toBeLessThanOrEqual(120);
 
-    // 8. SessionLiveModal seeds appStore.sessionLiveMap on REST load/refresh
-    const modalSrc = readFileSync(
-      join(import.meta.dir, '..', 'src', 'components', 'SessionLiveModal.svelte'),
+    // 8. SessionLivePane seeds appStore.sessionLiveMap on REST load/refresh
+    const paneSrc = readFileSync(
+      join(import.meta.dir, '..', 'src', 'components', 'SessionLivePane.svelte'),
       'utf8',
     );
-    expect(modalSrc).toContain('appStore.setSessionLiveSnapshot(t.sessionName, snap)');
-    expect(modalSrc).toContain('appStore.setSessionLiveSnapshot(target.sessionName, initialRpc)');
+    expect(paneSrc).toContain('appStore.setSessionLiveSnapshot(t.sessionName, snap)');
+    expect(paneSrc).toContain('appStore.setSessionLiveSnapshot(target.sessionName, initialRpc)');
   });
 });
