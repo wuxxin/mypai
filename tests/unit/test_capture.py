@@ -265,7 +265,7 @@ def test_capture_cli_end_to_end_and_cancel_exit_code(
 
     monkeypatch.setattr(cap_mod, "request_interactive_screenshot", _fake_request)
     monkeypatch.setattr(cap_mod, "upload_capture_to_gateway", _fake_upload)
-    monkeypatch.setattr(cap_mod, "resolve_attention_token", lambda *_a, **_kw: "tok")
+    monkeypatch.setattr(cap_mod, "resolve_capture_token", lambda *_a, **_kw: "tok")
 
     rc = capture_main(["--out", str(out_png), "--upload"])
     assert rc == 0

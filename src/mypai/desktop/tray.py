@@ -51,11 +51,11 @@ TRAY_STATE_ICONS: dict[TrayVisualState, str] = {
     "recording": "media-record-symbolic",
 }
 
-# Stable DBusMenu item IDs matching approved wireframe 06
+# Stable DBusMenu item IDs pointing cleanly to mypai-dropdown / WebUI (zero legacy attention GUI)
 MENU_ID_ROOT = 0
-MENU_ID_ATTENTION = 1
-MENU_ID_BOARD = 2
-MENU_ID_CHAT = 3
+MENU_ID_DROPDOWN = 1
+MENU_ID_INBOX = 2
+MENU_ID_BOARD = 3
 MENU_ID_CAPTURE = 4
 MENU_ID_SEP_1 = 5
 MENU_ID_CAPTURE_WISH = 6
@@ -67,6 +67,7 @@ MENU_ID_SEP_2 = 14
 MENU_ID_WEBUI = 20
 MENU_ID_DICTATE = 21
 MENU_ID_VOICE_NOTE = 22
+MENU_ID_VOICE_LIVE = 23
 
 ROUTING_MENU_ID_TO_MODE: dict[int, RoutingMode] = {
     MENU_ID_ROUTING_AUTO: "auto",
@@ -87,12 +88,12 @@ _WATCHER_ABSENT_ERRORS: frozenset[str] = frozenset(
 __all__ = [
     "DBUSMENU_INTERFACE",
     "DBUSMENU_OBJECT_PATH",
-    "MENU_ID_ATTENTION",
     "MENU_ID_BOARD",
     "MENU_ID_CAPTURE",
     "MENU_ID_CAPTURE_WISH",
-    "MENU_ID_CHAT",
     "MENU_ID_DICTATE",
+    "MENU_ID_DROPDOWN",
+    "MENU_ID_INBOX",
     "MENU_ID_ROOT",
     "MENU_ID_ROUTING_AUTO",
     "MENU_ID_ROUTING_DESKTOP",
@@ -100,6 +101,7 @@ __all__ = [
     "MENU_ID_ROUTING_MOBILE",
     "MENU_ID_SEP_1",
     "MENU_ID_SEP_2",
+    "MENU_ID_VOICE_LIVE",
     "MENU_ID_VOICE_NOTE",
     "MENU_ID_WEBUI",
     "ROUTING_MENU_ID_TO_MODE",
@@ -127,11 +129,15 @@ class TrayState:
 
     attention_count: int = 0
     urgent_count: int = 0
+    ap_count: int = 0
+    ak_count: int = 0
+    in_count: int = 0
     routing_mode: RoutingMode = "auto"
     preferred_channel: str = "desktop"
     desktop_dnd: bool = False
     recording: bool = False
     voice_note_recording: bool = False
+    working: bool = False
 
     def visual_state(self) -> TrayVisualState:
         return resolve_visual_state(self)
@@ -144,7 +150,9 @@ class TrayState:
 class TrayCallbacks:
     """Async action callbacks invoked when the user activates the SNI icon or DBusMenu items."""
 
-    on_open_attention: Callable[[], Awaitable[Any]] | None = None
+    on_toggle_dropdown: Callable[[], Awaitable[Any]] | None = None
+    on_open_inbox_dropdown: Callable[[], Awaitable[Any]] | None = None
+    on_open_voice_live: Callable[[], Awaitable[Any]] | None = None
     on_open_webui: Callable[[str], Awaitable[Any]] | None = None
     on_capture_screen: Callable[[], Awaitable[Any]] | None = None
     on_capture_wish: Callable[[], Awaitable[Any]] | None = None
@@ -213,12 +221,18 @@ def build_menu_items(state: TrayState) -> list[tuple[int, dict[str, Any]]]:
     dictate_label = (
         "Stop Dictation (Ctrl+Alt+Space)" if state.recording else "Dictate (Ctrl+Alt+Space)"
     )
-    voice_note_label = "Stop Voice Note" if state.voice_note_recording else "Record Voice Note"
+    voice_note_label = (
+        "Stop Voice Note (Super+Shift+E)"
+        if state.voice_note_recording
+        else "Record Voice Note (Super+Shift+E)"
+    )
+    open_count = max(0, int(state.attention_count))
+    inbox_label = f"Approvals & Inbox ({open_count})" if open_count > 0 else "Approvals & Inbox"
     items: list[tuple[int, dict[str, Any]]] = [
         (
-            MENU_ID_ATTENTION,
+            MENU_ID_DROPDOWN,
             {
-                "label": f"Attention Queue ({max(0, int(state.attention_count))})",
+                "label": "Unified Chat (Super+Shift+Y)",
                 "enabled": True,
                 "visible": True,
                 "icon-name": "dialog-warning-symbolic"
@@ -227,17 +241,18 @@ def build_menu_items(state: TrayState) -> list[tuple[int, dict[str, Any]]]:
             },
         ),
         (
-            MENU_ID_BOARD,
+            MENU_ID_INBOX,
             {
-                "label": "Work Board",
+                "label": inbox_label,
                 "enabled": True,
                 "visible": True,
+                "icon-name": "mail-unread-symbolic" if open_count > 0 else "mypai-symbolic",
             },
         ),
         (
-            MENU_ID_CHAT,
+            MENU_ID_BOARD,
             {
-                "label": "Principal Chat",
+                "label": "Work Board",
                 "enabled": True,
                 "visible": True,
             },
@@ -316,7 +331,7 @@ def build_menu_items(state: TrayState) -> list[tuple[int, dict[str, Any]]]:
         (
             MENU_ID_WEBUI,
             {
-                "label": "Open WebUI",
+                "label": "Open Full Browser",
                 "enabled": True,
                 "visible": True,
             },
@@ -341,6 +356,15 @@ def build_menu_items(state: TrayState) -> list[tuple[int, dict[str, Any]]]:
                 "icon-name": "media-record-symbolic"
                 if state.voice_note_recording
                 else "audio-input-microphone-symbolic",
+            },
+        ),
+        (
+            MENU_ID_VOICE_LIVE,
+            {
+                "label": "Live Voice Chat (Super+Shift+C)",
+                "enabled": True,
+                "visible": True,
+                "icon-name": "audio-headset-symbolic",
             },
         ),
     ]
@@ -475,7 +499,7 @@ def _create_dbus_interfaces(tray: StatusNotifierTray) -> tuple[Any, Any]:
         @_dbus_sig(x="i", y="i")
         def Activate(self, x: int, y: int) -> None:
             del x, y
-            tray.dispatch_menu_click(MENU_ID_ATTENTION)
+            tray.dispatch_menu_click(MENU_ID_DROPDOWN)
 
         @method()
         @_dbus_sig(x="i", y="i")
@@ -756,19 +780,19 @@ class StatusNotifierTray:
 
     async def handle_menu_click(self, item_id: int) -> bool:
         """Execute the bridge action mapped to *item_id*. Returns True if handled."""
-        if item_id == MENU_ID_ATTENTION:
-            if self._callbacks.on_open_attention is not None:
-                await self._callbacks.on_open_attention()
+        if item_id == MENU_ID_DROPDOWN:
+            if self._callbacks.on_toggle_dropdown is not None:
+                await self._callbacks.on_toggle_dropdown()
+                return True
+            return False
+        if item_id == MENU_ID_INBOX:
+            if self._callbacks.on_open_inbox_dropdown is not None:
+                await self._callbacks.on_open_inbox_dropdown()
                 return True
             return False
         if item_id == MENU_ID_BOARD:
             if self._callbacks.on_open_webui is not None:
                 await self._callbacks.on_open_webui("/ui#/board")
-                return True
-            return False
-        if item_id == MENU_ID_CHAT:
-            if self._callbacks.on_open_webui is not None:
-                await self._callbacks.on_open_webui("/ui#/chat")
                 return True
             return False
         if item_id == MENU_ID_CAPTURE:
@@ -789,7 +813,7 @@ class StatusNotifierTray:
             return False
         if item_id == MENU_ID_WEBUI:
             if self._callbacks.on_open_webui is not None:
-                await self._callbacks.on_open_webui("/ui")
+                await self._callbacks.on_open_webui("/ui#/chat")
                 return True
             return False
         if item_id == MENU_ID_DICTATE:
@@ -802,6 +826,11 @@ class StatusNotifierTray:
                 await self._callbacks.on_toggle_voice_note()
                 return True
             return False
+        if item_id == MENU_ID_VOICE_LIVE:
+            if self._callbacks.on_open_voice_live is not None:
+                await self._callbacks.on_open_voice_live()
+                return True
+            return False
         return False
 
     def update_state(
@@ -809,11 +838,15 @@ class StatusNotifierTray:
         *,
         attention_count: int | None = None,
         urgent_count: int | None = None,
+        ap_count: int | None = None,
+        ak_count: int | None = None,
+        in_count: int | None = None,
         routing_mode: RoutingMode | None = None,
         preferred_channel: str | None = None,
         desktop_dnd: bool | None = None,
         recording: bool | None = None,
         voice_note_recording: bool | None = None,
+        working: bool | None = None,
     ) -> TrayState:
         """Update non-PII tray state and emit SNI/DBusMenu D-Bus signals if changed."""
         prev = self._state
@@ -824,6 +857,9 @@ class StatusNotifierTray:
             urgent_count=max(0, int(urgent_count))
             if urgent_count is not None
             else prev.urgent_count,
+            ap_count=max(0, int(ap_count)) if ap_count is not None else prev.ap_count,
+            ak_count=max(0, int(ak_count)) if ak_count is not None else prev.ak_count,
+            in_count=max(0, int(in_count)) if in_count is not None else prev.in_count,
             routing_mode=routing_mode if routing_mode is not None else prev.routing_mode,
             preferred_channel=preferred_channel
             if preferred_channel is not None
@@ -833,6 +869,7 @@ class StatusNotifierTray:
             voice_note_recording=bool(voice_note_recording)
             if voice_note_recording is not None
             else prev.voice_note_recording,
+            working=bool(working) if working is not None else prev.working,
         )
         if nxt == prev:
             return self._state

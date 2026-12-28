@@ -112,8 +112,8 @@ def test_install_check_remove_idempotent_and_preserves_user_shortcuts(
     fake_home = tmp_path / "home"
     bin_dir = fake_home / ".local" / "bin"
     bin_dir.mkdir(parents=True)
-    attn_bin = bin_dir / "mypai-attention"
-    attn_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    dd_bin = bin_dir / "mypai-dropdown"
+    dd_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(fake_home))
 
     existing_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
@@ -139,13 +139,13 @@ def test_install_check_remove_idempotent_and_preserves_user_shortcuts(
     assert inst1.ok is True
     assert inst1.installed is True
     assert inst1.changed is True
-    assert inst1.command == str(attn_bin)
+    assert inst1.command == f"{dd_bin} --toggle"
     assert inst1.command_exists is True
     assert store.custom_keybindings == [existing_path, DEFAULT_ENTRY_PATH]
     assert store.entries[existing_path]["binding"] == "<Control><Alt>t"
     assert store.entries[DEFAULT_ENTRY_PATH] == {
         "name": DEFAULT_NAME,
-        "command": str(attn_bin),
+        "command": f"{dd_bin} --toggle",
         "binding": DEFAULT_BINDING,
     }
 
@@ -194,7 +194,7 @@ def test_install_refuses_to_clobber_conflicting_user_binding(
             existing_path: {
                 "name": "User Action",
                 "command": "/usr/bin/true",
-                "binding": "<Super><Shift>A",  # case-insensitive conflict with <Super><Shift>a
+                "binding": "<Super><Shift>Y",  # case-insensitive conflict with <Super><Shift>y
             }
         },
     )

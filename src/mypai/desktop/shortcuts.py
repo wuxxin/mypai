@@ -4,13 +4,15 @@ Registers MyPAI's locked left-hand German QWERTZ global shortcuts via
 ``org.freedesktop.portal.GlobalShortcuts`` over the host session D-Bus
 (persisted across logins by the GNOME portal store, visible in GNOME Settings):
 
-- ``Left Super + Left Shift + A`` (``mypai-attention``) -> open/focus ``mypai-attention``
-- ``Left Super + Left Shift + S`` (``mypai-capture``) -> ``mypai-capture``
-- ``Left Super + Left Shift + W`` (``mypai-board``) -> ``mypai-ui-open /ui#/board``
-- ``Left Super + Left Shift + D`` (``mypai-chat``) -> ``mypai-ui-open /ui#/chat``
-- ``Left Super + Left Shift + X`` (``mypai-sessions``) -> ``mypai-ui-open /ui#/sessions``
-- ``Left Super + Left Shift + Y`` (``mypai-biofeedback``) -> on-demand ``(Bio)-Feedback`` A2UI check-in + focus ``mypai-attention``
-- ``Ctrl + Alt + Space`` (``mypai-dictation``) -> toggle voice dictation
+- ``Super+Shift+Y`` (``mypai-chat-dropdown``) -> Toggle GNOME Quake Unified Chat Dropdown
+- ``Super+Shift+A`` (``mypai-inbox-dropdown``) -> Open Quake Dropdown focused on Approvals/Inbox
+- ``Super+Shift+D`` (``mypai-chat-browser``) -> Open/focus full-browser Unified Chat (``#/chat``)
+- ``Super+Shift+W`` (``mypai-board``) -> Open Work Board (``#/board``)
+- ``Super+Shift+S`` (``mypai-capture``) -> Interactive Screen Capture (``mypai-capture``)
+- ``Super+Shift+X`` (``mypai-sessions``) -> Open Sessions & Telemetry (``#/sessions``)
+- ``Ctrl+Alt+Space`` (``mypai-dictation``) -> Voice Mode 1: Dictate, Clean & Paste
+- ``Super+Shift+E`` (``mypai-voice-note``) -> Voice Mode 2: Inbound Voice Note (auto-pops Quake on ``chat``)
+- ``Super+Shift+C`` (``mypai-voice-live``) -> Voice Mode 3: Live Voice Chat / Coaching (Quake Audio Dock)
 
 ``Q`` is never bound (zero accidental window-close risk).
 """
@@ -52,13 +54,15 @@ SHORTCUT_MATCH_RULES: tuple[str, ...] = (
     PORTAL_SHORTCUTS_CHANGED_MATCH_RULE,
 )
 
-SHORTCUT_ID_ATTENTION = "mypai-attention"
-SHORTCUT_ID_CAPTURE = "mypai-capture"
+SHORTCUT_ID_CHAT_DROPDOWN = "mypai-chat-dropdown"
+SHORTCUT_ID_INBOX_DROPDOWN = "mypai-inbox-dropdown"
+SHORTCUT_ID_CHAT_BROWSER = "mypai-chat-browser"
 SHORTCUT_ID_BOARD = "mypai-board"
-SHORTCUT_ID_CHAT = "mypai-chat"
+SHORTCUT_ID_CAPTURE = "mypai-capture"
 SHORTCUT_ID_SESSIONS = "mypai-sessions"
-SHORTCUT_ID_BIOFEEDBACK = "mypai-biofeedback"
 SHORTCUT_ID_DICTATION = "mypai-dictation"
+SHORTCUT_ID_VOICE_NOTE = "mypai-voice-note"
+SHORTCUT_ID_VOICE_LIVE = "mypai-voice-live"
 
 
 @dataclass(frozen=True)
@@ -74,18 +78,25 @@ class PortalShortcutSpec:
 
 LOCKED_SHORTCUTS: tuple[PortalShortcutSpec, ...] = (
     PortalShortcutSpec(
-        shortcut_id=SHORTCUT_ID_ATTENTION,
-        description="MyPAI Quick Attention",
+        shortcut_id=SHORTCUT_ID_CHAT_DROPDOWN,
+        description="MyPAI Toggle Quake Unified Chat",
+        preferred_trigger="LOGO+SHIFT+y",
+        gsettings_binding="<Super><Shift>y",
+        human_label="Super+Shift+Y",
+    ),
+    PortalShortcutSpec(
+        shortcut_id=SHORTCUT_ID_INBOX_DROPDOWN,
+        description="MyPAI Approvals & Actionable Inbox",
         preferred_trigger="LOGO+SHIFT+a",
         gsettings_binding="<Super><Shift>a",
         human_label="Super+Shift+A",
     ),
     PortalShortcutSpec(
-        shortcut_id=SHORTCUT_ID_CAPTURE,
-        description="MyPAI Screen Capture",
-        preferred_trigger="LOGO+SHIFT+s",
-        gsettings_binding="<Super><Shift>s",
-        human_label="Super+Shift+S",
+        shortcut_id=SHORTCUT_ID_CHAT_BROWSER,
+        description="MyPAI Unified Chat (Browser)",
+        preferred_trigger="LOGO+SHIFT+d",
+        gsettings_binding="<Super><Shift>d",
+        human_label="Super+Shift+D",
     ),
     PortalShortcutSpec(
         shortcut_id=SHORTCUT_ID_BOARD,
@@ -95,11 +106,11 @@ LOCKED_SHORTCUTS: tuple[PortalShortcutSpec, ...] = (
         human_label="Super+Shift+W",
     ),
     PortalShortcutSpec(
-        shortcut_id=SHORTCUT_ID_CHAT,
-        description="MyPAI Principal Chat",
-        preferred_trigger="LOGO+SHIFT+d",
-        gsettings_binding="<Super><Shift>d",
-        human_label="Super+Shift+D",
+        shortcut_id=SHORTCUT_ID_CAPTURE,
+        description="MyPAI Screen Capture",
+        preferred_trigger="LOGO+SHIFT+s",
+        gsettings_binding="<Super><Shift>s",
+        human_label="Super+Shift+S",
     ),
     PortalShortcutSpec(
         shortcut_id=SHORTCUT_ID_SESSIONS,
@@ -109,18 +120,25 @@ LOCKED_SHORTCUTS: tuple[PortalShortcutSpec, ...] = (
         human_label="Super+Shift+X",
     ),
     PortalShortcutSpec(
-        shortcut_id=SHORTCUT_ID_BIOFEEDBACK,
-        description="MyPAI (Bio)-Feedback Check-In",
-        preferred_trigger="LOGO+SHIFT+y",
-        gsettings_binding="<Super><Shift>y",
-        human_label="Super+Shift+Y",
-    ),
-    PortalShortcutSpec(
         shortcut_id=SHORTCUT_ID_DICTATION,
-        description="MyPAI Voice Dictation",
+        description="MyPAI Dictate, Clean & Paste",
         preferred_trigger="CTRL+ALT+space",
         gsettings_binding="<Control><Alt>space",
         human_label="Ctrl+Alt+Space",
+    ),
+    PortalShortcutSpec(
+        shortcut_id=SHORTCUT_ID_VOICE_NOTE,
+        description="MyPAI Inbound Voice Note",
+        preferred_trigger="LOGO+SHIFT+e",
+        gsettings_binding="<Super><Shift>e",
+        human_label="Super+Shift+E",
+    ),
+    PortalShortcutSpec(
+        shortcut_id=SHORTCUT_ID_VOICE_LIVE,
+        description="MyPAI Live Voice Chat & Coaching",
+        preferred_trigger="LOGO+SHIFT+c",
+        gsettings_binding="<Super><Shift>c",
+        human_label="Super+Shift+C",
     ),
 )
 
@@ -133,13 +151,15 @@ __all__ = [
     "PORTAL_REQUEST_INTERFACE",
     "PORTAL_SESSION_INTERFACE",
     "PortalShortcutSpec",
-    "SHORTCUT_ID_ATTENTION",
-    "SHORTCUT_ID_BIOFEEDBACK",
     "SHORTCUT_ID_BOARD",
     "SHORTCUT_ID_CAPTURE",
-    "SHORTCUT_ID_CHAT",
+    "SHORTCUT_ID_CHAT_BROWSER",
+    "SHORTCUT_ID_CHAT_DROPDOWN",
     "SHORTCUT_ID_DICTATION",
+    "SHORTCUT_ID_INBOX_DROPDOWN",
     "SHORTCUT_ID_SESSIONS",
+    "SHORTCUT_ID_VOICE_LIVE",
+    "SHORTCUT_ID_VOICE_NOTE",
     "SHORTCUT_MATCH_RULES",
     "build_bind_shortcuts_payload",
 ]
