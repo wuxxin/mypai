@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mypai.gateway.backends import ChatController
@@ -21,8 +23,18 @@ from mypai.gateway.rpc_session_base import (
     TurnStatus,
     bind_router_client_id,
     format_peer_envelope,
+    is_agy_backend,
     normalize_turn_status,
     sanitize_peer_sender,
+)
+from mypai.gateway.watchdog import (
+    SessionKindClass,
+    SessionLifecycleState,
+    SessionStallWatchdog,
+    WatchdogActionResult,
+    WatchdogConfig,
+    WatchdogTarget,
+    enrich_session_status,
 )
 from mypai.rpc.process import RPC_UNHANDLED_DIALOG_METHODS
 
@@ -120,6 +132,7 @@ class DisabledSessionEntry:
         return False
 
     def status(self) -> dict[str, Any]:
+        is_agy = is_agy_backend(self._spec)
         return {
             "name": self._spec.name,
             "kind": self._spec.kind,
@@ -132,6 +145,15 @@ class DisabledSessionEntry:
             "restart_count": 0,
             "state": "disabled",
             "lifecycle": "disabled",
+            "lifecycle_state": SessionLifecycleState.STANDBY.value,
+            "stall_reason": None,
+            "context_tokens": 0,
+            "max_context_tokens": None,
+            "idle_standby_remaining_seconds": None,
+            "steerable": False,
+            "steer_target": None,
+            "backend": "headless-agy" if is_agy else "omp-rpc",
+            "lane": "cloud" if is_agy else "local",
             "active": False,
             "busy": False,
             "cwd": str(self._spec.cwd),
@@ -174,6 +196,10 @@ class DisabledSessionEntry:
         return {
             "session_name": self._spec.name,
             "status": "disabled",
+            "lifecycle_state": SessionLifecycleState.STANDBY.value,
+            "stall_reason": None,
+            "steerable": False,
+            "steer_target": None,
             "active_turn_id": None,
             "started_at": None,
             "thinking_preview": "",
@@ -193,7 +219,7 @@ class DisabledSessionEntry:
 
 
 class ManagedAgentSession(BaseRpcSession):
-    """Headless named RPC session (`kind: agent`, e.g. lifeos-ops) inheriting BaseRpcSession."""
+    """Headless named RPC session (`kind: agent`, e.g. lifeos-ops, agy-ops) inheriting BaseRpcSession."""
 
     def __init__(
         self,
@@ -203,6 +229,9 @@ class ManagedAgentSession(BaseRpcSession):
         db: GatewayDatabase | None = None,
         cmd_override: list[str] | None = None,
         event_bus: UiEventBus | None = None,
+        max_context_tokens: int | None = None,
+        auto_reset_on_caller_switch: bool | None = None,
+        watchdog: SessionStallWatchdog | None = None,
     ) -> None:
         super().__init__(
             config,
@@ -211,10 +240,29 @@ class ManagedAgentSession(BaseRpcSession):
             cmd_override=cmd_override,
             event_bus=event_bus,
             bind_client_id=True,
+            max_context_tokens=max_context_tokens,
         )
         self._active_turn_id: str | None = None
         self._turn_text: str = ""
         self._turn_saw_activity: bool = False
+        self._watchdog: SessionStallWatchdog | None = watchdog
+        raw_auto_reset = (
+            auto_reset_on_caller_switch
+            if auto_reset_on_caller_switch is not None
+            else getattr(session_config, "auto_reset_on_caller_switch", None)
+        )
+        if raw_auto_reset is None:
+            raw_auto_reset = session_config.name in ("lifeos-ops", "agy-ops") or (
+                session_config.name.endswith("-ops")
+            )
+        self._auto_reset_on_caller_switch: bool = bool(raw_auto_reset)
+
+    @property
+    def auto_reset_on_caller_switch(self) -> bool:
+        return self._auto_reset_on_caller_switch
+
+    def set_watchdog(self, watchdog: SessionStallWatchdog | None) -> None:
+        self._watchdog = watchdog
 
     async def start(self) -> None:
         return None
@@ -225,9 +273,25 @@ class ManagedAgentSession(BaseRpcSession):
             await self.close_session(reason="shutdown")
         await self._cancel_bg_tasks()
 
+    async def reset_context(self, *, reason: str = "context_reset") -> dict[str, Any]:
+        """Close the warm subprocess and clear context state so the next turn starts fresh."""
+        res = await self.close_session(reason=reason)
+        self._context_tokens = 0
+        self._active_caller = None
+        self._context_reset_count += 1
+        self._last_reset_reason = reason
+        return {"reset": True, "reason": reason, **res}
+
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
         del prev_state
         self._remove_turn_context_file()
+        self._stall_reason = None
+        self._waiting_on_principal = False
+        self._context_tokens = 0
+        self._active_caller = None
+        self._turn_started_at = None
+        self._last_turn_activity_at = None
+        self._last_turn_activity_mono = None
         self._publish_session_state(reason="crash")
         self._settle_turn_future(
             {
@@ -242,8 +306,18 @@ class ManagedAgentSession(BaseRpcSession):
         self._observe_frame_durable_telemetry(frame)
         self._observe_live_trace_frame(frame)
         ftype = frame.get("type")
-        if ftype in ("agent_start", "message_start", "message_update", "tool_execution_start"):
+        if ftype in (
+            "agent_start",
+            "message_start",
+            "message_update",
+            "tool_execution_start",
+            "tool_execution_update",
+            "tool_execution_end",
+            "stream_event",
+            "assistant",
+        ):
             self._rpc.busy = True
+            self.touch_turn_activity()
             self._publish_session_state(reason="busy")
             self._turn_saw_activity = True
             self._rpc.touch_activity()
@@ -254,23 +328,58 @@ class ManagedAgentSession(BaseRpcSession):
                     partial = "".join(self._turn_stream_chunks)
                     self._turn_text = partial
                     self._turns.update_partial(self._active_turn_id, partial)
+            elif ftype in ("assistant", "stream_event"):
+                text = self._extract_frame_assistant_text(frame)
+                if not text and isinstance(frame.get("text"), str):
+                    text = frame["text"]
+                if not text and isinstance(frame.get("delta"), str):
+                    self._turn_stream_chunks.append(frame["delta"])
+                    text = "".join(self._turn_stream_chunks)
+                if text:
+                    self._turn_text = text
+                    self._turns.update_partial(self._active_turn_id, text)
         elif ftype == "message_end":
             self._turn_saw_activity = True
+            self.touch_turn_activity()
             text = self._extract_frame_assistant_text(frame)
             if text:
                 self._turn_text = text
                 self._turns.update_partial(self._active_turn_id, text)
         elif ftype == "aborted":
             self._rpc.busy = False
+            self._stall_reason = None
             self._publish_session_state(reason="aborted")
             self._rpc.touch_activity()
             self._rpc.reset_idle_timer()
             self._settle_turn_future({"status": "aborted", "text": self._turn_text})
+        elif ftype == "result":
+            # agy stream-json terminal result frame
+            self._rpc.busy = False
+            self._stall_reason = None
+            self._publish_session_state(reason="turn_end")
+            self._rpc.touch_activity()
+            self._rpc.reset_idle_timer()
+            result_text = str(frame.get("result") or self._turn_text or "")
+            if result_text:
+                self._turn_text = result_text
+            is_err = bool(frame.get("is_error") or frame.get("error"))
+            raw_err = frame.get("error")
+            err = str(raw_err.get("message") or raw_err) if isinstance(raw_err, dict) else raw_err
+            self._settle_turn_future(
+                {
+                    "status": "error"
+                    if is_err
+                    else ("aborted" if self._turn_aborted else "completed"),
+                    "text": self._turn_text,
+                    "error": err,
+                }
+            )
         elif ftype == "prompt_result":
             req_id = frame.get("id")
             if self._turn_req_id and req_id and req_id != self._turn_req_id:
                 return
             self._rpc.busy = False
+            self._stall_reason = None
             self._publish_session_state(reason="turn_end")
             self._rpc.touch_activity()
             self._rpc.reset_idle_timer()
@@ -292,6 +401,7 @@ class ManagedAgentSession(BaseRpcSession):
             and self._turn_saw_activity
         ):
             self._rpc.busy = False
+            self._stall_reason = None
             self._publish_session_state(reason="turn_end")
             self._rpc.touch_activity()
             self._rpc.reset_idle_timer()
@@ -313,6 +423,7 @@ class ManagedAgentSession(BaseRpcSession):
             req_id = frame.get("id")
             if self._turn_req_id and req_id == self._turn_req_id:
                 self._rpc.busy = False
+                self._stall_reason = None
                 self._publish_session_state(reason="error")
                 self._settle_turn_future(
                     {
@@ -322,22 +433,121 @@ class ManagedAgentSession(BaseRpcSession):
                     }
                 )
 
+    async def _maybe_auto_reset_before_turn(self, caller_id: str | None) -> str | None:
+        """Reset ops session context on caller switch or context token overflow (caller holds _lock)."""
+        if not self.is_active:
+            return None
+
+        reset_reason: str | None = None
+        if (
+            self._auto_reset_on_caller_switch
+            and self._active_caller is not None
+            and caller_id is not None
+            and caller_id != self._active_caller
+        ):
+            reset_reason = f"caller_switch:{self._active_caller}->{caller_id}"
+        elif (
+            self._max_context_tokens is not None
+            and self._max_context_tokens > 0
+            and self._context_tokens > self._max_context_tokens
+        ):
+            reset_reason = f"max_context_tokens:{self._context_tokens}>{self._max_context_tokens}"
+
+        if reset_reason is None:
+            return None
+
+        log.info("Auto-resetting ops session %s (%s)", self.name, reset_reason)
+        await self._rpc.shutdown_eof(reason="auto-reset")
+        self._live_trace.clear()
+        self._context_tokens = 0
+        self._stall_reason = None
+        self._waiting_on_principal = False
+        self._context_reset_count += 1
+        self._last_reset_reason = reset_reason
+        self._publish_session_state(reason="auto_reset")
+        return reset_reason
+
+    async def _await_turn_with_watchdog(
+        self,
+        done_fut: asyncio.Future[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Await turn settlement respecting configurable turn inactivity timeout & hard safety ceiling."""
+        turn_timeout = self.turn_timeout_seconds
+        hard_ceiling = self.hard_turn_timeout_seconds
+        turn_start_mono = time.monotonic()
+        self._last_turn_activity_mono = turn_start_mono
+        poll_slice = min(1.0, max(0.02, turn_timeout / 4.0))
+        escalated_this_turn = False
+
+        while not done_fut.done():
+            now_mono = time.monotonic()
+            last_act = self._last_turn_activity_mono or turn_start_mono
+            inactivity_s = max(0.0, now_mono - last_act)
+            elapsed_s = max(0.0, now_mono - turn_start_mono)
+
+            if inactivity_s >= turn_timeout and not escalated_this_turn:
+                escalated_this_turn = True
+                self.mark_stalled("turn_inactivity_timeout")
+                if self._watchdog is not None:
+                    await self._watchdog.evaluate_target(
+                        self.watchdog_target(),
+                        on_mark_stalled=lambda _tid, r: self.mark_stalled(r),
+                    )
+
+            if hard_ceiling > 0 and max(inactivity_s, elapsed_s) >= hard_ceiling:
+                log.warning(
+                    "%s exceeded hard turn ceiling (elapsed=%.1fs, inactivity=%.1fs, ceiling=%.1fs); auto-aborting",
+                    self.name,
+                    elapsed_s,
+                    inactivity_s,
+                    hard_ceiling,
+                )
+                await self.abort()
+                if not done_fut.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(done_fut), timeout=1.5)
+                    except TimeoutError:
+                        await self._rpc.shutdown_eof(reason="timeout")
+                return {
+                    "status": "error",
+                    "text": self._turn_text,
+                    "error": (
+                        f"Turn auto-aborted at hard safety ceiling ({hard_ceiling:.1f}s; "
+                        f"stall_reason={self._stall_reason or 'hard_ceiling_exceeded'})"
+                    ),
+                }
+
+            remaining_to_stall = (
+                max(0.01, turn_timeout - inactivity_s) if not escalated_this_turn else poll_slice
+            )
+            remaining_to_hard = max(0.01, hard_ceiling - max(inactivity_s, elapsed_s))
+            wait_for = min(poll_slice, remaining_to_stall, remaining_to_hard)
+            try:
+                return await asyncio.wait_for(asyncio.shield(done_fut), timeout=wait_for)
+            except TimeoutError:
+                continue
+
+        return done_fut.result()
+
     async def _run_prompt_turn(
         self,
         rec: SessionTurnRecord,
         wire_message: str,
     ) -> dict[str, Any]:
-        """Execute one RPC prompt turn to full completion under lock (never clears busy early)."""
+        """Execute one RPC prompt turn to full completion under lock (serialized single-active-caller)."""
         async with self._lock:
             self._rpc.cancel_idle_timer()
+            await self._maybe_auto_reset_before_turn(rec.sender)
             try:
                 woke = await self._rpc.ensure_awake()
             except Exception as exc:
                 self._turns.finish(rec.turn_id, status="error", text="", error=str(exc))
                 raise
             if woke:
+                self._context_tokens = 0
                 self._publish_session_state(reason="wake")
 
+            self._active_caller = rec.sender
             self._rpc_seq += 1
             req_id = f"req-{self._rpc_seq}"
             self._turn_req_id = req_id
@@ -347,6 +557,9 @@ class ManagedAgentSession(BaseRpcSession):
             self._turn_stream_chunks = []
             self._turn_saw_activity = False
             self._turn_aborted = False
+            self._stall_reason = None
+            self._turn_started_at = datetime.now(timezone.utc)
+            self.touch_turn_activity()
             self._rpc.busy = True
             self._publish_session_state(reason="turn_start")
             durable_call_id = await self._begin_durable_turn_telemetry(
@@ -361,7 +574,7 @@ class ManagedAgentSession(BaseRpcSession):
             rpc_settled = False
             try:
                 await self._rpc.send_rpc({"id": req_id, "type": "prompt", "message": wire_message})
-                done = await done_fut
+                done = await self._await_turn_with_watchdog(done_fut)
                 rpc_settled = True
             except Exception as exc:
                 err_text = str(exc)
@@ -406,6 +619,9 @@ class ManagedAgentSession(BaseRpcSession):
                     self._turn_req_id = None
                     self._active_turn_id = None
                     self._linked_turn_ids = []
+                    self._turn_started_at = None
+                    self._last_turn_activity_mono = None
+                    self._stall_reason = None
                     self._rpc.busy = False
                     self._publish_session_state(reason="turn_end")
                     if self.is_active:
@@ -424,7 +640,20 @@ class ManagedAgentSession(BaseRpcSession):
         clean_sender = sanitize_peer_sender(sender)
         wire_message = format_peer_envelope(message, clean_sender)
 
-        if mode in ("steer", "follow_up") and self.is_active and self._rpc.busy:
+        # On serialized ops sessions, only the active caller or a verified Principal may steer mid-turn.
+        same_or_principal = (
+            not self._auto_reset_on_caller_switch
+            or clean_sender is None
+            or self._active_caller is None
+            or clean_sender == self._active_caller
+            or clean_sender.startswith("principal:")
+        )
+        if (
+            mode in ("steer", "follow_up")
+            and self.is_active
+            and self._rpc.busy
+            and same_or_principal
+        ):
             rec = self._turns.create(self.name, mode=mode, sender=clean_sender)
             await self._rpc.send_rpc({"type": mode, "message": wire_message})
             if self._active_turn_id is not None:
@@ -441,9 +670,16 @@ class ManagedAgentSession(BaseRpcSession):
         )
 
     async def close_session(self, reason: str = "manual") -> dict[str, Any]:
-        """Gracefully close stdin (EOF) so omp runs session_shutdown and exits cleanly."""
+        """Gracefully close stdin (EOF) so omp/agy runs shutdown and exits cleanly."""
         await self._abort_active_turn_before_close(reason=reason, current_text=self._turn_text)
         async with self._lock:
+            self._context_tokens = 0
+            self._stall_reason = None
+            self._waiting_on_principal = False
+            self._turn_started_at = None
+            self._last_turn_activity_at = None
+            self._last_turn_activity_mono = None
+            self._active_caller = None
             if not self._rpc.is_active and self._rpc.proc is None:
                 self._rpc.state = "idle"
                 self._rpc.last_outcome = "idle" if reason == "idle" else "stopped"
@@ -478,6 +714,10 @@ class NamedSessionManager:
         attachments: AttachmentStore | None = None,
         informs: InformService | None = None,
         presence: PrincipalPresenceState | None = None,
+        approvals: Any = None,
+        asks: Any = None,
+        watchdog: SessionStallWatchdog | None = None,
+        shutdown_timeout_seconds: float = 10.0,
     ) -> None:
         self._cfg = config
         self._sessions: dict[str, ManagedSession] = {}
@@ -486,6 +726,14 @@ class NamedSessionManager:
         self._manual_stopped: set[str] = set()
         self._next_retry_at: dict[str, float] = {}
         self._backoff_seconds: dict[str, float] = {}
+        self._shutdown_timeout_s: float = max(1.0, float(shutdown_timeout_seconds))
+        self._watchdog: SessionStallWatchdog = watchdog or SessionStallWatchdog(
+            WatchdogConfig(default_turn_timeout_seconds=config.chat_turn_timeout_seconds),
+            informs=informs,
+            approvals=approvals,
+            asks=asks,
+            event_bus=event_bus,
+        )
         overrides = cmd_overrides or {}
 
         for spec in specs:
@@ -521,7 +769,12 @@ class NamedSessionManager:
                     db=db,
                     cmd_override=overrides.get(spec.name),
                     event_bus=event_bus,
+                    watchdog=self._watchdog,
                 )
+
+    @property
+    def watchdog(self) -> SessionStallWatchdog:
+        return self._watchdog
 
     @property
     def primary_chat(self) -> ChatController | None:
@@ -535,11 +788,16 @@ class NamedSessionManager:
         return self._sessions.get(name)
 
     def status(self) -> list[dict[str, Any]]:
-        return [sess.status() for sess in self._sessions.values()]
+        return [
+            enrich_session_status(sess.status(), session_class=SessionKindClass.NAMED_PERSISTENT)
+            for sess in self._sessions.values()
+        ]
 
     def get_status(self, name: str) -> dict[str, Any] | None:
         sess = self._sessions.get(name)
-        return sess.status() if sess is not None else None
+        if sess is None:
+            return None
+        return enrich_session_status(sess.status(), session_class=SessionKindClass.NAMED_PERSISTENT)
 
     def telemetry(self, *, limit: int = 25) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -562,7 +820,7 @@ class NamedSessionManager:
         )
 
     async def stop(self) -> None:
-        """Shutdown hook: cancel supervisor and gracefully close all managed sessions."""
+        """Shutdown hook: cancel supervisor and concurrently close all managed sessions within budget."""
         if self._supervisor_task is not None:
             self._supervisor_task.cancel()
             try:
@@ -570,11 +828,69 @@ class NamedSessionManager:
             except asyncio.CancelledError:
                 pass
             self._supervisor_task = None
-        for name, sess in self._sessions.items():
+
+        async def _stop_one(name: str, sess: ManagedSession) -> None:
             try:
                 await sess.stop()
             except Exception:
                 log.warning("Error stopping named session %s", name, exc_info=True)
+
+        if self._sessions:
+            coros = [_stop_one(name, sess) for name, sess in self._sessions.items()]
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*coros, return_exceptions=True),
+                    timeout=self._shutdown_timeout_s,
+                )
+            except TimeoutError:
+                log.warning(
+                    "NamedSessionManager.stop exceeded %.1fs shutdown budget; forcing termination",
+                    self._shutdown_timeout_s,
+                )
+
+    async def run_watchdog_sweep(
+        self,
+        *,
+        now: datetime | None = None,
+    ) -> list[WatchdogActionResult]:
+        """Run a Two-Stage Stall Watchdog sweep over all active managed sessions."""
+        targets: list[WatchdogTarget] = []
+        by_target_id: dict[str, ManagedSession] = {}
+        for name, sess in self._sessions.items():
+            fn = getattr(sess, "watchdog_target", None)
+            if callable(fn):
+                target = fn()
+                if isinstance(target, WatchdogTarget):
+                    targets.append(target)
+                    by_target_id[target.target_id] = sess
+        if not targets:
+            return []
+
+        def _mark(tid: str, reason: str) -> None:
+            sess = by_target_id.get(tid)
+            mark_fn = getattr(sess, "mark_stalled", None) if sess is not None else None
+            if callable(mark_fn):
+                mark_fn(reason)
+
+        def _clear(tid: str) -> None:
+            sess = by_target_id.get(tid)
+            clear_fn = getattr(sess, "clear_stall", None) if sess is not None else None
+            if callable(clear_fn):
+                clear_fn()
+
+        async def _abort(target: WatchdogTarget) -> bool:
+            sess = by_target_id.get(target.target_id)
+            if sess is None:
+                return False
+            return await sess.abort()
+
+        return await self._watchdog.sweep(
+            targets,
+            now=now,
+            on_mark_stalled=_mark,
+            on_clear_stall=_clear,
+            on_abort=_abort,
+        )
 
     async def reconcile_always_on(self, *, is_startup: bool = False) -> None:
         """Ensure every enabled start='always' session is running (respecting crash backoff)."""
@@ -619,6 +935,7 @@ class NamedSessionManager:
             try:
                 await asyncio.sleep(interval)
                 await self.reconcile_always_on(is_startup=False)
+                await self.run_watchdog_sweep()
             except asyncio.CancelledError:
                 return
             except Exception:

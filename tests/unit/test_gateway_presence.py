@@ -106,3 +106,11 @@ def test_in_meeting_soft_quiet_presence_suppresses_normal_keeps_urgent_visual() 
     assert pres.resolve_interactive_target_with_reason(
         target_channel="desktop", urgency="normal", now=day
     ) == ("desktop", "channel_requested")
+
+    # 5. Enriched Phase 21 PresenceSnapshot fields coexist cleanly on snapshot()
+    snap = pres.snapshot(day)
+    assert "last_interaction_surface" in snap
+    assert snap["messenger_silent_hours"]["active"] is False
+    assert snap["messenger_silent_hours"]["next_change_at"] == "2026-12-21T23:00:00Z"
+    assert snap["desktop_music"]["status"] == "stopped"
+    assert snap["mic_recording"] == {"active": False, "mode": "idle"}

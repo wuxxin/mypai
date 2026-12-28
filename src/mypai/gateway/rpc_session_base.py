@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import time
 from collections import OrderedDict, deque
@@ -24,6 +25,13 @@ from mypai.gateway.telemetry import (
     TurnTelemetryUpsertRequest,
     sanitize_call_id,
 )
+from mypai.gateway.watchdog import (
+    SessionKindClass,
+    SessionLifecycleState,
+    WatchdogTarget,
+    compute_steerability,
+    derive_lifecycle_state,
+)
 from mypai.rpc.process import (
     OmpRpcProcess,
     extract_assistant_text,
@@ -40,6 +48,15 @@ log = logging.getLogger(__name__)
 
 GATEWAY_ROUTER_CLIENT_ID = "mypai"
 DEFAULT_MAX_TRACKED_TURNS = 100
+DEFAULT_OPS_MAX_CONTEXT_TOKENS = 32_000
+DEFAULT_SHUTDOWN_EOF_TIMEOUT_S = 4.0
+DEFAULT_SHUTDOWN_TERM_TIMEOUT_S = 2.0
+DEFAULT_SHUTDOWN_ABORT_WAIT_S = 1.0
+DEFAULT_CLOSE_EOF_TIMEOUT_S = 8.0
+DEFAULT_CLOSE_TERM_TIMEOUT_S = 3.0
+DEFAULT_HARD_CEILING_MULTIPLIER = 3.0
+AGY_BACKEND_BINS: frozenset[str] = frozenset({"agy", "agy-call", "headless-agy"})
+_OPS_SESSION_NAMES: frozenset[str] = frozenset({"lifeos-ops", "agy-ops"})
 _MAX_PEER_SENDER_LEN = 120
 _SENDER_ALLOWED_RE = re.compile(r"[^A-Za-z0-9_./:@ -]+")
 MAX_CALL_TITLE_LEN = 128
@@ -783,6 +800,173 @@ def _write_turn_context_file(
         log.debug("Failed to update RPC turn context file %s", path, exc_info=True)
 
 
+def is_agy_backend(spec: NamedSessionConfig) -> bool:
+    """Return True when *spec* uses the cloud ``agy`` / ``headless-agy`` runner backend."""
+    bin_name = Path(spec.bin).name.lower()
+    if bin_name in AGY_BACKEND_BINS:
+        return True
+    name_low = spec.name.strip().lower()
+    if (name_low == "agy-ops" or name_low.startswith("agy.")) and bin_name not in ("lifeos", "omp"):
+        return True
+    return False
+
+
+def is_private_lifeos_path(path: Path | str | None) -> bool:
+    """Return True if *path* points inside private LifeOS / ``agent-private`` storage."""
+    if path is None:
+        return False
+    raw = str(path).strip()
+    if not raw:
+        return False
+    parts_lower = [part.lower() for part in Path(raw).parts]
+    if "agent-private" in parts_lower:
+        return True
+    lifeos_env = os.environ.get("LIFEOS_CWD", "").strip()
+    if lifeos_env:
+        try:
+            resolved_target = Path(raw).expanduser().resolve()
+            resolved_lifeos = Path(lifeos_env).expanduser().resolve()
+            if resolved_target == resolved_lifeos or resolved_target.is_relative_to(
+                resolved_lifeos
+            ):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def build_agy_rpc_command(spec: NamedSessionConfig, session_id: str) -> list[str]:
+    """Build a cloud non-private ``agy`` / ``headless-agy`` streaming command (zero lifeos mount)."""
+    if is_private_lifeos_path(spec.cwd):
+        raise ValueError(
+            f"Cloud agy session {spec.name!r} cannot use private LifeOS cwd: {spec.cwd}"
+        )
+    bin_name = Path(spec.bin).name.lower()
+    if bin_name == "headless-agy":
+        raw_bin = "agy-call"
+    else:
+        raw_bin = spec.resolved_bin()
+    resolved = shutil.which(raw_bin) or raw_bin
+    cmd: list[str] = [resolved]
+    uses_agy_call = Path(resolved).name.lower() == "agy-call"
+    if uses_agy_call and spec.quiet:
+        cmd.append("--silent")
+    if uses_agy_call:
+        cmd.append("--")
+    cmd.extend(
+        [
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            session_id,
+            "--project",
+            str(spec.cwd),
+        ]
+    )
+    if spec.extra_args:
+        cmd.extend(spec.extra_args)
+    return cmd
+
+
+def sanitize_agy_child_env(
+    env: dict[str, str] | None,
+    *,
+    session_name: str,
+) -> dict[str, str]:
+    """Strip LifeOS/private env vars and stamp cloud ``headless-agy`` attribution metadata."""
+    child_env = dict(os.environ) if env is None else dict(env)
+    for key in list(child_env.keys()):
+        if key == "LIFEOS_CWD" or key.startswith("LIFEOS_"):
+            child_env.pop(key, None)
+    child_env["MYPAI_CALLER_LLM"] = "cloud"
+    child_env["MYPAI_CALLER_TYPE"] = "headless-harness"
+    child_env["MYPAI_CALLER_SOURCE"] = f"{os.getpid()}/agy"
+    child_env["MYPAI_ROUTER_CLIENT_ID"] = "agy"
+    child_env["MYPAI_SESSION_NAME"] = session_name
+    child_env["MYPAI_AGY_PROFILE"] = "headless-agy"
+    return child_env
+
+
+def bind_agy_backend(
+    rpc: OmpRpcProcess,
+    spec: NamedSessionConfig,
+    *,
+    has_cmd_override: bool = False,
+) -> None:
+    """Bind cloud ``headless-agy`` command resolution and private-env stripping onto *rpc*."""
+    if not has_cmd_override:
+        setattr(rpc, "resolve_cmd", lambda sid: build_agy_rpc_command(spec, sid))
+
+    transport = rpc._transport
+    orig_start = transport.start
+
+    async def _start_agy(
+        cmd: list[str],
+        *,
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        headless_notifications: bool = True,
+    ) -> asyncio.subprocess.Process:
+        if cwd is not None and is_private_lifeos_path(cwd):
+            raise ValueError(f"Cloud agy session {spec.name!r} refused private cwd: {cwd}")
+        clean_env = sanitize_agy_child_env(env, session_name=spec.name)
+        return await orig_start(
+            cmd,
+            cwd=cwd,
+            env=clean_env,
+            headless_notifications=False,
+        )
+
+    setattr(transport, "start", _start_agy)
+
+
+def bind_fast_shutdown(
+    rpc: OmpRpcProcess,
+    *,
+    shutdown_eof_timeout_s: float = DEFAULT_SHUTDOWN_EOF_TIMEOUT_S,
+    shutdown_term_timeout_s: float = DEFAULT_SHUTDOWN_TERM_TIMEOUT_S,
+    close_eof_timeout_s: float = DEFAULT_CLOSE_EOF_TIMEOUT_S,
+    close_term_timeout_s: float = DEFAULT_CLOSE_TERM_TIMEOUT_S,
+) -> None:
+    """Tighten EOF/SIGTERM shutdown deadlines so gateway stops cleanly under systemd TimeoutStopSec."""
+
+    async def _tight_shutdown_eof(*, reason: str = "manual") -> str | None:
+        rpc.cancel_idle_timer()
+        proc = rpc._transport.proc
+        sid = rpc.session_id
+        if proc is None or proc.returncode is not None:
+            await rpc._transport.shutdown_eof(eof_timeout=0.5, term_timeout=0.5)
+            rpc.state = "idle"
+            rpc.last_outcome = "idle" if reason == "idle" else "stopped"
+            return None
+
+        if reason == "shutdown":
+            eof_t = max(0.2, float(shutdown_eof_timeout_s))
+            term_t = max(0.2, float(shutdown_term_timeout_s))
+        else:
+            eof_t = max(0.2, float(close_eof_timeout_s))
+            term_t = max(0.2, float(close_term_timeout_s))
+
+        try:
+            await rpc._transport.shutdown_eof(eof_timeout=eof_t, term_timeout=term_t)
+        finally:
+            rpc.session_id = None
+            rpc.session_file = None
+            rpc.session_title = None
+            rpc.started_at = None
+            rpc.last_activity_at = None
+            rpc.busy = False
+            rpc.turn_count = 0
+            rpc.state = "idle"
+            rpc.last_outcome = "idle" if reason == "idle" else "stopped"
+
+        return sid
+
+    setattr(rpc, "shutdown_eof", _tight_shutdown_eof)
+
+
 def bind_router_client_id(
     rpc: OmpRpcProcess,
     client_id: str = GATEWAY_ROUTER_CLIENT_ID,
@@ -857,13 +1041,38 @@ class BaseRpcSession:
         cmd_override: list[str] | None = None,
         event_bus: UiEventBus | None = None,
         bind_client_id: bool = False,
+        max_context_tokens: int | None = None,
+        shutdown_eof_timeout_s: float = DEFAULT_SHUTDOWN_EOF_TIMEOUT_S,
+        shutdown_term_timeout_s: float = DEFAULT_SHUTDOWN_TERM_TIMEOUT_S,
     ) -> None:
         self._cfg = config
         self._spec = session_config
         self._db: GatewayDatabase | None = db
         self._event_bus: UiEventBus | None = event_bus
         self._lock = asyncio.Lock()
-        self._last_published_session_state: tuple[str, bool, bool] | None = None
+        self._last_published_session_state: tuple[str, bool, bool, str, str | None] | None = None
+        self._is_agy_backend: bool = is_agy_backend(session_config)
+
+        # Formal lifecycle, stall watchdog, and context-hygiene state
+        self._stall_reason: str | None = None
+        self._waiting_on_principal: bool = False
+        self._context_tokens: int = 0
+        raw_max_ctx = (
+            max_context_tokens
+            if max_context_tokens is not None
+            else getattr(session_config, "max_context_tokens", None)
+        )
+        if raw_max_ctx is None and session_config.name in _OPS_SESSION_NAMES:
+            raw_max_ctx = DEFAULT_OPS_MAX_CONTEXT_TOKENS
+        self._max_context_tokens: int | None = (
+            int(raw_max_ctx) if raw_max_ctx is not None and int(raw_max_ctx) > 0 else None
+        )
+        self._turn_started_at: datetime | None = None
+        self._last_turn_activity_at: datetime | None = None
+        self._last_turn_activity_mono: float | None = None
+        self._active_caller: str | None = None
+        self._context_reset_count: int = 0
+        self._last_reset_reason: str | None = None
 
         self._rpc = OmpRpcProcess(
             session_config,
@@ -873,8 +1082,18 @@ class BaseRpcSession:
             on_unexpected_exit=self._handle_unexpected_exit,
             on_idle=lambda: self.close_session(reason="idle"),
         )
-        if bind_client_id:
+        bind_fast_shutdown(
+            self._rpc,
+            shutdown_eof_timeout_s=shutdown_eof_timeout_s,
+            shutdown_term_timeout_s=shutdown_term_timeout_s,
+        )
+        if self._is_agy_backend:
+            bind_agy_backend(self._rpc, session_config, has_cmd_override=cmd_override is not None)
+        elif bind_client_id:
             bind_router_client_id(self._rpc)
+
+        self._rpc_raw_status = self._rpc.status
+        setattr(self._rpc, "status", self._enriched_rpc_status)
 
         self._turn_context_file: Path = _default_turn_context_file(self._spec.name, id(self))
         self._active_turn_env: dict[str, str] = {}
@@ -937,8 +1156,130 @@ class BaseRpcSession:
     def _proc(self) -> asyncio.subprocess.Process | None:
         return self._rpc.proc
 
+    @property
+    def is_agy_backend(self) -> bool:
+        return self._is_agy_backend
+
+    @property
+    def turn_timeout_seconds(self) -> float:
+        """Unified configurable per-session turn timeout shared across chat & agent sessions."""
+        raw = self._spec.turn_timeout_seconds
+        if raw is not None and float(raw) > 0:
+            return float(raw)
+        return max(0.05, float(self._cfg.chat_turn_timeout_seconds))
+
+    @property
+    def hard_turn_timeout_seconds(self) -> float:
+        """Upper hard safety ceiling for auto-aborting genuinely wedged turns."""
+        raw = getattr(self._spec, "hard_turn_timeout_seconds", None)
+        if raw is not None and float(raw) > 0:
+            return float(raw)
+        return self.turn_timeout_seconds * DEFAULT_HARD_CEILING_MULTIPLIER
+
+    @property
+    def stall_reason(self) -> str | None:
+        return self._stall_reason
+
+    @property
+    def context_tokens(self) -> int:
+        return self._context_tokens
+
+    @property
+    def max_context_tokens(self) -> int | None:
+        return self._max_context_tokens
+
+    @property
+    def lifecycle_state(self) -> SessionLifecycleState:
+        return derive_lifecycle_state(
+            raw_state=self._rpc.state,
+            active=self._rpc.is_active,
+            busy=self._rpc.busy,
+            enabled=self._spec.enabled,
+            last_outcome=self._rpc.last_outcome,
+            waiting_on_principal=self._waiting_on_principal,
+            stalled=self._stall_reason is not None,
+            session_class=SessionKindClass.NAMED_PERSISTENT,
+        )
+
+    def mark_stalled(self, reason: str) -> None:
+        """Mark this session stalled with an explicit reason and publish an SSE update."""
+        self._stall_reason = reason
+        self._publish_session_state(reason="stalled")
+
+    def clear_stall(self) -> None:
+        """Clear any active stall flag on fresh activity or recovery."""
+        if self._stall_reason is not None:
+            self._stall_reason = None
+            self._publish_session_state(reason="stall_cleared")
+
+    def set_waiting_on_principal(self, waiting: bool) -> None:
+        """Mark whether this session is currently blocked waiting on a Principal AP-/AK- request."""
+        next_val = bool(waiting)
+        if next_val != self._waiting_on_principal:
+            self._waiting_on_principal = next_val
+            self._publish_session_state(reason="waiting" if next_val else "resumed")
+
+    def touch_turn_activity(self) -> None:
+        """Record fresh tool/stream activity during an active turn and clear stale stall flags."""
+        self._last_turn_activity_at = datetime.now(timezone.utc)
+        self._last_turn_activity_mono = time.monotonic()
+        if self._stall_reason is not None:
+            self.clear_stall()
+
+    def _enriched_rpc_status(self) -> dict[str, Any]:
+        raw = self._rpc_raw_status()
+        lc = self.lifecycle_state
+        target_id = f"session:{self._spec.name}"
+        steerable, steer_target = compute_steerability(
+            target_id=target_id,
+            enabled=self._spec.enabled,
+            raw_state=str(raw.get("state") or ""),
+            lifecycle_state=lc,
+        )
+        raw["lifecycle_state"] = lc.value
+        raw["stall_reason"] = self._stall_reason
+        raw["context_tokens"] = self._context_tokens
+        raw["max_context_tokens"] = self._max_context_tokens
+        raw["idle_standby_remaining_seconds"] = raw.get("idle_remaining_s")
+        raw["steerable"] = steerable
+        raw["steer_target"] = steer_target
+        raw["turn_timeout_seconds"] = self.turn_timeout_seconds
+        raw["hard_turn_timeout_seconds"] = self.hard_turn_timeout_seconds
+        raw["backend"] = "headless-agy" if self._is_agy_backend else "omp-rpc"
+        raw["lane"] = "cloud" if self._is_agy_backend else "local"
+        raw["active_caller"] = self._active_caller
+        raw["context_reset_count"] = self._context_reset_count
+        raw["last_reset_reason"] = self._last_reset_reason
+        return raw
+
     def status(self) -> dict[str, Any]:
-        return self._rpc.status()
+        return self._enriched_rpc_status()
+
+    def watchdog_target(self) -> WatchdogTarget:
+        """Build a normalized Stage 1 watchdog target snapshot for this session."""
+        lc = self.lifecycle_state
+        target_id = f"session:{self._spec.name}"
+        steerable, steer_target = compute_steerability(
+            target_id=target_id,
+            enabled=self._spec.enabled,
+            raw_state=self._rpc.state,
+            lifecycle_state=lc,
+        )
+        return WatchdogTarget(
+            target_id=target_id,
+            session_name=self._spec.name,
+            session_class=SessionKindClass.NAMED_PERSISTENT,
+            lifecycle_state=lc,
+            pid=self._rpc._transport.pid,
+            busy=self._rpc.busy,
+            turn_id=self._live_trace.active_turn_id,
+            turn_started_at=self._turn_started_at,
+            last_activity_at=self._last_turn_activity_at or self._rpc.last_activity_at,
+            turn_timeout_seconds=self.turn_timeout_seconds,
+            hard_abort_ceiling_seconds=self.hard_turn_timeout_seconds,
+            steerable=steerable,
+            steer_target=steer_target,
+        )
 
     def telemetry(self, *, limit: int = 20) -> list[dict[str, Any]]:
         return self._rpc.telemetry_snapshot(limit=limit)
@@ -958,7 +1299,21 @@ class BaseRpcSession:
     def live_trace_snapshot(self) -> dict[str, Any]:
         """Return bounded, redacted, strictly in-memory live trace snapshot for cookie-only UI."""
         status_override = "running" if self._rpc.busy else self._rpc.state
-        return self._live_trace.snapshot(self.name, status_override=status_override)
+        snap = self._live_trace.snapshot(self.name, status_override=status_override)
+        lc = self.lifecycle_state
+        steerable, steer_target = compute_steerability(
+            target_id=f"session:{self.name}",
+            enabled=self._spec.enabled,
+            raw_state=self._rpc.state,
+            lifecycle_state=lc,
+        )
+        snap["lifecycle_state"] = lc.value
+        snap["stall_reason"] = self._stall_reason
+        snap["steerable"] = steerable
+        snap["steer_target"] = steer_target
+        snap["context_tokens"] = self._context_tokens
+        snap["max_context_tokens"] = self._max_context_tokens
+        return snap
 
     def _publish_session_live(self, event: dict[str, Any]) -> None:
         if self._event_bus is None:
@@ -1078,6 +1433,8 @@ class BaseRpcSession:
 
     def _session_harness_call(self) -> str:
         bin_name = Path(self._spec.resolved_bin()).name or "omp"
+        if self._is_agy_backend:
+            return f"{bin_name} --conversation {self._spec.name}"
         return f"{bin_name} --rpc --name {self._spec.name}"
 
     def _session_title(self) -> str:
@@ -1186,9 +1543,9 @@ class BaseRpcSession:
                     call_id=call_id,
                     source=f"session:{self.name}",
                     caller_type="session",
-                    client_id=GATEWAY_ROUTER_CLIENT_ID,
-                    lane="local",
-                    runner="omp-rpc",
+                    client_id="agy" if self._is_agy_backend else GATEWAY_ROUTER_CLIENT_ID,
+                    lane="cloud" if self._is_agy_backend else "local",
+                    runner="headless-agy" if self._is_agy_backend else "omp-rpc",
                     session_id=self._rpc.session_id,
                     title=self._session_title(),
                     harness_call=self._session_harness_call(),
@@ -1203,43 +1560,79 @@ class BaseRpcSession:
         return call_id
 
     def _observe_frame_durable_telemetry(self, frame: dict[str, Any]) -> None:
-        """Extract assistant token usage, cost, and model info from RPC frames."""
+        """Extract assistant token usage, context occupancy, cost, and model info from RPC frames."""
+        ftype = frame.get("type")
+        usage: dict[str, Any] | None = None
+        msg: dict[str, Any] | None = None
+
+        if ftype == "message_end":
+            raw_msg = frame.get("message")
+            if isinstance(raw_msg, dict) and raw_msg.get("role") == "assistant":
+                msg = raw_msg
+                raw_usage = raw_msg.get("usage")
+                if isinstance(raw_usage, dict):
+                    usage = raw_usage
+        elif ftype in ("assistant", "result"):
+            raw_msg = frame.get("message")
+            if isinstance(raw_msg, dict):
+                msg = raw_msg
+                raw_usage = raw_msg.get("usage")
+                if isinstance(raw_usage, dict):
+                    usage = raw_usage
+            if usage is None and isinstance(frame.get("usage"), dict):
+                usage = frame["usage"]
+
+        if msg is not None and self._durable_call_id is not None:
+            raw_model = msg.get("model") or frame.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                self._durable_model = raw_model.strip()
+            raw_resolved = msg.get("resolvedModel") or msg.get("resolved_model") or raw_model
+            if isinstance(raw_resolved, str) and raw_resolved.strip():
+                self._durable_resolved_model = raw_resolved.strip()
+
+        if usage is None:
+            return
+
+        inp = int(usage.get("input") or usage.get("inputTokens") or usage.get("input_tokens") or 0)
+        cache_read = int(
+            usage.get("cacheRead")
+            or usage.get("cachedInputTokens")
+            or usage.get("cache_read_input_tokens")
+            or 0
+        )
+        cache_write = int(usage.get("cacheWrite") or usage.get("cache_creation_input_tokens") or 0)
+        out = int(
+            usage.get("output") or usage.get("outputTokens") or usage.get("output_tokens") or 0
+        )
+        explicit_ctx = usage.get("contextTokens") or usage.get("context_tokens")
+        if isinstance(explicit_ctx, (int, float)) and not isinstance(explicit_ctx, bool):
+            step_ctx = max(0, int(explicit_ctx))
+        else:
+            step_ctx = max(0, inp) + max(0, cache_read) + max(0, cache_write) + max(0, out)
+        if step_ctx > 0:
+            self._context_tokens = step_ctx
+
         if self._durable_call_id is None:
             return
-        if frame.get("type") != "message_end":
-            return
-        msg = frame.get("message")
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            return
-        raw_model = msg.get("model")
-        if isinstance(raw_model, str) and raw_model.strip():
-            self._durable_model = raw_model.strip()
-        raw_resolved = msg.get("resolvedModel") or msg.get("resolved_model") or raw_model
-        if isinstance(raw_resolved, str) and raw_resolved.strip():
-            self._durable_resolved_model = raw_resolved.strip()
-        usage = msg.get("usage")
-        if isinstance(usage, dict):
-            inp = int(usage.get("input") or usage.get("inputTokens") or 0)
-            cache_read = int(usage.get("cacheRead") or usage.get("cachedInputTokens") or 0)
-            cache_write = int(usage.get("cacheWrite") or 0)
-            out = int(usage.get("output") or usage.get("outputTokens") or 0)
-            self._durable_input_tokens += max(0, inp) + max(0, cache_read) + max(0, cache_write)
-            self._durable_cached_tokens += max(0, cache_read)
-            self._durable_output_tokens += max(0, out)
-            raw_cost = usage.get("cost")
-            cost_val: float | None = None
-            if isinstance(raw_cost, dict):
-                total = raw_cost.get("total")
-                if isinstance(total, (int, float)) and not isinstance(total, bool):
-                    cost_val = float(total)
-            elif isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
-                cost_val = float(raw_cost)
-            elif isinstance(usage.get("costUsd"), (int, float)):
-                cost_val = float(usage["costUsd"])
-            elif isinstance(usage.get("cost_usd"), (int, float)):
-                cost_val = float(usage["cost_usd"])
-            if cost_val is not None and cost_val >= 0.0:
-                self._durable_cost_usd = round((self._durable_cost_usd or 0.0) + cost_val, 8)
+        self._durable_input_tokens += max(0, inp) + max(0, cache_read) + max(0, cache_write)
+        self._durable_cached_tokens += max(0, cache_read)
+        self._durable_output_tokens += max(0, out)
+        raw_cost = usage.get("cost")
+        cost_val: float | None = None
+        if isinstance(raw_cost, dict):
+            total = raw_cost.get("total")
+            if isinstance(total, (int, float)) and not isinstance(total, bool):
+                cost_val = float(total)
+        elif isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+            cost_val = float(raw_cost)
+        elif isinstance(usage.get("costUsd"), (int, float)):
+            cost_val = float(usage["costUsd"])
+        elif isinstance(usage.get("cost_usd"), (int, float)):
+            cost_val = float(usage["cost_usd"])
+        elif isinstance(frame.get("total_cost_usd"), (int, float)):
+            cost_val = float(frame["total_cost_usd"])
+        if cost_val is not None and cost_val >= 0.0:
+            self._durable_cost_usd = round((self._durable_cost_usd or 0.0) + cost_val, 8)
 
     async def _finish_durable_turn_telemetry(
         self,
@@ -1280,9 +1673,9 @@ class BaseRpcSession:
                     call_id=call_id,
                     source=f"session:{self.name}",
                     caller_type="session",
-                    client_id=GATEWAY_ROUTER_CLIENT_ID,
-                    lane="local",
-                    runner="omp-rpc",
+                    client_id="agy" if self._is_agy_backend else GATEWAY_ROUTER_CLIENT_ID,
+                    lane="cloud" if self._is_agy_backend else "local",
+                    runner="headless-agy" if self._is_agy_backend else "omp-rpc",
                     model=model,
                     resolved_model=resolved_model,
                     session_id=self._rpc.session_id,
@@ -1308,7 +1701,8 @@ class BaseRpcSession:
     def _publish_session_state(self, *, reason: str | None = None) -> None:
         if self._event_bus is None:
             return
-        key = (self._rpc.state, self._rpc.is_active, self._rpc.busy)
+        lc = self.lifecycle_state.value
+        key = (self._rpc.state, self._rpc.is_active, self._rpc.busy, lc, self._stall_reason)
         if key == self._last_published_session_state:
             return
         self._last_published_session_state = key
@@ -1316,6 +1710,8 @@ class BaseRpcSession:
             "name": self._rpc.name,
             "kind": self._rpc.spec.kind,
             "state": self._rpc.state,
+            "lifecycle_state": lc,
+            "stall_reason": self._stall_reason,
             "active": self._rpc.is_active,
             "busy": self._rpc.busy,
             "session_id": self._rpc.session_id,
@@ -1399,8 +1795,9 @@ class BaseRpcSession:
         """Abort an in-flight turn cleanly before EOF shutdown."""
         if self._rpc.busy and self._turn_done is not None and not self._turn_done.done():
             await self.abort()
+            wait_s = DEFAULT_SHUTDOWN_ABORT_WAIT_S if reason == "shutdown" else 2.0
             try:
-                await asyncio.wait_for(asyncio.shield(self._turn_done), timeout=2.0)
+                await asyncio.wait_for(asyncio.shield(self._turn_done), timeout=wait_s)
             except TimeoutError:
                 if self._turn_done is not None and not self._turn_done.done():
                     self._turn_done.set_result(
@@ -1430,9 +1827,11 @@ class BaseRpcSession:
         if not self.is_active or not self._rpc.busy:
             return False
         self._turn_aborted = True
+        self._stall_reason = None
         self._rpc.last_outcome = "aborted"
         try:
             await self._rpc.send_rpc({"type": "abort"})
+            self._publish_session_state(reason="abort")
             return True
         except Exception:
             log.debug("Failed to send RPC abort for %s", self.name, exc_info=True)
@@ -1454,7 +1853,15 @@ class BaseRpcSession:
 
 
 __all__ = [
+    "AGY_BACKEND_BINS",
+    "DEFAULT_CLOSE_EOF_TIMEOUT_S",
+    "DEFAULT_CLOSE_TERM_TIMEOUT_S",
+    "DEFAULT_HARD_CEILING_MULTIPLIER",
     "DEFAULT_MAX_TRACKED_TURNS",
+    "DEFAULT_OPS_MAX_CONTEXT_TOKENS",
+    "DEFAULT_SHUTDOWN_ABORT_WAIT_S",
+    "DEFAULT_SHUTDOWN_EOF_TIMEOUT_S",
+    "DEFAULT_SHUTDOWN_TERM_TIMEOUT_S",
     "GATEWAY_ROUTER_CLIENT_ID",
     "MAX_CALL_TITLE_LEN",
     "MAX_LIVE_TRACE_EVENTS",
@@ -1470,14 +1877,20 @@ __all__ = [
     "SessionTurnTracker",
     "TurnMode",
     "TurnStatus",
+    "bind_agy_backend",
+    "bind_fast_shutdown",
     "bind_router_client_id",
     "bind_turn_context_env",
+    "build_agy_rpc_command",
     "extract_thinking_delta",
     "format_peer_envelope",
     "format_tool_args_preview",
     "format_tool_output_preview",
+    "is_agy_backend",
+    "is_private_lifeos_path",
     "normalize_turn_status",
     "redact_trace_preview",
+    "sanitize_agy_child_env",
     "sanitize_call_title",
     "sanitize_peer_sender",
 ]

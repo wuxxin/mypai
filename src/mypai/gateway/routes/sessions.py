@@ -10,17 +10,22 @@ from starlette.routing import Route
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.schemas import SessionSendRequest
 from mypai.gateway.sessions import SessionDisabledError, sanitize_peer_sender
+from mypai.gateway.watchdog import SessionKindClass, enrich_session_status
 
 
 def build_session_routes(ctx: GatewayContext) -> list[Route]:
     """Build /v1/sessions lifecycle and messaging routes."""
 
     async def list_sessions(_request: Request) -> JSONResponse:
-        items = (
+        raw_items = (
             ctx.sessions.status()
             if ctx.sessions is not None
             else ([ctx.chat.status()] if ctx.chat is not None else [])
         )
+        items = [
+            enrich_session_status(item, session_class=SessionKindClass.NAMED_PERSISTENT)
+            for item in raw_items
+        ]
         return JSONResponse({"sessions": items})
 
     async def get_session(request: Request) -> JSONResponse:
@@ -29,12 +34,18 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
             if ctx.chat is not None:
                 chat_st = ctx.chat.status()
                 if chat_st.get("name") == name:
-                    return JSONResponse(chat_st)
+                    return JSONResponse(
+                        enrich_session_status(
+                            chat_st, session_class=SessionKindClass.NAMED_PERSISTENT
+                        )
+                    )
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
         item = ctx.sessions.get_status(name)
         if item is None:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
-        return JSONResponse(item)
+        return JSONResponse(
+            enrich_session_status(item, session_class=SessionKindClass.NAMED_PERSISTENT)
+        )
 
     async def start_session(request: Request) -> JSONResponse:
         name = request.path_params["name"]
