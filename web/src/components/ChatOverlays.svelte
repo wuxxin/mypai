@@ -351,7 +351,7 @@
           <iframe
             src={diffUrl}
             title="Diff preview"
-            sandbox="allow-same-origin"
+            sandbox="allow-scripts"
             class="h-[48vh] w-full rounded-lg border border-slate-200 bg-white dark:border-slate-800"
           ></iframe>
         </div>

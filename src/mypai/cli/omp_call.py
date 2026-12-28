@@ -90,7 +90,7 @@ Options:
   --probe                     Fast liveness check (sandbox + omp binary + config/mount; no LLM turn)
   --probe-timeout SEC         Timeout in seconds for --probe (default: 15)
   --lifeos                    Load LifeOS config & prompts (requires --local; selects --profile local-lifeos on host)
-  --ephemeral                 Stateless run (memory.backend=off, --no-session, --only-mcp=local-tools)
+  --ephemeral                 Stateless run (memory.backend=off, --no-session, --only-mcp=mypai, AGY_EPHEMERAL=1)
   --silent                    Disable voice & principal routing (OMP_VOICE=0, MYPAI_PRINCIPAL_ROUTING=0)
   --quiet, --no-voice         Disable local TTS voice only (OMP_VOICE=0; keeps principal routing)
   --workflow                  Workflow mode (implies --ephemeral --silent, runs -p --mode=json, extracts final text)
@@ -556,6 +556,7 @@ def _run_probe(opts: OmpCallOptions, env: dict[str, str]) -> int:
     probe_env = dict(env)
     probe_env["HISTFILE"] = "/dev/null"
     probe_env["OMP_EPHEMERAL"] = "1"
+    probe_env["AGY_EPHEMERAL"] = "1"
     probe_env["OMP_BRIDGE_DISABLE"] = "1"
     probe_env["MYPAI_PRINCIPAL_ROUTING"] = "0"
     probe_env["OMP_VOICE"] = "0"
@@ -770,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
     cmd: list[str] = [omp_bin]
     if opts.ephemeral:
         cmd.extend(
-            ["--no-session", "--no-title", "--no-judge", "--no-spotlight", "--only-mcp=local-tools"]
+            ["--no-session", "--no-title", "--no-judge", "--no-spotlight", "--only-mcp=mypai"]
         )
     if opts.cwd or opts.lifeos:
         cmd.extend(["--cwd", str(target_cwd)])
@@ -816,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
             env["HISTFILE"] = "/dev/null"
             env["PI_CODING_AGENT_DIR"] = str(tmpdir)
             env["OMP_EPHEMERAL"] = "1"
+            env["AGY_EPHEMERAL"] = "1"
             env["MYPAI_PRINCIPAL_ROUTING"] = "0"
             if opts.ephemeral and not opts.lifeos:
                 # Non-LifeOS ephemeral runs must not fire LifeOS hooks via OmpHooksBridge.

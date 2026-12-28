@@ -46,16 +46,16 @@ test: ## Run Python unit test suite
 
 test-pg: ## Run isolated Postgres live_db tests against mypai_gateway_test
 	@echo "==> Running isolated Postgres live_db tests..."
-	@if [ -x scripts/test-pg.sh ]; then \
-		scripts/test-pg.sh $(PYTEST); \
+	@if [ -x tools/test-pg.sh ]; then \
+		tools/test-pg.sh $(PYTEST); \
 	else \
-		echo "scripts/test-pg.sh not installed yet (landed in Track T6)"; \
+		echo "tools/test-pg.sh not installed yet"; \
 		exit 1; \
 	fi
 
 bridge-test: ## Run TypeScript extension & overlay-tool tests (bun test, hermetic fixtures only)
 	@echo "==> Running TypeScript test suite (bun test)..."
-	@bun test src/omp-extensions/tests/ src/omp-lifeos-overlay/tests/overlay-tools.test.ts src/omp-lifeos-overlay/tests/transcribe.test.ts src/omp-lifeos-overlay/tests/State.signed.test.ts src/omp-lifeos-overlay/tests/secret-canary.test.ts src/omp-lifeos-overlay/tests/eval-runner.test.ts src/omp-lifeos-overlay/tests/project-persona.test.ts src/omp-lifeos-overlay/tests/pulse-auth.test.ts src/omp-lifeos-overlay/tests/mypai-vigil-workflows.test.ts src/omp-lifeos-overlay/tests/doctor-voice.test.ts
+	@bun test src/omp-extensions/tests/ src/omp-lifeos-overlay/tests/overlay-tools.test.ts src/omp-lifeos-overlay/tests/transcribe.test.ts src/omp-lifeos-overlay/tests/State.signed.test.ts src/omp-lifeos-overlay/tests/secret-canary.test.ts src/omp-lifeos-overlay/tests/eval-runner.test.ts src/omp-lifeos-overlay/tests/project-persona.test.ts src/omp-lifeos-overlay/tests/pulse-auth.test.ts src/omp-lifeos-overlay/tests/mypai-vigil-workflows.test.ts src/omp-lifeos-overlay/tests/doctor-voice.test.ts src/omp-lifeos-overlay/tests/transcript-source-inference.test.ts
 
 ts-typecheck: ## Run TypeScript compiler type checks (tsc --noEmit)
 	@echo "==> Running TypeScript type checks..."

@@ -617,4 +617,13 @@ describe('Phase 21 Unified Chat: FB-01a2aad5 slash popover, folded turns, starte
     expect(nextChat.turns[0].kind).toBe('action_resolution');
     expect(nextChat.turns[0].ref_entity_id).toBe('AP-9999');
   });
+
+  test('ChatOverlays diff iframe enforces opaque sandbox="allow-scripts" matching BoardInspectorPane', () => {
+    const overlaySrc = readFileSync(
+      join(import.meta.dir, '..', 'src', 'components', 'ChatOverlays.svelte'),
+      'utf8',
+    );
+    expect(overlaySrc).toContain('sandbox="allow-scripts"');
+    expect(overlaySrc).not.toContain('sandbox="allow-same-origin"');
+  });
 });

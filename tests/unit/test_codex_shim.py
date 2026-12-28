@@ -112,6 +112,7 @@ pathlib.Path({str(capture_file)!r}).write_text(json.dumps({{
     "parent_call_id": os.environ.get("MYPAI_PARENT_CALL_ID"),
     "openai_key": os.environ.get("OPENAI_API_KEY"),
     "ephemeral": os.environ.get("OMP_EPHEMERAL"),
+    "agy_ephemeral": os.environ.get("AGY_EPHEMERAL"),
 }}))
 print(json.dumps({{
     "type": "message_end",
@@ -148,12 +149,14 @@ print(json.dumps({{
     try:
         env = os.environ.copy()
         env.pop("MYPAI_TELEMETRY_DISABLE", None)
+        env["XDG_DATA_HOME"] = str(tmp_path / "xdg-data")
+        env["PYTHONPATH"] = str(REPO_ROOT / "src")
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["PI_OMP_PATH"] = str(bin_dir / "omp")
         env["LIFEOS_TOOLS_MODEL_NAME"] = "llama.cpp/qwen3.8-flash-next"
         env["OPENAI_API_KEY"] = "sk-should-be-stripped"
         env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{port}"
-        env["PRINCIPAL_GATEWAY_TOKEN"] = "gw-secret"
+        env["MYPAI_GATEWAY_TOKEN"] = "gw-secret"
         env["MYPAI_PARENT_CALL_ID"] = "CL-upstream-root"
 
         res = subprocess.run(
@@ -200,7 +203,7 @@ print(json.dumps({{
             "--no-title",
             "--no-judge",
             "--no-spotlight",
-            "--only-mcp=local-tools",
+            "--only-mcp=mypai",
             "--no-extensions",
             "--no-context-files",
             "--profile=isolated",
@@ -217,6 +220,7 @@ print(json.dumps({{
         assert captured["router_client_id"] == "lifeos"
         assert captured["openai_key"] is None
         assert captured["ephemeral"] == "1"
+        assert captured["agy_ephemeral"] == "1"
         assert captured["parent_call_id"].startswith("CL-")
 
         done_rows = [p for p in telemetry_posts if p.get("status") == "done"]

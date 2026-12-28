@@ -741,6 +741,10 @@ def test_omp_call_parity_flags_json_schema_model_max_tokens_and_call_id(
     assert capsys.readouterr().out.strip() == '{"ok":true}'
     assert captured_cmd[captured_cmd.index("--model") + 1] == "llama.cpp/chat"
     assert captured_cmd[captured_cmd.index("--output-schema") + 1] == schema
+    assert "--only-mcp=mypai" in captured_cmd
+    assert "--only-mcp=local-tools" not in captured_cmd
+    assert captured_env["OMP_EPHEMERAL"] == "1"
+    assert captured_env["AGY_EPHEMERAL"] == "1"
     assert captured_env["MYPAI_MAX_OUTPUT_TOKENS"] == "4096"
     assert captured_env["MYPAI_CALL_ID"].startswith("CL-")
     assert captured_env["MYPAI_PARENT_CALL_ID"] == captured_env["MYPAI_CALL_ID"]

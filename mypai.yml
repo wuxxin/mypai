@@ -103,7 +103,6 @@ helpers:
         dst: $XDG_RUNTIME_DIR/mypai/desktop-bridge
         ro: false
     secrets:
-      MYPAI_TOKEN_DESKTOP_BRIDGE: "kpxc://mypai/mypai@gateway-token-desktop-bridge.localhost"
       MYPAI_GATEWAY_TOKEN: "kpxc://mypai/mypai@gateway-token-desktop-bridge.localhost"
     unit:
       after:
@@ -128,7 +127,6 @@ helpers:
       - "http://127.0.0.1:22085"
     slice: mypai-io.slice
     secrets:
-      MYPAI_TOKEN_DESKTOP_BRIDGE: "kpxc://mypai/mypai@gateway-token-desktop-bridge.localhost"
       MYPAI_GATEWAY_TOKEN: "kpxc://mypai/mypai@gateway-token-desktop-bridge.localhost"
     unit:
       after:
@@ -346,10 +344,8 @@ services:
         - lifeos
     env:
       MYPAI_ROUTER_CLIENT_ID: dagu
-      DAGU_AUTH_BASIC_USERNAME: mypai
     secrets:
       HF_TOKEN: null
-      DAGU_AUTH_BASIC_PASSWORD: "kpxc://mypai/mypai@dagu.localhost"
       MYPAI_GATEWAY_TOKEN: "kpxc://mypai/mypai@gateway-token-dagu-internal.localhost"
       PIM_IMAP_PASSWORD: "?kpxc://mypai/mypai@pim-imap.localhost"
       PIM_CALDAV_PASSWORD: "?kpxc://mypai/mypai@pim-caldav.localhost"
@@ -402,10 +398,8 @@ services:
         - lifeos
     env:
       MYPAI_ROUTER_CLIENT_ID: dagu
-      DAGU_AUTH_BASIC_USERNAME: mypai
     secrets:
       HF_TOKEN: null
-      DAGU_AUTH_BASIC_PASSWORD: "kpxc://mypai/mypai@dagu.localhost"
       MYPAI_GATEWAY_TOKEN: "kpxc://mypai/mypai@gateway-token-dagu-internal.localhost"
       PIM_IMAP_PASSWORD: "?kpxc://mypai/mypai@pim-imap.localhost"
       PIM_CALDAV_PASSWORD: "?kpxc://mypai/mypai@pim-caldav.localhost"
@@ -474,7 +468,7 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   host_uninstall:
-    - 'rm -f "$HOME/.local/bin/"{omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,codex,render-diff-html,board-stage,lifeos-signal-harvest,mypai-desktop-bridge,mypai-dropdown,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-capture,mypai-feedback,mypai-hotkey-setup,signal-ctl,principal-inform,principal-approval,principal-ask,principal-mood}'
+    - 'rm -f "$HOME/.local/bin/"{claude,omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,codex,render-diff-html,board-stage,lifeos-signal-harvest,mypai-attention,mypai-desktop-bridge,mypai-dropdown,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-capture,mypai-feedback,mypai-hotkey-setup,signal-ctl,principal-inform,principal-approval,principal-ask,principal-chat,principal-mood,principal-mcp,peers-mcp,workflow-mcp,local-tools-mcp}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$HOME/.local/share/mypai/web-dist" "$HOME/.local/share/gnome-shell/extensions/mypai-dropdown@mypai"'
   host_install:
     - 'mkdir -p "$HOME/.local/bin"'
@@ -486,7 +480,7 @@ hooks:
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; ext_src=""; if [ -d "${SRC}/desktop/gnome-extension/mypai-dropdown@mypai" ]; then ext_src="${SRC}/desktop/gnome-extension/mypai-dropdown@mypai"; elif [ -d "${SRC}/gnome-extension/mypai-dropdown@mypai" ]; then ext_src="${SRC}/gnome-extension/mypai-dropdown@mypai"; fi; if [ -n "$ext_src" ]; then rm -rf "$HOME/.local/share/gnome-shell/extensions/mypai-dropdown@mypai" && mkdir -p "$HOME/.local/share/gnome-shell/extensions/mypai-dropdown@mypai" && cp -rf "$ext_src/." "$HOME/.local/share/gnome-shell/extensions/mypai-dropdown@mypai/"; fi'
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ -f "${SRC}/assets/icons/mypai.svg" ]; then mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps" "$HOME/.local/share/icons/hicolor/scalable/status" && cp -f "${SRC}/assets/icons/mypai.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/mypai.svg" && if [ -f "${SRC}/assets/icons/mypai-symbolic.svg" ]; then cp -f "${SRC}/assets/icons/mypai-symbolic.svg" "$HOME/.local/share/icons/hicolor/scalable/status/mypai-symbolic.svg"; fi && if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true; fi; fi'
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{claude,codex,omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,mypai-mcp,mypai-gateway,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-feedback,principal-inform,principal-approval,principal-ask,principal-mood,workflow-approval,workflow-inform}'
+    - 'rm -f "$HOME/.local/bin/"{claude,codex,omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,mypai-attention,mypai-mcp,mypai-gateway,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-feedback,principal-inform,principal-approval,principal-ask,principal-chat,principal-mood,principal-mcp,peers-mcp,workflow-mcp,local-tools-mcp,workflow-approval,workflow-inform}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$HOME/.local/share/mypai/web-dist" "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
