@@ -103,6 +103,29 @@ Record **only** system-facing deltas needed later to update canonical documentat
 
 ---
 
-## Wave 3 (Whole-WebUI 50/50 Cutover, Legacy Deletions, README Video & Closing Media)
+## Wave 3 (Live Bug Sweep, LifeOS Reconciliation, Harness Parity & Closing Media)
 
-*(Coordinator appends merged Wave 3 doc-relevant deltas here.)*
+- **Live Bugs #1, #4, #5, GSConnect `IN CALL` & Unlocked #1 / #3 / #6:**
+
+    - `config/gateway.yml` & `src/mypai/gateway/decisions.py`: bumped `review-judge.max_tokens` `2048` → `8192` (config cap `<= 32768`), dropped `additionalProperties: False` on `REVIEW_JUDGE_JSON_SCHEMA` with automatic schema-relax retry on HTTP `502`/`structured_output_failed` or empty `finish_reason=length`, tightened `POLICY_JUDGE_JSON_SCHEMA`, and enabled opt-in AFK/DND `policy-judge` delegation for non-high-risk `dagu_hitl` workflows (preserving the `high`-risk human-only floor).
+    - Bug #4 & #5 audit: enabled `compat.alwaysSendMaxTokens: true` on `chat` & `tiny` in `omp/agent/models.yml`, explicit role-aware default `max_tokens` in `llm-call --local` and `dictation.py` (with `/v1` normalization), and confirmed zero remaining repo callers POSTing to bare `/v1` (root cause traced to legacy pre-cutover Zed FIM `api_url`).
+    - `src/mypai/desktop/gsconnect.py`: fixed stale `IN CALL` detection/clearing across `isCancel`, call-end tokens, disconnects, invalidated properties, `muteCall` removals, and authoritative idle refreshes.
+    - Added scheduled Dagu DAG `workflows/dagu/dags/board-dedup-triage.yaml` (`cron-local`, daily `07:15`) emitting non-destructive `AK-` merge proposals via `board-stage dedup-ideas`.
+    - Enhanced `src/mypai/gateway/pim.py` & `lifecycle.py` with `build_ritual_pim_context()` (today/tomorrow agenda + unread mail summary), cancelled/free event filtering for `in_meeting_quiet_presence` & 15m reminders, and stale meeting-state clearing.
+
+- **LifeOS & Pulse Reconciliation, `hillclimb-local` & `bin/claude-shim` Retirement:**
+
+    - Added `src/mypai/gateway/open_loops.py` (fail-soft LifeOS OpenLoops briefing reader) and `src/mypai/gateway/work_redact.py` (Work Board write-boundary PII/secret/private-path redactor integrated into `board.py` & `board_schemas.py` for non-private/hybrid cards).
+    - Added bounded local HillClimbing DAG `workflows/dagu/dags/hillclimb-local.yaml` (`exec-local`, `lifeos=true`, submitting winning held diffs as Gateway `AP-` approvals) and adopted measured-keep + `VERIFY_STOP_REASONS` (`plateau|target|budget|abort|reviewed`) across `board-stage verify-audit` and `verify-{local,cloud}.yaml`.
+    - LifeOS overlay (`src/omp-lifeos-overlay/`): added `LIFEOS/TOOLS/lib/TranscriptSource.ts` (3-format `omp > claude > agy` adapter) and replaced `LIFEOS/TOOLS/Inference.ts` with a direct `local-router` `:21080/v1/chat/completions` overlay (zero `claude` CLI spawning); retired & deleted `bin/claude-shim`, `src/mypai/cli/claude_shim.py`, and `tests/unit/test_claude_shim.py`, removing `claude-shim` from `mypai.yml`.
+
+- **Harness Parity, `omp v19.8.15` Hook Hygiene & Cost Profiler:**
+
+    - Aligned `omp-call` and `agy-call` wrapper flags (`--ephemeral`, `--workflow`, `--probe`/`--probe-timeout`, `-m`/`--model`, `--json-schema`, `--quiet`, `--max-tokens`), unified `CL-` `MYPAI_CALL_ID`/`MYPAI_PARENT_CALL_ID` telemetry propagation, and enforced explicit `maxTokens` budgets.
+    - Pinned `steeringTarget: steer` and `compaction.summaryMaxTokens: 4096` in `omp/agent/{lifeos-config,principal-chat}.yml`; defaulted `LIFEOS_FOLLOWUP_MODEL=off` and `ctx.getApprovalMode()` support in `OmpHooksBridge.ts` & `PrincipalIoExtension.ts`.
+    - Added repeatable pipeline profiler `tools/benchmarks/bench_pipeline_cost.py` (`--dry-run`, `--mock-fixture`, `--json-out`, `--markdown-out`).
+
+- **Closing Media & Visual Assets:**
+
+    - Refreshed **NotebookLM Intro Pack (Round 2)** (`docs/notebooklm/`) and added **NotebookLM Milestone 21 Catch-Up / Delta Pack** (`docs/notebooklm/milestone21-catchup/`).
+    - Rendered **Signal Board 4 FigCraft Mockups** (`docs/images/phase21/15-signal-receipts-stop-commands-{dark,light}.png`) and 30-second **Milestone 21 Tour Video** (`docs/media/mypai-milestone21-tour.mp4` + poster PNG).
