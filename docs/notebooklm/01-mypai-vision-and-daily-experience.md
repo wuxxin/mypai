@@ -2,79 +2,59 @@
 
 ## Why MyPAI Exists
 
-Most personal AI setups force an uncomfortable trade-off: either give a cloud assistant full access to private emails, calendars, and personal notes, or wrestle with fragile local scripts that feel clunky and burn GPU time on trivial tasks.
+Most personal AI setups force an uncomfortable trade-off: hand a cloud assistant unrestricted access to private emails, calendars, and personal notes, or fight fragile local scripts and heavy container stacks that stall your GPU on every minor interaction.
 
-**MyPAI** resolves that trade-off with a single principle: **treat personal agency and privacy as kernel-enforced architecture, not polite prompts.** Built on bare-metal Linux, MyPAI integrates five cohesive layers into one calm, local-first assistant:
+**MyPAI** resolves that trade-off around three clear engineering pillars:
 
-- **LifeOS** — an intent-engineering Digital Assistant that tracks personal context, daily rituals, and memory strictly on local hardware.
-- **Oh-My-Pi (`omp`)** — a local coding and operations agent harness with tight tool policies, hooks, and peer collaboration.
-- **Antigravity (`agy`)** — an optional cloud coding harness harnessed for heavy software engineering while physically blocked from mounting private personal files.
-- **A confined local inference plane** — dedicated dGPU, iGPU, and CPU backends fronted by one OpenAI-compatible router so every local workload stays fast and uncontended.
-- **The Principal Gateway & Dagu** — a deterministic zero-LLM control plane, PostgreSQL event/memory store, four daily user surfaces, and scheduled multi-step automation.
+1. **Unified Chat & Attention:** One calm, keyboard-first conversation and triage experience spanning a zero-top-chrome 50/50 WebUI, a `<30ms` GNOME 51 Quake Dropdown, and a zero-clutter Signal Companion.
+2. **Local-First Modern Hybrid Stack:** Dedicated dGPU, iGPU, and CPU local inference running smoothly without VRAM contention, seamlessly paired with isolated cloud frontier coding agents when extra engineering horsepower helps.
+3. **Lightweight `systemd --user` Architecture:** Every workspace and data file stays a normal user-owned file so humans and agents co-edit effortlessly with zero Docker or UID-mapping friction — while real `$HOME` files, KeePassXC secrets, and private personal state remain strictly protected through Linux mount namespaces, cryptographically role-bound credentials, and ephemeral privileged workers.
 
-The guiding rule throughout the system is **deterministic first, LLM second**. Checking status, routing a notification, reacting with a thumbs-up, promoting a task card, or reading a calendar snapshot never wakes a language model.
+The guiding operational rule throughout MyPAI is **deterministic first, LLM second**. Checking status, routing a notification, tapping a reaction, resolving an approval, selecting poll options, or hitting an emergency stop runs in deterministic Python + PostgreSQL with **zero LLM calls**.
 
 ---
 
-## One Assistant Across Four Daily Surfaces
+## One Continuous Experience Across Three Daily Surfaces
 
-Whether the user is sitting at a Linux workstation, typing in a terminal, or walking away with a phone, every surface connects to the exact same durable state inside the **Principal Gateway** (`mypai-gateway`).
+By Milestone 21, MyPAI consolidated fragmented desktop windows, TTY clients, and modal-heavy pages into **three cohesive daily surfaces** backed by one durable timeline inside the **Principal Gateway** (`mypai-gateway`):
 
-### 1. Control Plane WebUI
+### 1. Whole-WebUI 50/50 Control Plane
 
-A fast, authenticated Svelte 5 single-page application served directly from localhost under strict Content Security Policy with zero polling (every panel updates live over Server-Sent Events):
+A fast Svelte 5 + Tailwind v4 + Vite 8 (Rolldown) single-page application served directly from localhost under strict Content Security Policy, updating live over Server-Sent Events with zero polling.
 
-- **Unified Inbox (`#/attention`):** Gathers open approvals, questions, Work Board gates, and unread informs sorted by urgency. High-risk requests pin cleanly at the top; correlated updates collapse into compact threads; past decisions tuck away into an audit drawer.
-- **Work Board (`#/board`):** A Kanban workflow turning rough ideas into tested, shipped code or notes. Includes an instant search/ID bar, sort selector, privacy-scope filter, whole-header click-to-collapse columns, 1-click inline actions (`Promote`, `Approve Plan`, `Ship`, `Park`), and backlog reorder arrows (`↑`/`↓`).
-- **Principal Chat (`#/chat`):** Shared durable timeline synchronized with Signal and the terminal. Features a **`100dvh` Fullscreen Focus Mode** that hides outer chrome for distraction-free conversation, a floating **`/` command autocomplete popover**, inline command-response cards that run without waking an LLM, 1-click screen capture attachments, and full-duplex **Voice Mode**.
-- **Read-Only PIM (`#/pim`):** Displays today's agenda and mail inbox from a local pre-ingested snapshot. If a mail or calendar source is missing credentials or fails to sync, the view explicitly flags a degraded state rather than silently pretending the inbox is empty.
-- **Sessions & Telemetry (`#/sessions`):** Live view of running agents, recent finished runs, aligned Flat and Call-Tree token breakdowns, and an **`Estimated API Price`** card comparing equivalent cloud API cost against **`$0.00` actual local spend**. Child hook executions nest cleanly under their parent session turn, historical entries missing model data display clearly as `(unreported)`, and live steerable rows include an explicit **`Steer…`** popover while trace modals stay strictly read-only.
-- **Host Drawer:** Four quick tabs exposing compact `Model → Agent` inference metrics, cgroup process trees, mobile device quick actions via GSConnect, and an authenticated reverse proxy into the Dagu workflow dashboard.
+Every screen shares a uniform **zero-top-chrome `100dvh` 50/50 grammar** anchored by a single `~28–30px` **fused bottom dock** (`MP · Chat | Board | PIM | Sess` · center live status pill · right `AP/AK/IN` counters, `Auto·Desk` routing, and `Host ●`). Every view also follows one vertical rhythm (**Upper = passive/history**, **Lower = active/interactive**) and adapts cleanly to half-screen viewports (`Alt+S` swap) or `⤢ Fullscreen` inspector expand (`Alt+F`):
 
-### 2. Signal (Mobile & Remote Control)
+- **Unified Chat (`#/chat`, default landing):** Messenger-style asymmetric bubbles, `0`-LLM folded resolution and notice pills (`✓ APPROVED`, `✓ READ`), an auto-collapsing `Tools (4) | Thinking` dual pane (`0px` when idle), a single-row upward-growing **fused Command Deck** (`steer` default dispatch + inline `/` autocomplete shelf + `ChatAudioDock`), and a Right-50% `Inbox | Media | Decisions` pane with centered Plan/Diff/A2UI/Wish overlays requiring zero navigation away from chat.
+- **Work Board (`#/board`):** Replaces horizontal scrolling Kanban columns and full-screen modals with a **Left-50% urgency-ordered vertical pipeline queue** (`Needs You → In Flight → Backlog → Ideas → collapsed Shipped/Parked`) paired with a **Right-50% live 5-tab Card Inspector** (`Overview`, `Plan`, `Diff & Proofs`, `Run Log`, `Routing`) and a sticky bottom decision bar.
+- **Unified PIM & Bio-Feedback (`#/pim`, `#/bio`):** Side-by-side 50/50 without mode switching. Left 50% shows read-only local Mail Inbox (upper) above Today & Upcoming Agenda (lower); Right 50% shows 14-Day Chronological Bio-Feedback History (upper) above Current Mind & Body State and `[+ Start Check-In (/bio)]` (lower).
+- **Sessions & Telemetry (`#/sessions`):** Left 50% packs a 1-line usage KPI bar, formal-lifecycle Active & Named Sessions (`RUNNING`, `IDLE`, `WAITING`, `STANDBY`, `STALLED`, `ABORTED`, `FINISHED`) with Stall Watchdog alerts, and recent runs; Right 50% hosts tabbed `Telemetry` (`Flat | Call Tree`), **`Weekly (2y)`** 104-week ISO-week SVG trend comparisons across both Gateway and local inference, and docked **`Live View`** with an inline CSRF-gated Steer + Abort bar shown strictly on steerable targets.
+- **Host & Presence Panel (`Alt+R` / `Host ●`):** Opens directly in the Right-50% slot over any active view, surfacing **7 live presence signals** (routing mode, last interaction surface & age, silent hours, desktop DND/session, mobile GSConnect & call state, MPRIS music with inline play/pause/next controls, microphone recording), 5 daemon LEDs, a 3-state theme switcher, and single-origin `/dagu/` and `/pulse/` links.
 
-On the go, Signal serves as a private, encrypted remote control restricted to a single allowlisted owner account:
+### 2. GNOME 51 Quake-Style Dropdown & Left-Hand QWERTZ Ergonomics
 
-- **Zero-LLM interactions:** Tap a thumbs-up or thumbs-down reaction on an approval bubble, swipe-reply with a note, vote in a native poll, or send a slash command.
-- **Voice notes & attachments:** Drop an audio clip in Signal and the local speech-to-text engine transcribes it automatically before routing it to chat. Send screenshots or documents to stage them safely for inspection or workflows.
-- **Mobile-first formatting:** Concise summaries sit above Signal's fold, long logs tuck cleanly inside `||spoiler||` tags, and status badges distinguish LifeOS, local agents, cloud agents, and workflows at a glance.
+A persistent host daemon (`mypai-dropdown`) keeps an ephemeral `WebKitGTK 6.0` window preloaded on the exact same Unified Chat WebUI, paired with a lightweight GNOME Shell 51 extension (`mypai-dropdown@mypai`):
 
-### 3. Streaming TTY Chat (`principal-chat`)
+- **`<30ms` instant show/hide:** Full monitor width, flush under the GNOME top bar, borderless with crisp square corners, toggled from any workspace via **`Super+Shift+Y`** or a left-click on the top-bar `MP` indicator.
+- **Non-PII top-bar LED & badge:** Displays only compact counts and a priority LED dot (Indigo = Voice/Recording, Rose = Urgent/Stalled, Amber = Pending/DND, Emerald = Streaming, Dim = Idle) over session D-Bus — zero message text or credentials ever enter GNOME Shell.
+- **Left-hand German QWERTZ global chords:** Every primary shortcut sits comfortably under the left hand (`Super+Shift+{Y,A,D,W,S,X,E,C}` + `Ctrl+Alt+Space`) with zero right-hand reaches or browser conflicts.
+- **Three-mode local desktop voice:** `Ctrl+Alt+Space` pauses music, records locally, transcribes + cleans filler words on local hardware, restores playback, and pastes into any active app; `Super+Shift+E` records an inbound voice note routed via `VoiceNoteRouter` (auto-popping the Quake dropdown if routed to `chat`); `Super+Shift+C` / `Alt+E` opens the inline Audio Dock for realtime voice.
 
-For keyboard-first work in a terminal, `principal-chat` attaches directly to the same durable chat session over HTTP and SSE:
+### 3. Zero-Clutter Signal Companion
 
-- Streams assistant deltas live with channel provenance badges.
-- Pulls the live command list from the Gateway on connect for instant `/` tab-completion.
-- Pressing `Ctrl+C` cleanly cancels an in-flight turn or clears the current input without losing history.
-- Also works as a scriptable `--once` CLI with file attachments and `--history` inspection.
+Away from the workstation, Signal acts as a private, encrypted remote control restricted to a single owner account, engineered natively around real Signal mechanics (neutral chat bubbles, single-reaction-per-message limits, swipe-replies, typing indicators, editable status messages, and `||spoiler||` blocks):
 
-### 4. GNOME Desktop Integration
-
-A lightweight native host companion bridge keeps MyPAI unobtrusive on the desktop:
-
-- **Symbolic tray icon:** Reflects idle, pending attention, urgent, DND, and recording states with a live menu to switch routing modes.
-- **Global QWERTZ shortcuts:** Left-hand `Super+Shift` chords open the Quick-Attention Queue, interactive screen capture, Work Board, Principal Chat, and Sessions & Telemetry.
-- **Media-muting voice dictation (`Ctrl+Alt+Space`):** Press once to pause playing media, mute audio output, and record locally. Press again to transcribe and clean up filler words on local hardware, unconditionally restore media/mute state, and paste the clean text straight into the active window via Wayland portals.
+- **Silent `✓✓` read receipts:** Reading a message in Signal records `read_at`, publishes live state to the WebUI, and automatically cancels unread-timeout escalations without noisy replies.
+- **Zero-typing steppers & `✅` reaction-acks:** `/update` prints one compact waiting digest; `/approve` (with zero arguments) steps through pending approvals and Work Board Plan/Verify gates one card at a time (`👍` approve/ship with `✅` reaction-ack instead of spammy confirmation bubbles, `👎` 1-line note prompt, `🔍` attach plan or zoomable `diff.png` + `diff.html`, `⏸️` park, `⏭️` skip); `/askme` steps through structured questions (`1️⃣`–`4️⃣` single-select).
+- **Deterministic `0`-LLM multi-select & notes:** Swipe-replying `1,2,4 keep backhatch loopback-only` parses selected options and optional notes deterministically with zero LLM cost (with a 2-minute `↩️` edit window). Voice notes remain strictly for free-text chat, swipe-reply discussion, and deny/revision feedback.
+- **All-message actionable reactions:** React `📌` on any chat bubble to file it straight into Work Board `ideas`, `❓` to ask for concise elaboration, `👀` to silently mark an `IN-` notice read, or `👍` to confirm a draft.
+- **Priority-0 `xxx` emergency stop:** Sending `xxx` (or `/stop`) immediately aborts any in-flight turn, cancels coalescing timers, purges queued steers and pending outbound sends, and replies cleanly: `"ok, stopped, cleared pending sends too, waiting for you."`
 
 ---
 
-## Unified Slash Commands Everywhere
+## Unified Slash Commands, Starters & Friction Capture
 
-A single canonical Gateway registry powers **15 deterministic commands** identically across Signal, WebUI `#/chat`, and TTY `principal-chat`:
+One canonical Gateway command registry serves identical deterministic commands across WebUI `#/chat` and Signal — including `/update` (alias `/status`), `/approve`, `/askme`, `/wish <note>`, `/bio`, `/friction [on|off]`, `/mode`, `/board`, `/ps`, `/steer`, `/run`, `/stop`, and `/system`.
 
-- **Status & routing:** `/help`, `/status`, `/mode [auto|desktop|mobile|dnd]` (alias `/dnd`).
-- **Session lifecycle:** `/new`, `/close`, `/abort` (`/stop`), `/queue <msg>`.
-- **Approvals:** `/approvals`, `/ok <id> [note]` (`/approve`), `/no <id> [note]` (`/deny`).
-- **Work & agents:** `/board`, `/ps`, `/steer <target> <msg>`.
-- **Automation & ops:** `/run` (`/workflow`), `/system [upgrade|restart]` (always `HIGH-RISK` approval-gated).
-
----
-
-## Quiet Presence, Daily Rituals & `(Bio)-Feedback`
-
-MyPAI separates *where* to reach you from *what* needs attention. Four presence modes (**Auto**, **Desktop**, **Mobile**, **DND**) synchronize across the WebUI header, tray icon, Quick-Attention window, and `/mode` command.
-
-- **Meeting-aware quiet presence:** When your synced calendar shows an active meeting, routine notifications defer silently to the Attention Queue instead of interrupting you. Upcoming events trigger a deterministic reminder 15 minutes before start.
-- **Phone-call hold:** During active phone calls detected via GSConnect, normal desktop banners wait quietly and spoken voice output pauses automatically.
-- **Morning Brief & Evening Review:** Automated daily workflows gather read-only PIM recaps, Mind/Body state, and open Work Board ideas — with zero mail/calendar passwords exposed to the ritual workflow itself — and open a focused check-in inside Principal Chat.
-- **`(Bio)-Feedback`:** A cookie-only WebUI snapshot surfaces local Mind and Body check-in state and allows triggering a local check-in on demand without sending private wellness data to external services.
+- **Surface-aware `ConversationStarter`:** Daily rituals (`morning-brief`, `evening-review`) invoke `POST /v1/chat/starters` with a 2-hour inactivity continuity window. Active conversations stay on your last surface (`webui`, `gnome-webview`, or `signal`), while idle starters fall back cleanly to your preferred channel (never unsolicitedly auto-popping the Quake dropdown on desktop).
+- **Opt-in Friction & Issue Capture (`/friction on|off`):** Disabled by default to save compute; when enabled, session memory saves distill recurring tool friction or spotted bugs into deduplicated Work Board `ideas` for later human review.
+- **Quiet Presence & Daily Rituals:** Four synchronized modes (`Auto`, `Desktop`, `Mobile`, `DND`), calendar-aware meeting quiet presence with 15-minute reminders, GSConnect phone-call hold, and read-only local PIM recaps keep interruptions calm and relevant.
