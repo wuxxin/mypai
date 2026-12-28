@@ -284,3 +284,306 @@ def test_get_workflows_dags_upstream_errors_and_secret_hygiene() -> None:
         import asyncio
 
         asyncio.run(async_conn.aclose())
+
+
+def test_gateway_fronted_workflows_routes_role_and_cloud_privacy_guards() -> None:
+    """Verify build_workflow_proxy_routes (/v1/workflows/{read,change,execute,watch}, /dagu/*, /pulse/*)."""
+    import asyncio
+    import json
+    from datetime import datetime, timezone
+
+    from starlette.applications import Starlette
+    from starlette.middleware import Middleware
+
+    from mypai.gateway.context import GatewayContext
+    from mypai.gateway.dagu_proxy import DaguReverseProxy
+    from mypai.gateway.events import UiEventBus
+    from mypai.gateway.pulse_proxy import PulseReverseProxy
+    from mypai.gateway.role_auth import (
+        ROLE_TOKEN_ENV_VARS,
+        RoleBearerAuthMiddleware,
+        RoleTokenRegistry,
+    )
+    from mypai.gateway.routes.workflows import build_workflow_proxy_routes
+    from mypai.gateway.ui_auth import UiAuthManager
+
+    dagu_pw = "dagu-mcp-never-leak-pw"
+    mcp_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def dagu_mcp_handler(request: httpx.Request) -> httpx.Response:
+        expected_basic = "Basic " + base64.b64encode(f"mypai:{dagu_pw}".encode()).decode("ascii")
+        assert request.headers.get("authorization") == expected_basic
+        payload = json.loads(request.content.decode("utf-8"))
+        method = payload.get("method")
+        if method == "initialize":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json", "Mcp-Session-Id": "dagu-sess-1"},
+                json={"jsonrpc": "2.0", "id": payload["id"], "result": {"ok": True}},
+            )
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/call":
+            params = payload["params"]
+            mcp_calls.append((params["name"], params["arguments"]))
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "content": [{"type": "text", "text": f"ok:{params['name']}"}],
+                        "isError": False,
+                    },
+                },
+            )
+        return httpx.Response(400)
+
+    def dagu_ui_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"dagu_ui": True})
+
+    def pulse_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"pulse_ui": True})
+
+    tokens = {
+        "admin": "wf-admin-tok",
+        "coordinator": "wf-coord-tok",
+        "peer": "wf-peer-tok",
+        "limited": "wf-limited-tok",
+        "dagu-internal": "wf-dagu-tok",
+        "desktop-bridge": "wf-bridge-tok",
+    }
+    env = {
+        env_var: tokens[token_id.removeprefix("token:")]
+        for token_id, env_var in ROLE_TOKEN_ENV_VARS.items()
+    }
+    registry = RoleTokenRegistry.from_env(env=env)
+    cfg = GatewayConfig(
+        ui_password="wf-ui-password",
+        dagu_base_url="http://127.0.0.1:22080/dagu",
+        dagu_auth_user="mypai",
+        dagu_auth_password=dagu_pw,
+    )
+    ui_auth = UiAuthManager(db=object(), ui_password=cfg.ui_password)
+    dagu_proxy = DaguReverseProxy(cfg, ui_auth, transport=httpx.MockTransport(dagu_ui_handler))
+    pulse_proxy = PulseReverseProxy(
+        cfg,
+        ui_auth,
+        pulse_token="wf-pulse-tok",
+        transport=httpx.MockTransport(pulse_handler),
+    )
+    ctx = GatewayContext(
+        config=cfg,
+        db=cast(Any, _StubDB()),
+        channel=cast(Any, _StubChannel()),
+        approvals=cast(Any, _StubApprovals()),
+        chat=None,
+        asks=None,
+        informs=None,
+        attachments=None,
+        lifecycle=None,
+        sessions=None,
+        presence=None,
+        routing=None,
+        workflows=None,
+        media=None,
+        event_bus=UiEventBus(),
+        ui_auth=ui_auth,
+        dagu_proxy=dagu_proxy,
+        started_at=datetime.now(timezone.utc),
+    )
+    app = Starlette(
+        routes=build_workflow_proxy_routes(
+            ctx,
+            pulse_proxy=pulse_proxy,
+            dagu_mcp_transport=httpx.MockTransport(dagu_mcp_handler),
+        ),
+        middleware=[Middleware(RoleBearerAuthMiddleware, registry=registry)],
+    )
+    client = TestClient(app)
+
+    def hdr(role: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+        out = {"Authorization": f"Bearer {tokens[role]}"}
+        if extra:
+            out.update(extra)
+        return out
+
+    try:
+        # 1. token:limited denied on all /v1/workflows/*
+        for op in ("read", "change", "execute", "watch"):
+            assert (
+                client.post(f"/v1/workflows/{op}", headers=hdr("limited"), json={}).status_code
+                == 403
+            )
+
+        # 2. Ephemeral flag denies even admin
+        assert (
+            client.post(
+                "/v1/workflows/read?ephemeral=1",
+                headers=hdr("admin"),
+                json={"target": "dags"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/v1/workflows/execute",
+                headers=hdr("admin", {"X-MyPAI-Ephemeral": "1"}),
+                json={"action": "start", "name": "pricing-check"},
+            ).status_code
+            == 403
+        )
+
+        # 3. Role gating: peer can read/watch/execute stored DAG, denied change & inline_spec
+        r_peer_read = client.post(
+            "/v1/workflows/read",
+            headers=hdr("peer"),
+            json={"target": "dags", "query": "perPage=10"},
+        )
+        assert r_peer_read.status_code == 200
+        assert r_peer_read.json()["tool"] == "dagu_read"
+        assert dagu_pw not in r_peer_read.text
+
+        r_peer_watch = client.post(
+            "/v1/workflows/watch",
+            headers=hdr("peer"),
+            json={"target": "run", "name": "pricing-check", "dagRunId": "run-1"},
+        )
+        assert r_peer_watch.status_code == 200
+
+        assert (
+            client.post(
+                "/v1/workflows/change",
+                headers=hdr("peer"),
+                json={
+                    "type": "upsert_dag",
+                    "name": "test-dag",
+                    "spec": "steps:\n  - name: a\n    command: echo ok",
+                },
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/v1/workflows/execute",
+                headers=hdr("peer"),
+                json={
+                    "action": "enqueue",
+                    "targetType": "inline_spec",
+                    "name": "ad-hoc",
+                    "spec": "steps:\n  - name: a\n    command: echo ok",
+                },
+            ).status_code
+            == 403
+        )
+
+        # 4. Coordinator allowed change (defaults mode="preview") & inline_spec, denied admin op
+        r_coord_change = client.post(
+            "/v1/workflows/change",
+            headers=hdr("coordinator"),
+            json={
+                "type": "upsert_dag",
+                "name": "cloud-safe-dag",
+                "spec": "steps:\n  - name: ping\n    command: echo ok",
+            },
+        )
+        assert r_coord_change.status_code == 200
+        assert mcp_calls[-1] == (
+            "dagu_change",
+            {
+                "type": "upsert_dag",
+                "name": "cloud-safe-dag",
+                "spec": "steps:\n  - name: ping\n    command: echo ok",
+                "mode": "preview",
+            },
+        )
+        assert (
+            client.post(
+                "/v1/workflows/execute",
+                headers=hdr("coordinator"),
+                json={"action": "start", "name": "admin-upgrade"},
+            ).status_code
+            == 403
+        )
+
+        # 5. Fail-closed cloud privacy-boundary guard blocks lifeos=true and all private paths
+        cloud_hdr = hdr(
+            "admin", {"X-MyPAI-Caller-Llm": "cloud", "X-MyPAI-Sandbox": "antigravity-gui"}
+        )
+        blocked_payloads = [
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "name": "sneaky-1",
+                "spec": "workerSelector:\n  lifeos: 'true'\nsteps:\n  - name: x\n    command: echo hi",
+            },
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "name": "sneaky-2",
+                "spec": "steps:\n  - name: x\n    command: cat ~/agent-private/notes.md",
+            },
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "name": "sneaky-3",
+                "spec": "steps:\n  - name: x\n    command: ls $LIFEOS_CWD/USER/state.json",
+            },
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "name": "sneaky-4",
+                "spec": "steps:\n  - name: x\n    command: cat MEMORY/log.md",
+            },
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "name": "sneaky-5",
+                "spec": "steps:\n  - name: x\n    command: cat PIM/state/latest.json",
+            },
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "name": "sneaky-6",
+                "spec": "steps:\n  - name: x\n    command: cat MoodProtocol.md",
+            },
+            {
+                "action": "start",
+                "name": "lifeos-memory-consolidation",
+            },
+            {
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "name": "bad-yaml",
+                "spec": "steps: [unclosed",
+            },
+        ]
+        for bad in blocked_payloads:
+            r_blk = client.post("/v1/workflows/execute", headers=cloud_hdr, json=bad)
+            assert r_blk.status_code == 403, f"Expected cloud privacy block for {bad}"
+            assert "cloud privacy boundary" in r_blk.json()["error"].lower()
+
+        # Safe non-private cloud spec succeeds
+        r_cloud_ok = client.post(
+            "/v1/workflows/execute",
+            headers=cloud_hdr,
+            json={
+                "action": "enqueue",
+                "targetType": "inline_spec",
+                "name": "cloud-lint-check",
+                "spec": "queue: verify-cloud\nsteps:\n  - name: lint\n    command: echo ok",
+            },
+        )
+        assert r_cloud_ok.status_code == 200
+
+        # 6. Mounted /dagu/* and /pulse/* strictly reject Bearer tokens, accept UI cookie
+        assert client.get("/dagu/api/v1/dags", headers=hdr("admin")).status_code == 401
+        assert client.get("/pulse/api/telos", headers=hdr("admin")).status_code == 401
+
+        raw_cookie, _ = asyncio.run(ui_auth.create_session(auth_method="password"))
+        client.cookies.set(ui_auth.cookie_name, raw_cookie)
+        assert client.get("/dagu/api/v1/dags").status_code == 200
+        assert client.get("/pulse/api/telos").status_code == 200
+    finally:
+        client.close()

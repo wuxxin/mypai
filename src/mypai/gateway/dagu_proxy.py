@@ -1,4 +1,4 @@
-"""Authenticated pass-through reverse proxy for Dagu (/dagu/* -> configured Dagu upstream)."""
+"""Authenticated cookie-only reverse proxy for Dagu (/dagu/* -> configured Dagu upstream)."""
 
 from __future__ import annotations
 
@@ -29,6 +29,20 @@ _HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 
+_STRIPPED_REQUEST_HEADERS = frozenset(
+    {
+        "host",
+        "authorization",
+        "cookie",
+        "content-length",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "forwarded",
+    }
+)
+
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
@@ -43,8 +57,19 @@ def _dagu_origin(dagu_base_url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+def _dagu_host(dagu_base_url: str) -> str:
+    """Return netloc of the configured Dagu upstream."""
+    parsed = urlparse(dagu_base_url)
+    return parsed.netloc
+
+
+def _has_bearer_auth(request: Request) -> bool:
+    raw = request.headers.get("authorization", "").strip().lower()
+    return raw.startswith("bearer ")
+
+
 class DaguReverseProxy:
-    """Forwards /dagu/* requests to the configured Dagu upstream with server-side Basic Auth."""
+    """Forwards /dagu/* Principal UI-cookie requests to Dagu with server-side Basic Auth."""
 
     def __init__(
         self,
@@ -56,6 +81,7 @@ class DaguReverseProxy:
         self._cfg = config
         self._ui_auth = ui_auth
         self._upstream_origin = _dagu_origin(config.dagu_base_url)
+        self._upstream_host = _dagu_host(config.dagu_base_url)
         self._transport = transport
 
     def _make_client(self) -> httpx.AsyncClient:
@@ -67,7 +93,7 @@ class DaguReverseProxy:
         )
 
     async def handle(self, request: Request) -> Response:
-        """Proxy an authenticated browser request under /dagu or /dagu/* to Dagu."""
+        """Proxy an authenticated UI-cookie Principal request under /dagu or /dagu/* to Dagu."""
         if not self._cfg.ui.enabled:
             return JSONResponse({"error": "UI disabled"}, status_code=404)
 
@@ -77,13 +103,25 @@ class DaguReverseProxy:
                 status_code=503,
             )
 
+        # Strictly reject Bearer tokens (Principal UI-cookie backhatch only).
+        if _has_bearer_auth(request):
+            return JSONResponse(
+                {"error": "Bearer authentication is forbidden on /dagu/*; UI session required"},
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+
         session = await self._ui_auth.validate_request_cookie(request)
         if session is None:
             accept = request.headers.get("accept", "")
             has_auth = bool(request.headers.get("authorization", "").strip())
             if request.method == "GET" and "text/html" in accept and not has_auth:
                 return RedirectResponse(url="/ui/login?next=/dagu", status_code=303)
-            return JSONResponse({"error": "UI session required"}, status_code=401)
+            return JSONResponse(
+                {"error": "UI session required"},
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
 
         if request.method.upper() in _MUTATING_METHODS:
             origin_ok, reason = UiAuthManager.verify_same_origin(request)
@@ -97,16 +135,14 @@ class DaguReverseProxy:
         fwd_headers: dict[str, str] = {}
         for k, v in request.headers.items():
             lk = k.lower()
-            if lk in _HOP_BY_HOP_HEADERS or lk in (
-                "host",
-                "authorization",
-                "cookie",
-                "content-length",
-            ):
+            if lk in _HOP_BY_HOP_HEADERS or lk in _STRIPPED_REQUEST_HEADERS:
                 continue
             fwd_headers[k] = v
 
-        # Strip gateway session cookie before forwarding; pass any unrelated Dagu cookies if present
+        if self._upstream_host:
+            fwd_headers["Host"] = self._upstream_host
+
+        # Inject server-side Basic Auth; never forward Gateway cookies or agent Bearer tokens.
         if self._cfg.dagu_auth_password:
             fwd_headers["Authorization"] = _build_basic_auth_header(
                 self._cfg.dagu_auth_user,
@@ -126,8 +162,11 @@ class DaguReverseProxy:
             upstream_resp = await client.send(upstream_req, stream=True)
         except httpx.HTTPError as exc:
             await client.aclose()
-            log.warning("Dagu proxy upstream error for %s: %s", target_path, exc)
-            return JSONResponse({"error": f"Dagu upstream unreachable: {exc}"}, status_code=502)
+            log.warning("Dagu proxy upstream error for %s: %s", target_path, type(exc).__name__)
+            return JSONResponse(
+                {"error": f"Dagu upstream unreachable: {type(exc).__name__}"},
+                status_code=502,
+            )
 
         resp_headers: dict[str, str] = {}
         for k, v in upstream_resp.headers.items():

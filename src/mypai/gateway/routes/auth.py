@@ -163,6 +163,14 @@ def build_auth_routes(ctx: GatewayContext) -> list[Route]:
         return resp
 
     async def create_ui_ticket(request: Request) -> JSONResponse:
+        principal_verified = bool(getattr(request.state, "principal_verified", False))
+        caller_role = str(getattr(request.state, "caller_role", "") or "").strip().lower()
+        if not principal_verified or (caller_role and caller_role != "desktop-bridge"):
+            return JSONResponse(
+                {"error": "Ticket minting requires verified token:desktop-bridge"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
         if not ctx.config.ui.enabled:
             return JSONResponse({"error": "Control-plane UI is disabled"}, status_code=404)
         if not ctx.ui_auth.configured:
