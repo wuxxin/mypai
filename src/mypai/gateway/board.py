@@ -478,6 +478,78 @@ def _build_plan_approval_surface_dict(card: dict[str, Any]) -> dict[str, Any]:
     return surface.model_dump(mode="json")
 
 
+def _evaluate_plan_completeness(
+    plan_doc: dict[str, Any] | None,
+    *,
+    has_repo_path: bool,
+    max_plan_chars: int = 14_000,
+) -> dict[str, Any]:
+    """Compute deterministic structural completeness checks for a Work Board plan."""
+    if not isinstance(plan_doc, dict):
+        return {
+            "plan_loaded": False,
+            "has_goal": False,
+            "has_acceptance_criteria": False,
+            "has_files_to_touch": not has_repo_path,
+            "has_verification_commands": False,
+            "plan_truncated": True,
+            "criteria_complete": False,
+        }
+    goal = str(plan_doc.get("goal") or plan_doc.get("summary") or "").strip()
+    criteria = plan_doc.get("acceptance_criteria")
+    has_criteria = isinstance(criteria, list) and any(str(c).strip() for c in criteria)
+    files = plan_doc.get("files_to_touch")
+    has_files = (not has_repo_path) or (
+        isinstance(files, list) and any(str(f).strip() for f in files)
+    )
+    cmds = plan_doc.get("test_commands") or plan_doc.get("verification_commands")
+    has_cmds = isinstance(cmds, list) and any(str(c).strip() for c in cmds)
+    serialized_len = len(json.dumps(plan_doc, ensure_ascii=False, default=str))
+    plan_truncated = serialized_len > max_plan_chars
+    criteria_complete = bool(goal and has_criteria and has_files and not plan_truncated)
+    return {
+        "plan_loaded": True,
+        "has_goal": bool(goal),
+        "has_acceptance_criteria": has_criteria,
+        "has_files_to_touch": has_files,
+        "has_verification_commands": has_cmds,
+        "plan_truncated": plan_truncated,
+        "criteria_complete": criteria_complete,
+    }
+
+
+def _load_plan_artifact(
+    work_root: Path,
+    *,
+    raw_plan_path: str | None,
+    plan_id: str | None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read a structured ``PL-*.json`` plan artifact with strict symlink-free containment."""
+    candidate: Path | None = None
+    if raw_plan_path:
+        raw_p = Path(raw_plan_path)
+        if raw_p.is_absolute():
+            if not raw_p.is_relative_to(work_root):
+                raise BoardForbiddenError("Registered plan_path escapes card work_root")
+            candidate = _validate_no_symlinks_under(work_root, raw_p)
+        else:
+            candidate = _resolve_contained_relpath(work_root, raw_plan_path)
+    elif plan_id:
+        candidate = _resolve_contained_relpath(work_root, f"plans/{plan_id}.json")
+
+    plan_doc: dict[str, Any] | None = None
+    resolved_path_str: str | None = raw_plan_path
+    if candidate is not None and candidate.is_file():
+        resolved_path_str = str(candidate)
+        try:
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                plan_doc = parsed
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BoardError(f"Unable to read plan JSON: {exc}", status_code=500) from exc
+    return resolved_path_str, plan_doc
+
+
 class BoardService:
     """Principal Work Board state engine, error router, merge, artifact/run readers & DecisionEngine."""
 
@@ -1940,32 +2012,13 @@ class BoardService:
         plan_summary = str(meta.get("plan_summary") or "").strip()
         raw_plan_path = str(meta.get("plan_path") or "").strip() or None
 
-        candidate: Path | None = None
-        if raw_plan_path:
-            raw_p = Path(raw_plan_path)
-            if raw_p.is_absolute():
-                if not raw_p.is_relative_to(work_root):
-                    raise BoardForbiddenError("Registered plan_path escapes card work_root")
-                candidate = _validate_no_symlinks_under(work_root, raw_p)
-            else:
-                candidate = _resolve_contained_relpath(work_root, raw_plan_path)
-        elif plan_id:
-            candidate = _resolve_contained_relpath(work_root, f"plans/{plan_id}.json")
-
-        plan_doc: dict[str, Any] | None = None
-        resolved_path_str: str | None = raw_plan_path
-        if candidate is not None and candidate.is_file():
-            resolved_path_str = str(candidate)
-            try:
-                parsed = json.loads(candidate.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    plan_doc = parsed
-                    if not plan_summary:
-                        plan_summary = str(
-                            parsed.get("summary") or parsed.get("goal") or ""
-                        ).strip()
-            except (OSError, json.JSONDecodeError) as exc:
-                raise BoardError(f"Unable to read plan JSON: {exc}", status_code=500) from exc
+        resolved_path_str, plan_doc = _load_plan_artifact(
+            work_root,
+            raw_plan_path=raw_plan_path,
+            plan_id=plan_id,
+        )
+        if plan_doc is not None and not plan_summary:
+            plan_summary = str(plan_doc.get("summary") or plan_doc.get("goal") or "").strip()
 
         return {
             "card_id": card_id,
@@ -3034,11 +3087,55 @@ class BoardService:
             )
             if artifacts.get("plan_path"):
                 meta["plan_path"] = str(artifacts["plan_path"])
-            plan_summary = artifacts.get("summary") or artifacts.get("goal")
+
+            work_root = self.resolve_work_root(scope, card_id)
+            plan_doc: dict[str, Any] | None = None
+            raw_plan_artifact = artifacts.get("plan")
+            if isinstance(raw_plan_artifact, dict):
+                plan_doc = raw_plan_artifact
+            else:
+                try:
+                    resolved_plan_path, plan_doc = _load_plan_artifact(
+                        work_root,
+                        raw_plan_path=str(meta.get("plan_path") or "").strip() or None,
+                        plan_id=plan_id,
+                    )
+                    if resolved_plan_path:
+                        meta["plan_path"] = resolved_plan_path
+                except BoardError:
+                    log.warning(
+                        "Failed to load plan artifact for %s (%s) during plan_review",
+                        card_short,
+                        plan_id,
+                    )
+                    plan_doc = None
+
+            plan_summary = (
+                artifacts.get("summary")
+                or artifacts.get("goal")
+                or (
+                    str(plan_doc.get("summary") or plan_doc.get("goal") or "").strip()
+                    if isinstance(plan_doc, dict)
+                    else ""
+                )
+            )
             if plan_summary:
                 meta["plan_summary"] = str(plan_summary)
 
+            plan_checks = _evaluate_plan_completeness(
+                plan_doc,
+                has_repo_path=bool(str(row.get("repo_path") or "").strip()),
+            )
+
             if self._decision_engine is not None:
+                plan_context_artifacts: dict[str, Any] = {
+                    "card_id": card_id,
+                    "plan_id": plan_id,
+                    "plan_path": meta.get("plan_path"),
+                    "privacy_scope": scope,
+                }
+                if plan_doc is not None:
+                    plan_context_artifacts["plan"] = plan_doc
                 plan_req = build_decision_request(
                     kind="approval",
                     source="board:plan",
@@ -3046,21 +3143,18 @@ class BoardService:
                     risk_level=risk_level,
                     presence_state=self._current_presence_state(),
                     title=str(row.get("title") or card_short),
-                    summary=str(meta.get("plan_summary") or row.get("description") or "")[:2000],
+                    summary=str(meta.get("plan_summary") or row.get("description") or "")[:4000],
                     step_name="plan_review",
-                    context_artifacts={
-                        "card_id": card_id,
-                        "plan_id": plan_id,
-                        "plan_path": meta.get("plan_path"),
-                        "privacy_scope": scope,
-                    },
+                    context_artifacts=plan_context_artifacts,
+                    deterministic_checks=plan_checks,
                     target_entity_id=card_id,
                 )
                 plan_eval = await self._decision_engine.evaluate(plan_req)
                 plan_verdict = getattr(plan_eval, "verdict", None)
-                # Hard safety floor: high risk NEVER auto-approves
+                # Hard safety floor: high risk or incomplete plan NEVER auto-approves
                 auto_approve = (
                     risk_level != "high"
+                    and bool(plan_checks["criteria_complete"])
                     and bool(getattr(plan_eval, "auto_resolved", False))
                     and str(getattr(plan_eval, "policy_mode", "")) == "delegate"
                     and plan_verdict is not None
@@ -3073,10 +3167,11 @@ class BoardService:
                         "confidence": str(getattr(plan_verdict, "confidence", "low")),
                         "reason": str(getattr(plan_verdict, "reason", ""))[:500],
                         "checks": [str(c) for c in (getattr(plan_verdict, "checks", None) or [])],
+                        "deterministic_checks": plan_checks,
                         "auto_resolved": auto_approve,
                     }
             else:
-                auto_approve = risk_level == "low"
+                auto_approve = risk_level == "low" and bool(plan_checks["criteria_complete"])
 
             updates["status"] = "planned"
             updates["plan_id"] = plan_id

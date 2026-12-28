@@ -1497,6 +1497,40 @@ def _render_goal_evidence_md(card_id: str, attempt_no: int, payload: GoalEvidenc
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _worktree_command_env(env: Mapping[str, str], cwd: Path) -> dict[str, str]:
+    """Isolate PYTHONPATH for verification commands run inside a worktree.
+
+    Strips inherited ``PYTHONPATH`` entries pointing outside ``cwd`` (such as
+    ``~/.local/share/mypai/src`` inherited from Dagu/systemd) so ``pytest`` and
+    ``ty`` always resolve modules from the worktree's own ``src/`` tree.
+    """
+    isolated = dict(env)
+    cwd_resolved = cwd.resolve()
+    raw_pp = isolated.get("PYTHONPATH", "")
+    kept: list[str] = []
+    if raw_pp:
+        for entry in raw_pp.split(os.pathsep):
+            entry_s = entry.strip()
+            if not entry_s:
+                continue
+            try:
+                p = Path(entry_s).expanduser().resolve()
+                if p == cwd_resolved or p.is_relative_to(cwd_resolved):
+                    kept.append(str(p))
+            except OSError:
+                continue
+    worktree_src = cwd_resolved / "src"
+    if worktree_src.is_dir():
+        src_str = str(worktree_src)
+        if src_str not in kept:
+            kept.insert(0, src_str)
+    if kept:
+        isolated["PYTHONPATH"] = os.pathsep.join(kept)
+    else:
+        isolated.pop("PYTHONPATH", None)
+    return isolated
+
+
 def cmd_verify_deterministic(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
     _normalize_stage_lane(args.stage_lane)
     work_root = Path(args.work_root)
@@ -1517,6 +1551,7 @@ def cmd_verify_deterministic(args: argparse.Namespace, *, env: Mapping[str, str]
     command_results: list[TestCommandResult] = []
     raw_commands = [str(c).strip() for c in (plan.get("test_commands") or []) if str(c).strip()]
     cwd_for_tests = worktree_dir if worktree_dir.is_dir() else work_root
+    test_env = _worktree_command_env(env, cwd_for_tests)
 
     for command in raw_commands:
         t0 = time.monotonic()
@@ -1526,7 +1561,7 @@ def cmd_verify_deterministic(args: argparse.Namespace, *, env: Mapping[str, str]
                 cwd=str(cwd_for_tests),
                 capture_output=True,
                 text=True,
-                env=dict(env),
+                env=test_env,
                 timeout=DEFAULT_TEST_CMD_TIMEOUT_SECONDS,
             )
             exit_code = proc.returncode

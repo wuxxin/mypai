@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -563,6 +564,19 @@ async def test_full_hybrid_non_private_lifecycle_with_shadow_validity_gate(tmp_p
     assert auth_plan["ok"] is True
     assert auth_plan["work_root"] == str((tmp_path / "cloud-work" / card["id"]).resolve())
 
+    plan_path = tmp_path / "cloud-work" / card["id"] / "plans" / "PL-1.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(
+        json.dumps(
+            {
+                "goal": "Simple header badge",
+                "acceptance_criteria": ["Header renders call count badge"],
+                "files_to_touch": ["web/src/Header.svelte"],
+                "test_commands": ["bun test"],
+            }
+        ),
+        encoding="utf-8",
+    )
     done_plan = await board.complete_stage(
         card["id"],
         BoardStageCompleteRequest(
@@ -573,7 +587,7 @@ async def test_full_hybrid_non_private_lifecycle_with_shadow_validity_gate(tmp_p
             artifacts={
                 "risk_level": "low",
                 "summary": "Simple header badge",
-                "plan_path": str(tmp_path / "cloud-work" / card["id"] / "plans" / "PL-1.json"),
+                "plan_path": str(plan_path),
             },
         ),
     )
@@ -1864,3 +1878,109 @@ async def test_work_redact_write_boundary_on_create_patch_merge_and_downgrade(
     merged = await board.merge_cards(src_pub["id"], pub["id"], actor="principal")
     assert "dave@example.com" not in merged["description"]
     assert "MEMORY/STATE/work.json" not in merged["description"]
+
+
+@pytest.mark.asyncio
+async def test_plan_review_loads_plan_inline_and_separates_completeness_floor(
+    tmp_path: Path,
+) -> None:
+    engine = _StubDecisionEngine()
+    board, db, _informs, _wakes = _make_board(tmp_path, decision_engine=engine)
+
+    # 1. Complete plan JSON loaded from disk -> passed inline to judge + criteria_complete=True
+    good_card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Add schema docs",
+            description="Raw card description should not be the only judge input",
+            privacy_scope="non_private",
+            status="backlog",
+            risk_level="low",
+            repo_path="/repo/mypai",
+        )
+    )
+    await db.claim_next_dispatchable_card(
+        stage="plan",
+        from_status="backlog",
+        to_status="planning",
+        stage_lane="CLOUD",
+        dagu_dag="plan-cloud",
+        dagu_run_id="wb-plan-good",
+    )
+    good_plan_path = tmp_path / "cloud-work" / good_card["id"] / "plans" / "PL-good.json"
+    good_plan_path.parent.mkdir(parents=True, exist_ok=True)
+    good_plan_path.write_text(
+        json.dumps(
+            {
+                "goal": "Document exact Work Board schema",
+                "acceptance_criteria": ["SKILL.md includes exact enums and 1-shot curl"],
+                "files_to_touch": ["skills/mypai/SKILL.md"],
+                "test_commands": ["pytest tests/test_skill_mypai_contracts.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    done_good = await board.complete_stage(
+        good_card["id"],
+        BoardStageCompleteRequest(
+            stage="plan",
+            lane="CLOUD",
+            dagu_run_id="wb-plan-good",
+            outcome="ok",
+            artifacts={"plan_id": "PL-good", "plan_path": str(good_plan_path)},
+        ),
+    )
+    assert done_good["card"]["plan_approved"] is True
+    assert done_good["card"]["metadata"]["plan_summary"] == "Document exact Work Board schema"
+    req_good = engine.calls[-1]
+    assert req_good.step_name == "plan_review"
+    assert req_good.context_artifacts["plan"]["goal"] == "Document exact Work Board schema"
+    assert req_good.deterministic_checks["plan_loaded"] is True
+    assert req_good.deterministic_checks["criteria_complete"] is True
+    assert (
+        done_good["card"]["metadata"]["plan_review_advisory"]["deterministic_checks"][
+            "criteria_complete"
+        ]
+        is True
+    )
+
+    # 2. Incomplete plan (missing acceptance_criteria) -> fail-closed auto_approve=False even when judge approves
+    bad_card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Incomplete plan card",
+            description="Missing criteria",
+            privacy_scope="non_private",
+            status="backlog",
+            risk_level="low",
+            repo_path="/repo/mypai",
+        )
+    )
+    await db.claim_next_dispatchable_card(
+        stage="plan",
+        from_status="backlog",
+        to_status="planning",
+        stage_lane="CLOUD",
+        dagu_dag="plan-cloud",
+        dagu_run_id="wb-plan-bad",
+    )
+    bad_plan_path = tmp_path / "cloud-work" / bad_card["id"] / "plans" / "PL-bad.json"
+    bad_plan_path.parent.mkdir(parents=True, exist_ok=True)
+    bad_plan_path.write_text(
+        json.dumps({"goal": "Do stuff", "acceptance_criteria": [], "files_to_touch": []}),
+        encoding="utf-8",
+    )
+    done_bad = await board.complete_stage(
+        bad_card["id"],
+        BoardStageCompleteRequest(
+            stage="plan",
+            lane="CLOUD",
+            dagu_run_id="wb-plan-bad",
+            outcome="ok",
+            artifacts={"plan_id": "PL-bad", "plan_path": str(bad_plan_path)},
+        ),
+    )
+    assert done_bad["card"]["plan_approved"] is False
+    assert done_bad["card"]["needs_plan_approval"] is True
+    req_bad = engine.calls[-1]
+    assert req_bad.deterministic_checks["plan_loaded"] is True
+    assert req_bad.deterministic_checks["has_acceptance_criteria"] is False
+    assert req_bad.deterministic_checks["criteria_complete"] is False

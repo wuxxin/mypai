@@ -932,3 +932,56 @@ async def test_policy_judge_strict_schema_and_dagu_hitl_afk_delegation() -> None
     )
     assert ev_stale.policy_mode == "advisory"
     assert ev_stale.auto_resolved is False
+
+
+@pytest.mark.asyncio
+async def test_plan_review_invariant_blocks_incomplete_plan_even_at_high_confidence(
+    tmp_path: Path,
+) -> None:
+    from mypai.gateway.decisions import DecisionVerdict, _passes_plan_review_invariant
+
+    req_incomplete = DecisionRequest(
+        kind="approval",
+        source="board:plan",
+        origin_type="board",
+        step_name="plan_review",
+        risk_level="low",
+        deterministic_checks={
+            "plan_loaded": True,
+            "has_goal": True,
+            "has_acceptance_criteria": False,
+            "criteria_complete": False,
+        },
+    )
+    high_approve = DecisionVerdict(
+        decision="approve",
+        confidence="high",
+        reason="Looks good semantically",
+    )
+    assert (
+        _passes_plan_review_invariant(
+            req=req_incomplete,
+            policy_mode="delegate",
+            verdict=high_approve,
+        )
+        is False
+    )
+
+    req_complete = req_incomplete.model_copy(
+        update={
+            "deterministic_checks": {
+                "plan_loaded": True,
+                "has_goal": True,
+                "has_acceptance_criteria": True,
+                "criteria_complete": True,
+            }
+        }
+    )
+    assert (
+        _passes_plan_review_invariant(
+            req=req_complete,
+            policy_mode="delegate",
+            verdict=high_approve,
+        )
+        is True
+    )

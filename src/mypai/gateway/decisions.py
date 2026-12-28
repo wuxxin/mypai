@@ -556,6 +556,25 @@ def _matches_pattern(value: str | None, pattern: str | None) -> bool:
     return fnmatch.fnmatchcase(value, pattern)
 
 
+def _passes_plan_review_invariant(
+    *,
+    req: DecisionRequest,
+    policy_mode: DecisionPolicyMode,
+    verdict: DecisionVerdict,
+) -> bool:
+    """Enforce structural plan completeness + low-risk invariant for ``plan_review`` auto-approval."""
+    if "criteria_complete" in req.deterministic_checks and not bool(
+        req.deterministic_checks.get("criteria_complete")
+    ):
+        return False
+    return (
+        policy_mode == "delegate"
+        and req.risk_level == "low"
+        and verdict.decision == "approve"
+        and verdict.confidence == "high"
+    )
+
+
 def _passes_ship_review_invariant(
     *,
     req: DecisionRequest,
@@ -1137,6 +1156,27 @@ class DecisionEngine:
                                 "(fail-closed escalation)."
                             ),
                             "checks": [*verdict.checks, "missing_cited_rule_or_answer"],
+                        }
+                    )
+                elif (
+                    req.kind in ("dagu_hitl", "approval")
+                    and req.step_name == "plan_review"
+                    and verdict.decision == "approve"
+                    and not _passes_plan_review_invariant(
+                        req=req,
+                        policy_mode=policy_mode,
+                        verdict=verdict,
+                    )
+                ):
+                    verdict = verdict.model_copy(
+                        update={
+                            "decision": "escalate_human",
+                            "reason": (
+                                "plan_review failed structural completeness invariant "
+                                f"(risk={req.risk_level}, checks={req.deterministic_checks}; "
+                                f"original: {verdict.reason})"
+                            )[:MAX_REASON_CHARS],
+                            "checks": [*verdict.checks, "plan_review_invariant_failed"],
                         }
                     )
                 elif (

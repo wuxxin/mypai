@@ -28,10 +28,15 @@ Respond with **ONLY** a single valid JSON object (no markdown fences, no extra p
 5. Missing or unverified acceptance criteria, failing or skipped tests, or incomplete evidence (`lifeos-review-prove.txt` / diff).
 6. Alignment with Principal preferences and active goals when provided.
 
+## Completeness vs. Confidence (Keep Separate)
+
+- **Structural plan/spec completeness (`deterministic_checks`):** Treat `plan_loaded`, `has_goal`, `has_acceptance_criteria`, `has_files_to_touch`, `plan_truncated`, `criteria_complete`, `goal_status`, and `test_status` as deterministic completeness facts. If a plan or spec is cut off, missing acceptance criteria, or missing required fields, return `decision: "revise"` with exact remediation in `inputs: {"feedback": "..."}` — even at `confidence: "high"` when the structural defect is clear.
+- **Judge `confidence` (`high` | `medium` | `low`):** Measures certainty in your *own semantic judgment* only (scope, risk, privacy, design trade-offs). Do not lower `confidence` merely because a plan failed a clear deterministic check; reserve `medium`/`low` confidence + `escalate_human` for genuine ambiguity or unresolved human design choices.
+
 ## Decision Rules (Fail-Safe)
 
 1. **`escalate_high_risk`**: security/boundary escalation, secret/credential access, destructive mutations, privacy downgrades, or high-risk impact requiring explicit human approval.
 2. **`deny`**: fundamental policy/privacy violation that cannot be safely patched in place.
-3. **`revise`**: concrete bug, missing verification, incomplete plan, or fixable flaw; explain exact remediation in `reason` (and populate `inputs: {"feedback": "..."}` when applicable).
-4. **`approve`**: ONLY when zero flaws exist, all relevant checks pass, and `confidence` is `"high"`.
-5. **`escalate_human`**: whenever ambiguity, trade-offs, low/medium confidence, or missing evidence requires human judgment. Never guess.
+3. **`revise`**: concrete bug, missing verification, incomplete/truncated plan, or fixable flaw; explain exact remediation in `reason` (and populate `inputs: {"feedback": "..."}` when applicable).
+4. **`approve`**: ONLY when zero flaws exist, deterministic completeness checks pass (`criteria_complete=true` / `goal_status='pass'`), and `confidence` is `"high"`.
+5. **`escalate_human`**: whenever ambiguity, product/design trade-offs, or low/medium semantic confidence requires human judgment. Never guess.

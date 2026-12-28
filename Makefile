@@ -106,7 +106,7 @@ format: ## Automatically fix and format all Python code
 
 typecheck: ## Run ty type checker across codebase
 	@echo "==> Running ty type checks..."
-	@$(TY) check $(if $(wildcard $(VENV_BIN)/python),--python $(VENV),) bin/ src/mypai/ tests/
+	@PYTHONPATH= $(TY) check $(if $(wildcard $(VENV_BIN)/python),--python $(VENV),) bin/ src/mypai/ tests/
 
 ## Documentation Targets (MkDocs)
 docs: buildenv ## Verify Mermaid <=9-block & link gate, then build docs strictly for local file:// browsing

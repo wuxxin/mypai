@@ -1704,3 +1704,25 @@ def test_verify_audit_measured_keep_and_stop_reasons(
     )
     assert rc_bad == 2
     capsys.readouterr()
+
+
+def test_worktree_command_env_strips_external_pythonpath(tmp_path: Path) -> None:
+    worktree = tmp_path / "worktree"
+    (worktree / "src").mkdir(parents=True)
+    external = tmp_path / "installed" / "src"
+    external.mkdir(parents=True)
+
+    env = {
+        "PATH": "/usr/bin",
+        "PYTHONPATH": f"{external}{os.pathsep}{worktree / 'src'}",
+    }
+    isolated = board_stage._worktree_command_env(env, worktree)
+    assert isolated["PYTHONPATH"] == str((worktree / "src").resolve())
+
+    no_src_wt = tmp_path / "no-src"
+    no_src_wt.mkdir()
+    isolated_empty = board_stage._worktree_command_env(
+        {"PYTHONPATH": str(external)},
+        no_src_wt,
+    )
+    assert "PYTHONPATH" not in isolated_empty
