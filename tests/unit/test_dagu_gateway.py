@@ -494,3 +494,76 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
             text=True,
         )
         assert res.returncode == 0, f"dagu validate failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_dagu_reverse_proxy_rejects_bearer_and_sanitizes_headers() -> None:
+    """DaguReverseProxy (/dagu/*) is strictly UI-cookie Principal backhatch and strips forwarding headers."""
+    import asyncio
+
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from mypai.gateway.dagu_proxy import DaguReverseProxy
+    from mypai.gateway.ui_auth import UiAuthManager
+
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"ok": True, "path": request.url.path})
+
+    cfg = GatewayConfig(
+        ui_password="ui-secret-password",
+        dagu_base_url="http://127.0.0.1:22080/dagu",
+        dagu_auth_user="mypai",
+        dagu_auth_password="dagu-server-secret",
+    )
+    ui_auth = UiAuthManager(db=object(), ui_password=cfg.ui_password)
+    proxy = DaguReverseProxy(cfg, ui_auth, transport=httpx.MockTransport(handler))
+    app = Starlette(
+        routes=[
+            Route("/dagu", proxy.handle, methods=["GET", "POST"]),
+            Route("/dagu/{path:path}", proxy.handle, methods=["GET", "POST"]),
+        ]
+    )
+    client = TestClient(app)
+
+    # Bearer token rejected with 401 (no redirect)
+    assert (
+        client.get(
+            "/dagu/api/v1/dags",
+            headers={"Authorization": "Bearer any-role-token", "Accept": "text/html"},
+            follow_redirects=False,
+        ).status_code
+        == 401
+    )
+    assert len(captured) == 0
+
+    raw_cookie, _ = asyncio.run(ui_auth.create_session(auth_method="password"))
+    client.cookies.set(ui_auth.cookie_name, raw_cookie)
+
+    # Even with a valid cookie, Bearer header is strictly rejected with 401
+    assert (
+        client.get(
+            "/dagu/api/v1/dags",
+            headers={"Authorization": "Bearer any-role-token"},
+        ).status_code
+        == 401
+    )
+    assert len(captured) == 0
+
+    # Valid UI cookie succeeds, strips X-Forwarded-For/Cookie, forces Host & Basic Auth
+    resp = client.get(
+        "/dagu/api/v1/dags",
+        headers={"X-Forwarded-For": "198.51.100.1", "X-Real-IP": "198.51.100.1"},
+    )
+    assert resp.status_code == 200
+    assert len(captured) == 1
+    req = captured[0]
+    expected_basic = "Basic " + base64.b64encode(b"mypai:dagu-server-secret").decode("ascii")
+    assert req.headers["authorization"] == expected_basic
+    assert req.headers["host"] == "127.0.0.1:22080"
+    assert "x-forwarded-for" not in req.headers
+    assert "x-real-ip" not in req.headers
+    assert "cookie" not in req.headers

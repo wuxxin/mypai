@@ -1,4 +1,4 @@
-"""Health, host inspector, read-only workflow listing, and admin-gated system-op routes."""
+"""Health, host inspector, read-only workflow listing, admin system-op, and privileged-run routes."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from starlette.routing import Route
 
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.overview import get_cached_headless_agy_probe
+from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 from mypai.gateway.schemas import (
     CallerType,
     DeviceActionRequest,
@@ -22,12 +23,19 @@ from mypai.gateway.schemas import (
     SystemUpgradeRequest,
     resolve_caller_meta,
 )
+from mypai.gateway.system_dispatch import request_privileged_run
 
 log = logging.getLogger(__name__)
 
 
+def _caller_role(request: Request) -> str:
+    """Derive caller role strictly from middleware-verified ``request.state.caller_role``."""
+    raw = getattr(request.state, "caller_role", None)
+    return raw.strip().lower() if isinstance(raw, str) else ""
+
+
 def build_system_routes(ctx: GatewayContext) -> list[Route]:
-    """Build /health, /v1/overview, /v1/mypai, /v1/proc, /v1/inference-host, /v1/devices, and /v1/system/* routes."""
+    """Build /health, /v1/overview, /v1/mypai, /v1/proc, /v1/devices, /v1/system/*, and privileged routes."""
 
     async def health(_request: Request) -> JSONResponse:
         db_ok = await ctx.db.ping()
@@ -117,16 +125,15 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
         return JSONResponse(data)
 
     async def api_device_action(request: Request) -> JSONResponse:
-        eff_role = (request.headers.get("x-mypai-peers-role") or "").strip().lower()
-        if eff_role not in ("admin", "coordinator"):
+        eff_role = _caller_role(request)
+        if eff_role not in ("admin", "coordinator", "desktop-bridge"):
             return JSONResponse(
                 {
                     "ok": False,
-                    "error": (
-                        "GSConnect device actions require X-MyPAI-Peers-Role: admin or coordinator"
-                    ),
+                    "error": ("GSConnect device actions require admin or coordinator role token"),
                 },
                 status_code=403,
+                headers=NO_STORE_HEADERS,
             )
         if ctx.routing is None:
             return JSONResponse(
@@ -160,13 +167,13 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             )
             return JSONResponse(
                 resp.model_dump(mode="json"),
-                headers={"Cache-Control": "no-store"},
+                headers=NO_STORE_HEADERS,
             )
         status_code = rc if 400 <= rc < 600 else 502
         return JSONResponse(
             data if isinstance(data, dict) else {"ok": False, "error": "Device action failed"},
             status_code=status_code,
-            headers={"Cache-Control": "no-store"},
+            headers=NO_STORE_HEADERS,
         )
 
     async def _handle_agent_system_op(
@@ -188,15 +195,17 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                     ),
                 },
                 status_code=403,
+                headers=NO_STORE_HEADERS,
             )
-        eff_role = (request.headers.get("x-mypai-peers-role") or "").strip().lower()
+        eff_role = _caller_role(request)
         if eff_role != "admin":
             return JSONResponse(
                 {
                     "ok": False,
-                    "error": "Only admin-role callers (X-MyPAI-Peers-Role: admin) may request /v1/system operations",
+                    "error": "Only token:admin callers may request /v1/system operations",
                 },
                 status_code=403,
+                headers=NO_STORE_HEADERS,
             )
         if ctx.routing is None:
             return JSONResponse(
@@ -225,7 +234,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                     "request_id": res.get("approval_id") if isinstance(res, dict) else None,
                 },
             )
-        return JSONResponse(res, status_code=rc)
+        return JSONResponse(res, status_code=rc, headers=NO_STORE_HEADERS)
 
     async def request_system_restart(request: Request) -> JSONResponse:
         try:
@@ -256,13 +265,139 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             llm=body.llm,
         )
 
+    async def _handle_privileged_run(
+        request: Request,
+        *,
+        internal: bool,
+    ) -> JSONResponse:
+        eff_role = _caller_role(request)
+        if internal:
+            if eff_role not in ("dagu-internal", "desktop-bridge"):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": (
+                            "POST /internal/privileged/run requires token:dagu-internal "
+                            "or token:desktop-bridge"
+                        ),
+                    },
+                    status_code=403,
+                    headers=NO_STORE_HEADERS,
+                )
+        else:
+            if eff_role not in ("admin", "coordinator", "peer", "dagu-internal"):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": (
+                            "POST /v1/privileged/run requires admin, coordinator, peer, "
+                            "or dagu-internal role token"
+                        ),
+                    },
+                    status_code=403,
+                    headers=NO_STORE_HEADERS,
+                )
+
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)},
+                status_code=400,
+                headers=NO_STORE_HEADERS,
+            )
+
+        raw_profile = body.get("profile")
+        if not isinstance(raw_profile, str) or not raw_profile.strip():
+            return JSONResponse(
+                {"ok": False, "error": "profile is required"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        raw_args = body.get("args", [])
+        if raw_args is None:
+            raw_args = []
+        if not isinstance(raw_args, list):
+            return JSONResponse(
+                {"ok": False, "error": "args must be a list of strings"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        raw_mode = str(body.get("mode") or "async").strip().lower()
+        if raw_mode not in ("async", "wait"):
+            return JSONResponse(
+                {"ok": False, "error": "mode must be 'async' or 'wait'"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        mode: Literal["async", "wait"] = raw_mode
+        reason = str(body.get("reason") or "").strip() or None
+        raw_source = str(body.get("source") or "").strip()
+        default_src = "dagu:/privileged" if internal else "agent:/privileged"
+        eff_source, eff_type, eff_llm = resolve_caller_meta(
+            request,
+            source=raw_source or default_src,
+            caller_type=body.get("caller_type"),
+            llm=body.get("llm"),
+            default_source=default_src,
+        )
+
+        if ctx.routing is None:
+            return JSONResponse(
+                {"ok": False, "error": "Routing engine is not configured"},
+                status_code=503,
+                headers=NO_STORE_HEADERS,
+            )
+
+        token_id = getattr(request.state, "token_id", None)
+        rc, res = await request_privileged_run(
+            desktop=ctx.routing.desktop_bridge,
+            config=ctx.config,
+            route_approval_fn=ctx.routing.route_approval,
+            profile=raw_profile,
+            args=raw_args,
+            source=eff_source,
+            caller_role=eff_role,
+            token_id=str(token_id) if token_id else None,
+            reason=reason,
+            mode=mode,
+            caller_type=eff_type,
+            llm=eff_llm,
+            raw_payload=body,
+        )
+        if rc in (200, 201, 202):
+            approval = res.get("approval") if isinstance(res, dict) else None
+            ap_id = approval.get("id") if isinstance(approval, dict) else None
+            ctx.event_bus.publish(
+                "approvals",
+                {
+                    "action": "privileged_run",
+                    "profile": raw_profile.strip().lower(),
+                    "request_id": ap_id,
+                },
+            )
+        return JSONResponse(res, status_code=rc, headers=NO_STORE_HEADERS)
+
+    async def request_privileged_run_v1(request: Request) -> JSONResponse:
+        return await _handle_privileged_run(request, internal=False)
+
+    async def request_privileged_run_internal(request: Request) -> JSONResponse:
+        return await _handle_privileged_run(request, internal=True)
+
     async def api_workflow_dags(request: Request) -> JSONResponse:
+        eff_role = _caller_role(request)
+        if eff_role == "limited":
+            return JSONResponse(
+                {"ok": False, "error": "Workflow listing is denied for token:limited"},
+                status_code=403,
+                headers=NO_STORE_HEADERS,
+            )
         list_dags_fn = getattr(ctx.workflows, "list_dags", None)
         if ctx.workflows is None or not callable(list_dags_fn):
             return JSONResponse(
                 {"ok": False, "error": "Workflow engine (Dagu) is not configured"},
                 status_code=503,
-                headers={"Cache-Control": "no-store"},
+                headers=NO_STORE_HEADERS,
             )
         raw_prefix = request.query_params.get("prefix")
         prefix = raw_prefix if raw_prefix else None
@@ -272,7 +407,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse(
                 {"ok": False, "error": "prefix must be <= 128 printable characters"},
                 status_code=422,
-                headers={"Cache-Control": "no-store"},
+                headers=NO_STORE_HEADERS,
             )
         raw_per_page = request.query_params.get("per_page")
         per_page = 100
@@ -283,13 +418,13 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                 return JSONResponse(
                     {"ok": False, "error": "per_page must be an integer between 1 and 500"},
                     status_code=422,
-                    headers={"Cache-Control": "no-store"},
+                    headers=NO_STORE_HEADERS,
                 )
             if per_page < 1 or per_page > 500:
                 return JSONResponse(
                     {"ok": False, "error": "per_page must be between 1 and 500"},
                     status_code=422,
-                    headers={"Cache-Control": "no-store"},
+                    headers=NO_STORE_HEADERS,
                 )
         try:
             dags: list[dict[str, Any]] = await cast(Any, list_dags_fn)(
@@ -304,7 +439,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                     "error": f"Dagu upstream returned HTTP {exc.response.status_code}",
                 },
                 status_code=502,
-                headers={"Cache-Control": "no-store"},
+                headers=NO_STORE_HEADERS,
             )
         except httpx.HTTPError as exc:
             log.warning("Dagu GET /api/v1/dags failed: %s", type(exc).__name__)
@@ -314,14 +449,14 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                     "error": f"Dagu upstream unavailable ({type(exc).__name__})",
                 },
                 status_code=503,
-                headers={"Cache-Control": "no-store"},
+                headers=NO_STORE_HEADERS,
             )
         except ValueError:
             log.warning("Dagu GET /api/v1/dags returned invalid JSON")
             return JSONResponse(
                 {"ok": False, "error": "Invalid JSON response from Dagu upstream"},
                 status_code=502,
-                headers={"Cache-Control": "no-store"},
+                headers=NO_STORE_HEADERS,
             )
         return JSONResponse(
             {
@@ -330,7 +465,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                 "count": len(dags),
                 "dags": dags,
             },
-            headers={"Cache-Control": "no-store"},
+            headers=NO_STORE_HEADERS,
         )
 
     return [
@@ -344,4 +479,6 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/workflows/dags", api_workflow_dags, methods=["GET"]),
         Route("/v1/system/restart", request_system_restart, methods=["POST"]),
         Route("/v1/system/upgrade", request_system_upgrade, methods=["POST"]),
+        Route("/v1/privileged/run", request_privileged_run_v1, methods=["POST"]),
+        Route("/internal/privileged/run", request_privileged_run_internal, methods=["POST"]),
     ]

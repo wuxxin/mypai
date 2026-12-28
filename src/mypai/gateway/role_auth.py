@@ -1,0 +1,740 @@
+"""Cryptographically role-bound Gateway token registry, ASGI middleware, and MCP tool surface."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import os
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from mypai.gateway.schemas import (
+    ROLE_TOKEN_IDS,
+    GatewayRoleTokenId,
+    GatewayTokenRole,
+    RoleTokenRecord,
+)
+
+log = logging.getLogger(__name__)
+
+# Canonical Gateway token seeding environment variables (caller sandboxes receive MYPAI_GATEWAY_TOKEN).
+ROLE_TOKEN_ENV_VARS: dict[GatewayRoleTokenId, str] = {
+    "token:admin": "MYPAI_TOKEN_ADMIN",
+    "token:coordinator": "MYPAI_TOKEN_COORDINATOR",
+    "token:peer": "MYPAI_TOKEN_PEER",
+    "token:limited": "MYPAI_TOKEN_LIMITED",
+    "token:dagu-internal": "MYPAI_TOKEN_DAGU_INTERNAL",
+    "token:desktop-bridge": "MYPAI_TOKEN_DESKTOP_BRIDGE",
+}
+
+ROLE_TO_TOKEN_ID: dict[GatewayTokenRole, GatewayRoleTokenId] = {
+    "admin": "token:admin",
+    "coordinator": "token:coordinator",
+    "peer": "token:peer",
+    "limited": "token:limited",
+    "dagu-internal": "token:dagu-internal",
+    "desktop-bridge": "token:desktop-bridge",
+}
+
+TOKEN_ID_TO_ROLE: dict[GatewayRoleTokenId, GatewayTokenRole] = {
+    token_id: role for role, token_id in ROLE_TO_TOKEN_ID.items()
+}
+
+DEFAULT_TOKEN_ASSIGNMENTS: dict[GatewayRoleTokenId, str] = {
+    "token:admin": "antigravity-gui, admin local-lifeos",
+    "token:coordinator": "session:principal-chat",
+    "token:peer": "session:lifeos-ops, session:agy-ops, standard workers",
+    "token:limited": "AGY_EPHEMERAL=1, omp-call --ephemeral",
+    "token:dagu-internal": "mypai-dagu, mypai-dagu-local, mypai-dagu-cron",
+    "token:desktop-bridge": "host mypai-desktop-bridge",
+}
+
+DEFAULT_ROLE_CAPABILITIES: dict[GatewayTokenRole, tuple[str, ...]] = {
+    "admin": (
+        "principal_io",
+        "board",
+        "peers_read",
+        "peers_manage",
+        "peers_signal",
+        "workflows_read",
+        "workflows_execute",
+        "workflows_change",
+        "workflows_admin",
+        "media",
+        "mpris",
+        "devices",
+        "privileged_run",
+        "system_ops",
+    ),
+    "coordinator": (
+        "principal_io",
+        "board",
+        "peers_read",
+        "peers_manage",
+        "workflows_read",
+        "workflows_execute",
+        "workflows_change",
+        "media",
+        "mpris",
+        "devices",
+        "privileged_run",
+    ),
+    "peer": (
+        "principal_io",
+        "board",
+        "peers_read",
+        "workflows_read",
+        "workflows_execute",
+        "media",
+        "privileged_run",
+    ),
+    "limited": (
+        "principal_io_minimal",
+        "media",
+    ),
+    "dagu-internal": (
+        "internal_board",
+        "internal_hitl",
+        "privileged_run_internal",
+        "principal_io",
+        "board",
+        "media",
+    ),
+    "desktop-bridge": (
+        "bridge_callbacks",
+        "ui_tickets",
+        "principal_verified",
+        "presence",
+        "devices",
+        "principal_io",
+        "board_principal",
+        "chat_principal",
+        "internal_callbacks",
+    ),
+}
+
+# Route access-control patterns enforced by RoleBearerAuthMiddleware.
+_BRIDGE_ONLY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(r"^/v1/approvals/[^/]+/resolve$")),
+    ("POST", re.compile(r"^/v1/asks/[^/]+/answer$")),
+    ("POST", re.compile(r"^/v1/presence/desktop$")),
+    ("POST", re.compile(r"^/v1/presence/mobile$")),
+    ("POST", re.compile(r"^/v1/desktop/dismissed$")),
+    ("POST", re.compile(r"^/v1/ui/tickets$")),
+)
+
+_DEVICE_ACTION_RULE = ("POST", re.compile(r"^/v1/devices/[^/]+/action$"))
+
+_LIMITED_ALLOWED_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(r"^/v1/mcp/capabilities$")),
+    ("GET", re.compile(r"^/v1/overview$")),
+    ("POST", re.compile(r"^/v1/informs$")),
+    ("GET", re.compile(r"^/v1/informs(?:/[^/]+)?$")),
+    ("POST", re.compile(r"^/v1/asks$")),
+    ("GET", re.compile(r"^/v1/asks(?:/[^/]+)?$")),
+    ("GET", re.compile(r"^/v1/media/models$")),
+    ("POST", re.compile(r"^/v1/media/(?:stt|tts|embedding|image|extract-document)$")),
+    ("GET", re.compile(r"^/v1/attachments/[^/]+$")),
+    ("POST", re.compile(r"^/v1/attachments$")),
+    ("POST", re.compile(r"^/v1/telemetry/turns$")),
+)
+
+# Canonical unified mypai MCP tool groups.
+_MCP_PRINCIPAL_IO_MINIMAL: tuple[str, ...] = (
+    "principal_inform",
+    "principal_ask_question",
+    "principal_gateway_health",
+)
+_MCP_PRINCIPAL_IO_EXTENDED: tuple[str, ...] = (
+    "principal_request_approval",
+    "principal_list_approvals",
+    "principal_react",
+)
+_MCP_MEDIA_TOOLS: tuple[str, ...] = (
+    "list_media_models",
+    "transcribe_audio",
+    "speak_text",
+    "embed_text",
+    "generate_image",
+    "extract_document",
+)
+_MCP_BOARD_TOOLS: tuple[str, ...] = (
+    "board_list",
+    "board_get",
+    "board_create",
+    "board_update",
+    "board_action",
+    "board_merge",
+    "board_plan",
+)
+_MCP_PEERS_READ_TOOLS: tuple[str, ...] = (
+    "peers_policy",
+    "list_peers",
+    "send_peer",
+    "read_inbox",
+)
+_MCP_PEERS_MANAGE_TOOLS: tuple[str, ...] = (
+    "start_peer",
+    "abort_peer",
+    "stop_peer",
+)
+_MCP_WORKFLOW_READ_EXEC_TOOLS: tuple[str, ...] = (
+    "dagu_read",
+    "dagu_watch",
+    "dagu_execute",
+)
+_MCP_WORKFLOW_CHANGE_TOOLS: tuple[str, ...] = ("dagu_change",)
+_MCP_MPRIS_AUDIO_TOOLS: tuple[str, ...] = (
+    "desktop_play_sound",
+    "desktop_mpris",
+)
+_MCP_PRIVILEGED_RUN_TOOLS: tuple[str, ...] = ("privileged_run",)
+_MCP_SYSTEM_OPS_TOOLS: tuple[str, ...] = (
+    "gateway_system_upgrade",
+    "gateway_system_restart",
+)
+
+ALL_MCP_TOOLS: tuple[str, ...] = (
+    *_MCP_PRINCIPAL_IO_MINIMAL,
+    *_MCP_PRINCIPAL_IO_EXTENDED,
+    *_MCP_MEDIA_TOOLS,
+    *_MCP_BOARD_TOOLS,
+    *_MCP_PEERS_READ_TOOLS,
+    *_MCP_PEERS_MANAGE_TOOLS,
+    *_MCP_WORKFLOW_READ_EXEC_TOOLS,
+    *_MCP_WORKFLOW_CHANGE_TOOLS,
+    *_MCP_MPRIS_AUDIO_TOOLS,
+    *_MCP_PRIVILEGED_RUN_TOOLS,
+    *_MCP_SYSTEM_OPS_TOOLS,
+)
+
+
+def hash_role_token(raw_token: str) -> str:
+    """Return lowercase SHA-256 hex digest of a raw Bearer token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _normalize_token_id(role_or_token_id: str) -> tuple[GatewayRoleTokenId, GatewayTokenRole]:
+    cleaned = role_or_token_id.strip().lower()
+    if cleaned in TOKEN_ID_TO_ROLE:
+        return cleaned, TOKEN_ID_TO_ROLE[cleaned]
+    if cleaned in ROLE_TO_TOKEN_ID:
+        return ROLE_TO_TOKEN_ID[cleaned], cleaned
+    raise ValueError(
+        f"Unknown role or token_id {role_or_token_id!r}; expected one of {ROLE_TOKEN_IDS}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CallerIdentity:
+    """Verified caller identity derived strictly from constant-time role token lookup."""
+
+    token_id: GatewayRoleTokenId
+    role: GatewayTokenRole
+    principal_verified: bool
+    capabilities: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.token_id != f"token:{self.role}":
+            raise ValueError(f"token_id {self.token_id!r} does not match role {self.role!r}")
+        expected_verified = self.token_id == "token:desktop-bridge"
+        if self.principal_verified != expected_verified:
+            raise ValueError(
+                "principal_verified must be True strictly for token:desktop-bridge and False otherwise"
+            )
+
+    def has_capability(self, capability: str) -> bool:
+        return capability in self.capabilities
+
+
+@dataclass(slots=True)
+class RoleTokenEntry:
+    """In-memory hashed role-bound token record (never stores plaintext)."""
+
+    token_id: GatewayRoleTokenId
+    role: GatewayTokenRole
+    token_sha256: str
+    principal_verified: bool
+    capabilities: tuple[str, ...]
+    assigned_to: str = ""
+    revoked: bool = False
+
+    def to_identity(self) -> CallerIdentity:
+        return CallerIdentity(
+            token_id=self.token_id,
+            role=self.role,
+            principal_verified=self.principal_verified,
+            capabilities=self.capabilities,
+        )
+
+    def to_record(self) -> RoleTokenRecord:
+        return RoleTokenRecord(
+            token_id=self.token_id,
+            role=self.role,
+            token_sha256=self.token_sha256,
+            principal_verified=self.principal_verified,
+            capabilities=list(self.capabilities),
+            assigned_to=self.assigned_to,
+        )
+
+
+def _identity_from_db_row(row: Mapping[str, Any]) -> CallerIdentity | None:
+    """Validate a DB row from principal_role_tokens and enforce bridge-only principal_verified."""
+    if row.get("revoked_at") is not None:
+        return None
+    raw_tid = str(row.get("token_id") or "").strip().lower()
+    raw_role = str(row.get("role") or "").strip().lower()
+    if raw_tid not in TOKEN_ID_TO_ROLE or raw_role not in ROLE_TO_TOKEN_ID:
+        log.warning("Ignoring invalid role token DB row: token_id=%r role=%r", raw_tid, raw_role)
+        return None
+    token_id = raw_tid
+    role = raw_role
+    if token_id != f"token:{role}":
+        log.warning("Mismatched role token DB row: token_id=%r role=%r", token_id, role)
+        return None
+    expected_verified = token_id == "token:desktop-bridge"
+    row_verified = bool(row.get("principal_verified", False))
+    if row_verified != expected_verified:
+        log.warning(
+            "Rejecting role token DB row with violated principal_verified invariant: %s",
+            token_id,
+        )
+        return None
+    raw_caps = row.get("capabilities")
+    if isinstance(raw_caps, Sequence) and not isinstance(raw_caps, (str, bytes)):
+        caps = tuple(str(c) for c in raw_caps if str(c).strip())
+    else:
+        caps = DEFAULT_ROLE_CAPABILITIES[role]
+    if not caps:
+        caps = DEFAULT_ROLE_CAPABILITIES[role]
+    return CallerIdentity(
+        token_id=token_id,
+        role=role,
+        principal_verified=expected_verified,
+        capabilities=caps,
+    )
+
+
+class RoleTokenRegistry:
+    """Constant-time SHA-256 registry for the 6 cryptographically role-bound Gateway tokens.
+
+    Seeds from MYPAI_TOKEN_* environment variables (or explicit tokens/hashes) and optionally
+    syncs/reads against GatewayDatabase's ``principal_role_tokens`` table.
+    """
+
+    def __init__(self, *, db: Any = None) -> None:
+        self._db = db
+        self._entries: dict[GatewayRoleTokenId, RoleTokenEntry] = {}
+        self._synced_to_db = False
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        db: Any = None,
+    ) -> RoleTokenRegistry:
+        """Seed all configured MYPAI_TOKEN_* role-bound tokens from environment."""
+        source = os.environ if env is None else env
+        registry = cls(db=db)
+        for token_id, env_var in ROLE_TOKEN_ENV_VARS.items():
+            raw = (source.get(env_var) or "").strip()
+            if raw:
+                registry.seed_token(token_id, raw)
+        return registry
+
+    @property
+    def has_tokens(self) -> bool:
+        return any(not entry.revoked for entry in self._entries.values())
+
+    @property
+    def configured_token_ids(self) -> tuple[GatewayRoleTokenId, ...]:
+        return tuple(
+            tid for tid in ROLE_TOKEN_IDS if tid in self._entries and not self._entries[tid].revoked
+        )
+
+    def get_entry(self, role_or_token_id: str) -> RoleTokenEntry | None:
+        token_id, _ = _normalize_token_id(role_or_token_id)
+        return self._entries.get(token_id)
+
+    def seed_token(
+        self,
+        role_or_token_id: str,
+        raw_token: str,
+        *,
+        capabilities: Sequence[str] | None = None,
+        assigned_to: str | None = None,
+    ) -> RoleTokenEntry:
+        """Hash and register one role-bound token (rejects empty or duplicate digests)."""
+        clean = raw_token.strip()
+        if not clean:
+            raise ValueError(f"Empty token value for {role_or_token_id!r}")
+        return self.seed_hash(
+            role_or_token_id,
+            hash_role_token(clean),
+            capabilities=capabilities,
+            assigned_to=assigned_to,
+        )
+
+    def seed_hash(
+        self,
+        role_or_token_id: str,
+        token_sha256: str,
+        *,
+        capabilities: Sequence[str] | None = None,
+        assigned_to: str | None = None,
+    ) -> RoleTokenEntry:
+        """Register a pre-hashed SHA-256 digest for one of the 6 role-bound token identities."""
+        token_id, role = _normalize_token_id(role_or_token_id)
+        digest = token_sha256.strip().lower()
+        if len(digest) != 64 or not all(ch in "0123456789abcdef" for ch in digest):
+            raise ValueError("token_sha256 must be a 64-character lowercase hex SHA-256 digest")
+        for existing_id, existing in self._entries.items():
+            if existing_id != token_id and not existing.revoked:
+                if hmac.compare_digest(existing.token_sha256, digest):
+                    raise ValueError(
+                        f"Duplicate token secret rejected: {token_id} collides with {existing_id}"
+                    )
+        eff_caps = (
+            tuple(str(c) for c in capabilities if str(c).strip())
+            if capabilities is not None
+            else DEFAULT_ROLE_CAPABILITIES[role]
+        )
+        eff_assigned = (
+            assigned_to if assigned_to is not None else DEFAULT_TOKEN_ASSIGNMENTS[token_id]
+        )
+        entry = RoleTokenEntry(
+            token_id=token_id,
+            role=role,
+            token_sha256=digest,
+            principal_verified=(token_id == "token:desktop-bridge"),
+            capabilities=eff_caps,
+            assigned_to=eff_assigned,
+            revoked=False,
+        )
+        # Validate against M0 Pydantic schema invariants.
+        entry.to_record()
+        self._entries[token_id] = entry
+        return entry
+
+    def revoke(self, role_or_token_id: str) -> bool:
+        """Mark a token revoked in memory."""
+        token_id, _ = _normalize_token_id(role_or_token_id)
+        entry = self._entries.get(token_id)
+        if entry is None or entry.revoked:
+            return False
+        entry.revoked = True
+        return True
+
+    async def sync_to_db(self, db: Any = None) -> int:
+        """Upsert all active seeded token hashes into ``principal_role_tokens``."""
+        target_db = db if db is not None else self._db
+        if target_db is None or not callable(getattr(target_db, "upsert_role_token", None)):
+            return 0
+        count = 0
+        for entry in self._entries.values():
+            if entry.revoked:
+                continue
+            await target_db.upsert_role_token(
+                token_id=entry.token_id,
+                role=entry.role,
+                token_sha256=entry.token_sha256,
+                principal_verified=entry.principal_verified,
+                capabilities=list(entry.capabilities),
+                assigned_to=entry.assigned_to,
+            )
+            count += 1
+        self._db = target_db
+        self._synced_to_db = True
+        return count
+
+    def verify_token(self, raw_token: str) -> CallerIdentity | None:
+        """Constant-time SHA-256 verification against in-memory seeded tokens."""
+        clean = raw_token.strip()
+        if not clean or not self._entries:
+            return None
+        supplied_hash = hash_role_token(clean)
+        matched_entry: RoleTokenEntry | None = None
+        # Always iterate every registered entry to avoid early-exit timing leaks.
+        for entry in self._entries.values():
+            is_match = hmac.compare_digest(supplied_hash, entry.token_sha256)
+            if is_match and not entry.revoked and matched_entry is None:
+                matched_entry = entry
+        return matched_entry.to_identity() if matched_entry is not None else None
+
+    async def verify_token_async(
+        self,
+        raw_token: str,
+        *,
+        db: Any = None,
+    ) -> CallerIdentity | None:
+        """Verify token against DB (when synced or present) and/or in-memory registry."""
+        clean = raw_token.strip()
+        if not clean:
+            return None
+        supplied_hash = hash_role_token(clean)
+        target_db = db if db is not None else self._db
+        lookup_fn = getattr(target_db, "lookup_role_token_by_hash", None)
+
+        if self._synced_to_db and callable(lookup_fn):
+            row = await lookup_fn(supplied_hash)
+            if not isinstance(row, Mapping):
+                return None
+            stored_hash = str(row.get("token_sha256") or "").strip().lower()
+            if not hmac.compare_digest(supplied_hash, stored_hash):
+                return None
+            identity = _identity_from_db_row(row)
+            if identity is not None:
+                touch_fn = getattr(target_db, "touch_role_token_used", None)
+                if callable(touch_fn):
+                    try:
+                        await touch_fn(identity.token_id)
+                    except Exception:
+                        log.debug("Could not touch role token last_used_at", exc_info=True)
+            return identity
+
+        identity = self.verify_token(clean)
+        if identity is not None:
+            return identity
+
+        if callable(lookup_fn):
+            row = await lookup_fn(supplied_hash)
+            if not isinstance(row, Mapping):
+                return None
+            stored_hash = str(row.get("token_sha256") or "").strip().lower()
+            if not hmac.compare_digest(supplied_hash, stored_hash):
+                return None
+            return _identity_from_db_row(row)
+        return None
+
+
+def _is_ui_cookie_or_public_path(path: str) -> bool:
+    return (
+        path == "/health"
+        or path == "/ui"
+        or path.startswith("/ui/")
+        or path == "/dagu"
+        or path.startswith("/dagu/")
+        or path == "/pulse"
+        or path.startswith("/pulse/")
+    )
+
+
+def _check_route_authorization(
+    *,
+    method: str,
+    path: str,
+    identity: CallerIdentity,
+) -> tuple[bool, str]:
+    """Enforce Gateway route access matrix strictly from verified CallerIdentity."""
+    effective_method = "GET" if method.upper() == "HEAD" else method.upper()
+
+    # 1. Bridge-only routes: strictly token:desktop-bridge with principal_verified=True.
+    if any(effective_method == m and pat.match(path) for m, pat in _BRIDGE_ONLY_RULES):
+        if identity.role == "desktop-bridge" and identity.principal_verified:
+            return True, ""
+        return False, "Bridge callback route requires verified token:desktop-bridge"
+
+    # 2. /v1/system/* host-op routes: strictly token:admin only.
+    if path == "/v1/system" or path.startswith("/v1/system/"):
+        if identity.role == "admin":
+            return True, ""
+        return False, "Route /v1/system/* requires token:admin"
+
+    # 3. /internal/* routes: strictly token:dagu-internal or token:desktop-bridge.
+    if path == "/internal" or path.startswith("/internal/"):
+        if identity.role in ("dagu-internal", "desktop-bridge"):
+            return True, ""
+        return False, "Route /internal/* requires token:dagu-internal or token:desktop-bridge"
+
+    # 4. GSConnect device actions: admin, coordinator, or desktop-bridge.
+    if effective_method == _DEVICE_ACTION_RULE[0] and _DEVICE_ACTION_RULE[1].match(path):
+        if identity.role in ("admin", "coordinator", "desktop-bridge"):
+            return True, ""
+        return False, "Device action route requires admin or coordinator role token"
+
+    # 5. /v1/workflows/*: denied for limited token.
+    if path == "/v1/workflows" or path.startswith("/v1/workflows/"):
+        if identity.role == "limited":
+            return False, "Workflow routes are denied for token:limited"
+        return True, ""
+
+    # 6. /v1/privileged/run: denied for limited token.
+    if path == "/v1/privileged/run":
+        if identity.role in ("admin", "coordinator", "peer", "dagu-internal"):
+            return True, ""
+        return False, "Privileged run route is denied for this role token"
+
+    # 7. token:limited is strictly restricted to minimal inform/ask/media/capabilities endpoints.
+    if identity.role == "limited":
+        if any(effective_method == m and pat.match(path) for m, pat in _LIMITED_ALLOWED_RULES):
+            return True, ""
+        return False, "Route is not permitted for token:limited"
+
+    return True, ""
+
+
+class RoleBearerAuthMiddleware(BaseHTTPMiddleware):
+    """Drop-in replacement for BearerAuthMiddleware enforcing 6 role-bound Gateway tokens.
+
+    Permanently ignores X-MyPAI-Peers-Role, shared PRINCIPAL_GATEWAY_TOKEN, and callback.token.
+    Populates request.state.{caller_role, token_id, principal_verified, caller_capabilities,
+    caller_identity} strictly from constant-time SHA-256 verification against RoleTokenRegistry.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        registry: RoleTokenRegistry | None = None,
+        db: Any = None,
+    ) -> None:
+        super().__init__(app)
+        self._db = db
+        self._registry = registry if registry is not None else RoleTokenRegistry.from_env(db=db)
+
+    @property
+    def registry(self) -> RoleTokenRegistry:
+        return self._registry
+
+    async def dispatch(self, request: Request, call_next: Any) -> Response:
+        request.state.caller_identity = None
+        request.state.caller_role = None
+        request.state.token_id = None
+        request.state.principal_verified = False
+        request.state.caller_capabilities = ()
+
+        path = request.url.path
+        if _is_ui_cookie_or_public_path(path):
+            return await call_next(request)
+
+        has_db_lookup = callable(getattr(self._db, "lookup_role_token_by_hash", None))
+        if not self._registry.has_tokens and not has_db_lookup:
+            return JSONResponse(
+                {"error": "Gateway role tokens are not configured (fail closed)"},
+                status_code=503,
+            )
+
+        auth = request.headers.get("authorization", "")
+        prefix = "Bearer "
+        if not auth.startswith(prefix):
+            return JSONResponse({"error": "Missing Bearer token"}, status_code=401)
+        supplied = auth[len(prefix) :].strip()
+        if not supplied:
+            return JSONResponse({"error": "Missing Bearer token"}, status_code=401)
+
+        identity = await self._registry.verify_token_async(supplied, db=self._db)
+        if identity is None:
+            return JSONResponse({"error": "Invalid Bearer token"}, status_code=403)
+
+        allowed, reason = _check_route_authorization(
+            method=request.method,
+            path=path,
+            identity=identity,
+        )
+        if not allowed:
+            return JSONResponse({"error": reason}, status_code=403)
+
+        request.state.caller_identity = identity
+        request.state.caller_role = identity.role
+        request.state.token_id = identity.token_id
+        request.state.principal_verified = identity.principal_verified
+        request.state.caller_capabilities = identity.capabilities
+        return await call_next(request)
+
+
+def compute_mcp_tool_surface(role: str, *, ephemeral: bool = False) -> dict[str, Any]:
+    """Compute server-side role-gated tool surface for unified ``bin/mypai-mcp``.
+
+    Role policy:
+    - ``limited`` or ``ephemeral=True``: minimal inform/ask/media only; zero workflow or peer mutations.
+    - ``peer``: principal-io, board, media, read/send peers, workflows (read/watch/execute), priv-run;
+      no peer start/abort/stop, no workflow change, no MPRIS/sound, no system ops.
+    - ``coordinator``: peer + peer manage (start/abort/stop), workflow change, MPRIS/sound;
+      no ``gateway_system_*``.
+    - ``admin``: full surface including ``gateway_system_upgrade`` & ``gateway_system_restart``.
+    """
+    raw_role = str(role or "").strip().lower()
+    norm_role: str = raw_role if raw_role in ROLE_TO_TOKEN_ID else "limited"
+    eff_role = "limited" if ephemeral else norm_role
+
+    groups: dict[str, list[str]] = {}
+    if eff_role in ("limited", "desktop-bridge"):
+        groups["principal_io"] = list(_MCP_PRINCIPAL_IO_MINIMAL)
+        groups["media"] = list(_MCP_MEDIA_TOOLS)
+    elif eff_role == "dagu-internal":
+        groups["principal_io"] = [*_MCP_PRINCIPAL_IO_MINIMAL, *_MCP_PRINCIPAL_IO_EXTENDED]
+        groups["board"] = list(_MCP_BOARD_TOOLS)
+        groups["media"] = list(_MCP_MEDIA_TOOLS)
+        groups["privileged"] = list(_MCP_PRIVILEGED_RUN_TOOLS)
+    elif eff_role == "peer":
+        groups["principal_io"] = [*_MCP_PRINCIPAL_IO_MINIMAL, *_MCP_PRINCIPAL_IO_EXTENDED]
+        groups["board"] = list(_MCP_BOARD_TOOLS)
+        groups["media"] = list(_MCP_MEDIA_TOOLS)
+        groups["peers"] = list(_MCP_PEERS_READ_TOOLS)
+        groups["workflows"] = list(_MCP_WORKFLOW_READ_EXEC_TOOLS)
+        groups["privileged"] = list(_MCP_PRIVILEGED_RUN_TOOLS)
+    elif eff_role == "coordinator":
+        groups["principal_io"] = [*_MCP_PRINCIPAL_IO_MINIMAL, *_MCP_PRINCIPAL_IO_EXTENDED]
+        groups["board"] = list(_MCP_BOARD_TOOLS)
+        groups["media"] = list(_MCP_MEDIA_TOOLS)
+        groups["peers"] = [*_MCP_PEERS_READ_TOOLS, *_MCP_PEERS_MANAGE_TOOLS]
+        groups["workflows"] = [*_MCP_WORKFLOW_READ_EXEC_TOOLS, *_MCP_WORKFLOW_CHANGE_TOOLS]
+        groups["desktop_audio"] = list(_MCP_MPRIS_AUDIO_TOOLS)
+        groups["privileged"] = list(_MCP_PRIVILEGED_RUN_TOOLS)
+    elif eff_role == "admin":
+        groups["principal_io"] = [*_MCP_PRINCIPAL_IO_MINIMAL, *_MCP_PRINCIPAL_IO_EXTENDED]
+        groups["board"] = list(_MCP_BOARD_TOOLS)
+        groups["media"] = list(_MCP_MEDIA_TOOLS)
+        groups["peers"] = [*_MCP_PEERS_READ_TOOLS, *_MCP_PEERS_MANAGE_TOOLS]
+        groups["workflows"] = [*_MCP_WORKFLOW_READ_EXEC_TOOLS, *_MCP_WORKFLOW_CHANGE_TOOLS]
+        groups["desktop_audio"] = list(_MCP_MPRIS_AUDIO_TOOLS)
+        groups["privileged"] = list(_MCP_PRIVILEGED_RUN_TOOLS)
+        groups["system_ops"] = list(_MCP_SYSTEM_OPS_TOOLS)
+
+    allowed_tools: list[str] = []
+    seen: set[str] = set()
+    for tool_list in groups.values():
+        for name in tool_list:
+            if name not in seen:
+                seen.add(name)
+                allowed_tools.append(name)
+
+    denied_tools = [name for name in ALL_MCP_TOOLS if name not in seen]
+
+    return {
+        "role": norm_role,
+        "effective_role": eff_role,
+        "ephemeral": bool(ephemeral),
+        "tools": allowed_tools,
+        "groups": groups,
+        "denied_tools": denied_tools,
+        "can_system_ops": eff_role == "admin",
+        "can_manage_peers": eff_role in ("coordinator", "admin"),
+        "can_mutate_workflows": eff_role in ("coordinator", "admin"),
+        "can_privileged_run": eff_role in ("peer", "coordinator", "admin", "dagu-internal"),
+    }
+
+
+__all__ = [
+    "ALL_MCP_TOOLS",
+    "DEFAULT_ROLE_CAPABILITIES",
+    "DEFAULT_TOKEN_ASSIGNMENTS",
+    "ROLE_TOKEN_ENV_VARS",
+    "ROLE_TOKEN_IDS",
+    "ROLE_TO_TOKEN_ID",
+    "TOKEN_ID_TO_ROLE",
+    "CallerIdentity",
+    "RoleBearerAuthMiddleware",
+    "RoleTokenEntry",
+    "RoleTokenRegistry",
+    "compute_mcp_tool_surface",
+    "hash_role_token",
+]
