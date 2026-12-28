@@ -14,15 +14,21 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import json
 import logging
+import math
 import os
+import re
 import secrets
 import shlex
 import shutil
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from mypai.defaults import DEFAULT_GATEWAY_URL, SYSTEM_MYPAI_SHARE_DIR
@@ -73,6 +79,455 @@ UPGRADE_TARGET_PLAN: dict[str, tuple[tuple[str, ...], tuple[str, ...], bool]] = 
 }
 
 ALLOWED_UPGRADE_TARGETS: frozenset[str] = frozenset(UPGRADE_TARGET_PLAN.keys())
+
+_FORBIDDEN_SECRET_URI_RE = re.compile(r"(?i)\b(?:kpxc|env|cmd)://")
+_SAFE_GIT_REMOTE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_GIT_REFSPEC_RE = re.compile(r"^[A-Za-z0-9._/+~^@-](?:[A-Za-z0-9._/:+~^@-]{0,199})?$")
+_SAFE_GH_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+_SAFE_GH_PR_NUM_RE = re.compile(r"^[0-9]{1,8}$")
+_SAFE_GH_PR_URL_RE = re.compile(
+    r"^https://github\.com/[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}/pull/[0-9]{1,8}$"
+)
+_SAFE_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SAFE_TASK_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_HTTPS_URL_RE = re.compile(r"^https://[^\s'\"`<>\\]{1,500}$")
+_SECRET_TOKEN_SCRUB_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+)
+
+_GIT_PUSH_ALLOWED_FLAGS: frozenset[str] = frozenset(
+    {
+        "--tags",
+        "--atomic",
+        "--set-upstream",
+        "-u",
+        "--force-with-lease",
+        "--dry-run",
+        "--porcelain",
+    }
+)
+_GH_PR_MERGE_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "--merge",
+        "--squash",
+        "--rebase",
+        "--delete-branch",
+        "--auto",
+        "--disable-auto",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PrivilegedProfileSpec:
+    """Pre-declared host-brokered privileged capability profile (Phase 21 §3.2).
+
+    Maps an allowlisted profile name to its fixed binary template, allowed host mount
+    roots, and immutable KeePassXC secret URIs so callers can NEVER inject arbitrary
+    ``kpxc://`` URIs or shell commands.
+    """
+
+    name: str
+    description: str
+    binary: str
+    fixed_prefix_args: tuple[str, ...]
+    secret_uris: Mapping[str, str]
+    allowed_mount_roots: tuple[str, ...]
+    ssh_auth: bool = False
+    default_timeout_seconds: float = 120.0
+    max_timeout_seconds: float = 600.0
+    allow_network: bool = True
+
+    @property
+    def secret_keys(self) -> tuple[str, ...]:
+        return tuple(sorted(self.secret_uris.keys()))
+
+
+PRIVILEGED_PROFILES: Mapping[str, PrivilegedProfileSpec] = MappingProxyType(
+    {
+        "git-push": PrivilegedProfileSpec(
+            name="git-push",
+            description="Push a verified git branch or tag from an allowlisted repository.",
+            binary="git",
+            fixed_prefix_args=(
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "push",
+            ),
+            secret_uris=MappingProxyType({"GH_TOKEN": "kpxc://mypai/mypai@github.com"}),
+            allowed_mount_roots=("~/git", "~/agent-shared", "~/.local/state/mypai/work"),
+            ssh_auth=True,
+            default_timeout_seconds=120.0,
+            max_timeout_seconds=300.0,
+            allow_network=True,
+        ),
+        "gh-pr-merge": PrivilegedProfileSpec(
+            name="gh-pr-merge",
+            description="Merge a verified GitHub pull request via gh CLI.",
+            binary="gh",
+            fixed_prefix_args=("pr", "merge"),
+            secret_uris=MappingProxyType({"GH_TOKEN": "kpxc://mypai/mypai@github.com"}),
+            allowed_mount_roots=("~/git", "~/agent-shared", "~/.local/state/mypai/work"),
+            ssh_auth=False,
+            default_timeout_seconds=120.0,
+            max_timeout_seconds=300.0,
+            allow_network=True,
+        ),
+        "web-task": PrivilegedProfileSpec(
+            name="web-task",
+            description="Run an allowlisted authenticated web task inside an ephemeral worker.",
+            binary="mypai-web-task",
+            fixed_prefix_args=(),
+            secret_uris=MappingProxyType(
+                {"WEB_TASK_CREDENTIAL": "kpxc://mypai/mypai@web-task.localhost"}
+            ),
+            allowed_mount_roots=("~/agent-shared", "~/.local/state/mypai/work"),
+            ssh_auth=False,
+            default_timeout_seconds=180.0,
+            max_timeout_seconds=600.0,
+            allow_network=True,
+        ),
+    }
+)
+
+
+def get_privileged_profile(profile: str) -> PrivilegedProfileSpec:
+    """Look up a pre-declared privileged capability profile or raise ValueError."""
+    clean = str(profile or "").strip().lower()
+    spec = PRIVILEGED_PROFILES.get(clean)
+    if spec is None:
+        allowed = ", ".join(sorted(PRIVILEGED_PROFILES))
+        raise ValueError(f"Unknown privileged profile '{profile}'; allowed: {allowed}")
+    return spec
+
+
+def compute_privileged_digest(
+    profile: str,
+    args: Sequence[str],
+    secret_keys: Sequence[str] | None = None,
+) -> str:
+    """Compute canonical SHA-256 TOCTOU digest over ``{profile, args, secret_keys}``."""
+    spec = get_privileged_profile(profile)
+    keys = (
+        list(spec.secret_keys)
+        if secret_keys is None
+        else sorted({str(k).strip() for k in secret_keys if str(k).strip()})
+    )
+    payload = {
+        "args": [str(a) for a in args],
+        "profile": spec.name,
+        "secret_keys": keys,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_privileged_digest(
+    profile: str,
+    args: Sequence[str],
+    expected_digest: str,
+    secret_keys: Sequence[str] | None = None,
+) -> str:
+    """Constant-time verify SHA-256 TOCTOU digest over ``{profile, args, secret_keys}``."""
+    clean_expected = str(expected_digest or "").strip().lower()
+    if not clean_expected or len(clean_expected) != 64:
+        raise ValueError("Invalid or missing privileged execution SHA-256 TOCTOU digest")
+    actual = compute_privileged_digest(profile, args, secret_keys)
+    if not hmac.compare_digest(actual, clean_expected):
+        raise ValueError(
+            f"Privileged execution TOCTOU digest mismatch (expected {clean_expected[:12]}, "
+            f"computed {actual[:12]}); re-approve before executing"
+        )
+    return actual
+
+
+def scrub_privileged_output(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Defense-in-depth scrubbing of explicit secret values and well-known token patterns."""
+    if not text:
+        return text
+    out = text
+    for raw in sorted({s for s in extra_secrets if s}, key=len, reverse=True):
+        if raw in out:
+            out = out.replace(raw, "[REDACTED]")
+    for pat in _SECRET_TOKEN_SCRUB_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def _assert_safe_privileged_arg(arg: str, *, allow_multiline: bool = False) -> str:
+    if not isinstance(arg, str):
+        raise ValueError(f"Privileged argument must be a string, got {type(arg).__name__}")
+    if "\x00" in arg:
+        raise ValueError("Null byte forbidden in privileged argument")
+    if not allow_multiline and ("\n" in arg or "\r" in arg):
+        raise ValueError("Newline characters forbidden in privileged argument")
+    if _FORBIDDEN_SECRET_URI_RE.search(arg):
+        raise ValueError(
+            "Caller-supplied secret URIs (kpxc://, env://, cmd://) are strictly forbidden"
+        )
+    return arg
+
+
+def _validate_allowed_mount_path(
+    raw_path: str,
+    allowed_roots: Sequence[Path],
+    *,
+    must_exist_dir: bool = False,
+) -> Path:
+    _assert_safe_privileged_arg(raw_path)
+    expanded = Path(os.path.expandvars(raw_path)).expanduser()
+    if not expanded.is_absolute():
+        raise ValueError(f"Mount path must be absolute: {raw_path!r}")
+    resolved = expanded.resolve()
+    private_root = (Path.home() / "agent-private").resolve()
+    if resolved == private_root or resolved.is_relative_to(private_root):
+        raise ValueError(f"Mount path under ~/agent-private is forbidden: {raw_path!r}")
+    if not any(
+        resolved == root.resolve() or resolved.is_relative_to(root.resolve())
+        for root in allowed_roots
+    ):
+        roots_fmt = ", ".join(str(r) for r in allowed_roots)
+        raise ValueError(f"Mount path {resolved} is outside allowed roots: {roots_fmt}")
+    if must_exist_dir and not resolved.is_dir():
+        raise ValueError(f"Target repository directory does not exist: {resolved}")
+    return resolved
+
+
+def _resolve_profile_allowed_roots(
+    spec: PrivilegedProfileSpec,
+    extra_allowed_roots: Sequence[Path] = (),
+) -> list[Path]:
+    roots = [Path(r).expanduser().resolve() for r in spec.allowed_mount_roots]
+    for extra in extra_allowed_roots:
+        res = extra.expanduser().resolve()
+        if res not in roots:
+            roots.append(res)
+    return roots
+
+
+def build_privileged_command(
+    profile: str,
+    args: Sequence[str],
+    *,
+    extra_allowed_roots: Sequence[Path] = (),
+) -> tuple[PrivilegedProfileSpec, list[str], list[str], str | None]:
+    """Validate caller arguments for a pre-declared profile and build ``(spec, argv, mounts, workdir)``."""
+    spec = get_privileged_profile(profile)
+    raw_args = [_assert_safe_privileged_arg(str(a), allow_multiline=True) for a in args]
+    allowed_roots = _resolve_profile_allowed_roots(spec, extra_allowed_roots)
+    mounts: list[str] = []
+    workdir: str | None = None
+
+    if spec.name == "git-push":
+        repo_path: Path | None = None
+        safe_flags: list[str] = []
+        positionals: list[str] = []
+        i = 0
+        while i < len(raw_args):
+            tok = _assert_safe_privileged_arg(raw_args[i])
+            if tok in ("-C", "--repo"):
+                if i + 1 >= len(raw_args):
+                    raise ValueError(f"git-push flag '{tok}' requires a repository directory")
+                repo_path = _validate_allowed_mount_path(
+                    raw_args[i + 1], allowed_roots, must_exist_dir=True
+                )
+                i += 2
+                continue
+            if tok.startswith("--repo="):
+                repo_path = _validate_allowed_mount_path(
+                    tok.split("=", 1)[1], allowed_roots, must_exist_dir=True
+                )
+                i += 1
+                continue
+            if tok in _GIT_PUSH_ALLOWED_FLAGS:
+                safe_flags.append(tok)
+            elif tok.startswith("-"):
+                raise ValueError(f"Flag '{tok}' is not allowed for privileged profile 'git-push'")
+            elif repo_path is None and not positionals and (tok.startswith(("/", "~"))):
+                repo_path = _validate_allowed_mount_path(tok, allowed_roots, must_exist_dir=True)
+            else:
+                positionals.append(tok)
+            i += 1
+
+        if len(positionals) > 2:
+            raise ValueError("git-push accepts at most [remote] [refspec]")
+        if positionals:
+            remote = positionals[0]
+            if remote.startswith("-") or not _SAFE_GIT_REMOTE_RE.fullmatch(remote):
+                raise ValueError(f"Invalid git remote name '{remote}' for git-push")
+        if len(positionals) == 2:
+            refspec = positionals[1]
+            if (
+                refspec.startswith(("-", ":"))
+                or ".." in refspec
+                or not _SAFE_GIT_REFSPEC_RE.fullmatch(refspec)
+            ):
+                raise ValueError(f"Invalid git refspec '{refspec}' for git-push")
+
+        cmd_argv = [shutil.which("git") or "/usr/bin/git"]
+        if repo_path is not None:
+            mounts.append(f"{repo_path}:{repo_path}:rw")
+            workdir = str(repo_path)
+            cmd_argv.extend(["-C", str(repo_path)])
+        cmd_argv.extend(spec.fixed_prefix_args)
+        cmd_argv.extend(safe_flags)
+        cmd_argv.extend(positionals)
+        return spec, cmd_argv, mounts, workdir
+
+    if spec.name == "gh-pr-merge":
+        repo_path = None
+        validated: list[str] = []
+        pr_targets: list[str] = []
+        i = 0
+        while i < len(raw_args):
+            tok = _assert_safe_privileged_arg(raw_args[i])
+            if tok == "-C":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("gh-pr-merge flag '-C' requires a repository directory")
+                repo_path = _validate_allowed_mount_path(
+                    raw_args[i + 1], allowed_roots, must_exist_dir=True
+                )
+                i += 2
+                continue
+            if tok in _GH_PR_MERGE_BOOL_FLAGS:
+                validated.append(tok)
+            elif tok in ("--repo", "-R"):
+                if i + 1 >= len(raw_args):
+                    raise ValueError(f"gh-pr-merge flag '{tok}' requires owner/repo")
+                val = _assert_safe_privileged_arg(raw_args[i + 1])
+                if not _SAFE_GH_REPO_RE.fullmatch(val):
+                    raise ValueError(f"Invalid GitHub repository '{val}' for gh-pr-merge")
+                validated.extend(["--repo", val])
+                i += 2
+                continue
+            elif tok.startswith("--repo="):
+                val = _assert_safe_privileged_arg(tok.split("=", 1)[1])
+                if not _SAFE_GH_REPO_RE.fullmatch(val):
+                    raise ValueError(f"Invalid GitHub repository '{val}' for gh-pr-merge")
+                validated.extend(["--repo", val])
+            elif tok == "--match-head-commit":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("--match-head-commit requires a commit SHA")
+                sha = _assert_safe_privileged_arg(raw_args[i + 1])
+                if not _SAFE_HEX_SHA_RE.fullmatch(sha):
+                    raise ValueError(f"Invalid commit SHA '{sha}' for --match-head-commit")
+                validated.extend(["--match-head-commit", sha])
+                i += 2
+                continue
+            elif tok in ("--subject", "-t", "--body", "-b"):
+                if i + 1 >= len(raw_args):
+                    raise ValueError(f"gh-pr-merge flag '{tok}' requires a value")
+                text_val = _assert_safe_privileged_arg(
+                    raw_args[i + 1], allow_multiline=(tok in ("--body", "-b"))
+                )
+                if len(text_val) > 2000:
+                    raise ValueError(f"gh-pr-merge '{tok}' exceeds 2000 character limit")
+                validated.extend([tok, text_val])
+                i += 2
+                continue
+            elif tok.startswith("-"):
+                raise ValueError(
+                    f"Flag '{tok}' is not allowed for privileged profile 'gh-pr-merge'"
+                )
+            else:
+                if not (_SAFE_GH_PR_NUM_RE.fullmatch(tok) or _SAFE_GH_PR_URL_RE.fullmatch(tok)):
+                    raise ValueError(
+                        f"Invalid PR target '{tok}' for gh-pr-merge (expected PR number or GitHub PR URL)"
+                    )
+                pr_targets.append(tok)
+                validated.append(tok)
+            i += 1
+
+        if len(pr_targets) > 1:
+            raise ValueError("gh-pr-merge accepts at most one PR target")
+        if not pr_targets and repo_path is None:
+            raise ValueError("gh-pr-merge requires a PR number/URL or -C <repo_dir>")
+
+        if repo_path is not None:
+            mounts.append(f"{repo_path}:{repo_path}:ro")
+            workdir = str(repo_path)
+        cmd_argv = [shutil.which("gh") or "/usr/bin/gh", *spec.fixed_prefix_args, *validated]
+        return spec, cmd_argv, mounts, workdir
+
+    if spec.name == "web-task":
+        validated = []
+        has_task_or_url = False
+        i = 0
+        while i < len(raw_args):
+            tok = _assert_safe_privileged_arg(raw_args[i])
+            if tok == "--task":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("web-task flag '--task' requires a task identifier")
+                val = _assert_safe_privileged_arg(raw_args[i + 1])
+                if not _SAFE_TASK_IDENT_RE.fullmatch(val):
+                    raise ValueError(f"Invalid web-task identifier '{val}'")
+                validated.extend(["--task", val])
+                has_task_or_url = True
+                i += 2
+                continue
+            if tok == "--url":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("web-task flag '--url' requires an HTTPS URL")
+                val = _assert_safe_privileged_arg(raw_args[i + 1])
+                if not _SAFE_HTTPS_URL_RE.fullmatch(val):
+                    raise ValueError(f"Invalid web-task URL '{val}' (strictly https:// required)")
+                validated.extend(["--url", val])
+                has_task_or_url = True
+                i += 2
+                continue
+            if tok == "--action":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("web-task flag '--action' requires an action name")
+                val = _assert_safe_privileged_arg(raw_args[i + 1])
+                if not _SAFE_TASK_IDENT_RE.fullmatch(val):
+                    raise ValueError(f"Invalid web-task action '{val}'")
+                validated.extend(["--action", val])
+                i += 2
+                continue
+            if tok == "--output":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("web-task flag '--output' requires an output file path")
+                out_path = _validate_allowed_mount_path(
+                    raw_args[i + 1], allowed_roots, must_exist_dir=False
+                )
+                out_parent = out_path.parent
+                if not out_parent.is_dir():
+                    raise ValueError(
+                        f"web-task output parent directory does not exist: {out_parent}"
+                    )
+                mount_spec = f"{out_parent}:{out_parent}:rw"
+                if mount_spec not in mounts:
+                    mounts.append(mount_spec)
+                if workdir is None:
+                    workdir = str(out_parent)
+                validated.extend(["--output", str(out_path)])
+                i += 2
+                continue
+            if tok == "--param":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("web-task flag '--param' requires KEY=VALUE")
+                kv = _assert_safe_privileged_arg(raw_args[i + 1])
+                if "=" not in kv:
+                    raise ValueError(f"Invalid web-task --param '{kv}' (expected KEY=VALUE)")
+                pk, _pv = kv.split("=", 1)
+                if not _SAFE_TASK_IDENT_RE.fullmatch(pk):
+                    raise ValueError(f"Invalid web-task param key '{pk}'")
+                validated.extend(["--param", kv])
+                i += 2
+                continue
+            raise ValueError(f"Argument '{tok}' is not allowed for privileged profile 'web-task'")
+
+        if not has_task_or_url:
+            raise ValueError("web-task requires at least '--task <name>' or '--url <https://...>'")
+        web_bin = shutil.which(spec.binary) or str(Path.home() / ".local" / "bin" / spec.binary)
+        cmd_argv = [web_bin, *spec.fixed_prefix_args, *validated]
+        return spec, cmd_argv, mounts, workdir
+
+    raise ValueError(f"Unhandled privileged profile '{spec.name}'")
 
 
 def normalize_restart_unit(raw: str) -> str:
@@ -527,8 +982,13 @@ class SystemOpsManager:
             "--no-block",
         ]
         # Pass gateway token via key-only --setenv so it is copied from env over D-Bus (never in argv)
-        if os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip():
-            cmd.append("--setenv=PRINCIPAL_GATEWAY_TOKEN")
+        for env_key in (
+            "MYPAI_TOKEN_DESKTOP_BRIDGE",
+            "MYPAI_GATEWAY_TOKEN",
+            "PRINCIPAL_GATEWAY_TOKEN",
+        ):
+            if os.environ.get(env_key, "").strip():
+                cmd.append(f"--setenv={env_key}")
         cmd.extend(["/usr/bin/env", "bash", "-c", script])
         rc, _out, err = await _run_cmd(cmd, timeout=15.0)
         if rc != 0:
@@ -593,4 +1053,114 @@ class SystemOpsManager:
             "source": str(source_dir),
             "transient_unit": transient_unit,
             "approval_id": approval_id,
+        }
+
+    def preflight_privileged_profile(
+        self,
+        *,
+        profile: str,
+        args: Sequence[str],
+    ) -> dict[str, Any]:
+        """Validate a privileged profile request and return its canonical TOCTOU digest."""
+        self._require_enabled()
+        extra_roots = [self.upgrade_source] if self.upgrade_source is not None else []
+        spec, _cmd_argv, mounts, workdir = build_privileged_command(
+            profile, args, extra_allowed_roots=extra_roots
+        )
+        digest = compute_privileged_digest(spec.name, args)
+        return {
+            "ok": True,
+            "profile": spec.name,
+            "description": spec.description,
+            "args": [str(a) for a in args],
+            "secret_keys": list(spec.secret_keys),
+            "mounts": mounts,
+            "workdir": workdir,
+            "digest": digest,
+        }
+
+    async def execute_privileged_profile(
+        self,
+        *,
+        profile: str,
+        args: Sequence[str],
+        expected_digest: str,
+        approval_id: str,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Verify TOCTOU digest + approval_id and execute a pre-declared profile via ``sandbox-ctl run``."""
+        self._require_enabled()
+        clean_approval_id = str(approval_id or "").strip()
+        if not clean_approval_id:
+            raise ValueError("approval_id is required for privileged execution")
+
+        extra_roots = [self.upgrade_source] if self.upgrade_source is not None else []
+        spec, cmd_argv, mounts, workdir = build_privileged_command(
+            profile, args, extra_allowed_roots=extra_roots
+        )
+        verified_digest = verify_privileged_digest(spec.name, args, expected_digest)
+
+        eff_timeout = (
+            spec.default_timeout_seconds if timeout_seconds is None else float(timeout_seconds)
+        )
+        if (
+            not math.isfinite(eff_timeout)
+            or eff_timeout <= 0
+            or eff_timeout > spec.max_timeout_seconds
+        ):
+            raise ValueError(
+                f"timeout_seconds must be between 1 and {int(spec.max_timeout_seconds)} for '{spec.name}'"
+            )
+
+        sctl_path = _find_host_sandbox_ctl(self.upgrade_source)
+        if sctl_path is None:
+            raise RuntimeError(
+                "host-installed sandbox-ctl binary not found in ~/.local/bin or PATH"
+            )
+
+        sctl_cmd: list[str] = [
+            str(sctl_path),
+            "run",
+            "--profile",
+            spec.name,
+            "--timeout",
+            str(max(1, int(math.ceil(eff_timeout)))),
+        ]
+        for key, uri in sorted(spec.secret_uris.items()):
+            sctl_cmd.extend(["--secret", f"{key}={uri}"])
+        for mount_spec in mounts:
+            sctl_cmd.extend(["--mount", mount_spec])
+        if workdir:
+            sctl_cmd.extend(["--workdir", workdir])
+        if spec.ssh_auth:
+            sctl_cmd.append("--ssh-auth")
+        if not spec.allow_network:
+            sctl_cmd.append("--no-network")
+        sctl_cmd.append("--")
+        sctl_cmd.extend(cmd_argv)
+
+        started = time.monotonic()
+        rc, out, err = await _run_cmd(sctl_cmd, timeout=eff_timeout + 10.0)
+        duration_ms = int((time.monotonic() - started) * 1000)
+
+        scrubbed_out = scrub_privileged_output(out)
+        scrubbed_err = scrub_privileged_output(err)
+        log.info(
+            "Privileged profile %s completed (approval=%s, rc=%s, duration_ms=%s)",
+            spec.name,
+            clean_approval_id,
+            rc,
+            duration_ms,
+        )
+        return {
+            "ok": rc == 0,
+            "profile": spec.name,
+            "approval_id": clean_approval_id,
+            "digest": verified_digest,
+            "secret_keys": list(spec.secret_keys),
+            "exit_code": rc,
+            "timed_out": rc == 124,
+            "stdout": scrubbed_out,
+            "stderr": scrubbed_err,
+            "duration_ms": duration_ms,
         }

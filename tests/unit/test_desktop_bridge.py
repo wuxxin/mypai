@@ -1784,3 +1784,52 @@ async def test_desktop_bridge_phase18_security_no_socket_dictation_and_local_wir
     await svc.stop()
     assert shutdown_called is True
     await gw_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_phase21_enriched_presence_and_route_surface(
+    tmp_path: Path,
+) -> None:
+    """Phase 21 presence includes desktop_music & mic_recording while preserving zero-mic HTTP routes."""
+    recorded: list[tuple[str, dict[str, Any], str]] = []
+    gw_client = _mock_gateway_client(recorded)
+    dbus = FakeDbusBackend()
+
+    svc = DesktopBridgeService(
+        gateway_url="http://gateway",
+        desktop_bridge_token="role-bridge-tok",
+        callback_token="legacy-cb-tok",
+        dbus_backend=dbus,
+        http_client=gw_client,
+        attachments_dir=tmp_path / "att",
+        presence_refresh_interval_seconds=0.0,
+    )
+    app = create_bridge_app(svc)
+    route_paths = {str(getattr(r, "path", "")) for r in app.routes}
+    assert "/v1/privileged/run" in route_paths
+    assert "/v1/media/control" in route_paths
+    assert "/v1/media/status" in route_paths
+    assert "/v1/media/sound" in route_paths
+    assert "/v1/led-state" in route_paths
+
+    await svc.sync_presence(force_push=True)
+    assert recorded[-1][0] == "/v1/presence/desktop"
+    assert recorded[-1][2] == "Bearer role-bridge-tok"
+    assert recorded[-1][1]["desktop_music"] == {
+        "status": "stopped",
+        "player": "",
+        "title": "",
+        "artist": "",
+    }
+    assert recorded[-1][1]["mic_recording"] == {"active": False, "mode": "idle"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge"
+    ) as api:
+        r_pres = await api.get("/v1/presence")
+        assert r_pres.status_code == 200
+        body = r_pres.json()
+        assert body["desktop_music"]["status"] == "stopped"
+        assert body["mic_recording"] == {"active": False, "mode": "idle"}
+
+    await gw_client.aclose()
