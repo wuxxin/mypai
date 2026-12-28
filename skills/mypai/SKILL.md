@@ -35,7 +35,14 @@ MyPAI exposes **one unified stdio MCP server** (`mypai`, binary `bin/mypai-mcp`)
 
 - **Work Board (`board_*`):**
   - Inspect & triage: `board_list(status=...)`, `board_get(card_id="WK-...")`, `board_plan(card_id="WK-...")`.
-  - Create & refine: `board_create(title=..., summary=...)`, `board_update(card_id=..., ...)`, `board_merge(source_id=..., target_id=...)`.
+  - Create & refine: `board_create(title=..., description=...)`, `board_update(card_id=..., ...)`, `board_merge(source_id=..., target_id=...)`.
+  - Exact `board_create` contract & gotchas:
+    - Required: `title` (`1..240` chars) and `description` (`1..20000` chars) — NEVER pass `summary=` (invalid, rejected with `422`).
+    - `privacy_scope`: `private_required | non_private`, **defaults to `private_required`** — explicitly pass `privacy_scope="non_private"` for cloud lanes (`WorkRedact` scrubs PII/secrets/private paths on non-private/hybrid writes).
+    - `risk_level`: strictly `low | high` (default `low`) — **no `medium` or `normal`** (contrast with `principal_request_approval`, whose `risk` enum is `normal | high`).
+    - `status`: `ideas | backlog` (default `ideas`); `source`: `principal | lifeos` (default `principal`); `priority`: `0..10000` (default `100`).
+    - Optional: `stage_routes` (per-stage `{lane, runner}`), `repo_path` (`<= 1024`), `idempotency_key` (`<= 256`), `metadata` (`dict`).
+  - Card creation vs. `board-stage`: `board-stage` is strictly for stage transitions and listing — it does **not** create cards. Use MCP `board_create` first, or raw `POST /v1/board/cards` (see [Work Board Quick Reference](references/http-api.md#work-board-quick-reference)).
   - Lifecycle transitions: `board_action(card_id="WK-...", action="promote"|"approve_plan"|"request_changes"|"replan"|"ship"|"park"|"resume"|"privacy_scope", ...)`.
 - **Host Upgrades & Restarts (`gateway_system_*`, `token:admin`):**
   - Deploy repo/manifest changes: `gateway_system_upgrade(target="mypai")` (`mypai | signal | syncthing | local-inference | all`). Triggers host preflight + SHA-256 `preflight_digest` + `HIGH-RISK` principal approval -> detached `scriptcopy` -> `sandbox-ctl install` -> restart.
@@ -132,7 +139,7 @@ For full `/v1/*` and `/ui/*` curl recipes, endpoint inventories, allowlisted res
 
 - **LLM & agent runners (aligned flags `--ephemeral`, `--workflow`, `--probe`/`--probe-timeout`, `-m`/`--model`, `--json-schema`, `--quiet`, `--max-tokens`):** `llm-call --local|--cloud [--role chat|tiny] [--json-schema ...]`, `omp-call --local|--cloud [--lifeos] [--ephemeral|--workflow|--rpc|--rpc-ui]` (`--cloud --lifeos` hard-rejected; `--ephemeral` passes `--only-mcp=mypai` + `AGY_EPHEMERAL=1`), `agy-call [--probe] [--ephemeral|--workflow]` (`stream-json` + `transcript.jsonl` backfill + unified `CL-` `MYPAI_CALL_ID`/`MYPAI_PARENT_CALL_ID`).
 - **Media, models, pricing, benchmarking & local PIM:** `local-media {transcribe,dictate,briefing,speak,embed,image,extract,models}`, `python3 -m mypai.pricing check [--fetch] [--report-gateway]`, `python3 tools/benchmarks/bench_pipeline_cost.py [--dry-run|--mock-fixture] [--json-out ...] [--markdown-out ...]`, `local-pim {init-templates,doctor,status,sync [--skip-missing-secrets],snapshot [--sync-error],recap [--no-refresh],cal,mail,contacts}`, `local-download active-models [--dry-run]`.
-- **Principal, MCP & workflow I/O:** `mypai-gateway`, `mypai-mcp`, `principal-{inform,approval,ask} [--from-dagu --step NAME]`, `board-stage {authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas,dedup-ideas}` (`verify-audit` enforces measured-keep + `STOP_REASONS`: `plateau|target|budget|abort|reviewed`).
+- **Principal, MCP & workflow I/O:** `mypai-gateway`, `mypai-mcp`, `principal-{inform,approval,ask} [--from-dagu --step NAME]`, `board-stage {authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas,dedup-ideas}` (stage transitions/listing only — does **not** create cards; use MCP `board_create` or `POST /v1/board/cards`; `verify-audit` enforces measured-keep + `STOP_REASONS`: `plateau|target|budget|abort|reviewed`).
 - **Host desktop & ops:** `mypai-dropdown [--toggle|--show|--hide|--open-route <hash>]`, `mypai-capture`, `mypai-feedback`, `mypai-hotkey-setup`, `mypai-ui-open`, `signal-ctl {test,status,logs,accounts,link}`.
 - **Interactive `agy` telemetry (`agy-hook`):** `SessionStart` / `PreInvocation` / `Stop` numeric-only `PLANNER_RESPONSE` token counters to `:22085/v1/telemetry/turns` (skips `AGY_EPHEMERAL=1`).
 

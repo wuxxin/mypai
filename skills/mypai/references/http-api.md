@@ -59,7 +59,9 @@ Allowlisted restart units: `mypai.target`, `mypai-{io,core,workflows}.target`, `
 - `GET /v1/proc[?slice=local-inference|all]` — slice cgroup process trees.
 - `GET /v1/inference-host` — pure-`sysfs` GPU VRAM/temp/S3 status.
 - `GET /v1/devices` — GSConnect mobile telemetry (telephony state uses explicit active-call tokens only; stale `IN CALL` auto-cleared).
-- `POST /v1/devices/{device_id}/action` (`token:admin` | `token:coordinator` | `token:desktop-bridge`) — `{"action": "ping"|"ring"|"share_url"|"share_text"|"share_file"|"media_pause", ...}`.
+- `POST /v1/devices/{device_id}/action` (`token:admin` | `token:coordinator` | `token:desktop-bridge`; `403` otherwise) — `DeviceActionRequest`:
+  - `action` (required): `ping | ring | share_url | share_text | share_file | media_pause`.
+  - Conditional fields (`422` if omitted/invalid): `share_url` requires valid `http://` or `https://` `url` (`<= 2048` chars); `share_text` requires non-empty `text` (`<= 4096` chars); `share_file` requires `file_path` (`<= 1024` chars) or `attachment_id` (`<= 128` chars).
 
 ### Presence & 4-Mode Routing
 
@@ -81,8 +83,15 @@ curl -sf -X POST http://127.0.0.1:22085/v1/presence/routing \
 ### Principal I/O, PIM Summary & Bio-Feedback
 
 - `GET /v1/attention` — unified Principal Inbox payload (`approvals`, `asks`, Work Board gates, unread `normal`/`urgent` informs).
-- `GET/POST /v1/informs`, `GET/DELETE /v1/informs/{inform_id}`, `POST /v1/informs/{inform_id}/{read,react}`.
-- `GET/POST /v1/approvals`, `GET/DELETE /v1/approvals/{approval_id}`, `GET /v1/approvals/{approval_id}/plan`, `POST /v1/approvals/{approval_id}/resolve` (`token:desktop-bridge`).
+- `GET/POST /v1/informs`, `GET/DELETE /v1/informs/{inform_id}`, `POST /v1/informs/{inform_id}/{read,react}` — `InformCreateRequest` (`422` gotchas):
+  - **Non-empty content invariant:** MUST supply at least one of non-blank `body`, non-blank `voice_text`, non-empty `attachments`, or `ui_surface` (`title` alone is rejected with `422`).
+  - `tier`: `work_complete | alert | info` (default `info`); `urgency`: optional `low | normal | urgent` (defaults to `low` for `info`/`work_complete`, `urgent` for `alert`).
+  - `interaction_mode`: `none | confirm | reactions` (default `none`) — when `interaction_mode="reactions"`, non-empty `reaction_actions` is **required** (`422` otherwise; action `type`: `ack | session | workflow | callback`).
+  - `target_channel`: `auto | messenger | desktop` (default `auto`); `on_unread_timeout`: `callback | escalate_messenger | noop` (default `noop`; `callback` requires `unread_timeout_seconds` `5..604800` + `unread_timeout_action`; `escalate_messenger` requires `unread_timeout_seconds`); `idempotency_key` (or `Idempotency-Key` header).
+- `GET/POST /v1/approvals`, `GET/DELETE /v1/approvals/{approval_id}`, `GET /v1/approvals/{approval_id}/plan`, `POST /v1/approvals/{approval_id}/resolve` (`token:desktop-bridge`) — `ApprovalCreateRequest` (`422` gotchas):
+  - **Required:** non-empty `title` and `summary`.
+  - `risk`: `normal | high` (default `normal`) — **no `low` or `medium`** (contrast with Work Board `risk_level: low | high`); `risk="high"` always enforces effective `urgency="urgent"`.
+  - `urgency`: optional `low | normal | urgent` (defaults to `normal` for `risk="normal"`); `mode`: `wait | async` (default `wait`; `200` on resolution/wait, `202` when pending in `async`); `ttl_seconds`: optional `5..86400`; `target_channel`: `auto | messenger | desktop` (default `auto`); `callback_url`: optional `dagu://<dag>/<run>/<step>` or loopback `http://` (`127.0.0.1`, `localhost`, `::1`); `idempotency_key` (or `Idempotency-Key` header).
 - `GET/POST /v1/asks`, `GET/DELETE /v1/asks/{ask_id}`, `POST /v1/asks/{ask_id}/answer` (`token:desktop-bridge`).
 - `POST /v1/reactions`, `POST /v1/attachments`, `GET /v1/attachments/{attachment_id}`, `POST /v1/voice-notes`.
 - `GET /v1/pim/summary` — non-PII counts/status only (`configured`, `stale`, `today_event_count`, `unread_count`, `in_meeting`, `next_event_in_minutes`). Full Agenda/Inbox is cookie-only `GET /ui/pim`.
@@ -97,11 +106,61 @@ curl -sf -X POST http://127.0.0.1:22085/v1/presence/routing \
 - Read artifacts & telemetry (`GET`): `plan`, `artifacts`, `artifacts/{name:path}`, `run`, `evidence`, `evidence/{pack_id}`, `evidence/{pack_id}/diff.html`, `events`.
 - Stage callbacks (internal): `POST /internal/board/cards/{card_id}/authorize-stage`, `POST /internal/board/cards/{card_id}/stage-complete`.
 
+#### Work Board Quick Reference
+
+`board-stage` is strictly for stage transitions and listing (`authorize`, `complete`, `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas`, `dedup-ideas`) — it does **not** create cards. Prefer MCP `board_create` first, or use this 1-shot `curl` against `POST /v1/board/cards`:
+
+```bash
+curl -sf -X POST http://127.0.0.1:22085/v1/board/cards \
+  -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: card-example-001" \
+  -d '{
+    "title": "Add health badge to top bar",
+    "description": "Display Gateway probe status in the desktop panel.",
+    "privacy_scope": "non_private",
+    "status": "ideas",
+    "risk_level": "low",
+    "priority": 100,
+    "source": "principal",
+    "repo_path": "~/mypai",
+    "metadata": {"area": "ui"}
+  }'
+```
+
+`BoardCardCreateRequest` (`POST /v1/board/cards`) field contract:
+
+| Field | Type | Required / Default | Allowed Values & Constraints |
+| :--- | :--- | :--- | :--- |
+| `title` | `string` | **required** | `1..240` chars, non-blank (trimmed). |
+| `description` | `string` | **required** | `1..20000` chars, non-blank (trimmed). NEVER pass `summary`. |
+| `privacy_scope` | `enum` | default `private_required` | `private_required \| non_private` — explicitly pass `non_private` for cloud lanes (`WorkRedact` scrubs PII/secrets/private paths). |
+| `risk_level` | `enum` | default `low` | `low \| high` ONLY — no `medium` or `normal` (contrast with `POST /v1/approvals` `risk`: `normal \| high`). |
+| `status` | `enum` | default `ideas` | `ideas \| backlog`. |
+| `source` | `enum` | default `principal` | `principal \| lifeos`. |
+| `priority` | `int` | default `100` | `0..10000`. |
+| `stage_routes` | `object \| null` | default `null` | Optional `{intake,plan,build,verify,ship}: {lane: LOCAL\|CLOUD, runner: lifeos-local\|omp-cloud\|agy}`; `intake`/`ship` always `LOCAL/lifeos-local`; `private_required` forbids `CLOUD`. |
+| `repo_path` | `string \| null` | default `null` | `<= 1024` chars (blank normalized to `null`). |
+| `idempotency_key` | `string \| null` | default `null` | `<= 256` chars; also read from the `Idempotency-Key` HTTP header when omitted from JSON body. |
+| `metadata` | `object` | default `{}` | Arbitrary JSON object. |
+
+#### Work Board Mutations (422-Prone Contracts)
+
+- `PATCH /v1/board/cards/{card_id}` (`BoardCardPatchRequest`): optional `title` (`1..240`), `description` (`1..20000`), `priority` (`0..10000`), `risk_level` (`low | high`), `repo_path` (`<= 1024`), `metadata` (`object`).
+- `POST /v1/board/cards/{card_id}/promote` (`BoardPromoteRequest`, empty body allowed): optional `privacy_scope` (`non_private | private_required`), `stage_routes`, `priority` (`0..10000`), `confirm_downgrade` (`bool`, default `false`).
+- `POST /v1/board/cards/{card_id}/request-changes` (`BoardRequestChangesRequest`): **required** non-blank `feedback` (`1..10000` chars), `kind` (`adjust | extend | replan`, default `adjust`), `skip_replan` (`bool`, default `false`).
+- `POST /v1/board/cards/{card_id}/park` (`BoardParkRequest`, empty body allowed): `reason` (`someday | blocked | paused-in-review`, default `someday`), optional `note` (`<= 2000` chars).
+- `POST /v1/board/cards/{card_id}/privacy-scope` (`BoardPrivacyScopeUpdateRequest`): **required** `privacy_scope` (`non_private | private_required`), optional `stage_routes`, `confirm_downgrade` (`bool`, default `false`).
+- `POST /v1/board/cards/{card_id}/merge` (`BoardMergeRequest`): **required** non-blank `source_id` (`1..128` chars; merges `source_id` into path `{card_id}` in the same non-active lane; `409` on `private_required -> non_private`).
+- `POST /v1/board/reorder` (`BoardReorderRequest`): **required** `ordered_ids` (`list[str]`, `1..200` items).
+
 ### Turn Telemetry, Sessions, Unified Chat & Cookie-Only WebUI / Proxies
 
 - `GET /v1/telemetry/turns[?limit=50&source=...&parent_call_id=...&since=ISO8601]` — query durable `principal_turn_telemetry` (`CL-<uuidv7>`).
 - `POST /v1/telemetry/turns` — upsert numeric counters and non-secret metadata (`call_id`, `parent_call_id`, `caller_type`, `session_id`, `title`, `harness_call`, `session_size_bytes`, `input_tokens`, `cached_input_tokens`, `output_tokens`, `duration_ms`, `resolved_model`, `cost_usd`, `status`). NEVER send raw prompts or private text.
-- `GET /v1/sessions`, `GET /v1/sessions/{name}`, `POST /v1/sessions/{name}/{start,stop,send,abort}`, `GET /v1/sessions/{name}/turns`, `GET /v1/sessions/{name}/turns/{turn_id}` — named sessions (`principal-chat`, `lifeos-ops`, `agy-ops`; formal `SessionLifecycleState` + `SessionStallWatchdog`; `send` returns `202 Accepted` on timeout without aborting; `start`/`stop`/`abort` require `token:admin` or `token:coordinator`).
+- `GET /v1/sessions`, `GET /v1/sessions/{name}`, `POST /v1/sessions/{name}/{start,stop,send,abort}`, `GET /v1/sessions/{name}/turns`, `GET /v1/sessions/{name}/turns/{turn_id}` — named sessions (`principal-chat`, `lifeos-ops`, `agy-ops`; formal `SessionLifecycleState` + `SessionStallWatchdog`; `send` returns `202 Accepted` on timeout without aborting; `start`/`stop`/`abort` require `token:admin` or `token:coordinator`):
+  - `POST /v1/sessions/{name}/send` (`SessionSendRequest`): **required** non-empty `message`, `mode` (`prompt | steer | follow_up`, default `prompt`), `wait_reply` (`bool`, default `true`), `timeout_seconds` (`int` `5..1800`, default `120`), optional `sender` (`<= 160` chars; also read from `X-MyPAI-Peer-Sender`).
+  - **422 / 403 gotchas:** timeout field is `timeout_seconds` (`5..1800`) on `/v1/sessions/{name}/send` vs. `timeout_s` (default `60`) on `POST /v1/peers/send` (and MCP `send_peer`). Any `sender` (body or `X-MyPAI-Peer-Sender`) with reserved prefix `principal:` is rejected with HTTP `403` unless authenticated with `token:desktop-bridge` (`principal_verified=True`).
 - `GET/POST /v1/chat/turns`, `POST /v1/chat/starters` (`ConversationStarter` with `2h` inactivity continuity, `preferred_if_unsure`, DND/silent-hours respect), `GET /v1/chat/stream`, `GET /v1/chat/commands` — Principal Chat turns (canonical `source_channel`: `webui | gnome-webview | signal`, `kind`: `chat|slash_command|starter|action_resolution|inform_ack|media_inbound`), proactive starters, stream, and slash command catalog.
 - **Cookie-only WebUI routes & single-origin proxies** (Bearer returns `401`/`403`):
   - `GET /ui/telemetry/summary`, `GET /ui/telemetry/turns/{call_id}/requests` — KPI pricing and drill-down into linked `local-router` HTTP sub-calls.
