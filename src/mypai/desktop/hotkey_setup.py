@@ -11,12 +11,11 @@ binding is unavailable or declined, without clobbering existing user shortcuts:
 - ``Super+Shift+W`` (``<Super><Shift>w``) -> ``~/.local/bin/mypai-ui-open /ui#/board``
 - ``Super+Shift+S`` (``<Super><Shift>s``) -> ``~/.local/bin/mypai-capture``
 - ``Super+Shift+X`` (``<Super><Shift>x``) -> ``~/.local/bin/mypai-ui-open /ui#/sessions``
+- ``Ctrl+Alt+Space`` (``<Control><Alt>space``) -> ``busctl --user call org.mypai.DesktopBridge /org/mypai/DesktopBridge org.mypai.DesktopBridge ToggleDictation``
+- ``Super+Shift+E`` (``<Super><Shift>e``) -> ``busctl --user call org.mypai.DesktopBridge /org/mypai/DesktopBridge org.mypai.DesktopBridge ToggleVoiceNote``
 - ``Super+Shift+C`` (``<Super><Shift>c``) -> ``~/.local/bin/mypai-dropdown --voice-live``
 
-Note: ``Ctrl+Alt+Space`` (dictation) and ``Super+Shift+E`` (inbound voice note)
-are bound exclusively inside ``mypai-desktop-bridge`` via XDG ``GlobalShortcuts``
-(never exposed as shell CLIs or over ``desktop-bridge.sock``), and ``Q`` is
-never bound (zero close risk).
+``Q`` is never bound (zero close risk).
 """
 
 from __future__ import annotations
@@ -78,6 +77,18 @@ DEFAULT_SESSIONS_ENTRY_PATH = (
 DEFAULT_SESSIONS_NAME = "MyPAI Sessions & Telemetry"
 DEFAULT_SESSIONS_BINDING = "<Super><Shift>x"
 
+DEFAULT_DICTATION_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-dictation/"
+)
+DEFAULT_DICTATION_NAME = "MyPAI Dictate, Clean & Paste"
+DEFAULT_DICTATION_BINDING = "<Control><Alt>space"
+
+DEFAULT_VOICE_NOTE_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-voice-note/"
+)
+DEFAULT_VOICE_NOTE_NAME = "MyPAI Inbound Voice Note"
+DEFAULT_VOICE_NOTE_BINDING = "<Super><Shift>e"
+
 DEFAULT_VOICE_LIVE_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-voice-live/"
 )
@@ -90,6 +101,8 @@ ENV_CHAT_BROWSER_HOTKEY = "MYPAI_CHAT_BROWSER_HOTKEY"
 ENV_BOARD_HOTKEY = "MYPAI_BOARD_HOTKEY"
 ENV_CAPTURE_HOTKEY = "MYPAI_CAPTURE_HOTKEY"
 ENV_SESSIONS_HOTKEY = "MYPAI_SESSIONS_HOTKEY"
+ENV_DICTATION_HOTKEY = "MYPAI_DICTATION_HOTKEY"
+ENV_VOICE_NOTE_HOTKEY = "MYPAI_VOICE_NOTE_HOTKEY"
 ENV_VOICE_LIVE_HOTKEY = "MYPAI_VOICE_LIVE_HOTKEY"
 
 EXIT_OK = 0
@@ -112,6 +125,9 @@ __all__ = [
     "DEFAULT_CHAT_DROPDOWN_BINDING",
     "DEFAULT_CHAT_DROPDOWN_ENTRY_PATH",
     "DEFAULT_CHAT_DROPDOWN_NAME",
+    "DEFAULT_DICTATION_BINDING",
+    "DEFAULT_DICTATION_ENTRY_PATH",
+    "DEFAULT_DICTATION_NAME",
     "DEFAULT_ENTRY_PATH",
     "DEFAULT_INBOX_DROPDOWN_BINDING",
     "DEFAULT_INBOX_DROPDOWN_ENTRY_PATH",
@@ -123,13 +139,18 @@ __all__ = [
     "DEFAULT_VOICE_LIVE_BINDING",
     "DEFAULT_VOICE_LIVE_ENTRY_PATH",
     "DEFAULT_VOICE_LIVE_NAME",
+    "DEFAULT_VOICE_NOTE_BINDING",
+    "DEFAULT_VOICE_NOTE_ENTRY_PATH",
+    "DEFAULT_VOICE_NOTE_NAME",
     "ENV_BOARD_HOTKEY",
     "ENV_CAPTURE_HOTKEY",
     "ENV_CHAT_BROWSER_HOTKEY",
     "ENV_CHAT_DROPDOWN_HOTKEY",
+    "ENV_DICTATION_HOTKEY",
     "ENV_INBOX_DROPDOWN_HOTKEY",
     "ENV_SESSIONS_HOTKEY",
     "ENV_VOICE_LIVE_HOTKEY",
+    "ENV_VOICE_NOTE_HOTKEY",
     "EXIT_ENV_ERROR",
     "EXIT_NOT_CONFIGURED_OR_CONFLICT",
     "EXIT_OK",
@@ -140,6 +161,7 @@ __all__ = [
     "build_arg_parser",
     "check_hotkey",
     "check_hotkeys",
+    "default_bridge_dbus_command",
     "default_capture_command",
     "default_dropdown_command",
     "default_hotkey_specs",
@@ -214,6 +236,14 @@ def default_ui_open_command(hash_route: str = "") -> str:
     return f"{base} {clean}"
 
 
+def default_bridge_dbus_command(method: str) -> str:
+    """Return a host session D-Bus ``busctl`` invocation for ``org.mypai.DesktopBridge``."""
+    return (
+        "busctl --user call org.mypai.DesktopBridge "
+        f"/org/mypai/DesktopBridge org.mypai.DesktopBridge {method.strip()}"
+    )
+
+
 def _command_executable_exists(command: str) -> bool:
     """Check whether the executable referenced by a shortcut command exists."""
     cleaned = command.strip()
@@ -247,10 +277,14 @@ def default_hotkey_specs(
     capture_command: str | None = None,
     sessions_binding: str | None = None,
     sessions_command: str | None = None,
+    dictation_binding: str | None = None,
+    dictation_command: str | None = None,
+    voice_note_binding: str | None = None,
+    voice_note_command: str | None = None,
     voice_live_binding: str | None = None,
     voice_live_command: str | None = None,
 ) -> list[HotkeySpec]:
-    """Build the canonical locked left-hand German QWERTZ MyPAI GNOME custom shortcut specs."""
+    """Build all 9 canonical locked left-hand German QWERTZ MyPAI GNOME custom shortcut specs."""
     eff_chat_dd = (
         chat_dropdown_binding
         or os.environ.get(ENV_CHAT_DROPDOWN_HOTKEY, "").strip()
@@ -276,6 +310,16 @@ def default_hotkey_specs(
         sessions_binding
         or os.environ.get(ENV_SESSIONS_HOTKEY, "").strip()
         or DEFAULT_SESSIONS_BINDING
+    ).strip()
+    eff_dictation = (
+        dictation_binding
+        or os.environ.get(ENV_DICTATION_HOTKEY, "").strip()
+        or DEFAULT_DICTATION_BINDING
+    ).strip()
+    eff_voice_note = (
+        voice_note_binding
+        or os.environ.get(ENV_VOICE_NOTE_HOTKEY, "").strip()
+        or DEFAULT_VOICE_NOTE_BINDING
     ).strip()
     eff_voice_live = (
         voice_live_binding
@@ -325,6 +369,20 @@ def default_hotkey_specs(
             name=DEFAULT_SESSIONS_NAME,
             binding=eff_sessions,
             command=(sessions_command or default_ui_open_command("/ui#/sessions")).strip(),
+        ),
+        HotkeySpec(
+            slot="dictation",
+            entry_path=DEFAULT_DICTATION_ENTRY_PATH,
+            name=DEFAULT_DICTATION_NAME,
+            binding=eff_dictation,
+            command=(dictation_command or default_bridge_dbus_command("ToggleDictation")).strip(),
+        ),
+        HotkeySpec(
+            slot="voice-note",
+            entry_path=DEFAULT_VOICE_NOTE_ENTRY_PATH,
+            name=DEFAULT_VOICE_NOTE_NAME,
+            binding=eff_voice_note,
+            command=(voice_note_command or default_bridge_dbus_command("ToggleVoiceNote")).strip(),
         ),
         HotkeySpec(
             slot="voice-live",
@@ -855,10 +913,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         description=(
-            "Explicit opt-in GNOME custom shortcut helper for MyPAI left-hand QWERTZ "
-            "shortcuts (Super+Shift+Y/A/D/W/S/X/C; Ctrl+Alt+Space dictation and "
-            "Super+Shift+E voice note are bound via XDG GlobalShortcuts in "
-            "mypai-desktop-bridge); defaults to --install"
+            "Explicit opt-in GNOME custom shortcut helper for all 9 MyPAI left-hand QWERTZ "
+            "shortcuts (Super+Shift+Y/A/D/W/S/X/E/C and Ctrl+Alt+Space); defaults to --install"
         )
     )
     mode = parser.add_mutually_exclusive_group()
@@ -889,6 +945,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "board",
             "capture",
             "sessions",
+            "dictation",
+            "voice-note",
             "voice-live",
         ),
         default=None,

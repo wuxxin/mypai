@@ -13,11 +13,13 @@ from mypai.desktop.hotkey_setup import (
     DEFAULT_BOARD_ENTRY_PATH,
     DEFAULT_CAPTURE_ENTRY_PATH,
     DEFAULT_CHAT_BROWSER_ENTRY_PATH,
+    DEFAULT_DICTATION_ENTRY_PATH,
     DEFAULT_ENTRY_PATH,
     DEFAULT_INBOX_DROPDOWN_ENTRY_PATH,
     DEFAULT_NAME,
     DEFAULT_SESSIONS_ENTRY_PATH,
     DEFAULT_VOICE_LIVE_ENTRY_PATH,
+    DEFAULT_VOICE_NOTE_ENTRY_PATH,
     EXIT_NOT_CONFIGURED_OR_CONFLICT,
     EXIT_OK,
 )
@@ -229,6 +231,8 @@ def test_hotkey_setup_install_dry_run_status_idempotent_remove(tmp_path: Path) -
         DEFAULT_BOARD_ENTRY_PATH,
         DEFAULT_CAPTURE_ENTRY_PATH,
         DEFAULT_SESSIONS_ENTRY_PATH,
+        DEFAULT_DICTATION_ENTRY_PATH,
+        DEFAULT_VOICE_NOTE_ENTRY_PATH,
         DEFAULT_VOICE_LIVE_ENTRY_PATH,
     ]
     assert state["custom_keybindings"] == [unrelated_path, *expected_mypai_paths]

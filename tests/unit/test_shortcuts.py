@@ -94,6 +94,8 @@ def test_hotkey_setup_includes_all_phase21_slots_and_zero_attention_refs(
         "board",
         "capture",
         "sessions",
+        "dictation",
+        "voice-note",
         "voice-live",
     }
     dd = by_slot["chat-dropdown"]
@@ -102,6 +104,10 @@ def test_hotkey_setup_includes_all_phase21_slots_and_zero_attention_refs(
     assert dd.binding == DEFAULT_CHAT_DROPDOWN_BINDING == "<Super><Shift>y"
     assert dd.command == default_dropdown_command("--toggle")
     assert by_slot["inbox-dropdown"].command == default_dropdown_command("--show inbox")
+    assert by_slot["dictation"].binding == "<Control><Alt>space"
+    assert "ToggleDictation" in by_slot["dictation"].command
+    assert by_slot["voice-note"].binding == "<Super><Shift>e"
+    assert "ToggleVoiceNote" in by_slot["voice-note"].command
     assert by_slot["voice-live"].command == default_dropdown_command("--voice-live")
 
     for spec in specs:

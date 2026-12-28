@@ -43,9 +43,11 @@ from mypai.desktop.hotkey_setup import (
     DEFAULT_CAPTURE_BINDING,
     DEFAULT_CHAT_BROWSER_BINDING,
     DEFAULT_CHAT_DROPDOWN_BINDING,
+    DEFAULT_DICTATION_BINDING,
     DEFAULT_INBOX_DROPDOWN_BINDING,
     DEFAULT_SESSIONS_BINDING,
     DEFAULT_VOICE_LIVE_BINDING,
+    DEFAULT_VOICE_NOTE_BINDING,
     check_hotkeys,
     default_hotkey_specs,
     install_hotkeys,
@@ -549,6 +551,8 @@ def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
         ("board", DEFAULT_BOARD_BINDING),
         ("capture", DEFAULT_CAPTURE_BINDING),
         ("sessions", DEFAULT_SESSIONS_BINDING),
+        ("dictation", DEFAULT_DICTATION_BINDING),
+        ("voice-note", DEFAULT_VOICE_NOTE_BINDING),
         ("voice-live", DEFAULT_VOICE_LIVE_BINDING),
     ]
     assert not any("mood" in s.slot.lower() or "mood" in s.entry_path.lower() for s in specs)
@@ -590,7 +594,7 @@ def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
     which_fn = lambda n: "/usr/bin/gsettings" if n == "gsettings" else None  # noqa: E731
     res_inst = install_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
     assert all(r.ok and r.installed for r in res_inst)
-    assert len(paths) == 7
+    assert len(paths) == 9
 
     res_chk = check_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
     assert all(r.ok and r.installed for r in res_chk)

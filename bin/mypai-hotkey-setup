@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # mypai-hotkey-setup - Explicit opt-in GNOME global hotkey helper for
-# MyPAI left-hand German QWERTZ shortcuts (Super+Shift+Y/A/D/W/S/X/C).
+# all 9 MyPAI left-hand German QWERTZ shortcuts (Super+Shift+Y/A/D/W/S/X/E/C, Ctrl+Alt+Space).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"

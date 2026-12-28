@@ -48,12 +48,14 @@
   let settingsOpen = $state<boolean>(false);
   let settingsWrapEl = $state<HTMLDivElement | null>(null);
   let messagesContainer = $state<HTMLDivElement | null>(null);
+  let messagesContentEl = $state<HTMLDivElement | null>(null);
   let toolsEl = $state<HTMLDivElement | null>(null);
   let thinkingEl = $state<HTMLPreElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
   let rightPaneRef = $state<{ handleFocusedBoxKey: (ev: KeyboardEvent) => boolean } | null>(null);
   let restoredInitialScroll = false;
+  let suppressScrollUntil = 0;
 
   let toolsAutoScroll = $state<boolean>(true);
   let thinkingAutoScroll = $state<boolean>(true);
@@ -556,19 +558,49 @@
     }
   }
 
+  function nowMs(): number {
+    return typeof performance !== 'undefined' ? performance.now() : Date.now();
+  }
+
+  function setProgrammaticScrollTop(el: HTMLDivElement, targetTop: number): void {
+    // Ignore the async browser `scroll` event fired by our own programmatic scroll so
+    // late markdown/image layout growth never falsely flips `pinnedToBottom` to false.
+    suppressScrollUntil = nowMs() + 150;
+    el.scrollTop = targetTop;
+  }
+
   function applySavedOrLatestScroll(): void {
     const el = messagesContainer;
-    if (!el) return;
-    el.scrollTop = resolveChatScrollTarget(
+    if (!el || el.clientHeight <= 0) return;
+    const target = resolveChatScrollTarget(
       appStore.chatScrollMemory,
       el.scrollHeight,
       el.clientHeight,
     );
+    setProgrammaticScrollTop(el, target);
+  }
+
+  function scrollMessagesToLatest(): void {
+    const el = messagesContainer;
+    if (!el || el.clientHeight <= 0) return;
+    setProgrammaticScrollTop(el, el.scrollHeight);
+  }
+
+  function scheduleAfterPaint(fn: () => void): void {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(fn);
+      });
+    } else {
+      fn();
+    }
   }
 
   function handleMessagesScroll(): void {
     const el = messagesContainer;
     if (!el || !restoredInitialScroll) return;
+    if (el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight) return;
+    if (nowMs() < suppressScrollUntil) return;
     appStore.saveChatScroll(el.scrollTop, el.scrollHeight, el.clientHeight);
   }
 
@@ -581,7 +613,7 @@
     if (messagesContainer && el === messagesContainer) {
       const delta = messagesContainer.scrollHeight - prevHeight;
       if (delta > 0) {
-        messagesContainer.scrollTop = prevTop + delta;
+        setProgrammaticScrollTop(messagesContainer, prevTop + delta);
         appStore.saveChatScroll(
           messagesContainer.scrollTop,
           messagesContainer.scrollHeight,
@@ -603,17 +635,51 @@
       void tick().then(() => {
         if (!messagesContainer) return;
         applySavedOrLatestScroll();
-        restoredInitialScroll = true;
+        scheduleAfterPaint(() => {
+          if (!messagesContainer) return;
+          applySavedOrLatestScroll();
+          if (messagesContainer.clientHeight > 0) {
+            restoredInitialScroll = true;
+          }
+        });
       });
       return;
     }
 
     if (len >= 0 && streamLen >= 0 && appStore.chatScrollMemory.pinnedToBottom) {
       void tick().then(() => {
-        if (!messagesContainer) return;
-        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        scrollMessagesToLatest();
+        scheduleAfterPaint(() => {
+          if (appStore.chatScrollMemory.pinnedToBottom) {
+            scrollMessagesToLatest();
+          }
+        });
       });
     }
+  });
+
+  // Keep bottom-pinned timeline locked to the latest message across late markdown/image
+  // reflows, font loads, window resizes, and hidden-to-visible Quake dropdown toggles.
+  $effect(() => {
+    const container = messagesContainer;
+    const content = messagesContentEl;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (!messagesContainer || messagesContainer.clientHeight <= 0) return;
+      if (!restoredInitialScroll) {
+        if (appStore.chatLoaded || turns.length > 0 || appStore.chatStreamingText.length > 0) {
+          applySavedOrLatestScroll();
+          restoredInitialScroll = true;
+        }
+        return;
+      }
+      if (appStore.chatScrollMemory.pinnedToBottom) {
+        scrollMessagesToLatest();
+      }
+    });
+    ro.observe(container);
+    if (content) ro.observe(content);
+    return () => ro.disconnect();
   });
 
   // Independent autoscroll for Tools and Thinking dual panes
@@ -713,8 +779,9 @@
     <div
       bind:this={messagesContainer}
       onscroll={handleMessagesScroll}
-      class="thin-scroll flex-1 space-y-2.5 overflow-y-auto rounded-xl border border-slate-200/90 bg-white/85 px-3 pt-2.5 pb-3 dark:border-slate-800/90 dark:bg-slate-900/55"
+      class="thin-scroll flex-1 overflow-y-auto rounded-xl border border-slate-200/90 bg-white/85 px-3 pt-2.5 pb-3 dark:border-slate-800/90 dark:bg-slate-900/55"
     >
+      <div bind:this={messagesContentEl} class="min-h-full space-y-2.5">
       {#if appStore.chatHasMore}
         <div class="flex justify-center pb-1">
           <button
@@ -892,6 +959,13 @@
           </article>
         {/if}
       {/if}
+      <div
+        data-chat-scroll-end="true"
+        style="scroll-initial-target: nearest; overflow-anchor: auto;"
+        class="h-px w-full shrink-0"
+        aria-hidden="true"
+      ></div>
+      </div>
     </div>
 
     <!-- Lower Swappable Dual-Slot (Half-Screen) OR Auto-Collapsing Tools (4) | Thinking Dual Pane (Wide) -->
