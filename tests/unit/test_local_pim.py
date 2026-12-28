@@ -1206,7 +1206,7 @@ def test_pim_dagu_dags_least_privilege_secrets_and_no_refresh_rituals() -> None:
         s["name"] for s in (pim_sync_doc.get("secrets") or []) if isinstance(s, dict)
     }
     assert set(local_pim.PIM_SECRET_ENV_VARS).issubset(pim_secret_names)
-    assert "PRINCIPAL_GATEWAY_TOKEN" in pim_secret_names
+    assert "MYPAI_GATEWAY_TOKEN" in pim_secret_names
     pim_sync_text = (dagu_root / "dags" / "pim-sync-local.yaml").read_text(encoding="utf-8")
     assert "--skip-missing-secrets" in pim_sync_text
     assert "--sync-error" in pim_sync_text

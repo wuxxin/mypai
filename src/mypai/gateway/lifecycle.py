@@ -14,7 +14,10 @@ from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
-from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
+from mypai.gateway.telemetry import (
+    DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS,
+    TurnTelemetryService,
+)
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
@@ -389,6 +392,16 @@ class LifecycleEngine:
                     await self._db.prune_expired_turn_telemetry()
                 except Exception:
                     log.debug("Turn telemetry expiry pruning skipped", exc_info=True)
+            if self._db is not None and hasattr(self._db, "upsert_weekly_telemetry_rollup"):
+                try:
+                    telemetry_svc = TurnTelemetryService(
+                        self._db,
+                        event_bus=self._event_bus,
+                        retention_days=self._cfg.telemetry.retention_days,
+                    )
+                    await telemetry_svc.refresh_weekly_rollups()
+                except Exception:
+                    log.debug("Periodic weekly telemetry rollup refresh skipped", exc_info=True)
 
         return summary
 

@@ -169,6 +169,7 @@ signal:
 chat:
   restart_context_hours: 24
   summary_model: tiny
+  friction_capture_enabled: false
 
 syncthing:
   enabled: true
@@ -240,6 +241,12 @@ board:
   stage_grace_seconds: 120
   build_print_timeout: "20m"
 
+watchdog:
+  default_turn_timeout_seconds: 300
+  hard_abort_ceiling_seconds: 900
+  workflow_idle_stall_seconds: 120
+  alert_cooldown_seconds: 300
+
 # Generic gateway-managed named RPC sessions.
 # start:          on_demand | always
 # unload_on_idle: never (or null / 0) | duration in seconds (e.g. 3600, "60m", "1h")
@@ -251,6 +258,7 @@ sessions:
     start: on_demand
     unload_on_idle: 3600
     bin: lifeos
+    lane: local
     config_overlay: ~/.omp/agent/principal-chat.yml
     preamble_file: ~/.omp/agent/prompts/principal-chat.md
     skip_default_lifeos_prompt: true
@@ -262,12 +270,15 @@ sessions:
     approver: null
     quiet: true
     restart_on_crash: false
+    turn_timeout_seconds: 300
+    hard_turn_timeout_seconds: 900
   - name: lifeos-ops
     kind: agent
     enabled: true
     start: on_demand
     unload_on_idle: 1800
     bin: lifeos
+    lane: local
     preamble_file: ~/.omp/agent/prompts/lifeos-ops.md
     tools: read,grep,glob,edit,write,bash
     extra_args:
@@ -277,3 +288,23 @@ sessions:
     approver: null
     quiet: true
     restart_on_crash: false
+    turn_timeout_seconds: 300
+    hard_turn_timeout_seconds: 900
+    max_context_tokens: 32000
+    auto_reset_on_caller_change: true
+  - name: agy-ops
+    kind: agent
+    enabled: true
+    start: on_demand
+    unload_on_idle: 1800
+    bin: headless-agy
+    lane: cloud
+    cwd: ~/agent-shared/code/mypai
+    peers_role: peer
+    approver: null
+    quiet: true
+    restart_on_crash: false
+    turn_timeout_seconds: 300
+    hard_turn_timeout_seconds: 900
+    max_context_tokens: 32000
+    auto_reset_on_caller_change: true

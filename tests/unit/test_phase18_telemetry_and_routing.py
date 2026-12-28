@@ -518,7 +518,7 @@ def test_live_trace_ring_buffer_is_bounded_and_redacts_before_storage() -> None:
 
 def test_telemetry_upsert_extended_fields_and_call_id_sanitization() -> None:
     db = _InMemoryGatewayDb()
-    cfg = GatewayConfig(bearer_token="tok-18")
+    cfg = GatewayConfig(token_admin="tok-18")
     app = create_http_app(
         config=cfg,
         db=cast(Any, db),
@@ -979,7 +979,11 @@ async def test_presence_routing_routes_cookie_csrf_and_dual_token_auth() -> None
     published: list[UiEvent] = []
     bus.add_listener(published.append)
 
-    cfg = GatewayConfig(bearer_token="gw-tok", ui_password="ui-secret-password")
+    cfg = GatewayConfig(
+        token_admin="gw-tok",
+        token_desktop_bridge="bridge-cb-tok",
+        ui_password="ui-secret-password",
+    )
     presence = PrincipalPresenceState(cfg.presence, db=db)
     ui_auth = UiAuthManager(
         db=db,
@@ -995,7 +999,6 @@ async def test_presence_routing_routes_cookie_csrf_and_dual_token_auth() -> None
         presence=presence,
         event_bus=bus,
         ui_auth=ui_auth,
-        bridge_callback_token="bridge-cb-tok",
         probe_external_overview=False,
     )
 
@@ -1115,7 +1118,11 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db = _InMemoryGatewayDb()
-    cfg = GatewayConfig(bearer_token="gw-tok", ui_password="ui-secret-password")
+    cfg = GatewayConfig(
+        token_admin="gw-tok",
+        token_desktop_bridge="bridge-cb-tok",
+        ui_password="ui-secret-password",
+    )
     ui_auth = UiAuthManager(
         db=db,
         ui_password=cfg.ui_password,
@@ -1224,7 +1231,11 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
 @pytest.mark.asyncio
 async def test_strictly_cookie_only_read_only_live_session_views_security_invariant() -> None:
     db = _InMemoryGatewayDb()
-    cfg = GatewayConfig(bearer_token="gw-tok", ui_password="ui-secret-password")
+    cfg = GatewayConfig(
+        token_admin="gw-tok",
+        token_desktop_bridge="bridge-cb-tok",
+        ui_password="ui-secret-password",
+    )
     ui_auth = UiAuthManager(
         db=db,
         ui_password=cfg.ui_password,
@@ -1306,7 +1317,6 @@ async def test_strictly_cookie_only_read_only_live_session_views_security_invari
         workflows=cast(Any, _FakeWorkflows()),
         sessions=cast(Any, _FakeSessions()),
         ui_auth=ui_auth,
-        bridge_callback_token="bridge-cb-tok",
         probe_external_overview=False,
     )
 

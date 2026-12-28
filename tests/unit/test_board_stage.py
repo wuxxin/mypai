@@ -83,7 +83,7 @@ def test_authorize_happy_path_and_legacy_lane_flag_purged(
     # Legacy --lane flag is rejected by CLI parser
     rc_legacy = board_stage.main(
         ["authorize", "--card-id", card_id, "--stage", "plan", "--lane", "LOCAL", "--run-id", "r1"],
-        env={"PRINCIPAL_GATEWAY_TOKEN": "tok-secret"},
+        env={"MYPAI_GATEWAY_TOKEN": "tok-secret"},
     )
     assert rc_legacy == 2
     capsys.readouterr()
@@ -106,7 +106,7 @@ def test_authorize_happy_path_and_legacy_lane_flag_purged(
                 "--write-run-card",
                 "--print-work-root",
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok-secret"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok-secret"},
             client=client,
         )
     finally:
@@ -143,7 +143,7 @@ def test_authorize_fail_closed_on_403_cross_lane_and_missing_token(
         env={},
     )
     assert rc_missing == 1
-    assert "PRINCIPAL_GATEWAY_TOKEN" in capsys.readouterr().err
+    assert "MYPAI_GATEWAY_TOKEN" in capsys.readouterr().err
 
     def handler_403(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(403, json={"ok": False, "detail": "cross-lane denied"})
@@ -162,7 +162,7 @@ def test_authorize_fail_closed_on_403_cross_lane_and_missing_token(
                 "--run-id",
                 "run-2",
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok"},
             client=client_403,
         )
     finally:
@@ -201,7 +201,7 @@ def test_authorize_fail_closed_on_403_cross_lane_and_missing_token(
                 "--run-id",
                 "run-3",
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok"},
             client=client_mm,
         )
     finally:
@@ -244,7 +244,7 @@ def test_complete_sends_payload_and_surfaces_dag_failed_steps(
                 "--payload-file",
                 str(payload_file),
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok"},
             client=client,
         )
         assert rc == 0
@@ -266,7 +266,7 @@ def test_complete_sends_payload_and_surfaces_dag_failed_steps(
                 "--failed-steps",
                 "verify_deterministic",
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok"},
             client=client,
         )
         assert rc_fail == 0
@@ -287,7 +287,7 @@ def test_complete_sends_payload_and_surfaces_dag_failed_steps(
                 "--error",
                 "build failed",
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok", "DAG_FAILED_STEPS": "execute_build"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok", "DAG_FAILED_STEPS": "execute_build"},
             client=client,
         )
         assert rc_env_fail == 0
@@ -929,7 +929,7 @@ def test_list_ideas_and_local_privacy_llm_guard(
     try:
         rc_ideas = board_stage.main(
             ["list-ideas", "--privacy-scope", "private_required"],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok"},
             client=client,
         )
     finally:
@@ -1148,7 +1148,7 @@ def test_complete_sends_error_class_and_bounded_error_file_tail(
                 "--error-file",
                 str(err_log),
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok"},
             client=client,
         )
         assert rc1 == 0
@@ -1170,7 +1170,7 @@ def test_complete_sends_error_class_and_bounded_error_file_tail(
                 "--error-file",
                 str(probe_log),
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok"},
+            env={"MYPAI_GATEWAY_TOKEN": "tok"},
             client=client,
         )
         assert rc2 == 0

@@ -158,7 +158,7 @@ def test_agy_call_workflow_backfills_model_and_tokens_from_transcript_planner_re
     monkeypatch.setenv("PI_AGY_PATH", str(fake_agy))
     monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data_dir))
     monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
-    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-agy-tx")
+    monkeypatch.setenv("MYPAI_GATEWAY_TOKEN", "tok-agy-tx")
     monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
     monkeypatch.setattr(subprocess, "run", _fake_run)
 
@@ -243,7 +243,7 @@ def test_agy_call_workflow_detects_single_newly_created_brain_transcript(
     monkeypatch.setenv("PI_AGY_PATH", str(fake_agy))
     monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data_dir))
     monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
-    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-agy-scan")
+    monkeypatch.setenv("MYPAI_GATEWAY_TOKEN", "tok-agy-scan")
     monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
     monkeypatch.setattr(subprocess, "run", _fake_run)
 

@@ -1,45 +1,19 @@
 {
   "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
   "mcpServers": {
-    "local-tools": {
+    "mypai": {
       "type": "stdio",
-      "command": "local-tools-mcp",
-      "args": []
-    },
-    "peers": {
-      "type": "stdio",
-      "command": "peers-mcp",
-      "args": [
-        "--title=omp-peers"
-      ],
-      "env": {
-        "PEERS_ROLE": "${PEERS_ROLE:-limited}",
-        "MYPAI_CALLER_SOURCE": "${MYPAI_CALLER_SOURCE:-}",
-        "MYPAI_CALLER_TYPE": "${MYPAI_CALLER_TYPE:-}",
-        "MYPAI_CALLER_LLM": "${MYPAI_CALLER_LLM:-}",
-        "MYPAI_SESSION_ID": "${MYPAI_SESSION_ID:-}"
-      }
-    },
-    "principal": {
-      "type": "stdio",
-      "command": "principal-mcp",
+      "command": "mypai-mcp",
       "args": [],
       "env": {
-        "PEERS_ROLE": "${PEERS_ROLE:-limited}",
+        "MYPAI_GATEWAY_TOKEN": "${MYPAI_GATEWAY_TOKEN:-}",
         "MYPAI_CALLER_SOURCE": "${MYPAI_CALLER_SOURCE:-}",
         "MYPAI_CALLER_TYPE": "${MYPAI_CALLER_TYPE:-}",
         "MYPAI_CALLER_LLM": "${MYPAI_CALLER_LLM:-}",
         "MYPAI_SESSION_ID": "${MYPAI_SESSION_ID:-}",
         "MYPAI_SESSION_TITLE": "${MYPAI_SESSION_TITLE:-}",
-        "MYPAI_SESSION_NAME": "${MYPAI_SESSION_NAME:-}"
-      }
-    },
-    "workflow": {
-      "type": "stdio",
-      "command": "workflow-mcp",
-      "args": [],
-      "env": {
-        "PEERS_ROLE": "${PEERS_ROLE:-limited}"
+        "MYPAI_SESSION_NAME": "${MYPAI_SESSION_NAME:-}",
+        "AGY_EPHEMERAL": "${AGY_EPHEMERAL:-}"
       }
     }
   }

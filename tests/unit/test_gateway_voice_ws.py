@@ -127,7 +127,7 @@ def _build_voice_test_app(
     include_pim: bool = True,
 ) -> tuple[Starlette, UiAuthManager, list[str]]:
     cfg = GatewayConfig(
-        bearer_token="bearer-secret",
+        token_admin="bearer-secret",
         ui_password="ui-secret-password",
         router_base_url="http://127.0.0.1:21080/v1",
     )

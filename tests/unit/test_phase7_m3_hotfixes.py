@@ -329,7 +329,7 @@ async def test_on_item_resolved_pushes_async_follow_up_to_mesh_or_session_withou
 
 
 def test_phase12_park_and_unpark_purged_from_services_and_http() -> None:
-    cfg = GatewayConfig(bearer_token="agent-tok")
+    cfg = GatewayConfig(token_admin="agent-tok", token_desktop_bridge="bridge-tok")
     channel = cast(Any, _DummyChannel())
     db = _FakeDb()
     approvals = ApprovalService(cfg, cast(Any, db), channel)
@@ -347,7 +347,6 @@ def test_phase12_park_and_unpark_purged_from_services_and_http() -> None:
         asks=asks,
         channel=channel,
         presence=presence,
-        bridge_callback_token="bridge-tok",
     )
     client = TestClient(app)
 

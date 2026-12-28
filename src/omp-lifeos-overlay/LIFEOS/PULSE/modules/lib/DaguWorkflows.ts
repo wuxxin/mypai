@@ -443,7 +443,7 @@ export async function fetchDaguLifeosSnapshot(
   opts: DaguFetchOptions = {},
 ): Promise<DaguSnapshot> {
   const env = opts.env ?? process.env;
-  const token = env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  const token = env.MYPAI_GATEWAY_TOKEN?.trim();
   if (!token) return { items: [], records: [] };
 
   const gw = (env.PRINCIPAL_GATEWAY_URL?.trim() || DEFAULT_GATEWAY_URL).replace(/\/+$/, "");

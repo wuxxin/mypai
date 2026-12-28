@@ -286,14 +286,17 @@ def test_mypai_skill_operational_contracts() -> None:
         )
 
 
-def test_mcp_configs_stay_on_canonical_four_server_spine() -> None:
-    """Both Antigravity and omp MCP configs stay strictly on the 4-server spine (no figcraft MCP)."""
+def test_mcp_configs_stay_on_canonical_single_mypai_server() -> None:
+    """Both Antigravity and omp MCP configs use the single unified role-gated `mypai` MCP server."""
     gemini_mcp = json.loads(
         (REPO_ROOT / "gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8")
     )
     omp_mcp = json.loads((REPO_ROOT / "omp" / "agent" / "mcp.json").read_text(encoding="utf-8"))
-    expected = {"local-tools", "peers", "principal", "workflow"}
+    expected = {"mypai"}
     assert set(gemini_mcp["mcpServers"].keys()) == expected
+    assert set(omp_mcp["mcpServers"].keys()) == expected
+    assert gemini_mcp["mcpServers"]["mypai"]["command"] == "mypai-mcp"
+    assert omp_mcp["mcpServers"]["mypai"]["command"] == "mypai-mcp"
     assert "figcraft" not in omp_mcp["mcpServers"]
 
 

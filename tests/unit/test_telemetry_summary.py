@@ -232,7 +232,7 @@ async def test_telemetry_summary_parameterized_sql_and_hierarchical_sorting() ->
 
 
 def test_http_ui_telemetry_summary_cookie_only_and_allowlisted_ranges() -> None:
-    cfg = GatewayConfig(bearer_token="tel-secret", ui_password="ui-secret-password")
+    cfg = GatewayConfig(token_admin="tel-secret", ui_password="ui-secret-password")
     cfg.telemetry = TelemetryConfig(retention_days=30)
 
     db = _StubTelemetrySummaryDb(sql_rows=[])

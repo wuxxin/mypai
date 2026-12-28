@@ -64,7 +64,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
@@ -113,7 +113,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "interactive",
           OMP_EPHEMERAL: undefined,
@@ -161,7 +161,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
@@ -208,7 +208,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "0",
           MYPAI_PRINCIPAL_MODE: "headless",
         },
@@ -252,7 +252,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
@@ -306,7 +306,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
@@ -350,7 +350,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           MYPAI_RPC_FORM_BRIDGE: "1",
@@ -386,7 +386,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           MYPAI_PRINCIPAL_NOTIFY_ON_STOP: "1",
@@ -440,7 +440,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           MYPAI_CALLER_SOURCE: "999/omp",
@@ -516,7 +516,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
@@ -571,7 +571,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
@@ -617,7 +617,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0",
@@ -680,7 +680,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
@@ -792,7 +792,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: undefined,
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.06",
@@ -878,7 +878,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
@@ -938,7 +938,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "interactive",
           MYPAI_TERMINAL_IDLE_ESCALATE_SECONDS: "0.05",
@@ -989,7 +989,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,
@@ -1113,7 +1113,7 @@ describe("PrincipalIoExtension", () => {
       await withEnv(
         {
           PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
-          PRINCIPAL_GATEWAY_TOKEN: "tok-123",
+          MYPAI_GATEWAY_TOKEN: "tok-123",
           MYPAI_PRINCIPAL_ROUTING: "1",
           MYPAI_PRINCIPAL_MODE: "headless",
           OMP_EPHEMERAL: undefined,

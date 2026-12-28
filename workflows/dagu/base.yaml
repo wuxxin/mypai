@@ -7,9 +7,9 @@ consts:
   - DAGU_URL: "http://127.0.0.1:22080/dagu"
 
 secrets:
-  - name: PRINCIPAL_GATEWAY_TOKEN
+  - name: MYPAI_GATEWAY_TOKEN
     provider: env
-    key: PRINCIPAL_GATEWAY_TOKEN
+    key: MYPAI_GATEWAY_TOKEN
 
 env:
   - MYPAI_ROUTER_CLIENT_ID: "dagu"

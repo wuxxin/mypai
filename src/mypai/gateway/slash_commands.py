@@ -54,8 +54,8 @@ _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _MAX_STEER_MESSAGE_CHARS = 4000
 _VALID_ROUTING_MODES: frozenset[str] = frozenset({"auto", "desktop", "mobile", "dnd"})
 
-# Commands requiring a verified Principal surface (Signal, WebUI cookie+CSRF, or host callback.token TTY).
-# Unverified shared agent Bearer tokens (PRINCIPAL_GATEWAY_TOKEN) fail closed with HTTP 403.
+# Commands requiring a verified Principal surface (Signal, WebUI cookie+CSRF, or token:desktop-bridge).
+# Unverified agent Bearer tokens fail closed with HTTP 403.
 _PRINCIPAL_PRIVILEGED_COMMANDS: frozenset[str] = frozenset(
     {
         "/ok",

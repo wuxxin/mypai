@@ -1,17 +1,11 @@
-"""local-tools-mcp: stdio MCP server wrapping local-router media & local xberg extraction.
+"""Shared async media & document extraction client (local-router + local xberg CLI).
 
-Exposes:
-- transcribe_audio (local-router logical model `stt`)
-- speak_text (local-router logical model `tts`)
-- embed_text (local-router logical model `embedding`)
-- generate_image (local-router logical model `image`)
-- extract_document (local xberg CLI: PDF/Office/HTML/email/OCR)
-- list_media_models (local-router /v1/models)
+Used by ``mypai-gateway`` (``/v1/media/*``) and ``bin/local-media`` with zero duplicated
+HTTP or xberg logic.
 """
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import base64
 import json
@@ -22,17 +16,11 @@ import shutil
 import time
 import uuid
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 import httpx
-from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import Field
 
-from mypai.defaults import (
-    DEFAULT_TTS_VOICE,
-    normalize_router_base_url,
-)
+from mypai.defaults import DEFAULT_TTS_VOICE, normalize_router_base_url
 from mypai.http_clients import RouterClient
 
 DEFAULT_LOCAL_STT_MODEL = "stt"
@@ -99,26 +87,6 @@ def _resolve_output_path(
     stamp = int(time.time())
     short_id = uuid.uuid4().hex[:8]
     return output_dir / f"{prefix}_{stamp}_{short_id}.{extension.lstrip('.')}"
-
-
-def _format_http_error(action: str, exc: Exception) -> str:
-    if isinstance(exc, httpx.HTTPStatusError):
-        body = exc.response.text.strip()[:400]
-        return f"{action} failed with HTTP {exc.response.status_code}: {body}"
-    if isinstance(exc, httpx.RequestError):
-        return f"{action} failed to reach local-router: {exc}"
-    return f"{action} failed: {exc}"
-
-
-def _format_xberg_error(exc: Exception) -> str:
-    """Format local xberg CLI/file errors cleanly without HTTP/local-router phrasing."""
-    if isinstance(exc, FileNotFoundError):
-        return f"extract_document (xberg) file/binary error: {exc}"
-    if isinstance(exc, PermissionError):
-        return f"extract_document (xberg) permission denied: {exc}"
-    if isinstance(exc, ValueError):
-        return f"extract_document invalid input: {exc}"
-    return f"extract_document (xberg) failed: {exc}"
 
 
 class LocalMediaClient:
@@ -458,201 +426,19 @@ class LocalMediaClient:
         }
 
 
-def create_server(
-    base_url: str | None = None,
-    output_dir: Path | None = None,
-    http_client: httpx.AsyncClient | None = None,
-    client_id: str | None = None,
-) -> MCPServer:
-    """Create and configure the local-tools-mcp MCPServer instance."""
-    media = LocalMediaClient(
-        base_url=base_url,
-        output_dir=output_dir,
-        http_client=http_client,
-        client_id=client_id,
-    )
-    server = MCPServer(
-        name="local-tools",
-        instructions=(
-            "Local media and document capability server backed by local-router "
-            "(logical model aliases: stt, tts, embedding, image) and local xberg "
-            "PDF/Office/OCR document extraction."
-        ),
-    )
-
-    @server.tool()
-    async def list_media_models() -> dict[str, Any]:
-        """List logical models currently exposed by local-router (/v1/models).
-
-        Example: {}
-        """
-        try:
-            return await media.list_models()
-        except Exception as exc:
-            raise ToolError(_format_http_error("list_media_models", exc)) from exc
-
-    @server.tool()
-    async def transcribe_audio(
-        audio_path: str,
-        language: str | None = None,
-        model: str = DEFAULT_LOCAL_STT_MODEL,
-        prompt: str | None = None,
-    ) -> dict[str, Any]:
-        """Transcribe a local audio file via local-router STT backend (default model: `stt`).
-
-        Example: {"audio_path": "/tmp/voice.ogg", "language": "de"}
-        """
-        try:
-            return await media.transcribe_audio(
-                audio_path=audio_path,
-                language=language,
-                model=model,
-                prompt=prompt,
-            )
-        except Exception as exc:
-            raise ToolError(_format_http_error("transcribe_audio", exc)) from exc
-
-    @server.tool()
-    async def speak_text(
-        text: str,
-        voice: str = DEFAULT_TTS_VOICE,
-        model: str = DEFAULT_LOCAL_TTS_MODEL,
-        response_format: AudioFormat = "wav",
-        speed: Annotated[
-            float,
-            Field(ge=0.25, le=4.0, description="Playback speed multiplier (0.25 to 4.0)."),
-        ] = 1.0,
-        output_path: str | None = None,
-    ) -> dict[str, Any]:
-        """Synthesize text to an audio file via local-router TTS backend (default model: `tts`).
-
-        Common voices: af_heart (English), df_victoria (German).
-        Example: {"text": "Build complete.", "voice": "af_heart", "response_format": "wav"}
-        """
-        try:
-            return await media.speak_text(
-                text=text,
-                voice=voice,
-                model=model,
-                response_format=response_format,
-                speed=speed,
-                output_path=output_path,
-            )
-        except Exception as exc:
-            raise ToolError(_format_http_error("speak_text", exc)) from exc
-
-    @server.tool()
-    async def embed_text(
-        texts: list[str] | str,
-        model: str = DEFAULT_LOCAL_EMBED_MODEL,
-        query_prefix: bool = False,
-    ) -> dict[str, Any]:
-        """Generate dense vector embeddings via local-router (default model: `embedding`).
-
-        Example: {"texts": ["Find recent meeting notes"], "query_prefix": true}
-        """
-        try:
-            return await media.embed_text(
-                texts=texts,
-                model=model,
-                query_prefix=query_prefix,
-            )
-        except Exception as exc:
-            raise ToolError(_format_http_error("embed_text", exc)) from exc
-
-    @server.tool()
-    async def generate_image(
-        prompt: str,
-        model: str = DEFAULT_LOCAL_IMAGE_MODEL,
-        size: Annotated[
-            str,
-            Field(
-                pattern=r"^\d{2,4}x\d{2,4}$",
-                description="Image dimensions in WxH format (e.g. '1024x1024').",
-            ),
-        ] = "1024x1024",
-        n: Annotated[
-            int,
-            Field(ge=1, le=4, description="Number of images to generate (1 to 4)."),
-        ] = 1,
-        output_path: str | None = None,
-    ) -> dict[str, Any]:
-        """Generate image(s) via local-router image backend (default model: `image`) and save to disk.
-
-        Example: {"prompt": "Minimalist isometric server rack diagram", "size": "1024x1024", "n": 1}
-        """
-        try:
-            return await media.generate_image(
-                prompt=prompt,
-                model=model,
-                size=size,
-                n=n,
-                output_path=output_path,
-            )
-        except Exception as exc:
-            raise ToolError(_format_http_error("generate_image", exc)) from exc
-
-    @server.tool()
-    async def extract_document(
-        document_path: str,
-        content_format: DocumentContentFormat = "markdown",
-        ocr: bool = False,
-        force_ocr: bool = False,
-        ocr_language: str | None = None,
-        pdf_page_limit: Annotated[
-            int | None,
-            Field(ge=1, description="Optional maximum number of PDF pages to extract (>= 1)."),
-        ] = None,
-        max_chars: Annotated[
-            int,
-            Field(
-                ge=1,
-                le=1_000_000,
-                description="Maximum inline characters before spilling full text to output_path (1 to 1,000,000).",
-            ),
-        ] = DEFAULT_DOCUMENT_MAX_CHARS,
-        output_path: str | None = None,
-    ) -> dict[str, Any]:
-        """Extract clean text, tables, and metadata from PDF/Office/HTML/scanned docs via local xberg.
-
-        Large extractions exceeding max_chars automatically spill full content to output_path
-        (default: ~/.cache/mypai-media/) and return a bounded preview.
-        Example: {"document_path": "/home/user/device/inbox/invoice.pdf", "ocr": false}
-        """
-        try:
-            return await media.extract_document(
-                document_path=document_path,
-                content_format=content_format,
-                ocr=ocr,
-                force_ocr=force_ocr,
-                ocr_language=ocr_language,
-                pdf_page_limit=pdf_page_limit,
-                max_chars=max_chars,
-                output_path=output_path,
-            )
-        except Exception as exc:
-            raise ToolError(_format_xberg_error(exc)) from exc
-
-    return server
-
-
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="local-tools-mcp stdio server")
-    parser.add_argument(
-        "--base-url",
-        default=None,
-        help="local-router base URL (default: $LOCAL_ROUTER_BASE_URL, $OPENAI_BASE_URL, or loopback default)",
-    )
-    parser.add_argument(
-        "--output-dir",
-        default=None,
-        help="Directory for generated TTS/image artifacts",
-    )
-    args = parser.parse_args(argv)
-    out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
-    server = create_server(base_url=args.base_url, output_dir=out_dir)
-    server.run(transport="stdio")
-
-
-if __name__ == "__main__":
-    main()
+__all__ = [
+    "ALLOWED_AUDIO_FORMATS",
+    "ALLOWED_CONTENT_FORMATS",
+    "DEFAULT_DOCUMENT_MAX_CHARS",
+    "DEFAULT_LOCAL_EMBED_MODEL",
+    "DEFAULT_LOCAL_IMAGE_MODEL",
+    "DEFAULT_LOCAL_STT_MODEL",
+    "DEFAULT_LOCAL_TTS_MODEL",
+    "MAX_AUDIO_BYTES",
+    "MAX_DOCUMENT_BYTES",
+    "QWEN3_EMBED_QUERY_PREFIX",
+    "AudioFormat",
+    "DocumentContentFormat",
+    "LocalMediaClient",
+    "_find_xberg_binary",
+]

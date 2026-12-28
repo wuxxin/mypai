@@ -793,7 +793,7 @@ print(json.dumps({{
         env["LIFEOS_CLAUDE_SHIM_DIRECT"] = "0"
         env.pop("MYPAI_TELEMETRY_DISABLE", None)
         env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{port}"
-        env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-claude"
+        env["MYPAI_GATEWAY_TOKEN"] = "tok-claude"
         res = subprocess.run(
             [
                 sys.executable,
@@ -1231,7 +1231,7 @@ def test_direct_fast_path_end_to_end_request_response_and_telemetry(tmp_path: Pa
         env["LIFEOS_TOOLS_MODEL_EFFORT"] = "medium"
         env["LIFEOS_TOOLS_HAIKU_MODEL"] = "llama.cpp/nanbeige4.3-3b"
         env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{gw_port}"
-        env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-direct"
+        env["MYPAI_GATEWAY_TOKEN"] = "tok-direct"
 
         # 1. Tool-less haiku -> local-tiny direct with reasoning_budget=0 and canonical modelUsage
         res = subprocess.run(
@@ -1500,7 +1500,7 @@ def test_direct_fast_path_sigterm_and_try_finally_telemetry_cancellation(
         env.pop("MYPAI_TELEMETRY_DISABLE", None)
         env["LOCAL_ROUTER_BASE_URL"] = f"http://127.0.0.1:{router_srv.server_address[1]}/v1"
         env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{gw_srv.server_address[1]}"
-        env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-cancel"
+        env["MYPAI_GATEWAY_TOKEN"] = "tok-cancel"
 
         proc = subprocess.Popen(
             [sys.executable, str(SHIM_PATH), "-p", "--tools", "none", "wait"],
@@ -1678,7 +1678,7 @@ def test_phase20_caller_type_leak_prevention_hook_source_parent_headers_and_hook
         env.pop("MYPAI_TELEMETRY_DISABLE", None)
         env["LOCAL_ROUTER_BASE_URL"] = f"http://127.0.0.1:{r_srv.server_address[1]}/v1"
         env["PRINCIPAL_GATEWAY_URL"] = f"http://127.0.0.1:{g_srv.server_address[1]}"
-        env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-hook"
+        env["MYPAI_GATEWAY_TOKEN"] = "tok-hook"
         env["MYPAI_CALLER_TYPE"] = "interactive-gui"  # leaked GUI env must NOT leak
         env["LIFEOS_HOOK_NAME"] = "PromptProcessing.hook.ts"
         env["LIFEOS_HOOK_MODEL"] = "tiny"

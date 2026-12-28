@@ -721,7 +721,7 @@ async def test_postgres_hybrid_rrf_recall_ledger_and_orphan_recovery(
 @pytest.mark.asyncio
 async def test_api_reactions_status_zero_llm_and_peers_visibility(tmp_path: Path) -> None:
     cfg = GatewayConfig(
-        bearer_token="tok-p4",
+        token_admin="tok-p4",
         signal_owner_uuid=OWNER,
         inbox_dir=tmp_path / "inbox",
         omp_daemon_dir=tmp_path / "no-daemon",
@@ -1438,7 +1438,7 @@ async def test_chat_http_and_ui_routes_pagination_upload_and_sse_stream(tmp_path
     ch = _FakeChannel()
     bus = UiEventBus()
     cfg = GatewayConfig(
-        bearer_token="chat-tok",
+        token_admin="chat-tok",
         ui_password="ui-secret-password",
         attachments_dir=tmp_path / "attachments",
     )
@@ -1806,7 +1806,7 @@ for line in sys.stdin:
     try:
         res = await ctrl.submit_surface_turn(text="run massive job", source_channel="ui")
         assert res["ok"] is False
-        assert "workflow-mcp dagu_execute" in str(res.get("error") or "")
+        assert "dagu_execute" in str(res.get("error") or "")
         assert "board_create" in str(res.get("error") or "")
     finally:
         await ctrl.stop()

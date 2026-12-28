@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launcher for local-media (CLI counterpart to local-tools-mcp)."""
+"""Launcher for local-media (CLI for local-router media & xberg document extraction)."""
 
 from __future__ import annotations
 

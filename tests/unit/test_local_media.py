@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from mypai.cli import local_media
-from mypai.mcp.local_tools import LocalMediaClient
+from mypai.media_client import LocalMediaClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCAL_MEDIA_BIN = REPO_ROOT / "bin" / "local-media"

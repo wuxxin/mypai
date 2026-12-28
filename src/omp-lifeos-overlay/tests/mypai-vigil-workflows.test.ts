@@ -149,7 +149,7 @@ describe("Vigil MyPaiAdapters (services, services_exit, workflows)", () => {
     try {
       const env = {
         PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${server.port}`,
-        PRINCIPAL_GATEWAY_TOKEN: gwToken,
+        MYPAI_GATEWAY_TOKEN: gwToken,
       };
 
       const svcSnap = await liveMypaiServices({ env, now: NOW });
@@ -206,7 +206,7 @@ describe("Vigil MyPaiAdapters (services, services_exit, workflows)", () => {
     try {
       const env = {
         PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${server.port}`,
-        PRINCIPAL_GATEWAY_TOKEN: gwToken,
+        MYPAI_GATEWAY_TOKEN: gwToken,
       };
       const snap = await liveDaguLifeosWorkflows({ env, now: NOW });
       expect(capturedQuery).toBe("?prefix=lifeos-");
@@ -332,7 +332,7 @@ describe("Pulse Workflows v2 DaguWorkflows read-only projection", () => {
     // Unreachable Gateway -> graceful empty fallback.
     expect(
       await fetchDaguLifeosSnapshot({
-        env: { PRINCIPAL_GATEWAY_URL: "http://127.0.0.1:1", PRINCIPAL_GATEWAY_TOKEN: "tok" },
+        env: { PRINCIPAL_GATEWAY_URL: "http://127.0.0.1:1", MYPAI_GATEWAY_TOKEN: "tok" },
         fetchImpl: (async () => {
           throw new Error("ECONNREFUSED");
         }) as unknown as typeof fetch,
@@ -341,7 +341,7 @@ describe("Pulse Workflows v2 DaguWorkflows read-only projection", () => {
 
     // Reachable Gateway -> returns projected records.
     const snap = await fetchDaguLifeosSnapshot({
-      env: { PRINCIPAL_GATEWAY_URL: "http://127.0.0.1:22085", PRINCIPAL_GATEWAY_TOKEN: "tok" },
+      env: { PRINCIPAL_GATEWAY_URL: "http://127.0.0.1:22085", MYPAI_GATEWAY_TOKEN: "tok" },
       fetchImpl: (async () =>
         Response.json({ ok: true, dags: SAMPLE_DAGS })) as unknown as typeof fetch,
     });
@@ -443,11 +443,11 @@ describe("Pulse Workflows v2 DaguWorkflows read-only projection", () => {
     // 1. Non-loopback PRINCIPAL_GATEWAY_URL rejected fail-closed (no Bearer exfiltration).
     await expect(
       liveMypaiServices({
-        env: { PRINCIPAL_GATEWAY_URL: "https://evil.example", PRINCIPAL_GATEWAY_TOKEN: "secret" },
+        env: { PRINCIPAL_GATEWAY_URL: "https://evil.example", MYPAI_GATEWAY_TOKEN: "secret" },
       }),
     ).rejects.toThrow("Refusing non-loopback");
     const emptySnap = await fetchDaguLifeosSnapshot({
-      env: { PRINCIPAL_GATEWAY_URL: "http://169.254.169.254", PRINCIPAL_GATEWAY_TOKEN: "secret" },
+      env: { PRINCIPAL_GATEWAY_URL: "http://169.254.169.254", MYPAI_GATEWAY_TOKEN: "secret" },
       fetchImpl: (() => { throw new Error("should not fetch non-loopback"); }) as unknown as typeof fetch,
     });
     expect(emptySnap.records).toEqual([]);
@@ -458,7 +458,7 @@ describe("Pulse Workflows v2 DaguWorkflows read-only projection", () => {
 
     // 3. services_exit strips .service so diff() hint never says .service.service.
     const exits = await liveMypaiServiceExits({
-      env: { PRINCIPAL_GATEWAY_TOKEN: "tok" },
+      env: { MYPAI_GATEWAY_TOKEN: "tok" },
       fetchImpl: (async () =>
         new Response(
           JSON.stringify({

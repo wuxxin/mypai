@@ -1,4 +1,4 @@
-"""4-tier monotonic role policy and per-agent actions[] calculation for peers-mcp."""
+"""4-tier monotonic role policy and per-agent actions[] calculation for GatewayMeshHub."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _validate_path_segment(value: str, label: str) -> str:
 
 @dataclass(frozen=True)
 class PeersPolicy:
-    """Explicit 4-tier monotonic role policy for peers-mcp (limited < peer < coordinator < admin)."""
+    """Explicit 4-tier monotonic role policy for peer operations (limited < peer < coordinator < admin)."""
 
     allowed_cwds: tuple[Path, ...]
     private_root: Path

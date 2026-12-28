@@ -278,7 +278,7 @@ def test_spoiler_formatting_and_details_conversion() -> None:
 
 @pytest.mark.asyncio
 async def test_ask_service_uuidv7_message_refs_form_answers_and_wait_expiry() -> None:
-    cfg = GatewayConfig(bearer_token="tok")
+    cfg = GatewayConfig(token_admin="tok")
     ch = _FakeChannel()
     db = _InMemoryAskDb()
     resolved_events: list[dict[str, Any]] = []
@@ -401,7 +401,7 @@ async def test_route_ask_escalate_high_risk_and_resolve_decision_risk() -> None:
         def set_on_resolved(self, _cb: Any) -> None:
             return None
 
-    cfg = GatewayConfig(bearer_token="tok")
+    cfg = GatewayConfig(token_admin="tok")
     ch = _FakeChannel()
     db = _InMemoryAskDb()
     asks = AskService(cfg, cast(Any, db), ch)

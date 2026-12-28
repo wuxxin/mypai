@@ -545,11 +545,10 @@ async def test_role_bound_token_precedence_mic_presence_and_non_pii_led_helpers(
     )
     assert resolve_desktop_bridge_token(env={"PRINCIPAL_GATEWAY_TOKEN": "tok-legacy"}) == ""
 
-    # DesktopBridgeService prefers desktop_bridge_token over callback_token and gateway_token
+    # DesktopBridgeService uses desktop_bridge_token over gateway_token
     svc = DesktopBridgeService(
         gateway_url="http://gw",
         desktop_bridge_token="tok-role-bridge",
-        callback_token="tok-old-cb",
         gateway_token="tok-old-gw",
         dbus_backend=_FakeDbus(),
         presence_refresh_interval_seconds=0.0,

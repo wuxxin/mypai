@@ -326,14 +326,14 @@ describe("PreToolUse decisions", () => {
       },
     });
     const prevUrl = process.env.PRINCIPAL_GATEWAY_URL;
-    const prevTok = process.env.PRINCIPAL_GATEWAY_TOKEN;
+    const prevTok = process.env.MYPAI_GATEWAY_TOKEN;
     const prevMode = process.env.MYPAI_PRINCIPAL_MODE;
     try {
       const pi = await bootAndLoad(s);
       delete process.env.MYPAI_PRINCIPAL_ROUTING;
       delete process.env.MYPAI_PRINCIPAL_MODE;
       process.env.PRINCIPAL_GATEWAY_URL = `http://127.0.0.1:${srv.port}`;
-      process.env.PRINCIPAL_GATEWAY_TOKEN = "tok-headless-ask";
+      process.env.MYPAI_GATEWAY_TOKEN = "tok-headless-ask";
       let confirmCalls = 0;
       const headlessCtx = {
         hasUI: false,
@@ -366,8 +366,8 @@ describe("PreToolUse decisions", () => {
       srv.stop(true);
       if (prevUrl === undefined) delete process.env.PRINCIPAL_GATEWAY_URL;
       else process.env.PRINCIPAL_GATEWAY_URL = prevUrl;
-      if (prevTok === undefined) delete process.env.PRINCIPAL_GATEWAY_TOKEN;
-      else process.env.PRINCIPAL_GATEWAY_TOKEN = prevTok;
+      if (prevTok === undefined) delete process.env.MYPAI_GATEWAY_TOKEN;
+      else process.env.MYPAI_GATEWAY_TOKEN = prevTok;
       if (prevMode === undefined) delete process.env.MYPAI_PRINCIPAL_MODE;
       else process.env.MYPAI_PRINCIPAL_MODE = prevMode;
     }
@@ -761,11 +761,11 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
       },
     });
     const prevUrl = process.env.PRINCIPAL_GATEWAY_URL;
-    const prevTok = process.env.PRINCIPAL_GATEWAY_TOKEN;
+    const prevTok = process.env.MYPAI_GATEWAY_TOKEN;
     try {
       const pi = await bootAndLoad(s);
       process.env.PRINCIPAL_GATEWAY_URL = `http://127.0.0.1:${srv.port}`;
-      process.env.PRINCIPAL_GATEWAY_TOKEN = "test-bridge-token";
+      process.env.MYPAI_GATEWAY_TOKEN = "test-bridge-token";
       await fire(
         pi,
         "tool_approval_requested",
@@ -785,8 +785,8 @@ appendFileSync(${JSON.stringify(eventsPath)}, txt + "\\n");
       srv.stop(true);
       if (prevUrl === undefined) delete process.env.PRINCIPAL_GATEWAY_URL;
       else process.env.PRINCIPAL_GATEWAY_URL = prevUrl;
-      if (prevTok === undefined) delete process.env.PRINCIPAL_GATEWAY_TOKEN;
-      else process.env.PRINCIPAL_GATEWAY_TOKEN = prevTok;
+      if (prevTok === undefined) delete process.env.MYPAI_GATEWAY_TOKEN;
+      else process.env.MYPAI_GATEWAY_TOKEN = prevTok;
     }
   });
 

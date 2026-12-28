@@ -95,7 +95,7 @@ export interface PrincipalAskResponse {
 export function isPrincipalRoutingEnabled(): boolean {
   if (process.env.MYPAI_PRINCIPAL_ROUTING === "0") return false;
   if (process.env.OMP_EPHEMERAL === "1") return false;
-  return Boolean(process.env.PRINCIPAL_GATEWAY_TOKEN?.trim());
+  return Boolean(process.env.MYPAI_GATEWAY_TOKEN?.trim());
 }
 
 /**
@@ -226,7 +226,7 @@ function normalizeInformFields(
 export async function postPrincipalInform(
   opts: PrincipalInformRequest,
 ): Promise<PrincipalInformResponse | null> {
-  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  const token = process.env.MYPAI_GATEWAY_TOKEN?.trim();
   if (!token) return null;
   const session = resolveSessionFields(opts.sessionId, opts.sessionTitle, opts.sessionName);
   const headers: Record<string, string> = {
@@ -267,7 +267,7 @@ export async function postPrincipalInform(
 export async function requestPrincipalApproval(
   opts: PrincipalApprovalRequest,
 ): Promise<PrincipalApprovalResponse | null> {
-  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  const token = process.env.MYPAI_GATEWAY_TOKEN?.trim();
   if (!token) return null;
   const ttl = opts.ttlSeconds ?? 300;
   const metadata: Record<string, unknown> = { ...(opts.metadata ?? {}) };
@@ -316,7 +316,7 @@ export async function requestPrincipalApproval(
 export async function requestPrincipalAsk(
   opts: PrincipalAskRequest,
 ): Promise<PrincipalAskResponse | null> {
-  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  const token = process.env.MYPAI_GATEWAY_TOKEN?.trim();
   if (!token) return null;
   const ttl = opts.ttlSeconds ?? 300;
   const session = resolveSessionFields(opts.sessionId, opts.sessionTitle, opts.sessionName);
@@ -366,7 +366,7 @@ export async function fetchPrincipalApproval(
   approvalId: string,
   signal?: AbortSignal,
 ): Promise<{ status: number; data: PrincipalApprovalResponse | null }> {
-  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  const token = process.env.MYPAI_GATEWAY_TOKEN?.trim();
   if (!token) return { status: 0, data: null };
   try {
     const resp = await fetch(
@@ -388,7 +388,7 @@ export async function fetchPrincipalAsk(
   askId: string,
   signal?: AbortSignal,
 ): Promise<{ status: number; data: PrincipalAskResponse | null }> {
-  const token = process.env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  const token = process.env.MYPAI_GATEWAY_TOKEN?.trim();
   if (!token) return { status: 0, data: null };
   try {
     const resp = await fetch(`${gatewayBaseUrl()}/v1/asks/${encodeURIComponent(askId)}`, {

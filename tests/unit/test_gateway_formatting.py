@@ -122,7 +122,7 @@ class _DummyDB:
 
 
 def test_http_informs_formatting_modes() -> None:
-    cfg = GatewayConfig(bearer_token="tok-123")
+    cfg = GatewayConfig(token_admin="tok-123")
     chan = _RecordingChannel()
     pres = PrincipalPresenceState(cfg.presence)
     store = AttachmentStore(cfg, None)

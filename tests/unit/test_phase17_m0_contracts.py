@@ -134,7 +134,7 @@ def test_defaults_centralized_url_and_path_helpers(tmp_path: Path) -> None:
         env={"DAGU_AUTH_BASIC_USERNAME": "ops", "DAGU_AUTH_BASIC_PASSWORD": "pw"}
     ) == ("ops", "pw")
 
-    assert resolve_gateway_token(env={"PRINCIPAL_GATEWAY_TOKEN": "tok"}) == "tok"
+    assert resolve_gateway_token(env={"MYPAI_GATEWAY_TOKEN": "tok"}) == "tok"
     assert resolve_gateway_token(env={"SANDBOX": "mypai"}) == ""
 
     env_map = {
@@ -282,7 +282,6 @@ async def test_shared_router_gateway_and_dagu_clients() -> None:
     async with GatewayClient(
         base_url="http://127.0.0.1:22085",
         bearer_token="secret-tok",
-        peers_role="admin",
         transport=httpx.MockTransport(_gw_handler),
     ) as gw:
         res = await gw.post_json(
@@ -293,7 +292,7 @@ async def test_shared_router_gateway_and_dagu_clients() -> None:
         )
     assert res == {"ok": True}
     assert gw_seen[0].headers["authorization"] == "Bearer secret-tok"
-    assert gw_seen[0].headers["x-mypai-peers-role"] == "admin"
+    assert "x-mypai-peers-role" not in gw_seen[0].headers
     assert gw_seen[0].headers["idempotency-key"] == "idem-1"
     assert gw_seen[0].headers["x-mypai-session-title"] == "Title"
 

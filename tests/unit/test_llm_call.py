@@ -69,7 +69,7 @@ def test_llm_call_local_headers_schema_images_and_json_envelope(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("LOCAL_ROUTER_BASE_URL", "http://mock-router:21080/v1")
-    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("MYPAI_GATEWAY_TOKEN", raising=False)
 
     img_file = tmp_path / "pixel.png"
     img_file.write_bytes(PNG_1X1_BYTES)
@@ -166,7 +166,7 @@ def test_llm_call_local_rejects_cloud_model_and_invalid_schema_response(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("MYPAI_GATEWAY_TOKEN", raising=False)
     rc_cloud = llm_call.main(["--local", "--model", "openai/gpt-5.4", "hi"])
     assert rc_cloud == 1
     assert "forbidden with --local" in capsys.readouterr().err
@@ -200,7 +200,7 @@ def test_llm_call_local_prompt_file_stdin_and_fallback(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("MYPAI_GATEWAY_TOKEN", raising=False)
     pf = tmp_path / "prompt.txt"
     pf.write_text("From prompt file", encoding="utf-8")
 
@@ -232,7 +232,7 @@ def test_llm_call_cloud_delegates_to_agy_and_omp_with_parent_call_id(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("MYPAI_GATEWAY_TOKEN", raising=False)
     calls: list[dict[str, Any]] = []
 
     def fake_run(
@@ -453,7 +453,7 @@ def test_llm_call_prevents_gui_caller_type_leak_and_forwards_parent_call_id_and_
     gw = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=gw.serve_forever, daemon=True).start()
     monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{gw.server_address[1]}")
-    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-llm-hook")
+    monkeypatch.setenv("MYPAI_GATEWAY_TOKEN", "tok-llm-hook")
 
     seen_headers: dict[str, str | None] = {}
     seen_model: list[str] = []

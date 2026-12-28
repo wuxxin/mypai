@@ -251,7 +251,8 @@ def _build_test_gateway(
     media: MediaPipeline | None = None,
 ) -> tuple[TestClient, _FakeChannel, _FakeChat]:
     cfg = GatewayConfig()
-    cfg.bearer_token = "test-tok"
+    cfg.token_admin = "test-tok"
+    cfg.token_coordinator = "coord-tok"
     cfg.inbox_dir = tmp_path / "inbox"
     cfg.attachments_dir = tmp_path / "attachments"
     cfg.system_ops = SystemOpsConfig(allow_agent_requests=allow_agent_system_ops)
@@ -551,16 +552,16 @@ def test_desktop_bridge_system_ops_disabled_by_default() -> None:
 def test_gateway_agent_system_ops_gating_and_high_risk_approval(tmp_path: Path) -> None:
     # Disabled by default -> 403
     client_off, _, _ = _build_test_gateway(tmp_path, allow_agent_system_ops=False)
-    headers = {"Authorization": "Bearer test-tok", "X-MyPAI-Peers-Role": "admin"}
+    headers = {"Authorization": "Bearer test-tok"}
     r_off = client_off.post("/v1/system/upgrade", json={"target": "mypai"}, headers=headers)
     assert r_off.status_code == 403
 
-    # Enabled, but non-admin role -> 403
+    # Enabled, but non-admin role token (even with spoofed X-MyPAI-Peers-Role) -> 403
     client_on, _, _ = _build_test_gateway(tmp_path, allow_agent_system_ops=True)
     r_nonadmin = client_on.post(
         "/v1/system/upgrade",
         json={"target": "mypai"},
-        headers={"Authorization": "Bearer test-tok", "X-MyPAI-Peers-Role": "coordinator"},
+        headers={"Authorization": "Bearer coord-tok", "X-MyPAI-Peers-Role": "admin"},
     )
     assert r_nonadmin.status_code == 403
 

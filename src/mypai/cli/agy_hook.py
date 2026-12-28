@@ -746,7 +746,7 @@ def run_hook(
         return 0
     if (env.get("MYPAI_AGY_HOOK") or "").strip() == "0":
         return 0
-    token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
+    token = (env.get("MYPAI_GATEWAY_TOKEN") or "").strip()
     if not token:
         return 0
 

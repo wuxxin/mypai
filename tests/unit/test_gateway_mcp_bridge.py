@@ -34,7 +34,7 @@ from mypai.gateway.routes.mcp_bridge import (
     compute_mcp_tool_surface,
 )
 from mypai.gateway.sessions import SessionDisabledError
-from mypai.mcp.local_tools import LocalMediaClient
+from mypai.media_client import LocalMediaClient
 
 
 async def _start_mock_daemon_sock(

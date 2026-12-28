@@ -39,7 +39,7 @@ def password_fingerprint(ui_password: str) -> str:
 
 
 def sanitize_next_path(next_path: str | None) -> str:
-    """Allow only safe relative paths under /ui or /dagu (blocks open redirects)."""
+    """Allow only safe relative paths under /ui, /dagu, or /pulse (blocks open redirects)."""
     if not next_path:
         return "/ui"
     text = next_path.strip()
@@ -53,6 +53,8 @@ def sanitize_next_path(next_path: str | None) -> str:
         or parsed.path.startswith("/ui/")
         or parsed.path == "/dagu"
         or parsed.path.startswith("/dagu/")
+        or parsed.path == "/pulse"
+        or parsed.path.startswith("/pulse/")
     ):
         return "/ui"
     return text
@@ -135,7 +137,7 @@ class UiAuthManager:
             self._tickets.pop(tok, None)
 
     def mint_ticket(self, next_path: str | None = None) -> tuple[str, str, int]:
-        """Mint a single-use short-lived launch ticket (issued only via bridge callback.token)."""
+        """Mint a single-use short-lived launch ticket (issued only via verified token:desktop-bridge)."""
         self._prune_tickets()
         safe_next = sanitize_next_path(next_path)
         token = secrets.token_urlsafe(32)

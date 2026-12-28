@@ -245,7 +245,7 @@ async def test_voice_note_router_routes_board_wish_note_and_chat_fallback(tmp_pa
             json={"choices": [{"message": {"content": json.dumps(next_obj)}}]},
         )
 
-    cfg = GatewayConfig(bearer_token="tok")
+    cfg = GatewayConfig(token_admin="tok")
     board = _StubBoard()
     informs = _StubInforms()
     sessions = _StubSessions()
@@ -362,7 +362,7 @@ async def test_voice_note_audio_path_containment_and_dictation(tmp_path: Path) -
             },
         )
 
-    cfg = GatewayConfig(bearer_token="tok", inbox_dir=allowed_dir)
+    cfg = GatewayConfig(token_admin="tok", inbox_dir=allowed_dir)
     queue = FeedbackQueue(tmp_path / "fb")
     async with _mock_router(_handler) as http_client:
         vn = VoiceNoteRouter(
@@ -388,7 +388,7 @@ async def test_voice_note_audio_path_containment_and_dictation(tmp_path: Path) -
 
 
 def test_http_voice_notes_v1_and_ui_auth_contracts(tmp_path: Path) -> None:
-    cfg = GatewayConfig(bearer_token="vn-secret", ui_password="ui-secret-password")
+    cfg = GatewayConfig(token_admin="vn-secret", ui_password="ui-secret-password")
     db = _StubDb()
     queue = FeedbackQueue(tmp_path / "fb")
     informs = _StubInforms()
@@ -551,7 +551,7 @@ async def test_inbound_syncthing_processes_all_voice_attachments_and_signal_cue_
             },
         )
 
-    cfg = GatewayConfig(bearer_token="tok", inbox_dir=tmp_path / "staged")
+    cfg = GatewayConfig(token_admin="tok", inbox_dir=tmp_path / "staged")
     board = _StubBoard()
     informs = _StubInforms()
     chat = _StubChat()
@@ -651,7 +651,7 @@ def test_http_voice_notes_rejects_audio_path_and_restricts_runtime_root(
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_dir))
     cfg = GatewayConfig(
-        bearer_token="vn-bearer-tok",
+        token_admin="vn-bearer-tok",
         inbox_dir=tmp_path / "sig-inbox",
         attachments_dir=tmp_path / "attachments",
     )

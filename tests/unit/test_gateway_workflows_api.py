@@ -70,7 +70,7 @@ def _make_dagu_trigger(
     password: str = "super-secret-dagu-pw",
 ) -> tuple[DaguWorkflowTrigger, httpx.AsyncClient, GatewayConfig]:
     cfg = GatewayConfig(
-        bearer_token="gateway-agent-token",
+        token_admin="gateway-agent-token",
         dagu_base_url="http://127.0.0.1:22080",
         dagu_auth_user="mypai",
         dagu_auth_password=password,
@@ -152,7 +152,7 @@ def _build_client(
     dagu_password: str = "super-secret-dagu-pw",
 ) -> TestClient:
     cfg = GatewayConfig(
-        bearer_token=bearer_token,
+        token_admin=bearer_token,
         dagu_base_url="http://127.0.0.1:22080",
         dagu_auth_user="mypai",
         dagu_auth_password=dagu_password,

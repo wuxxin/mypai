@@ -112,7 +112,7 @@ def test_omp_call_source_parent_call_id_lifeos_client_id_and_telemetry(
     monkeypatch.setattr(subprocess, "run", _fake_run)
     monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
     monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
-    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-omp")
+    monkeypatch.setenv("MYPAI_GATEWAY_TOKEN", "tok-omp")
 
     try:
         rc = omp_call.main(
@@ -216,7 +216,7 @@ def test_agy_call_source_parent_call_id_and_telemetry(
     monkeypatch.setattr(subprocess, "run", _fake_run)
     monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
     monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
-    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-agy")
+    monkeypatch.setenv("MYPAI_GATEWAY_TOKEN", "tok-agy")
 
     try:
         rc = agy_call.main(
@@ -372,7 +372,7 @@ def test_principal_from_dagu_provenance_replaces_retired_workflow_wrappers(
         base_env = os.environ.copy()
         base_env["DAG_NAME"] = "weekly-review"
         base_env["DAG_RUN_ID"] = "run-99"
-        base_env["PRINCIPAL_GATEWAY_TOKEN"] = "tok-dagu"
+        base_env["MYPAI_GATEWAY_TOKEN"] = "tok-dagu"
         base_env["XDG_DATA_HOME"] = str(tmp_path / "xdg-empty")
         base_env["PYTHONPATH"] = str(REPO_ROOT / "src")
         base_env.pop("MYPAI_SESSION_ID", None)
@@ -558,7 +558,7 @@ def test_omp_call_cloud_injects_default_model_and_respects_overrides(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("SANDBOX_NAME", "mypai")
     monkeypatch.setenv("PI_OMP_PATH", str(fake_omp))
-    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("MYPAI_GATEWAY_TOKEN", raising=False)
     monkeypatch.delenv("MYPAI_OMP_CLOUD_MODEL", raising=False)
 
     seen_cmds: list[list[str]] = []

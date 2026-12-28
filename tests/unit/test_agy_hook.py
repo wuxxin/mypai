@@ -37,7 +37,7 @@ def _default_transcript_path(app_data_dir: Path, cid: str = SAMPLE_UUID) -> Path
 
 def _base_env(app_data_dir: Path, cid: str = SAMPLE_UUID) -> dict[str, str]:
     return {
-        "PRINCIPAL_GATEWAY_TOKEN": "test-gw-token",
+        "MYPAI_GATEWAY_TOKEN": "test-gw-token",
         "ANTIGRAVITY_CONVERSATION_ID": cid,
         "ANTIGRAVITY_APP_DATA_DIR": str(app_data_dir),
         "XDG_RUNTIME_DIR": str(app_data_dir / "runtime"),
@@ -134,7 +134,7 @@ def test_skip_when_ephemeral_or_disabled_or_missing_token(tmp_path: Path) -> Non
         )
 
     env_no_token = _base_env(tmp_path)
-    env_no_token.pop("PRINCIPAL_GATEWAY_TOKEN")
+    env_no_token.pop("MYPAI_GATEWAY_TOKEN")
     assert (
         agy_hook.run_hook(
             environ=env_no_token,
@@ -192,7 +192,7 @@ def test_session_start_and_pre_invocation_upsert_running_with_zero_prompt_leakag
     )
     rc_start = agy_hook.run_hook(
         environ={
-            "PRINCIPAL_GATEWAY_TOKEN": "tok-1",
+            "MYPAI_GATEWAY_TOKEN": "tok-1",
             "ANTIGRAVITY_CONVERSATION_TITLE": "Phase 19 Track T5",
             "XDG_RUNTIME_DIR": str(tmp_path / "run"),
         },
@@ -227,7 +227,7 @@ def test_session_start_and_pre_invocation_upsert_running_with_zero_prompt_leakag
     )
     rc_pre0 = agy_hook.run_hook(
         environ={
-            "PRINCIPAL_GATEWAY_TOKEN": "tok-1",
+            "MYPAI_GATEWAY_TOKEN": "tok-1",
             "XDG_RUNTIME_DIR": str(tmp_path / "run"),
         },
         stdin=io.StringIO(pre0_stdin),
@@ -252,7 +252,7 @@ def test_session_start_and_pre_invocation_upsert_running_with_zero_prompt_leakag
         }
     )
     rc_pre2 = agy_hook.run_hook(
-        environ={"PRINCIPAL_GATEWAY_TOKEN": "tok-1"},
+        environ={"MYPAI_GATEWAY_TOKEN": "tok-1"},
         stdin=io.StringIO(pre2_stdin),
         post_fn=_capture,
     )
@@ -320,7 +320,7 @@ def test_stop_multi_turn_aggregation_zero_leakage_and_transcript_path_override(
     )
     rc = agy_hook.run_hook(
         environ={
-            "PRINCIPAL_GATEWAY_TOKEN": "tok-123",
+            "MYPAI_GATEWAY_TOKEN": "tok-123",
             "ANTIGRAVITY_CONVERSATION_TITLE": "Refactor peers",
         },
         stdin=io.StringIO(stdin_json),
@@ -589,7 +589,7 @@ def test_bin_wrapper_end_to_end_and_bare_python(tmp_path: Path) -> None:
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(tmp_path),
             "XDG_RUNTIME_DIR": str(tmp_path / "run"),
-            "PRINCIPAL_GATEWAY_TOKEN": "e2e-tok",
+            "MYPAI_GATEWAY_TOKEN": "e2e-tok",
             "PRINCIPAL_GATEWAY_URL": f"http://127.0.0.1:{port}",
         }
         for ev, payload_in in (

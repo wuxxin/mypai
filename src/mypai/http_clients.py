@@ -152,22 +152,21 @@ def build_gateway_headers(
     *,
     bearer_token: str = "",
     idempotency_key: str | None = None,
-    peers_role: str | None = None,
     session_id: str | None = None,
     session_title: str | None = None,
     session_name: str | None = None,
     extra: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build standard authenticated headers for ``mypai-gateway`` requests."""
+    """Build standard authenticated headers for ``mypai-gateway`` requests.
+
+    Role identity is derived strictly server-side from the role-bound Bearer token
+    (``MYPAI_GATEWAY_TOKEN``); no client role header is ever emitted.
+    """
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if bearer_token:
         headers["Authorization"] = f"Bearer {bearer_token}"
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
-    if peers_role:
-        ascii_role = _ascii_header_value(peers_role)
-        if ascii_role:
-            headers["X-MyPAI-Peers-Role"] = ascii_role
     if session_id:
         ascii_sid = _ascii_header_value(session_id)
         if ascii_sid:
@@ -338,7 +337,6 @@ class GatewayClient(_AsyncHttpBase):
         *,
         base_url: str | None = None,
         bearer_token: str | None = None,
-        peers_role: str | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -351,7 +349,6 @@ class GatewayClient(_AsyncHttpBase):
         self.bearer_token = (
             bearer_token if bearer_token is not None else resolve_gateway_token(env=env)
         )
-        self.peers_role = peers_role
 
     async def request(
         self,
@@ -361,7 +358,6 @@ class GatewayClient(_AsyncHttpBase):
         json_body: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
-        peers_role: str | None = None,
         session_id: str | None = None,
         session_title: str | None = None,
         session_name: str | None = None,
@@ -371,7 +367,6 @@ class GatewayClient(_AsyncHttpBase):
         merged_headers = build_gateway_headers(
             bearer_token=self.bearer_token,
             idempotency_key=idempotency_key,
-            peers_role=peers_role if peers_role is not None else self.peers_role,
             session_id=session_id,
             session_title=session_title,
             session_name=session_name,

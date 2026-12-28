@@ -16,9 +16,9 @@ env:
   - PIM_CARDDAV_PASSWORD: "${PIM_CARDDAV_PASSWORD}"
 
 secrets:
-  - name: PRINCIPAL_GATEWAY_TOKEN
+  - name: MYPAI_GATEWAY_TOKEN
     provider: env
-    key: PRINCIPAL_GATEWAY_TOKEN
+    key: MYPAI_GATEWAY_TOKEN
   - name: PIM_IMAP_PASSWORD
     provider: env
     key: PIM_IMAP_PASSWORD

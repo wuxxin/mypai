@@ -18,7 +18,6 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from mypai.defaults import DEFAULT_PULSE_BASE_URL
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.routes.voice import verify_ws_same_origin
 from mypai.gateway.ui_auth import UiAuthManager
 
 log = logging.getLogger(__name__)
@@ -400,6 +399,8 @@ class PulseReverseProxy:
         if session is None:
             await websocket.close(code=1008)
             return
+
+        from mypai.gateway.routes.voice import verify_ws_same_origin
 
         origin_ok, reason = verify_ws_same_origin(websocket)
         if not origin_ok:

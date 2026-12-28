@@ -16,7 +16,6 @@ from mypai.desktop.bridge import (
     DesktopBridgeService,
     DesktopDbusBackend,
     create_bridge_app,
-    write_callback_token,
 )
 from mypai.desktop.system_ops import SystemOpsManager, _find_host_sandbox_ctl
 from mypai.gateway.api import create_http_app
@@ -36,14 +35,15 @@ from mypai.gateway.routing import (
 def _make_stub_app(
     tmp_path: Path,
     *,
-    bridge_token_path: Path | None = None,
     bridge_token: str | None = None,
     routing: Any = None,
     approvals: Any = None,
     asks: Any = None,
 ) -> tuple[TestClient, GatewayConfig]:
     cfg = GatewayConfig()
-    cfg.bearer_token = "agent-token-123"
+    cfg.token_peer = "agent-token-123"
+    if bridge_token:
+        cfg.token_desktop_bridge = bridge_token
     cfg.ui_password = "ui-secret-password"
     cfg.system_ops.allow_agent_requests = True
     cfg.inbox_dir = tmp_path / "inbox"
@@ -113,18 +113,13 @@ def _make_stub_app(
         presence=pres,
         routing=routing,
         probe_external_overview=False,
-        bridge_callback_token=bridge_token,
-        bridge_callback_token_path=bridge_token_path,
     )
     return TestClient(app), cfg
 
 
-def test_d1_1_bridge_callback_token_isolation_and_rotation(tmp_path: Path) -> None:
-    sock = tmp_path / "desktop-bridge" / "desktop-bridge.sock"
-    tok_path, cb_token = write_callback_token(sock)
-    assert (tok_path.stat().st_mode & 0o777) == 0o600
-
-    client, _cfg = _make_stub_app(tmp_path, bridge_token_path=tok_path)
+def test_d1_1_bridge_role_token_isolation_and_revocation(tmp_path: Path) -> None:
+    cb_token = "desktop-bridge-secret-1"
+    client, _cfg = _make_stub_app(tmp_path, bridge_token=cb_token)
     agent_hdr = {"Authorization": "Bearer agent-token-123"}
     bridge_hdr = {"Authorization": f"Bearer {cb_token}"}
 
@@ -142,7 +137,7 @@ def test_d1_1_bridge_callback_token_isolation_and_rotation(tmp_path: Path) -> No
     )
     assert r4.status_code == 403
 
-    # Bridge callback token succeeds
+    # token:desktop-bridge succeeds
     assert (
         client.post(
             "/v1/approvals/AP-1/resolve", json={"decision": "approved"}, headers=bridge_hdr
@@ -158,9 +153,10 @@ def test_d1_1_bridge_callback_token_isolation_and_rotation(tmp_path: Path) -> No
         == 200
     )
 
-    # Rotating callback.token on disk is picked up automatically without recreating app
-    _, new_token = write_callback_token(sock)
-    assert new_token != cb_token
+    # Rotating token:desktop-bridge in registry immediately rejects old token and accepts new token
+    registry = getattr(client.app, "state").role_tokens
+    new_token = "desktop-bridge-secret-2"
+    registry.seed_token("desktop-bridge", new_token)
     assert (
         client.post("/v1/presence/desktop", json={"active": True}, headers=bridge_hdr).status_code
         == 403
@@ -427,7 +423,7 @@ async def test_d2_2_d2_4_d2_7_d2_8_desktop_bridge_and_formatting() -> None:
 
     svc = DesktopBridgeService(
         gateway_token="gw",
-        callback_token="cb",
+        desktop_bridge_token="cb",
         dbus_backend=dbus,
         dialog_launcher=fake_dialog,
         http_client=client,

@@ -34,72 +34,27 @@ def test_attention_gui_import_does_not_require_gtk() -> None:
 
 
 def test_resolve_attention_token_precedence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    rt_tok = tmp_path / "runtime" / "callback.token"
-    rt_tok.parent.mkdir(parents=True)
-    rt_tok.write_text("runtime-cb-tok\n", encoding="utf-8")
-
-    st_tok = tmp_path / "state" / "callback.token"
-    st_tok.parent.mkdir(parents=True)
-    st_tok.write_text("state-cb-tok\n", encoding="utf-8")
-
-    monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
-    monkeypatch.delenv("MYPAI_BRIDGE_CALLBACK_TOKEN_PATH", raising=False)
+    monkeypatch.delenv("MYPAI_TOKEN_DESKTOP_BRIDGE", raising=False)
+    monkeypatch.delenv("MYPAI_GATEWAY_TOKEN", raising=False)
 
     # 1. Explicit wins over everything
-    assert (
-        resolve_attention_token(
-            "explicit-tok",
-            callback_token_paths=[rt_tok, st_tok],
-            allow_kpxc_fallback=False,
-        )
-        == "explicit-tok"
-    )
+    assert resolve_attention_token("explicit-tok", allow_kpxc_fallback=False) == "explicit-tok"
 
-    # 2. Runtime callback token file wins over env var PRINCIPAL_GATEWAY_TOKEN
-    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "env-gw-tok")
-    assert (
-        resolve_attention_token(
-            "",
-            callback_token_paths=[rt_tok, st_tok],
-            allow_kpxc_fallback=False,
-        )
-        == "runtime-cb-tok"
-    )
+    # 2. MYPAI_TOKEN_DESKTOP_BRIDGE wins over MYPAI_GATEWAY_TOKEN
+    monkeypatch.setenv("MYPAI_GATEWAY_TOKEN", "env-gw-tok")
+    monkeypatch.setenv("MYPAI_TOKEN_DESKTOP_BRIDGE", "bridge-role-tok")
+    assert resolve_attention_token("", allow_kpxc_fallback=False) == "bridge-role-tok"
 
-    # 3. State callback token file still wins over env var when runtime missing
-    rt_tok.unlink()
-    assert (
-        resolve_attention_token(
-            "",
-            callback_token_paths=[rt_tok, st_tok],
-            allow_kpxc_fallback=False,
-        )
-        == "state-cb-tok"
-    )
+    # 3. MYPAI_GATEWAY_TOKEN fallback when MYPAI_TOKEN_DESKTOP_BRIDGE unset
+    monkeypatch.delenv("MYPAI_TOKEN_DESKTOP_BRIDGE", raising=False)
+    assert resolve_attention_token("", allow_kpxc_fallback=False) == "env-gw-tok"
 
-    # 4. Env var fallback used only when no callback token file exists
-    st_tok.unlink()
-    assert (
-        resolve_attention_token(
-            "",
-            callback_token_paths=[rt_tok, st_tok],
-            allow_kpxc_fallback=False,
-        )
-        == "env-gw-tok"
-    )
-
-    # 5. Returns empty string when nothing available and kpxc disabled
+    # 4. Returns empty string when nothing available and kpxc disabled
+    monkeypatch.delenv("MYPAI_GATEWAY_TOKEN", raising=False)
     monkeypatch.delenv("PRINCIPAL_GATEWAY_TOKEN", raising=False)
-    assert (
-        resolve_attention_token(
-            "",
-            callback_token_paths=[rt_tok, st_tok],
-            allow_kpxc_fallback=False,
-        )
-        == ""
-    )
+    assert resolve_attention_token("", allow_kpxc_fallback=False) == ""
 
 
 def _sample_attention_payload() -> dict[str, Any]:
@@ -319,10 +274,14 @@ def test_attention_callback_token_through_real_bearer_auth_middleware() -> None:
     from starlette.routing import Route
     from starlette.testclient import TestClient
 
-    from mypai.gateway.api import BearerAuthMiddleware
+    from mypai.gateway.role_auth import RoleBearerAuthMiddleware, RoleTokenRegistry
 
     async def _ok(_request: Request) -> JSONResponse:
         return JSONResponse({"ok": True, "url": "http://127.0.0.1:22085/ui?ticket=t"})
+
+    registry = RoleTokenRegistry()
+    registry.seed_token("peer", "agent-gw-tok")
+    registry.seed_token("desktop-bridge", "host-cb-tok")
 
     app = Starlette(
         routes=[
@@ -332,14 +291,13 @@ def test_attention_callback_token_through_real_bearer_auth_middleware() -> None:
             Route("/v1/asks/{id}/answer", _ok, methods=["POST"]),
             Route("/v1/board/cards/{id}/approve-plan", _ok, methods=["POST"]),
             Route("/v1/board/cards/{id}/ship", _ok, methods=["POST"]),
-            Route("/v1/board/cards/{id}/privacy-scope", _ok, methods=["POST"]),
+            Route("/v1/system/upgrade", _ok, methods=["POST"]),
             Route("/v1/ui/tickets", _ok, methods=["POST"]),
         ],
         middleware=[
             Middleware(
-                BearerAuthMiddleware,
-                token="agent-gw-tok",
-                bridge_callback_token="host-cb-tok",
+                RoleBearerAuthMiddleware,
+                registry=registry,
             )
         ],
     )
@@ -358,9 +316,9 @@ def test_attention_callback_token_through_real_bearer_auth_middleware() -> None:
     ):
         assert client.request(method, path, headers=cb_hdr).status_code == 200, f"{method} {path}"
 
-    # Host callback.token must NOT gain arbitrary board downgrade/mutation rights
-    assert client.post("/v1/board/cards/WK-1/privacy-scope", headers=cb_hdr).status_code == 403
-    # Agent token must remain rejected on bridge-only approval/ask/ticket routes
+    # token:desktop-bridge must NOT gain /v1/system/* admin rights
+    assert client.post("/v1/system/upgrade", headers=cb_hdr).status_code == 403
+    # Non-bridge agent token must remain rejected on bridge-only approval/ask/ticket routes
     assert client.post("/v1/approvals/AP-1/resolve", headers=agent_hdr).status_code == 403
     assert client.post("/v1/asks/AK-1/answer", headers=agent_hdr).status_code == 403
     assert client.post("/v1/ui/tickets", headers=agent_hdr).status_code == 403
@@ -452,7 +410,7 @@ def test_attention_controller_capture_screen_success_cancel_and_errors(
     # Token must pass via env, never on CLI argv
     assert "--token" not in cmd
     assert "secret-cb-tok" not in cmd
-    assert kwargs["env"]["PRINCIPAL_GATEWAY_TOKEN"] == "secret-cb-tok"
+    assert kwargs["env"]["MYPAI_GATEWAY_TOKEN"] == "secret-cb-tok"
     ctrl.close()
 
     # Principal cancellation (exit code 2) returns cancelled=True without raising or copying
