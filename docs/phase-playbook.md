@@ -115,6 +115,7 @@ Close the phase with full live verification and SSOT cleanup before starting the
 6. **Deep Documentation Update & Restructure Run:** Consume `docs/phaseN-changes.md` as the authoritative change manifest to perform a thorough documentation refresh and structural audit across `README.md`, `AGENTS.md`, `docs/`, `mkdocs.yml`, and runbooks — pruning stale/superseded pages, consolidating overlapping prose, keeping every diagram `<= 9` blocks and every contract aligned with the live system, verifying clean file placement across `docs/`, deleting `docs/phaseN-changes.md` (and its temporary `mkdocs.yml` entry) once every delta is absorbed into canonical docs, and ensuring `make docs` passes strictly with zero warnings.
 7. **Capture Phase Unlocks in [Backlog & TODO](todo.md):** Record newly unlocked possibilities, architectural seams, and follow-on capabilities enabled by Phase `N` into `docs/todo.md` so the Principal can evaluate and integrate them in Phase `N+1`.
 8. Update [History & Decisions](history.md) (condensing delivered milestones and linking `docs/phaseN-design-spec.md`), update [Backlog & TODO](todo.md), verify `make all && make docs` one final time, and commit cleanly.
+9. **GitHub Push & Remote CI Verification:** Remind the Principal to push the verified commits (including any updated submodule pointers such as `submodules/aur-packages`) to GitHub, and verify that remote GitHub Actions CI passes green before final phase sign-off.
 
 ---
 
@@ -194,3 +195,4 @@ Scheduled exclusively at major architectural inflection points — **after Step 
 - [ ] Deep Documentation Update & Restructure Run completed from `docs/phaseN-changes.md` (`README.md`, `AGENTS.md`, `docs/`, `mkdocs.yml` pruned, consolidated, aligned with live contracts, `docs/phaseN-changes.md` removed after absorption, and `make docs` passing strictly).
 - [ ] Phase `N` newly unlocked possibilities recorded in [Backlog & TODO](todo.md) for Phase `N+1` consideration.
 - [ ] [History & Decisions](history.md) and [Backlog & TODO](todo.md) updated and committed cleanly.
+- [ ] Principal reminded to push commits (and any updated submodules) to GitHub, and GitHub Actions CI verified green.
