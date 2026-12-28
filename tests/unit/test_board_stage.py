@@ -1481,3 +1481,226 @@ def test_build_runner_heartbeat_and_timeout_error_classification(
     )
     assert rc_to == 1
     assert "board-stage error (timeout):" in capsys.readouterr().err
+
+
+def test_verify_audit_measured_keep_and_stop_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """verify-audit emits canonical STOP_REASONS (plateau|target|budget|abort|reviewed) + measured_keep."""
+    card_id = new_work_card_id()
+    plan_id = "PL-01945a2b-8888-7aaa-8bbb-00000011c0de"
+    work_root = tmp_path / "work" / card_id
+    (work_root / "plans").mkdir(parents=True, exist_ok=True)
+    (work_root / "plans" / f"{plan_id}.json").write_text(
+        json.dumps(
+            {
+                "plan_id": plan_id,
+                "goal": "Implement feature cleanly",
+                "acceptance_criteria": ["Criterion A", "Criterion B"],
+                "test_commands": ["pytest -q"],
+                "risk_level": "low",
+                "files_to_touch": ["a.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    custom_prompts = tmp_path / "prompts"
+    custom_prompts.mkdir()
+    (custom_prompts / "board-verifier.md").write_text("Verify strictly.", encoding="utf-8")
+    monkeypatch.setenv("MYPAI_PROMPTS_DIR", str(custom_prompts))
+
+    def _run_audit(
+        attempt_no: int,
+        *,
+        test_evidence: dict[str, Any],
+        llm_response: dict[str, Any],
+        extra_args: list[str] | None = None,
+    ) -> dict[str, Any]:
+        ev_dir = work_root / "evidence" / str(attempt_no)
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        (ev_dir / "test-evidence.json").write_text(json.dumps(test_evidence), encoding="utf-8")
+        (ev_dir / "changes.patch").write_text(
+            "diff --git a/a.py b/a.py\n+x = 1\n", encoding="utf-8"
+        )
+        fake_llm = _make_executable(
+            tmp_path / f"fake-llm-{attempt_no}",
+            f"#!/usr/bin/env bash\nprintf '%s\\n' '{json.dumps({'parsed': llm_response})}'\n",
+        )
+        out_payload = tmp_path / f"payload-{attempt_no}.json"
+        rc = board_stage.main(
+            [
+                "verify-audit",
+                "--card-id",
+                card_id,
+                "--stage-lane",
+                "LOCAL",
+                "--work-root",
+                str(work_root),
+                "--plan-id",
+                plan_id,
+                "--attempt-no",
+                str(attempt_no),
+                "--evidence-dir",
+                str(ev_dir),
+                "--output-payload",
+                str(out_payload),
+                *(extra_args or []),
+            ],
+            env={**os.environ, "MYPAI_LLM_CALL_BIN": str(fake_llm)},
+        )
+        assert rc == 0, capsys.readouterr().err
+        capsys.readouterr()
+        return json.loads(out_payload.read_text(encoding="utf-8"))
+
+    # 1. All criteria PASS + tests pass -> target + measured_keep=True
+    p_target = _run_audit(
+        1,
+        test_evidence={"test_status": "pass", "commands": [], "files_changed": 1},
+        llm_response={
+            "goal_status": "pass",
+            "summary": "All green",
+            "criteria": [
+                {"criterion": "Criterion A", "verdict": "PASS", "evidence": "ok"},
+                {"criterion": "Criterion B", "verdict": "PASS", "evidence": "ok"},
+            ],
+            "notes": [],
+        },
+    )
+    assert p_target["stop_reason"] == "target"
+    assert p_target["measured_keep"] is True
+    assert p_target["summary_json"]["stop_reason"] == "target"
+    md_1 = (work_root / "evidence" / "1" / "goal-evidence.md").read_text(encoding="utf-8")
+    assert "**Stop Reason:** `target`" in md_1
+    assert "**Measured Keep:** `true`" in md_1
+
+    # 2. Attempt 1 partial -> reviewed; Attempt 2 with zero improvement -> plateau
+    p_rev = _run_audit(
+        1,
+        test_evidence={"test_status": "pass", "commands": [], "files_changed": 1},
+        llm_response={
+            "goal_status": "partial",
+            "summary": "Only A passed",
+            "criteria": [
+                {"criterion": "Criterion A", "verdict": "PASS", "evidence": "ok"},
+                {"criterion": "Criterion B", "verdict": "FAIL", "evidence": "missing"},
+            ],
+            "notes": [],
+        },
+        extra_args=["--max-attempts", "3"],
+    )
+    assert p_rev["stop_reason"] == "reviewed"
+    assert p_rev["measured_keep"] is False
+
+    p_plateau = _run_audit(
+        2,
+        test_evidence={"test_status": "pass", "commands": [], "files_changed": 1},
+        llm_response={
+            "goal_status": "partial",
+            "summary": "Still only A passed",
+            "criteria": [
+                {"criterion": "Criterion A", "verdict": "PASS", "evidence": "ok"},
+                {"criterion": "Criterion B", "verdict": "FAIL", "evidence": "still missing"},
+            ],
+            "notes": [],
+        },
+        extra_args=["--max-attempts", "3"],
+    )
+    assert p_plateau["stop_reason"] == "plateau"
+    assert p_plateau["measured_keep"] is False
+    assert p_plateau["summary_json"]["improved_over_previous"] is False
+
+    # 3. Budget exhausted when attempt_no >= max_attempts with improvement but not target
+    p_budget = _run_audit(
+        3,
+        test_evidence={"test_status": "pass", "commands": [], "files_changed": 1},
+        llm_response={
+            "goal_status": "partial",
+            "summary": "Both improved but unverified",
+            "criteria": [
+                {"criterion": "Criterion A", "verdict": "PASS", "evidence": "ok"},
+                {"criterion": "Criterion B", "verdict": "UNVERIFIED", "evidence": "partial"},
+            ],
+            "notes": [],
+        },
+        extra_args=["--max-attempts", "3"],
+    )
+    assert p_budget["stop_reason"] == "plateau"
+    # Direct resolver check for budget when improved over previous at max_attempts
+    stop_b, keep_b, imp_b = board_stage.resolve_verify_stop_reason(
+        goal_status="partial",
+        test_status="pass",
+        criteria=[
+            board_stage.GoalCriterionResult(criterion="A", verdict="PASS"),
+            board_stage.GoalCriterionResult(criterion="B", verdict="FAIL"),
+        ],
+        commands=[],
+        attempt_no=2,
+        max_attempts=2,
+        previous_metrics={"passed_criteria": 0, "test_status": "fail"},
+    )
+    assert (stop_b, keep_b, imp_b) == ("budget", False, True)
+
+    # 4. Empty diff / invalid measurement -> abort
+    p_abort = _run_audit(
+        4,
+        test_evidence={
+            "test_status": "fail",
+            "commands": [
+                {
+                    "command": "git diff (non-empty diff check)",
+                    "exit_code": 1,
+                    "output_excerpt": "No code changes found",
+                }
+            ],
+            "files_changed": 0,
+        },
+        llm_response={
+            "goal_status": "fail",
+            "summary": "Empty diff",
+            "criteria": [{"criterion": "Criterion A", "verdict": "FAIL", "evidence": "none"}],
+            "notes": [],
+        },
+    )
+    assert p_abort["stop_reason"] == "abort"
+    assert p_abort["measured_keep"] is False
+
+    # 5. Explicit --stop-reason reviewed override works; invalid value rejected with exit 2
+    p_explicit = _run_audit(
+        5,
+        test_evidence={"test_status": "pass", "commands": [], "files_changed": 1},
+        llm_response={
+            "goal_status": "pass",
+            "summary": "Reviewed by principal",
+            "criteria": [
+                {"criterion": "Criterion A", "verdict": "PASS", "evidence": "ok"},
+                {"criterion": "Criterion B", "verdict": "PASS", "evidence": "ok"},
+            ],
+            "notes": [],
+        },
+        extra_args=["--stop-reason", "reviewed"],
+    )
+    assert p_explicit["stop_reason"] == "reviewed"
+    assert p_explicit["measured_keep"] is True
+
+    rc_bad = board_stage.main(
+        [
+            "verify-audit",
+            "--card-id",
+            card_id,
+            "--stage-lane",
+            "LOCAL",
+            "--work-root",
+            str(work_root),
+            "--plan-id",
+            plan_id,
+            "--attempt-no",
+            "1",
+            "--evidence-dir",
+            str(work_root / "evidence" / "1"),
+            "--stop-reason",
+            "not-a-valid-reason",
+        ]
+    )
+    assert rc_bad == 2
+    capsys.readouterr()

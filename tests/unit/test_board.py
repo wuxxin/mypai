@@ -29,6 +29,7 @@ from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
     BoardCardPatchRequest,
     BoardParkRequest,
+    BoardPrivacyScopeUpdateRequest,
     BoardPromoteRequest,
     BoardRequestChangesRequest,
     BoardStageCompleteRequest,
@@ -1776,3 +1777,90 @@ async def test_board_actions_automatically_settle_open_gate_informs(tmp_path: Pa
         "read_channel": "ui",
         "actor": "principal",
     }
+
+
+@pytest.mark.asyncio
+async def test_work_redact_write_boundary_on_create_patch_merge_and_downgrade(
+    tmp_path: Path,
+) -> None:
+    """WorkRedact scrubs PII, tokens, and private LifeOS paths on non_private writes only."""
+    board, db, _informs, _wakes = _make_board(tmp_path, use_default_engine=False)
+
+    # 1. non_private create redacts title, description, metadata, and strips private repo_path
+    pub = await board.create_card(
+        BoardCardCreateRequest(
+            title="Fix webhook for alice@example.com",
+            description=(
+                "Token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234 in ~/agent-private/lifeos/USER/secret.md "
+                "and MoodProtocol.md; call +1-415-555-0199"
+            ),
+            privacy_scope="non_private",
+            status="ideas",
+            repo_path="/home/alice/agent-private/lifeos",
+            metadata={"owner_email": "bob@example.org", "secret": "password=supersecret99"},
+        )
+    )
+    assert "alice@example.com" not in pub["title"]
+    assert "[REDACTED:email]" in pub["title"]
+    assert "ghp_" not in pub["description"]
+    assert "agent-private" not in pub["description"]
+    assert "MoodProtocol.md" not in pub["description"]
+    assert "555-0199" not in pub["description"]
+    assert pub["repo_path"] is None
+    assert pub["metadata"]["owner_email"] == "[REDACTED:email]"
+    assert pub["metadata"]["secret"] == "[REDACTED:credential]"
+
+    # 2. non_private patch redacts updated fields
+    patched = await board.patch_card(
+        pub["id"],
+        BoardCardPatchRequest(
+            description="Retry with sk-proj-1234567890abcdef12345678 on PIM/contacts.vcf",
+            metadata={"extra": "carol@example.net"},
+        ),
+    )
+    assert "sk-proj-" not in patched["description"]
+    assert "PIM/contacts.vcf" not in patched["description"]
+    assert patched["metadata"]["extra"] == "[REDACTED:email]"
+
+    # 3. private_required preserves exact local text untouched
+    priv = await board.create_card(
+        BoardCardCreateRequest(
+            title="Private note for alice@example.com",
+            description="Read ~/agent-private/lifeos/USER/MoodProtocol.md",
+            privacy_scope="private_required",
+            status="ideas",
+        )
+    )
+    assert priv["title"] == "Private note for alice@example.com"
+    assert "MoodProtocol.md" in priv["description"]
+
+    # 4. Principal-confirmed downgrade private_required -> non_private redacts persisted card + spec
+    downgraded = await board.update_privacy_scope(
+        priv["id"],
+        BoardPrivacyScopeUpdateRequest(privacy_scope="non_private", confirm_downgrade=True),
+        actor="principal",
+    )
+    assert downgraded["privacy_scope"] == "non_private"
+    assert "alice@example.com" not in downgraded["title"]
+    assert "MoodProtocol.md" not in downgraded["description"]
+    spec_path = tmp_path / "cloud-work" / priv["id"] / "card-spec.json"
+    spec_text = spec_path.read_text(encoding="utf-8")
+    assert "alice@example.com" not in spec_text
+    assert "MoodProtocol.md" not in spec_text
+
+    # 5. Merge into non_private target scrubs any unredacted text
+    src_pub = await board.create_card(
+        BoardCardCreateRequest(
+            title="Clean source",
+            description="Safe text",
+            privacy_scope="non_private",
+            status="ideas",
+        )
+    )
+    # Simulate legacy unredacted source row in DB prior to merge
+    db.cards[src_pub["id"]]["description"] = (
+        "Legacy leak dave@example.com in MEMORY/STATE/work.json"
+    )
+    merged = await board.merge_cards(src_pub["id"], pub["id"], actor="principal")
+    assert "dave@example.com" not in merged["description"]
+    assert "MEMORY/STATE/work.json" not in merged["description"]

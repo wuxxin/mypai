@@ -42,6 +42,7 @@ from mypai.defaults import (
 )
 from mypai.gateway.board_schemas import (
     ERROR_CLASSES,
+    VERIFY_STOP_REASONS,
     BoardAuthorizeStageRequest,
     BoardLane,
     BoardPrivacyScope,
@@ -54,6 +55,7 @@ from mypai.gateway.board_schemas import (
     TestCommandResult,
     TestEvidencePayload,
     TestStatus,
+    VerifyStopReason,
     parse_revisions_json,
     parse_stage_routes,
     resolve_card_work_root_for_scope,
@@ -1468,14 +1470,22 @@ def _render_goal_evidence_md(card_id: str, attempt_no: int, payload: GoalEvidenc
         f"# Goal Evidence — {short_handle(card_id)} (Attempt {attempt_no})",
         "",
         f"- **Goal Status:** `{payload.goal_status}`",
-        "",
-        payload.summary.strip() or "_No summary provided._",
-        "",
-        "## Acceptance Criteria",
-        "",
-        "| Verdict | Criterion | Evidence |",
-        "| :--- | :--- | :--- |",
     ]
+    if payload.stop_reason is not None:
+        lines.append(f"- **Stop Reason:** `{payload.stop_reason}`")
+    if payload.measured_keep is not None:
+        lines.append(f"- **Measured Keep:** `{str(payload.measured_keep).lower()}`")
+    lines.extend(
+        [
+            "",
+            payload.summary.strip() or "_No summary provided._",
+            "",
+            "## Acceptance Criteria",
+            "",
+            "| Verdict | Criterion | Evidence |",
+            "| :--- | :--- | :--- |",
+        ]
+    )
     for item in payload.criteria:
         crit = item.criterion.replace("|", "\\|").replace("\n", " ")
         ev = item.evidence.replace("|", "\\|").replace("\n", " ")
@@ -1660,6 +1670,100 @@ def _reconcile_goal_status(
     return raw_status
 
 
+def _load_previous_attempt_metrics(work_root: Path, attempt_no: int) -> dict[str, Any] | None:
+    """Read the immediately preceding verification attempt's measured metrics, if present."""
+    if attempt_no <= 1:
+        return None
+    prev_dir = work_root / "evidence" / str(attempt_no - 1)
+    prev_goal_path = prev_dir / "goal-evidence.json"
+    if not prev_goal_path.is_file():
+        return None
+    try:
+        prev_goal = json.loads(prev_goal_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(prev_goal, dict):
+        return None
+    prev_criteria = prev_goal.get("criteria") if isinstance(prev_goal.get("criteria"), list) else []
+    prev_passed = sum(
+        1 for c in prev_criteria if isinstance(c, dict) and str(c.get("verdict") or "") == "PASS"
+    )
+    prev_test_status: str | None = None
+    prev_test_path = prev_dir / "test-evidence.json"
+    if prev_test_path.is_file():
+        try:
+            prev_test = json.loads(prev_test_path.read_text(encoding="utf-8"))
+            if isinstance(prev_test, dict) and isinstance(prev_test.get("test_status"), str):
+                prev_test_status = prev_test["test_status"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "attempt_no": attempt_no - 1,
+        "goal_status": str(prev_goal.get("goal_status") or ""),
+        "passed_criteria": prev_passed,
+        "total_criteria": len(prev_criteria),
+        "test_status": prev_test_status,
+    }
+
+
+def resolve_verify_stop_reason(
+    *,
+    goal_status: GoalStatus,
+    test_status: TestStatus,
+    criteria: Sequence[GoalCriterionResult],
+    commands: Sequence[TestCommandResult],
+    attempt_no: int,
+    max_attempts: int = 2,
+    previous_metrics: Mapping[str, Any] | None = None,
+    explicit_stop_reason: str | None = None,
+) -> tuple[VerifyStopReason, bool, bool | None]:
+    """Resolve measured-keep discipline and explicit ``STOP_REASONS`` for verify stages.
+
+    Returns ``(stop_reason, measured_keep, improved_over_previous)`` using the canonical
+    ``plateau | target | budget | abort | reviewed`` vocabulary without coupling standard
+    Work Board cards to Assay.
+    """
+    passed_count = sum(1 for c in criteria if c.verdict == "PASS")
+    improved_over_previous: bool | None = None
+    if previous_metrics is not None:
+        prev_passed = int(previous_metrics.get("passed_criteria") or 0)
+        prev_test = str(previous_metrics.get("test_status") or "")
+        test_improved = prev_test == "fail" and test_status in ("pass", "none")
+        improved_over_previous = (passed_count > prev_passed) or test_improved
+
+    measured_keep = goal_status == "pass" and test_status in ("pass", "none")
+
+    cleaned_explicit = (explicit_stop_reason or "").strip().lower()
+    if cleaned_explicit:
+        if cleaned_explicit not in VERIFY_STOP_REASONS:
+            raise BoardStageError(
+                f"Invalid --stop-reason {cleaned_explicit!r}; expected one of: "
+                f"{', '.join(VERIFY_STOP_REASONS)}"
+            )
+        resolved: VerifyStopReason = cleaned_explicit
+        if resolved == "abort":
+            measured_keep = False
+        return resolved, measured_keep, improved_over_previous
+
+    if measured_keep:
+        return "target", True, improved_over_previous
+
+    invalid_measurement = test_status == "fail" and any(
+        "non-empty diff check" in c.command or "EMPTY_TEST_SUITE_DETECTED" in c.output_excerpt
+        for c in commands
+    )
+    if invalid_measurement:
+        return "abort", False, improved_over_previous
+
+    if improved_over_previous is False:
+        return "plateau", False, improved_over_previous
+
+    if attempt_no >= max(1, int(max_attempts)):
+        return "budget", False, improved_over_previous
+
+    return "reviewed", False, improved_over_previous
+
+
 def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, Any]:
     stage_lane = cast(BoardLane, _normalize_stage_lane(args.stage_lane))
     work_root = Path(args.work_root)
@@ -1766,6 +1870,22 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         if fail_note not in goal_payload.notes:
             goal_payload.notes.append(fail_note)
 
+    max_attempts = max(1, int(getattr(args, "max_attempts", 2) or 2))
+    explicit_stop_reason = getattr(args, "stop_reason", None)
+    previous_metrics = _load_previous_attempt_metrics(work_root, attempt_no)
+    stop_reason, measured_keep, improved_over_previous = resolve_verify_stop_reason(
+        goal_status=goal_payload.goal_status,
+        test_status=test_payload.test_status,
+        criteria=goal_payload.criteria,
+        commands=test_payload.commands,
+        attempt_no=attempt_no,
+        max_attempts=max_attempts,
+        previous_metrics=previous_metrics,
+        explicit_stop_reason=explicit_stop_reason,
+    )
+    goal_payload.stop_reason = stop_reason
+    goal_payload.measured_keep = measured_keep
+
     _write_json_file(evidence_dir / "goal-evidence.json", goal_payload.model_dump())
     (evidence_dir / "goal-evidence.md").write_text(
         _render_goal_evidence_md(args.card_id, attempt_no, goal_payload),
@@ -1786,6 +1906,11 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         "deletions": test_payload.deletions,
         "diff_html_path": test_payload.diff_html_path,
         "patch_path": test_payload.patch_path,
+        "stop_reason": stop_reason,
+        "measured_keep": measured_keep,
+        "attempt_no": attempt_no,
+        "max_attempts": max_attempts,
+        "improved_over_previous": improved_over_previous,
     }
     if prove_excerpt:
         summary_json["lifeos_review_prove_path"] = str(prove_path.resolve())
@@ -1796,6 +1921,8 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         "build_commit_sha": build_sha,
         "goal_status": goal_payload.goal_status,
         "test_status": test_payload.test_status,
+        "stop_reason": stop_reason,
+        "measured_keep": measured_keep,
         "artifact_dir": str(evidence_dir.resolve()),
         "summary_json": summary_json,
     }
@@ -2428,6 +2555,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_vaud.add_argument("--runner", default=None)
     p_vaud.add_argument("--llm-lane", default="AUTO")
     p_vaud.add_argument("--card-json", default=None)
+    p_vaud.add_argument("--max-attempts", type=int, default=2)
+    p_vaud.add_argument(
+        "--stop-reason",
+        default=None,
+        choices=list(VERIFY_STOP_REASONS),
+        help="Explicit STOP_REASON override (plateau|target|budget|abort|reviewed)",
+    )
     p_vaud.add_argument("--output-payload", default=None)
 
     p_ship = sub.add_parser("ship", help="0-LLM deterministic merge, worktree cleanup, and note")

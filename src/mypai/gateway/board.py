@@ -75,6 +75,11 @@ from mypai.gateway.ui_surface import (
     build_evidence_pack_surface,
     parse_ui_surface,
 )
+from mypai.gateway.work_redact import (
+    redact_card_fields,
+    redact_text,
+    should_redact_card,
+)
 
 if TYPE_CHECKING:
     from mypai.gateway.channels.base import ChannelAdapter
@@ -912,33 +917,52 @@ class BoardService:
         except ValueError as exc:
             raise BoardError(str(exc), status_code=422) from exc
 
+        redacted = redact_card_fields(
+            privacy_scope=req.privacy_scope,
+            stage_routes=routes,
+            title=req.title,
+            description=req.description,
+            repo_path=req.repo_path,
+            metadata=dict(req.metadata),
+        )
+        effective_title = (redacted.title or req.title).strip()
+        effective_description = (redacted.description or req.description).strip()
+        effective_repo_path = redacted.repo_path
+        effective_metadata = (
+            dict(redacted.metadata) if redacted.metadata is not None else dict(req.metadata)
+        )
+        redacted_categories = sorted(set(req.redacted_categories) | set(redacted.categories))
+
         card_id = new_work_card_id()
         row = await self._db.create_board_card(
             card_id=card_id,
-            title=req.title,
-            description=req.description,
+            title=effective_title,
+            description=effective_description,
             source=req.source,
             privacy_scope=req.privacy_scope,
             stage_routes=routes.model_dump(mode="json"),
             status=req.status,
             priority=req.priority,
             risk_level=req.risk_level,
-            repo_path=req.repo_path,
+            repo_path=effective_repo_path,
             idempotency_key=req.idempotency_key,
-            metadata=dict(req.metadata),
+            metadata=effective_metadata,
         )
+        created_event_payload: dict[str, Any] = {
+            "source": req.source,
+            "privacy_scope": req.privacy_scope,
+            "stage_routes": routes.model_dump(mode="json"),
+            "status": req.status,
+            "priority": req.priority,
+            "risk_level": req.risk_level,
+        }
+        if redacted_categories:
+            created_event_payload["redacted_categories"] = redacted_categories
         await self._record_event(
             card_id,
             actor=actor,
             event_type="card_created",
-            payload={
-                "source": req.source,
-                "privacy_scope": req.privacy_scope,
-                "stage_routes": routes.model_dump(mode="json"),
-                "status": req.status,
-                "priority": req.priority,
-                "risk_level": req.risk_level,
-            },
+            payload=created_event_payload,
         )
         self._publish(
             {
@@ -999,15 +1023,41 @@ class BoardService:
             merged_meta.update(req.metadata)
             updates["metadata"] = merged_meta
 
+        scope = _card_privacy_scope(row)
+        routes = _card_stage_routes(row, default_cloud_runner=self._cfg.board.default_cloud_runner)
+        redacted_categories: list[str] = []
+        if should_redact_card(scope, routes):
+            redacted = redact_card_fields(
+                privacy_scope=scope,
+                stage_routes=routes,
+                title=updates.get("title"),
+                description=updates.get("description"),
+                repo_path=updates.get("repo_path"),
+                metadata=updates.get("metadata"),
+            )
+            if "title" in updates and redacted.title is not None:
+                updates["title"] = redacted.title.strip()
+            if "description" in updates and redacted.description is not None:
+                updates["description"] = redacted.description.strip()
+            if "repo_path" in updates:
+                updates["repo_path"] = redacted.repo_path
+            if "metadata" in updates and redacted.metadata is not None:
+                updates["metadata"] = redacted.metadata
+            if redacted.categories:
+                redacted_categories = list(redacted.categories)
+
         updated = await self._db.update_board_card(card_id, updates)
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
+        patch_event_payload: dict[str, Any] = {"fields": sorted(updates.keys())}
+        if redacted_categories:
+            patch_event_payload["redacted_categories"] = redacted_categories
         await self._record_event(
             card_id,
             actor=actor,
             event_type="card_patched",
-            payload={"fields": sorted(updates.keys())},
+            payload=patch_event_payload,
         )
         self._publish(
             {
@@ -1083,9 +1133,35 @@ class BoardService:
         if req.priority is not None:
             updates["priority"] = int(req.priority)
 
+        spec_row = dict(row)
+        promote_redacted_categories: list[str] = []
+        if should_redact_card(target_scope, target_routes):
+            redacted = redact_card_fields(
+                privacy_scope=target_scope,
+                stage_routes=target_routes,
+                title=str(row.get("title") or ""),
+                description=str(row.get("description") or ""),
+                repo_path=row.get("repo_path"),
+                metadata=dict(row.get("metadata") or {}),
+            )
+            if redacted.redacted:
+                if redacted.title is not None:
+                    updates["title"] = redacted.title.strip()
+                    spec_row["title"] = updates["title"]
+                if redacted.description is not None:
+                    updates["description"] = redacted.description.strip()
+                    spec_row["description"] = updates["description"]
+                if redacted.repo_path != row.get("repo_path"):
+                    updates["repo_path"] = redacted.repo_path
+                    spec_row["repo_path"] = redacted.repo_path
+                if redacted.metadata is not None:
+                    updates["metadata"] = redacted.metadata
+                    spec_row["metadata"] = redacted.metadata
+                promote_redacted_categories = list(redacted.categories)
+
         if target_scope != old_scope:
             self._copy_card_spec_for_scope_change(
-                row,
+                spec_row,
                 from_scope=old_scope,
                 to_scope=target_scope,
                 stage_routes=target_routes,
@@ -1095,16 +1171,19 @@ class BoardService:
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
+        promote_payload: dict[str, Any] = {
+            "from_privacy_scope": old_scope,
+            "to_privacy_scope": target_scope,
+            "stage_routes": target_routes.model_dump(mode="json"),
+            "priority": updated["priority"],
+        }
+        if promote_redacted_categories:
+            promote_payload["redacted_categories"] = promote_redacted_categories
         await self._record_event(
             card_id,
             actor=actor,
             event_type="card_promoted",
-            payload={
-                "from_privacy_scope": old_scope,
-                "to_privacy_scope": target_scope,
-                "stage_routes": target_routes.model_dump(mode="json"),
-                "priority": updated["priority"],
-            },
+            payload=promote_payload,
         )
         await self._settle_board_gate_informs(card_id, gates=("idea_promote",), actor=actor)
         self._publish(
@@ -1323,10 +1402,18 @@ class BoardService:
             next_status = "backlog"
             next_plan_approved = False
 
+        effective_feedback = req.feedback
+        card_scope = _card_privacy_scope(row)
+        card_routes = _card_stage_routes(
+            row, default_cloud_runner=self._cfg.board.default_cloud_runner
+        )
+        if should_redact_card(card_scope, card_routes):
+            effective_feedback = redact_text(req.feedback).text
+
         entry = BoardRevisionEntry(
             revision_no=next_revision_no,
             kind=req.kind,
-            feedback=req.feedback,
+            feedback=effective_feedback,
             target_stage=target_stage,
             requested_by=actor,
             base_commit_sha=row.get("build_commit_sha") or row.get("base_commit_sha"),
@@ -1342,11 +1429,11 @@ class BoardService:
                 "actor": actor,
                 "kind": req.kind,
                 "revision_no": next_revision_no,
-                "feedback": req.feedback,
+                "feedback": effective_feedback,
                 "from_status": current_status,
             }
         )
-        meta["latest_feedback"] = req.feedback
+        meta["latest_feedback"] = effective_feedback
         meta["latest_revision"] = entry_dict
         meta["feedback_history"] = history[-20:]
 
@@ -1389,7 +1476,7 @@ class BoardService:
                 "target_stage": target_stage,
                 "skip_replan": bool(req.skip_replan),
                 "to_status": next_status,
-                "feedback": req.feedback,
+                "feedback": effective_feedback,
             },
         )
         await self._settle_board_gate_informs(
@@ -1661,9 +1748,35 @@ class BoardService:
             "privacy_scope": new_scope,
             "stage_routes": new_routes.model_dump(mode="json"),
         }
+        spec_row = dict(row)
+        scope_redacted_categories: list[str] = []
+        if should_redact_card(new_scope, new_routes):
+            redacted = redact_card_fields(
+                privacy_scope=new_scope,
+                stage_routes=new_routes,
+                title=str(row.get("title") or ""),
+                description=str(row.get("description") or ""),
+                repo_path=row.get("repo_path"),
+                metadata=dict(row.get("metadata") or {}),
+            )
+            if redacted.redacted:
+                if redacted.title is not None:
+                    updates["title"] = redacted.title.strip()
+                    spec_row["title"] = updates["title"]
+                if redacted.description is not None:
+                    updates["description"] = redacted.description.strip()
+                    spec_row["description"] = updates["description"]
+                if redacted.repo_path != row.get("repo_path"):
+                    updates["repo_path"] = redacted.repo_path
+                    spec_row["repo_path"] = redacted.repo_path
+                if redacted.metadata is not None:
+                    updates["metadata"] = redacted.metadata
+                    spec_row["metadata"] = redacted.metadata
+                scope_redacted_categories = list(redacted.categories)
+
         if new_scope != old_scope:
             self._copy_card_spec_for_scope_change(
-                row,
+                spec_row,
                 from_scope=old_scope,
                 to_scope=new_scope,
                 stage_routes=new_routes,
@@ -1675,16 +1788,19 @@ class BoardService:
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
+        scope_event_payload: dict[str, Any] = {
+            "from_privacy_scope": old_scope,
+            "to_privacy_scope": new_scope,
+            "stage_routes": new_routes.model_dump(mode="json"),
+            "confirm_downgrade": bool(req.confirm_downgrade),
+        }
+        if scope_redacted_categories:
+            scope_event_payload["redacted_categories"] = scope_redacted_categories
         await self._record_event(
             card_id,
             actor=actor,
             event_type="privacy_scope_changed",
-            payload={
-                "from_privacy_scope": old_scope,
-                "to_privacy_scope": new_scope,
-                "stage_routes": new_routes.model_dump(mode="json"),
-                "confirm_downgrade": bool(req.confirm_downgrade),
-            },
+            payload=scope_event_payload,
         )
         self._publish(
             {
@@ -1732,6 +1848,19 @@ class BoardService:
                 target_updates, event_payload = validate_and_compute_board_merge(source, target)
             except BoardMergeConflictError as exc:
                 raise BoardConflictError(str(exc)) from exc
+            merged_scope = _card_privacy_scope(target)
+            merged_routes = _card_stage_routes(
+                target, default_cloud_runner=self._cfg.board.default_cloud_runner
+            )
+            if should_redact_card(merged_scope, merged_routes):
+                redacted_merge = redact_card_fields(
+                    privacy_scope=merged_scope,
+                    stage_routes=merged_routes,
+                    description=str(target_updates.get("description") or ""),
+                )
+                if redacted_merge.redacted and redacted_merge.description is not None:
+                    target_updates["description"] = redacted_merge.description.strip()
+                    event_payload["redacted_categories"] = list(redacted_merge.categories)
             updated = await self._db.update_board_card(target_id, target_updates)
             if updated is None:
                 raise BoardNotFoundError(f"Work Board card not found: {target_id}")
@@ -1742,6 +1871,51 @@ class BoardService:
                 payload=event_payload,
             )
             await self._db.delete_board_card(source_id)
+
+        # Ensure write-boundary redaction also covers atomic DB merges on non-private/hybrid cards.
+        post_scope = _card_privacy_scope(updated)
+        post_routes = _card_stage_routes(
+            updated, default_cloud_runner=self._cfg.board.default_cloud_runner
+        )
+        if should_redact_card(post_scope, post_routes):
+            post_redacted = redact_card_fields(
+                privacy_scope=post_scope,
+                stage_routes=post_routes,
+                title=str(updated.get("title") or ""),
+                description=str(updated.get("description") or ""),
+                repo_path=updated.get("repo_path"),
+                metadata=dict(updated.get("metadata") or {}),
+            )
+            if post_redacted.redacted:
+                redacted_updates: dict[str, Any] = {}
+                if post_redacted.title is not None and post_redacted.title.strip() != updated.get(
+                    "title"
+                ):
+                    redacted_updates["title"] = post_redacted.title.strip()
+                if (
+                    post_redacted.description is not None
+                    and post_redacted.description.strip() != updated.get("description")
+                ):
+                    redacted_updates["description"] = post_redacted.description.strip()
+                if post_redacted.repo_path != updated.get("repo_path"):
+                    redacted_updates["repo_path"] = post_redacted.repo_path
+                if post_redacted.metadata is not None and post_redacted.metadata != dict(
+                    updated.get("metadata") or {}
+                ):
+                    redacted_updates["metadata"] = post_redacted.metadata
+                if redacted_updates:
+                    scrubbed = await self._db.update_board_card(target_id, redacted_updates)
+                    if scrubbed is not None:
+                        updated = scrubbed
+                    await self._record_event(
+                        target_id,
+                        actor=actor,
+                        event_type="work_redacted",
+                        payload={
+                            "source_id": source_id,
+                            "redacted_categories": list(post_redacted.categories),
+                        },
+                    )
 
         await self._settle_board_gate_informs(source_id, actor=actor)
         self._publish(

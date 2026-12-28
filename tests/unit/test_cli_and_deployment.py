@@ -657,3 +657,13 @@ def test_zero_legacy_principal_source_or_notify_refs_in_callers() -> None:
                     if needle in line:
                         violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {needle!r}")
     assert violations == [], "Legacy Phase 7 caller refs found:\n" + "\n".join(violations)
+
+
+def test_claude_shim_retired_from_repo_and_deployment() -> None:
+    """Phase 21 Wave 3: bin/claude-shim and src/mypai/cli/claude_shim.py are retired cleanly."""
+    assert not (REPO_ROOT / "bin" / "claude-shim").exists()
+    assert not (REPO_ROOT / "src" / "mypai" / "cli" / "claude_shim.py").exists()
+    assert not (REPO_ROOT / "tests" / "unit" / "test_claude_shim.py").exists()
+    mypai_yml = (REPO_ROOT / "mypai.yml").read_text(encoding="utf-8")
+    assert "claude-shim" not in mypai_yml
+    assert "claude_shim" not in mypai_yml

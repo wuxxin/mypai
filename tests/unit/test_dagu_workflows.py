@@ -363,6 +363,7 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
         ("morning-brief.yaml", []),
         ("evening-review.yaml", []),
         ("lifeos-security-hygiene.yaml", []),
+        ("hillclimb-local.yaml", ["--", "TARGET=prompt-tuning", "BUDGET=3"]),
     ]
     import os
 
@@ -433,3 +434,54 @@ def test_phase20_dag_hygiene_strata_purge_and_omp_prompt_guards() -> None:
     for agent_name in ("scout.md", "security-reviewer.md", "writer.md"):
         agent_text = (REPO_ROOT / "omp" / "agent" / "agents" / agent_name).read_text("utf-8")
         assert "NEVER attempt to call `bash`" in agent_text
+
+
+def test_hillclimb_local_dag_and_verify_stop_reasons() -> None:
+    """Wave 3: bounded local hillclimb-local DAG + verify-* STOP_REASONS without Assay coupling."""
+    hc_path = DAGS_DIR / "hillclimb-local.yaml"
+    assert hc_path.is_file()
+    hc_doc = _load_yaml(hc_path)
+    hc_text = hc_path.read_text(encoding="utf-8")
+
+    assert hc_doc.get("queue") == "exec-local"
+    ws = hc_doc.get("worker_selector") or {}
+    assert ws.get("lane") == "local"
+    assert str(ws.get("lifeos")).lower() == "true"
+    assert ws.get("tier") == "exec"
+    assert (hc_doc.get("handler_on") or {}).get("failure") is None
+
+    param_names = {
+        next(iter(p.keys())) for p in (hc_doc.get("params") or []) if isinstance(p, dict) and p
+    }
+    assert {"BUDGET", "TARGET", "EXPERIMENT_DIR"}.issubset(param_names)
+
+    steps = _steps_by_key(hc_doc)
+    assert {
+        "survey",
+        "start_climb",
+        "exp_measure",
+        "plateau_check",
+        "close_climb",
+        "submit_approval",
+    } <= set(steps.keys())
+    assert "HillClimb.ts" in hc_text
+    assert "--budget" in hc_text
+    assert "plateau" in hc_text
+    assert "close" in hc_text
+    assert "principal-approval" in hc_text
+    assert "MYPAI_GATEWAY_TOKEN" in hc_text
+    # Standard WK-* Work Board cards stay strictly decoupled from HillClimb/Assay
+    assert "board-stage" not in hc_text
+    assert "WK-" not in hc_text
+
+    for verify_name in ("verify-local.yaml", "verify-cloud.yaml"):
+        v_doc = _load_yaml(DAGS_DIR / verify_name)
+        v_text = (DAGS_DIR / verify_name).read_text(encoding="utf-8")
+        v_params = {
+            next(iter(p.keys())) for p in (v_doc.get("params") or []) if isinstance(p, dict) and p
+        }
+        assert {"MAX_ATTEMPTS", "STOP_REASON"}.issubset(v_params)
+        assert "--max-attempts" in v_text
+        assert "--stop-reason" in v_text
+        assert "HillClimb.ts" not in v_text
+        assert "EvalRunner.ts" not in v_text

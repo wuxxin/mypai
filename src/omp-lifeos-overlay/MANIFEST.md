@@ -1,16 +1,16 @@
 # omp-lifeos-overlay — local divergence record
 
-**Generated:** 2026-11-16 · **Updated:** 2026-12-24 (Phase 19 Track T4: added WellTrack-compatible `(Bio)-Feedback` journal CLI `LIFEOS/TOOLS/BioFeedback.ts` + `skills/BioFeedback/SKILL.md`; Post-Phase 16: kernel-isolated Pulse auth `LIFEOS/PULSE/lib/pulse-auth.ts` + 4-line `pulse.ts` gate, Vigil MyPAI adapters `LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts` + hook-ins in `services`/`services_exit`/`workflows`, Pulse Workflows v2 read-only `lifeos-*` Dagu projection `LIFEOS/PULSE/modules/lib/DaguWorkflows.ts` + `modules/workflows.ts`, `Doctor.ts` local `:21080` voice probe, and `State.ts --note <text>` verbatim note flag) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
+**Generated:** 2026-11-16 · **Updated:** 2026-12-28 (Phase 21 Wave 3 Track 2: added host-owned 3-format `TranscriptSource` adapter `LIFEOS/TOOLS/lib/TranscriptSource.ts` preferring native `omp` JSONL sessions over `claude`/`agy` fallbacks; replaced stock `LIFEOS/TOOLS/Inference.ts` `claude` CLI spawning with slim direct `local-router` `:21080/v1/chat/completions` overlay preserving single-slot admission, `haiku -> tiny` offload, and explicit `max_tokens` budgets; retired `bin/claude-shim`; documented Pulse deduplication behind Gateway `/pulse/*`) · **Against stock:** `danielmiessler/LifeOS` `v10.0.311.1` (`0a2eed36362107f3a7f15125b4056d901691f070`) · **Live tree:** `~/.claude` (= `~/.omp`)
 
 Shadow copy of the source-level divergences this host owns — nothing generated, rendered, merged, or duplicated from a canonical in-repo file. Verified and maintained with `tools/lifeos-diff.ts` + `tools/lifeos-overlay.ts` against `canonical-manifest.sha256.json` (4,304 canonical files at `v10.0.311.1` `0a2eed363621`, verified in ~120ms without keeping an upstream checkout on disk).
 
 ---
 
-## Inventory Summary (48 overlay files: 13 host-owned + 35 shadowed stock)
+## Inventory Summary (49 overlay files: 14 host-owned + 35 shadowed stock)
 
-Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay suites (`overlay-tools`, `transcribe`, `State.signed`, `secret-canary`, `eval-runner`, `project-persona`, `pulse-auth`, `mypai-vigil-workflows`, `doctor-voice`) alongside `src/omp-extensions/tests/`; `make overlay-test` runs all suites in `tests/` (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
+Behavior suites live in `tests/`: `make bridge-test` runs all 10 hermetic overlay suites (`overlay-tools`, `transcribe`, `State.signed`, `secret-canary`, `eval-runner`, `project-persona`, `pulse-auth`, `mypai-vigil-workflows`, `doctor-voice`, `transcript-source-inference`) alongside `src/omp-extensions/tests/`; `make overlay-test` runs all suites in `tests/` (and supports `LIFEOS_OVERLAY_TEST_LIVE=1` against the live tree).
 
-### Host-Owned Modular Helpers & Intents (13 files — zero upstream merge conflicts)
+### Host-Owned Modular Helpers & Intents (14 files — zero upstream merge conflicts)
 
 - `LIFEOS/PULSE/VoiceServer/local-speech.ts` — zero-dependency modular local TTS helper (`Bun.TOML.parse` + native `fetch`): reads `[voice]` overrides directly from `LIFEOS/USER/CONFIG/PULSE.user.toml` (keeping voice config overrides out of `LIFEOS/PULSE/pulse.ts`), resolves canonical `LOCAL_ROUTER_BASE_URL` → `OPENAI_BASE_URL` → `http://localhost:21080/v1`, synthesizes WAV via OpenAI-compatible local `/audio/speech` (default model `tts`, `speech_voice`, `speech_speed`), and defines PipeWire-verified Linux player order (`pw-play` → `paplay` → `ffplay`).
 - `LIFEOS/TOOLS/lib/LocalTranscribe.ts` — modular local Whisper STT helper (`http://localhost:21080/v1`, `whisper-1`, Bun native `fetch` + `FormData`, zero `openai` SDK dependency, full v10 ISO-639-1 `--language` validation).
@@ -25,6 +25,7 @@ Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay
 - `LIFEOS/PULSE/modules/lib/DaguWorkflows.ts` — read-only Pulse Workflows v2 projection for `lifeos-*` Dagu DAGs via Gateway `GET /v1/workflows/dags?prefix=lifeos-` (`inventory`, `summary`, `activity`, `live`, and HTTP `403` read-only write guard).
 - `LIFEOS/TOOLS/BioFeedback.ts` — WellTrack-compatible Body/Pain journal (`$LIFEOS_CWD/USER/STATE/body.jsonl` + derived `body-current.json`, `05:00` day boundary, `0–5` intensity scale with explicit `0 Pain-Free` distinct from no entry, all 43 canonical front/back `body_part` IDs, lossless `export-welltrack`) and on-demand A2UI `a2ui/0.8` `principal-ask` check-in CLI (`checkin`) that delegates Mind/Mood (`-3..+3`, no zero) strictly to `State.ts`.
 - `skills/BioFeedback/SKILL.md` — host-owned `(Bio)-Feedback` LifeOS skill documenting unified Mind/Mood + WellTrack Body/Pain capture, English UI labels, and A2UI check-in triggers.
+- `LIFEOS/TOOLS/lib/TranscriptSource.ts` — host-owned unified 3-format session transcript adapter (`omp` native JSONL sessions primary, `claude` JSONL mirrors and `agy` transcripts fallback, deduplicated by `sessionId`) providing normalized projections for `SessionHarvester`, `LearningPatternSynthesis`, and `VelocityAgents`.
 
 ### Hooks (3 shadowed stock files — down from 4)
 
@@ -55,7 +56,7 @@ Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay
 - `LIFEOS/TOOLS/AgentJob.ts` — rebased onto v10.0.311.1; 2-line `env.LIFEOS_BRIDGE = "1"` opt-in for durable work.
 - `LIFEOS/TOOLS/HarvestExecutor.ts` — rebased onto v10.0.311.1; 3-line `process.env.LIFEOS_BRIDGE = "1"` opt-in.
 - `LIFEOS/TOOLS/MemoryReviewer.ts` — rebased onto v10.0.311.1; `process.env.LIFEOS_BRIDGE = "1"` + `loadReviewModel()` (`USER/CONFIG/memory-review.json` `review_model` pin) wired to all three `inferenceCall` sites (initial, parse-retry, and v10 consolidation-retry).
-- `LIFEOS/TOOLS/Inference.ts` — rebased onto v10.0.311.1; 4-line exact-match `verifyExecutedModel()` guard so deliberate concrete pins (`provider/<id>`) do not log false downgrades.
+- `LIFEOS/TOOLS/Inference.ts` — slim MyPAI overlay calling loopback `local-router` (`http://127.0.0.1:21080/v1/chat/completions`) directly via Bun `fetch` with zero `claude` CLI / `claude-shim` spawning; preserves `ModelSlots.withModelSlot` single-slot admission, logical role aliasing (`low`/`haiku` → `tiny`, default → `chat`), explicit bounded `max_tokens` budgets (`1024`/`2048`/`4096`/`8192`), loopback SSRF guard, and `LIFEOS_INFERENCE_DISABLED` kill switch.
 - `skills/Prioritize/Tools/Prioritize.ts` — rebased onto v10.0.311.1; drops hardcoded `vendor: "openai", allowVendorFallback: false` in favor of `Inference.ts`'s vendor chain plus optional `cfg.vendor` pin, and attaches `pulseAuthHeaders()` when calling Pulse `:31337`.
 
 ### Local STT Transcription (2 shadowed stock files)
@@ -116,6 +117,17 @@ Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay
    - **Adopt:** `BashRewrite.hook.ts`'s `permissionDecision: "deny"` for slow recursive `grep`/`find` works natively via `OmpHooksBridge.ts`; `MEMORY/STATVS/` is now excluded in `DataHomeGitignore.ts` so gitleaks pre-commit stays green; `SecretCanary.ts` can be scheduled periodically to verify zero secret leakage across doors.
 6. **Defer / Skip (Not applicable to this single-host local Linux/omp setup):**
    - `FLEET` / Skiff remote macOS VMs, `RELAY` iMessage/Linq worker, ElevenLabs cloud TTS (replaced by local `:21080` Kokoro via `local-speech.ts`), `Fal` hosted media skill (MyPAI prefers local `:21080` media via `mypai-mcp`), and `SubagentRules.hook.ts` / `BashRewrite` `updatedInput` (accepted `omp` bridge gaps; covered by `omp` agent definitions and `LIFEOS_OMP_APPEND_SYSTEM.md`).
+
+---
+
+## Pulse Deduplication Notes (Phase 21 Reconciliation)
+
+Pulse (`:31337`) is fronted behind `mypai-gateway`'s single-origin cookie-only reverse proxy (`/pulse/*`, rejecting Bearer/cloud requests with HTTP `401` and injecting `X-Pulse-Token` server-side):
+
+- **Kept in Pulse (unique LifeOS judgment & state modules):** `telos`, `assay`, `hillclimb`, `errata`, `upgrades`, `socrates`, `vera`, `replay`, `ledger`, `hypotheses`, `gauntlet`, `vigil`, `ask`, and `/hooks/{skill,agent}-guard`.
+- **Deduplicated / owned solely by `mypai-gateway`:** Work Board (`#/board`, `WK-*` Postgres SSOT — adopting `OpenLoops` and `WorkRedact` into `src/mypai/gateway/` while retiring LifeOS's GitHub-Issues board and Pulse `/api/work`), Sessions & Telemetry (`#/sessions` + 2-year ISO-week rollups), Unified Chat & Attention (`#/chat`, `/v1/informs`, `/v1/approvals`, `/v1/asks`), Audio/Voice (`/v1/media/*` + Quake Audio Dock), and UI Auth (Gateway cookie session).
+- **Retired upstream routes (not used on this Linux/MyPAI host):** `/notify*`, `/voice/*`, `/auth/login` (superseded by Gateway `/pulse/*` proxy), `/api/work`, `/api/siri/*`, `/api/voicellm/live/*`, and macOS `VoiceReceiver`.
+- **Bounded Local HillClimbing:** Exposed via `workflows/dagu/dags/hillclimb-local.yaml` (`exec-local`, `lifeos=true`, bounded `BUDGET`/`TARGET`/`EXPERIMENT_DIR`, submitting winning held diffs as Gateway `AP-` approvals) while keeping standard `WK-*` Work Board cards free of Assay coupling (adopting only measured-keep + explicit `STOP_REASONS`: `plateau|target|budget|abort|reviewed`).
 
 ---
 
