@@ -740,7 +740,14 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 return JSONResponse({"error": "Inform service not configured"}, status_code=503)
             if not req_id:
                 return JSONResponse({"error": "inform_id is required"}, status_code=422)
-            updated = await ctx.informs.mark_read(req_id, read_channel="ui", actor="ui")
+            silent_flag = bool(body.get("silent", False))
+            read_ch = str(body.get("source_channel") or "webui").strip() or "webui"
+            updated = await ctx.informs.mark_read(
+                req_id,
+                read_channel="gnome-webview" if read_ch == "gnome-webview" else "webui",
+                actor="ui",
+                silent=silent_flag,
+            )
             if updated is None:
                 return JSONResponse({"error": "Inform not found"}, status_code=404)
             await ctx.log_ui_mutation(action, f"marked inform {req_id} read", {"inform_id": req_id})

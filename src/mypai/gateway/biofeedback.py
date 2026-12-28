@@ -899,12 +899,76 @@ async def spawn_biofeedback_checkin(
         return False, f"Failed to start BioFeedback check-in: {exc}"
 
 
+def build_biofeedback_checkin_surface() -> dict[str, Any]:
+    """Build a canonical A2UI ``a2ui/0.8`` form surface for on-demand ``(Bio)-Feedback`` check-ins."""
+    mood_options = [
+        {"value": "-3", "label": "-3 (Very Low)"},
+        {"value": "-2", "label": "-2 (Low)"},
+        {"value": "-1", "label": "-1 (Slightly Low)"},
+        {"value": "+1", "label": "+1 (Slightly High)"},
+        {"value": "+2", "label": "+2 (High)"},
+        {"value": "+3", "label": "+3 (Very High)"},
+    ]
+    pain_options = [
+        {"value": str(lvl), "label": f"{lvl} — {lbl}"}
+        for lvl, lbl in sorted(PAIN_LEVEL_LABELS.items())
+    ]
+    components: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": "Quick Mind & Body check-in (zero-excluded -3..+3 mood scale; 0..5 WellTrack pain).",
+        },
+    ]
+    for code, (label, _staleness_h) in MIND_DIMENSION_SPECS.items():
+        components.append(
+            {
+                "type": "choice_group",
+                "id": f"mind_{code.lower()}",
+                "label": f"{label} ({code})",
+                "options": mood_options,
+                "allow_multiple": False,
+                "required": False,
+            }
+        )
+    components.append(
+        {
+            "type": "choice_group",
+            "id": "body_pain_level",
+            "label": "Body / Pain Level",
+            "options": pain_options,
+            "allow_multiple": False,
+            "required": False,
+        }
+    )
+    components.append(
+        {
+            "type": "text_input",
+            "id": "note",
+            "label": "Optional Note",
+            "placeholder": "Any context, trigger, or body region...",
+            "multiline": True,
+            "required": False,
+        }
+    )
+    return {
+        "version": "a2ui/0.8",
+        "surface_id": "biofeedback-checkin",
+        "title": "(Bio)-Feedback Check-In",
+        "components": components,
+        "actions": [
+            {"id": "submit", "label": "Save Check-In", "style": "primary"},
+            {"id": "cancel", "label": "Skip", "style": "secondary"},
+        ],
+    }
+
+
 __all__ = [
     "MIND_DIMENSION_SPECS",
     "PAIN_LEVEL_LABELS",
     "WELLTRACK_BODY_PARTS",
     "BioFeedbackSnapshotReader",
     "body_part_label",
+    "build_biofeedback_checkin_surface",
     "compute_welltrack_day",
     "format_pain_level",
     "pain_level_label",

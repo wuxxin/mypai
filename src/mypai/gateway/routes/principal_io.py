@@ -548,6 +548,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             inform_id,
             read_channel=body.read_channel,
             actor=body.actor,
+            silent=body.silent,
         )
         if updated is None:
             return JSONResponse({"error": "Not found"}, status_code=404)

@@ -18,10 +18,20 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from mypai.feedback_queue import (
+    FeedbackQueue,
+    FeedbackSurface,
+    contains_private_path_cue,
+)
 from mypai.gateway.approvals import (
     dagu_run_url,
     format_approval_badge,
     format_approval_outcome,
+)
+from mypai.gateway.biofeedback import (
+    build_biofeedback_checkin_surface,
+    resolve_biofeedback_tool_path,
+    spawn_biofeedback_checkin,
 )
 from mypai.gateway.board import BoardError, BoardService
 from mypai.gateway.board_schemas import (
@@ -31,6 +41,7 @@ from mypai.gateway.board_schemas import (
     BoardPromoteRequest,
     BoardRequestChangesRequest,
 )
+from mypai.gateway.chat_memory import STATE_KEY_FRICTION_CAPTURE
 from mypai.gateway.config import GatewayConfig, RoutingMode, parse_idle_duration
 from mypai.gateway.ids import (
     PREFIX_APPROVAL,
@@ -68,9 +79,12 @@ _PRINCIPAL_PRIVILEGED_COMMANDS: frozenset[str] = frozenset(
         "/close",
         "/abort",
         "/queue",
+        "/wish",
+        "/bio",
     }
 )
 _BOARD_READONLY_SUBCOMMANDS: frozenset[str] = frozenset({"", "list", "status"})
+_KEYCAP_DIGITS: tuple[str, ...] = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣")
 
 SLASH_COMMANDS: list[SlashCommandSpec] = [
     SlashCommandSpec(
@@ -82,9 +96,23 @@ SLASH_COMMANDS: list[SlashCommandSpec] = [
     ),
     SlashCommandSpec(
         name="/status",
-        aliases=[],
+        aliases=["/update"],
         usage="/status",
-        summary="Show live Gateway, inference, routing, and session status ribbon",
+        summary="Show concise digest of waiting approvals, board gates, questions, unread notices & live status (alias: /update)",
+        category="general",
+    ),
+    SlashCommandSpec(
+        name="/wish",
+        aliases=[],
+        usage="/wish <note>",
+        summary="File a FB-<uuidv7> UI wish into the shared Wish Queue",
+        category="general",
+    ),
+    SlashCommandSpec(
+        name="/bio",
+        aliases=[],
+        usage="/bio",
+        summary="Trigger an on-demand (Bio)-Feedback check-in (AK- A2UI form)",
         category="general",
     ),
     SlashCommandSpec(
@@ -123,6 +151,13 @@ SLASH_COMMANDS: list[SlashCommandSpec] = [
         category="session",
     ),
     SlashCommandSpec(
+        name="/friction",
+        aliases=[],
+        usage="/friction [on|off]",
+        summary="Inspect or toggle session Friction & Issue capture into Work Board ideas",
+        category="session",
+    ),
+    SlashCommandSpec(
         name="/approvals",
         aliases=[],
         usage="/approvals",
@@ -132,8 +167,8 @@ SLASH_COMMANDS: list[SlashCommandSpec] = [
     SlashCommandSpec(
         name="/ok",
         aliases=["/approve"],
-        usage="/ok <id> [note]",
-        summary="Approve a pending approval by short handle or AP-ID",
+        usage="/approve [id] [note]",
+        summary="Step through waiting AP- & Work Board gates (0 args) or approve by ID (alias: /ok)",
         category="decisions",
     ),
     SlashCommandSpec(
@@ -141,6 +176,13 @@ SLASH_COMMANDS: list[SlashCommandSpec] = [
         aliases=["/deny"],
         usage="/no <id> [note]",
         summary="Deny a pending approval by short handle or AP-ID",
+        category="decisions",
+    ),
+    SlashCommandSpec(
+        name="/askme",
+        aliases=[],
+        usage="/askme",
+        summary="Step through waiting Principal questions (AK-) one-by-one",
         category="decisions",
     ),
     SlashCommandSpec(
@@ -285,8 +327,10 @@ class SlashCommandEnv:
     workflows: Any = None
     board: Any = None
     event_bus: Any = None
+    biofeedback: Any = None
+    feedback_queue: FeedbackQueue | None = None
     surface: SlashCommandSurface = "ui"
-    source_channel: str = "ui"
+    source_channel: str = "webui"
     principal_verified: bool = False
     mesh_peers_reader: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
     mesh_pusher: Callable[[int, str], Awaitable[dict[str, Any] | None]] | None = None
@@ -316,6 +360,7 @@ class SlashCommandEnv:
             workflows=ctx.workflows,
             board=ctx.board,
             event_bus=ctx.event_bus,
+            biofeedback=ctx.biofeedback,
             surface=surface,
             source_channel=source_channel,
             principal_verified=principal_verified,
@@ -341,8 +386,10 @@ class SlashCommandEnv:
             workflows=getattr(router, "_workflows", None),
             board=board if isinstance(board, BoardService) else board,
             event_bus=getattr(router, "_event_bus", None),
+            biofeedback=getattr(router, "_biofeedback", None),
+            feedback_queue=getattr(router, "_feedback_queue", None),
             surface="signal",
-            source_channel="messenger",
+            source_channel="signal",
             principal_verified=True,
             mesh_peers_reader=raw_reader if callable(raw_reader) else None,
             event_logger=raw_logger if callable(raw_logger) else None,
@@ -955,12 +1002,35 @@ async def _cmd_status(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandR
         bullets.append(f"• **Approvals:** {len(open_approvals)}")
         for ap in open_approvals[:5]:
             bullets.append(f"  • `{format_approval_badge(ap)}` {ap['title']}")
+    board_gates: list[dict[str, Any]] = []
+    if env.board is not None and hasattr(env.board, "board_summary"):
+        try:
+            b_sum = await env.board.board_summary()
+            for c in b_sum.get("cards") or []:
+                if c.get("needs_plan_approval"):
+                    board_gates.append({"gate": "PLAN REVIEW", **c})
+                elif c.get("status") == "review":
+                    board_gates.append({"gate": "VERIFY REVIEW", **c})
+        except Exception:
+            pass
+    if board_gates:
+        bullets.append(f"• **Board Gates:** {len(board_gates)}")
+        for g in board_gates[:5]:
+            bullets.append(
+                f"  • `{g.get('short_id') or short_handle(str(g.get('id', '')))}` "
+                f"[{g['gate']}] {g.get('title', '')}"
+            )
     if open_asks:
-        bullets.append(f"• **Asks:** {len(open_asks)}")
+        bullets.append(f"• **Questions:** {len(open_asks)}")
         for ak in open_asks[:5]:
             bullets.append(
                 f"  • `{short_handle(str(ak['id']))}` {str(ak.get('question', ''))[:100]}"
             )
+    if unread_informs:
+        bullets.append(f"• **Unread Notices:** {len(unread_informs)}")
+        for inf in unread_informs[:5]:
+            headline = str(inf.get("title") or inf.get("body") or "").strip().splitlines()[0][:90]
+            bullets.append(f"  • `{short_handle(str(inf['id']))}` {headline}")
     if active_wf:
         bullets.append(f"• **Active workflows:** {len(active_wf)}")
         for run in active_wf[:5]:
@@ -973,7 +1043,7 @@ async def _cmd_status(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandR
     status_msg = "\n\n".join(sections)
 
     actor_label = "Principal" if env.principal_verified else "API caller"
-    await env.log_event(f"{actor_label} ran `/status` -> {ribbon}")
+    await env.log_event(f"{actor_label} ran `{invoked_as}` -> {ribbon}")
     return SlashCommandResult(
         ok=True,
         command="/status",
@@ -982,7 +1052,13 @@ async def _cmd_status(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandR
         category="general",
         surface=env.surface,
         reply=status_msg,
-        data={"summary": status_summary},
+        data={
+            "summary": status_summary,
+            "approvals_count": len(open_approvals),
+            "board_gates_count": len(board_gates),
+            "asks_count": len(open_asks),
+            "unread_informs_count": len(unread_informs),
+        },
     )
 
 
@@ -1398,6 +1474,420 @@ async def _cmd_approvals(env: SlashCommandEnv, *, invoked_as: str) -> SlashComma
     )
 
 
+def format_approval_stepper_card(
+    item: dict[str, Any],
+    *,
+    index: int,
+    total: int,
+    dagu_base_url: str = "http://127.0.0.1:22085/dagu",
+) -> str:
+    """Format one card for the 0-arg ``/approve`` interactive stepper."""
+    step_tag = f"[{index + 1}/{total}]"
+    kind = str(item.get("stepper_kind") or "approval")
+    if kind in ("board_plan", "board_review"):
+        card = item["card"]
+        short_id = str(card.get("short_id") or short_handle(str(card.get("id") or "")))
+        gate_badge = "PLAN REVIEW" if kind == "board_plan" else "VERIFY REVIEW"
+        dot = "🟣" if kind == "board_plan" else "🔵"
+        lines = [f"{dot} **{step_tag} {short_id} · {gate_badge}** — {card.get('title', '')}"]
+        summary = str(card.get("plan_summary") or card.get("description") or "").strip()
+        if summary:
+            lines.append(summary[:320])
+        meta_bits = [f"Scope: `{card.get('privacy_scope', 'private_required')}`"]
+        if card.get("risk_level"):
+            meta_bits.append(f"Risk: `{card['risk_level']}`")
+        lines.append(" · ".join(meta_bits))
+        lines.append("*React 👍 Approve/Ship · 👎 Changes · 🔍 Plan/Diff · ⏸️ Park · ⏭️ Skip*")
+        return "\n\n".join(lines)
+
+    ap = item["approval"]
+    is_high = ap.get("risk") == "high"
+    dot = "🔴" if is_high else "🟡"
+    badge = format_approval_badge(ap)
+    lines = [f"{dot} **{step_tag} {badge}** {ap.get('title', '')}"]
+    summary = str(ap.get("summary") or "").strip()
+    if summary:
+        lines.append(summary[:360])
+    meta_bits = [f"Source: `{ap.get('source', 'api')}`"]
+    run_url = dagu_run_url(ap.get("callback_url"), dagu_base_url)
+    if run_url:
+        meta_bits.append(run_url)
+    lines.append(" · ".join(meta_bits))
+    lines.append("*React 👍 Approve · 👎 Deny · 🔍 Details · ⏭️ Skip*")
+    return "\n\n".join(lines)
+
+
+def format_ask_stepper_card(
+    ask: dict[str, Any],
+    *,
+    index: int,
+    total: int,
+) -> str:
+    """Format one waiting ``AK-`` question (or first focused A2UI field) for ``/askme``."""
+    step_tag = f"[{index + 1}/{total}]"
+    badge = short_handle(str(ask.get("id") or ""))
+    question = str(ask.get("question") or "").strip()
+    options: list[str] = list(ask.get("options") or [])
+    allow_multiple = bool(ask.get("allow_multiple"))
+    surface = ask.get("ui_surface")
+
+    lines = [f"❓ **{step_tag} {badge}** · {question}"]
+
+    if options:
+        opt_lines: list[str] = []
+        for idx, opt in enumerate(options[:9]):
+            keycap = _KEYCAP_DIGITS[idx] if idx < len(_KEYCAP_DIGITS) else f"{idx + 1}."
+            opt_lines.append(f"{keycap} {opt}")
+        lines.append("\n".join(opt_lines))
+        if allow_multiple:
+            lines.append('*Swipe-reply "1,2 <optional note>" to select, or react ⏭️ to skip*')
+        else:
+            lines.append(
+                '*React 1️⃣–4️⃣ to pick, swipe-reply "1 <note>" with a note, or react ⏭️ to skip*'
+            )
+    elif isinstance(surface, dict) and isinstance(surface.get("components"), list):
+        controls = [
+            c
+            for c in surface["components"]
+            if isinstance(c, dict)
+            and c.get("type") in ("choice_group", "text_input", "toggle", "slider")
+        ]
+        if controls:
+            first_ctrl = controls[0]
+            label = str(first_ctrl.get("label") or first_ctrl.get("id") or "Input")
+            lines.append(f"**Field 1/{len(controls)}:** {label}")
+            raw_opts = first_ctrl.get("options")
+            if isinstance(raw_opts, list) and raw_opts:
+                opt_lines = []
+                for idx, opt in enumerate(raw_opts[:6]):
+                    lbl = (
+                        opt.get("label", opt.get("value", ""))
+                        if isinstance(opt, dict)
+                        else str(opt)
+                    )
+                    keycap = _KEYCAP_DIGITS[idx] if idx < len(_KEYCAP_DIGITS) else f"{idx + 1}."
+                    opt_lines.append(f"{keycap} {lbl}")
+                lines.append("\n".join(opt_lines))
+        lines.append("*Swipe-reply with your answer, open WebUI form overlay, or react ⏭️ to skip*")
+    else:
+        lines.append("*Swipe-reply with your answer or react ⏭️ to skip*")
+
+    return "\n\n".join(lines)
+
+
+async def collect_pending_approval_stepper_items(env: SlashCommandEnv) -> list[dict[str, Any]]:
+    """Collect all waiting ``AP-`` approvals plus Work Board ``plan_review`` & ``ship_review`` gates."""
+    queue: list[dict[str, Any]] = []
+    if env.approvals is not None:
+        open_aps = (
+            await env.approvals.list_open_approvals()
+            if hasattr(env.approvals, "list_open_approvals")
+            else await env.approvals.list_active_pending()
+        )
+        for ap in open_aps:
+            queue.append(
+                {
+                    "stepper_kind": "approval",
+                    "target_kind": "approval",
+                    "target_id": str(ap["id"]),
+                    "approval": ap,
+                }
+            )
+    if env.board is not None and hasattr(env.board, "board_summary"):
+        try:
+            summary = await env.board.board_summary()
+            for card in summary.get("cards") or []:
+                if card.get("needs_plan_approval"):
+                    queue.append(
+                        {
+                            "stepper_kind": "board_plan",
+                            "target_kind": "board_card",
+                            "target_id": str(card["id"]),
+                            "card": card,
+                        }
+                    )
+                elif card.get("status") == "review":
+                    queue.append(
+                        {
+                            "stepper_kind": "board_review",
+                            "target_kind": "board_card",
+                            "target_id": str(card["id"]),
+                            "card": card,
+                        }
+                    )
+        except Exception:
+            log.debug("Could not collect board gates for /approve stepper", exc_info=True)
+    return queue
+
+
+async def _cmd_askme(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandResult:
+    if env.asks is None:
+        return SlashCommandResult(
+            ok=False,
+            command="/askme",
+            invoked_as=invoked_as,
+            args="",
+            category="decisions",
+            surface=env.surface,
+            reply="⚠️ **Questions** service is not configured on this gateway.",
+        )
+    open_asks = (
+        await env.asks.list_open_asks()
+        if hasattr(env.asks, "list_open_asks")
+        else await env.asks.list_asks(status="pending")
+    )
+    if not open_asks:
+        return SlashCommandResult(
+            ok=True,
+            command="/askme",
+            invoked_as=invoked_as,
+            args="",
+            category="decisions",
+            surface=env.surface,
+            reply="✅ **Questions** · none waiting.",
+            data={"stepper": "askme", "count": 0, "queue": []},
+        )
+    first = open_asks[0]
+    card_text = format_ask_stepper_card(first, index=0, total=len(open_asks))
+    return SlashCommandResult(
+        ok=True,
+        command="/askme",
+        invoked_as=invoked_as,
+        args="",
+        category="decisions",
+        surface=env.surface,
+        reply=card_text,
+        data={
+            "stepper": "askme",
+            "index": 0,
+            "count": len(open_asks),
+            "target_kind": "ask",
+            "target_id": str(first["id"]),
+            "ask": first,
+            "queue": [
+                {"stepper_kind": "ask", "target_kind": "ask", "target_id": str(a["id"]), "ask": a}
+                for a in open_asks
+            ],
+        },
+    )
+
+
+async def _cmd_wish(env: SlashCommandEnv, *, invoked_as: str, raw_args: str) -> SlashCommandResult:
+    note = raw_args.strip()
+    if not note:
+        return SlashCommandResult(
+            ok=False,
+            command="/wish",
+            invoked_as=invoked_as,
+            args="",
+            category="general",
+            surface=env.surface,
+            reply="⚠️ **Usage** · `/wish <note>` (files a `FB-` UI wish into the shared Wish Queue)",
+        )
+    if contains_private_path_cue(note):
+        return SlashCommandResult(
+            ok=False,
+            command="/wish",
+            invoked_as=invoked_as,
+            args=note,
+            category="general",
+            surface=env.surface,
+            reply="🔒 **Refused** · UI wishes cannot reference private LifeOS paths.",
+        )
+    queue = env.feedback_queue or FeedbackQueue()
+    title = note.splitlines()[0].strip()[:120]
+    surface_map: dict[str, FeedbackSurface] = {
+        "ui": "webui",
+        "signal": "other",
+        "tty": "desktop",
+    }
+    try:
+        item = queue.add_item(
+            title=title,
+            note=note,
+            source="cli",
+            surface=surface_map.get(env.surface, "webui"),
+        )
+    except ValueError as exc:
+        return SlashCommandResult(
+            ok=False,
+            command="/wish",
+            invoked_as=invoked_as,
+            args=note,
+            category="general",
+            surface=env.surface,
+            reply=f"❌ **Wish rejected** · {exc}",
+        )
+    badge = short_handle(item.id)
+    await env.log_event(f"Principal ran `/wish` -> filed {badge}: {item.title}")
+    env.publish_bus("feedback", {"action": "wish_created", "feedback_id": item.id})
+    return SlashCommandResult(
+        ok=True,
+        command="/wish",
+        invoked_as=invoked_as,
+        args=note,
+        category="general",
+        surface=env.surface,
+        reply=f"✨ **UI Wish filed** · `{badge}` — {item.title}",
+        data={"feedback_id": item.id, "short_id": badge, "title": item.title},
+    )
+
+
+async def _cmd_bio(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandResult:
+    if env.config is not None and not env.config.biofeedback.enabled:
+        return SlashCommandResult(
+            ok=False,
+            command="/bio",
+            invoked_as=invoked_as,
+            args="",
+            category="general",
+            surface=env.surface,
+            reply="⚠️ **(Bio)-Feedback** is disabled in `gateway.yml`.",
+        )
+
+    state_dir = (
+        getattr(env.biofeedback, "state_dir", None)
+        if env.biofeedback is not None
+        else (env.config.biofeedback.state_dir if env.config is not None else None)
+    )
+    tool_path = resolve_biofeedback_tool_path()
+    if tool_path is not None:
+        ok, detail = await spawn_biofeedback_checkin(source=env.surface, state_dir=state_dir)
+        if ok:
+            await env.log_event(f"Principal ran `/bio` -> {detail}")
+            env.publish_bus("biofeedback", {"action": "checkin_triggered", "source": env.surface})
+            return SlashCommandResult(
+                ok=True,
+                command="/bio",
+                invoked_as=invoked_as,
+                args="",
+                category="general",
+                surface=env.surface,
+                reply=f"🩺 **(Bio)-Feedback check-in started** · {detail}",
+                data={"mode": "script", "detail": detail},
+            )
+
+    # Direct AK- A2UI form fallback (works offline/sandboxed and in unit tests)
+    if env.asks is not None:
+        surface = build_biofeedback_checkin_surface()
+        ask = await env.asks.create_ask(
+            source=f"{env.surface}:/bio",
+            question="(Bio)-Feedback Check-In — how are Mind & Body right now?",
+            free_text=True,
+            urgency="normal",
+            ui_surface=surface,
+            metadata={"kind": "biofeedback_checkin", "source": env.surface},
+            deliver=(env.surface == "signal"),
+        )
+        badge = short_handle(str(ask["id"]))
+        await env.log_event(f"Principal ran `/bio` -> opened check-in form {badge}")
+        return SlashCommandResult(
+            ok=True,
+            command="/bio",
+            invoked_as=invoked_as,
+            args="",
+            category="general",
+            surface=env.surface,
+            reply=f"🩺 **(Bio)-Feedback check-in opened** · `{badge}` — open the form or swipe-reply to log Mind & Body.",
+            data={"mode": "ask_form", "ask_id": str(ask["id"]), "short_id": badge},
+        )
+
+    return SlashCommandResult(
+        ok=False,
+        command="/bio",
+        invoked_as=invoked_as,
+        args="",
+        category="general",
+        surface=env.surface,
+        reply="⚠️ **(Bio)-Feedback** check-in unavailable (neither BioFeedback.ts nor AskService configured).",
+    )
+
+
+async def _cmd_friction(
+    env: SlashCommandEnv,
+    *,
+    invoked_as: str,
+    arg1: str,
+) -> SlashCommandResult:
+    sub = arg1.strip().lower()
+    if env.config is None:
+        return SlashCommandResult(
+            ok=False,
+            command="/friction",
+            invoked_as=invoked_as,
+            args=sub,
+            category="session",
+            surface=env.surface,
+            reply="⚠️ **Gateway config** is unavailable.",
+        )
+
+    if not sub or sub == "status":
+        enabled = bool(env.config.chat.friction_capture_enabled)
+        state_lbl = "`ON`" if enabled else "`OFF`"
+        hint = "run `/friction off` to disable" if enabled else "run `/friction on` to enable"
+        return SlashCommandResult(
+            ok=True,
+            command="/friction",
+            invoked_as=invoked_as,
+            args=sub,
+            category="session",
+            surface=env.surface,
+            reply=(
+                f"🧪 **Friction & Issue Capture** · {state_lbl} ({hint}; "
+                "files deduplicated findings strictly into Work Board `ideas`)."
+            ),
+            data={"friction_capture_enabled": enabled},
+        )
+
+    if sub not in ("on", "off", "true", "false", "1", "0"):
+        return SlashCommandResult(
+            ok=False,
+            command="/friction",
+            invoked_as=invoked_as,
+            args=sub,
+            category="session",
+            surface=env.surface,
+            reply="⚠️ **Usage** · `/friction [on|off]`",
+        )
+
+    if not env.principal_verified:
+        return _forbidden_slash_result(
+            env,
+            command="/friction",
+            invoked_as=invoked_as,
+            args=sub,
+            category="session",
+        )
+
+    desired = sub in ("on", "true", "1")
+    env.config.chat.friction_capture_enabled = desired
+    if env.chat is not None and hasattr(env.chat, "set_friction_capture_enabled"):
+        await env.chat.set_friction_capture_enabled(desired)
+    else:
+        if env.db is not None and hasattr(env.db, "set_state"):
+            try:
+                await env.db.set_state(STATE_KEY_FRICTION_CAPTURE, desired)
+            except Exception:
+                log.debug("Could not persist friction_capture_enabled state", exc_info=True)
+        env.publish_bus("chat", {"type": "chat_settings", "friction_capture_enabled": desired})
+
+    state_lbl = "`ON`" if desired else "`OFF`"
+    await env.log_event(f"Principal ran `/friction {sub}` -> friction_capture_enabled={desired}")
+    return SlashCommandResult(
+        ok=True,
+        command="/friction",
+        invoked_as=invoked_as,
+        args=sub,
+        category="session",
+        surface=env.surface,
+        reply=(
+            f"🧪 **Friction & Issue Capture** · switched to {state_lbl} "
+            "(distills session saves into Work Board `ideas` only)."
+        ),
+        data={"friction_capture_enabled": desired},
+    )
+
+
 async def _cmd_ok_or_no(
     env: SlashCommandEnv,
     *,
@@ -1408,6 +1898,42 @@ async def _cmd_ok_or_no(
     rest: str,
 ) -> SlashCommandResult:
     raw_args = f"{arg1} {rest}".strip()
+    if canonical_cmd == "/ok" and not arg1:
+        # 0-arg interactive stepper over waiting AP- approvals & Work Board gates
+        queue = await collect_pending_approval_stepper_items(env)
+        if not queue:
+            return SlashCommandResult(
+                ok=True,
+                command="/ok",
+                invoked_as=invoked_as,
+                args="",
+                category="decisions",
+                surface=env.surface,
+                reply="✅ **Approvals & Board Gates** · none pending.",
+                data={"stepper": "approve", "count": 0, "queue": []},
+            )
+        first = queue[0]
+        card_text = format_approval_stepper_card(
+            first, index=0, total=len(queue), dagu_base_url=env.dagu_base_url
+        )
+        return SlashCommandResult(
+            ok=True,
+            command="/ok",
+            invoked_as=invoked_as,
+            args="",
+            category="decisions",
+            surface=env.surface,
+            reply=card_text,
+            data={
+                "stepper": "approve",
+                "index": 0,
+                "count": len(queue),
+                "target_kind": first["target_kind"],
+                "target_id": first["target_id"],
+                "queue": queue,
+            },
+        )
+
     if env.approvals is None:
         return SlashCommandResult(
             ok=False,
@@ -2181,6 +2707,14 @@ async def execute_slash_command(
         return _cmd_help(env, invoked_as=invoked, arg1=arg1)
     if cmd == "/status":
         return await _cmd_status(env, invoked_as=invoked)
+    if cmd == "/wish":
+        return await _cmd_wish(env, invoked_as=invoked, raw_args=raw_args)
+    if cmd == "/bio":
+        return await _cmd_bio(env, invoked_as=invoked)
+    if cmd == "/friction":
+        return await _cmd_friction(env, invoked_as=invoked, arg1=arg1)
+    if cmd == "/askme":
+        return await _cmd_askme(env, invoked_as=invoked)
     if cmd == "/mode":
         return await _cmd_mode_or_dnd(env, text=cleaned, invoked_as=invoked, arg1=arg1, rest=rest)
     if cmd == "/abort":
@@ -2260,5 +2794,33 @@ async def handle_slash_command(
         return result
 
     if result.reply and not result.suppress_signal_reply:
-        await router._channel.send_message(result.reply, text_mode="styled")
+        send_res = await router._channel.send_message(result.reply, text_mode="styled")
+        stepper_kind = result.data.get("stepper") if isinstance(result.data, dict) else None
+        if stepper_kind in ("approve", "askme") and result.data.get("queue"):
+            target_kind = str(result.data.get("target_kind") or "")
+            target_id = str(result.data.get("target_id") or "")
+            if (
+                send_res.sent_ts is not None
+                and target_kind
+                and target_id
+                and getattr(router, "_db", None) is not None
+                and hasattr(router._db, "save_message_ref")
+            ):
+                try:
+                    await router._db.save_message_ref(
+                        channel="messenger",
+                        external_id=str(send_res.sent_ts),
+                        target_kind=target_kind,
+                        target_id=target_id,
+                        is_primary=False,
+                    )
+                except Exception:
+                    log.debug("Could not save stepper card message ref", exc_info=True)
+            set_stepper = getattr(router, "set_active_stepper", None)
+            if callable(set_stepper):
+                set_stepper(
+                    stepper_kind,
+                    queue=list(result.data["queue"]),
+                    current_ts=send_res.sent_ts,
+                )
     return result

@@ -16,6 +16,7 @@ import httpx
 from mypai.gateway.attachments import AttachmentRecord, AttachmentStore
 from mypai.gateway.backends import WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
+from mypai.gateway.chat_memory import append_timeline_fold
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.delivery import (
@@ -24,6 +25,7 @@ from mypai.gateway.delivery import (
     deliver_with_desktop_fallback,
     publish_event_safe,
     should_fallback_to_messenger,
+    surface_from_resolved_by,
 )
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.formatting import (
@@ -198,6 +200,18 @@ def format_inform_for_messenger(inform: dict[str, Any]) -> str:
     if footer:
         rendered = f"{rendered}\n\n*{footer}*" if rendered else f"*{footer}*"
     return rendered
+
+
+def _db_read_channel(channel: str) -> str:
+    """Normalize surface channel to principal_informs CHECK allowlist (desktop|messenger|ui|terminal)."""
+    clean = str(channel or "ui").strip().lower()
+    if clean in ("signal", "messenger"):
+        return "messenger"
+    if clean == "desktop":
+        return "desktop"
+    if clean == "terminal":
+        return "terminal"
+    return "ui"
 
 
 class InformService:
@@ -1063,13 +1077,17 @@ class InformService:
         self,
         inform_id: str,
         *,
-        read_channel: ReadChannel = "ui",
+        read_channel: ReadChannel = "webui",
         actor: str | None = None,
         record_presence: bool = True,
+        silent: bool = False,
     ) -> dict[str, Any] | None:
-        """Mark an inform read, close GNOME notifications, and sync Signal read state."""
+        """Mark an inform read, close GNOME notifications, fold timeline pill (if non-silent), and sync Signal."""
         if self._db is None:
             return None
+        prev = await self.get_inform(inform_id)
+        was_unread = prev is None or prev.get("read_at") is None
+        db_channel = _db_read_channel(read_channel)
         row = await self._db.pool.fetchrow(
             """
             UPDATE principal_informs
@@ -1079,18 +1097,16 @@ class InformService:
             RETURNING *
             """,
             inform_id,
-            read_channel,
+            db_channel,
         )
         if row is None:
             return None
         updated = _row_to_dict(row)
         await self._close_desktop_notifications(inform_id)
-        if read_channel != "messenger":
+        if read_channel not in ("messenger", "signal"):
             await self._sync_messenger_read(updated)
         if record_presence:
-            self._presence.record_interaction(
-                "messenger" if read_channel == "messenger" else "desktop"
-            )
+            self._presence.record_interaction(surface_from_resolved_by(read_channel))
         if hasattr(self._db, "notify_request_resolved"):
             try:
                 await self._db.notify_request_resolved("inform", inform_id)
@@ -1098,8 +1114,37 @@ class InformService:
                 pass
         self._publish(
             "informs",
-            {"inform_id": inform_id, "read_channel": read_channel, "actor": actor},
+            {
+                "inform_id": inform_id,
+                "read_channel": read_channel,
+                "actor": actor,
+                "silent": silent,
+                "read_at": updated.get("read_at"),
+                "unread_timeout_cancelled": bool(updated.get("unread_expires_at")),
+            },
         )
+        if not silent and was_unread:
+            badge = short_handle(inform_id)
+            headline = (
+                str(updated.get("title") or "").strip()
+                or (" ".join(str(updated.get("body") or "").split())[:120])
+            )
+            fold_line = f"✓ READ {badge} · {headline}" if headline else f"✓ READ {badge}"
+            await append_timeline_fold(
+                self._db,
+                self._event_bus,
+                kind="inform_ack",
+                content=fold_line,
+                source_channel=surface_from_resolved_by(read_channel),
+                ref_entity_id=inform_id,
+                meta={
+                    "entity_kind": "inform",
+                    "inform_id": inform_id,
+                    "title": updated.get("title") or "",
+                    "source": updated.get("source") or "",
+                    "actor": actor,
+                },
+            )
         return updated
 
     async def mark_read_for_board_card(
@@ -1107,8 +1152,9 @@ class InformService:
         card_id: str,
         *,
         gates: tuple[str, ...] | None = None,
-        read_channel: ReadChannel = "ui",
+        read_channel: ReadChannel = "webui",
         actor: str | None = None,
+        silent: bool = True,
     ) -> int:
         """Mark unread Work Board gate informs for *card_id* settled/read."""
         if self._db is None or not card_id:
@@ -1142,6 +1188,7 @@ class InformService:
                 read_channel=read_channel,
                 actor=actor,
                 record_presence=False,
+                silent=silent,
             )
             if res is not None:
                 settled += 1
@@ -1168,6 +1215,7 @@ class InformService:
         matched_key = _normalize_emoji_key(emoji, actions_map)
         action = actions_map.get(matched_key) if matched_key is not None else None
 
+        db_channel = _db_read_channel(channel)
         row = await self._db.pool.fetchrow(
             """
             UPDATE principal_informs
@@ -1181,14 +1229,14 @@ class InformService:
             """,
             inform_id,
             emoji,
-            channel,
+            db_channel,
         )
         updated = _row_to_dict(row) if row is not None else inform
 
         await self._close_desktop_notifications(inform_id)
-        if channel != "messenger":
+        if channel not in ("messenger", "signal"):
             await self._sync_messenger_read(updated)
-        self._presence.record_interaction("messenger" if channel == "messenger" else "desktop")
+        self._presence.record_interaction(surface_from_resolved_by(channel))
 
         action_result: dict[str, Any] = {"dispatched": False, "type": None}
         if isinstance(action, dict):

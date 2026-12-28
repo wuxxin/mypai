@@ -55,8 +55,10 @@ from mypai.gateway.board_schemas import (
     serialize_board_event,
     serialize_evidence_pack,
 )
+from mypai.gateway.chat_memory import append_timeline_fold
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.decisions import derive_presence_state
+from mypai.gateway.delivery import surface_from_resolved_by
 from mypai.gateway.ids import (
     PREFIX_EVIDENCE_PACK,
     PREFIX_WORK_CARD,
@@ -1161,6 +1163,22 @@ class BoardService:
                 "privacy_scope": updated["privacy_scope"],
             }
         )
+        await append_timeline_fold(
+            self._db,
+            self._event_bus,
+            kind="action_resolution",
+            content=f"✓ PLAN APPROVED {card_short} · {updated.get('title', '')} — queued for build",
+            source_channel=surface_from_resolved_by(actor),
+            ref_entity_id=card_id,
+            meta={
+                "entity_kind": "board_plan",
+                "action": "approve_plan",
+                "card_id": card_id,
+                "short_id": card_short,
+                "title": updated.get("title", ""),
+                "actor": actor,
+            },
+        )
         self._wake_dispatcher()
         return serialize_board_card(updated)
 
@@ -1236,6 +1254,23 @@ class BoardService:
                 "privacy_scope": updated["privacy_scope"],
                 "approval_id": approval_id,
             }
+        )
+        await append_timeline_fold(
+            self._db,
+            self._event_bus,
+            kind="action_resolution",
+            content=f"🚀 SHIP APPROVED {card_short} · {updated.get('title', '')}",
+            source_channel=surface_from_resolved_by(actor),
+            ref_entity_id=card_id,
+            meta={
+                "entity_kind": "board_review",
+                "action": "ship_card",
+                "card_id": card_id,
+                "short_id": card_short,
+                "title": updated.get("title", ""),
+                "approval_id": approval_id,
+                "actor": actor,
+            },
         )
         self._wake_dispatcher()
         return serialize_board_card(updated)
@@ -1369,6 +1404,28 @@ class BoardService:
                 "status": next_status,
                 "privacy_scope": updated["privacy_scope"],
             }
+        )
+        entity_kind = "board_plan" if current_status == "planned" else "board_review"
+        await append_timeline_fold(
+            self._db,
+            self._event_bus,
+            kind="action_resolution",
+            content=(
+                f"🔁 CHANGES REQUESTED {card_short} ({req.kind}) · "
+                f"{updated.get('title', '')} — {req.feedback[:120]}"
+            ),
+            source_channel=surface_from_resolved_by(actor),
+            ref_entity_id=card_id,
+            meta={
+                "entity_kind": entity_kind,
+                "action": "request_changes",
+                "revision_kind": req.kind,
+                "card_id": card_id,
+                "short_id": card_short,
+                "title": updated.get("title", ""),
+                "feedback": req.feedback,
+                "actor": actor,
+            },
         )
         self._wake_dispatcher()
         return serialize_board_card(updated)

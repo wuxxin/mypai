@@ -220,6 +220,12 @@ def build_app(
     informs_setter = getattr(chat, "set_informs", None)
     if callable(informs_setter):
         informs_setter(informs)
+    board_setter = getattr(chat, "set_board", None)
+    if callable(board_setter):
+        board_setter(board)
+    desktop_setter = getattr(chat, "set_desktop_bridge", None)
+    if callable(desktop_setter):
+        desktop_setter(desktop_bridge)
     event_bus_setter = getattr(chat, "set_event_bus", None)
     if callable(event_bus_setter):
         event_bus_setter(event_bus)
@@ -299,8 +305,9 @@ def build_app(
         presence=presence,
         routing=routing,
         voice_notes=voice_notes,
+        board=board,
+        event_bus=event_bus,
     )
-    setattr(router, "_board", board)
     router_holder.append(router)
 
     @asynccontextmanager

@@ -477,10 +477,10 @@ def parse_signal_envelope(
     raw_unidentified = envelope.get("isUnidentifiedSender")
     is_unidentified_sender = bool(raw_unidentified) if raw_unidentified is not None else None
 
-    # Inbound read receipts (receiptMessage with isRead=True -> read_receipt event)
+    # Inbound read receipts (receiptMessage with isRead=True or type=READ -> read_receipt event)
     receipt = envelope.get("receiptMessage")
     if isinstance(receipt, dict):
-        if receipt.get("isRead"):
+        if receipt.get("isRead") or str(receipt.get("type") or "").upper() == "READ":
             raw_ts_list = receipt.get("timestamps") or []
             read_timestamps = [
                 int(t)
@@ -774,6 +774,28 @@ class SignalChannel:
                 exc_info=True,
             )
         return self._cfg.signal_account
+
+    def purge_queue(self, *, reason: str = "emergency_stop") -> int:
+        """Immediately purge all pending outbound messages from ``self._queue`` (Priority-0 stop).
+
+        Resolves pending futures cleanly with a deduplicated empty ``OutboundResult`` so
+        in-flight callers never hang or raise unhandled future exceptions.
+        """
+        purged = 0
+        while not self._queue.empty():
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not item.future.done():
+                item.future.set_result(
+                    OutboundResult(channel=self.name, sent_ts=None, chunks=0, deduplicated=True)
+                )
+            self._queue.task_done()
+            purged += 1
+        if purged:
+            log.info("Purged %d pending outbound Signal message(s) (%s)", purged, reason)
+        return purged
 
     async def stop(self) -> None:
         self._stop_event.set()

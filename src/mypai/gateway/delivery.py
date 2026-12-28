@@ -29,10 +29,14 @@ def format_resolved_via(resolved_by: str | None) -> str:
     if not raw:
         return ""
     lower = raw.lower()
-    if lower == "ui" or lower.startswith("ui:"):
+    if lower in ("ui", "webui") or lower.startswith(("ui:", "webui:")):
         return "via UI"
+    if lower in ("gnome-webview", "dropdown") or lower.startswith("gnome-webview:"):
+        return "via Dropdown"
     if lower == "desktop" or lower.startswith("desktop:"):
         return "via Desktop"
+    if lower in ("signal", "messenger") or lower.startswith(("signal:", "messenger:")):
+        return "via Signal"
     if lower.startswith(("controller:", "decision:")):
         judge_name = raw.split(":", 1)[1].strip() or "judge"
         return f"via {judge_name}"
@@ -43,6 +47,16 @@ def format_resolved_via(resolved_by: str | None) -> str:
     if lower == "api" or lower.startswith("api:"):
         return "via API"
     return ""
+
+
+def surface_from_resolved_by(resolved_by: str | None) -> str:
+    """Map a ``resolved_by`` or ``read_channel`` string to canonical ``webui|gnome-webview|signal``."""
+    lower = str(resolved_by or "").strip().lower()
+    if lower in ("signal", "messenger") or lower.startswith(("signal:", "messenger:")):
+        return "signal"
+    if lower in ("gnome-webview", "dropdown", "quake") or lower.startswith("gnome-webview:"):
+        return "gnome-webview"
+    return "webui"
 
 
 def should_fallback_to_messenger(
@@ -243,4 +257,5 @@ __all__ = [
     "format_resolved_via",
     "publish_event_safe",
     "should_fallback_to_messenger",
+    "surface_from_resolved_by",
 ]
