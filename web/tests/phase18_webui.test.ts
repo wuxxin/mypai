@@ -136,30 +136,36 @@ class FakeVisibilityDoc implements VisibilityDocumentLike {
   }
 }
 
-describe('Phase 18 routing, legacy deletions & SSE topics', () => {
-  test('ROUTE_VIEWS replaces activity with sessions and redirects #/activity alias to attention', () => {
-    expect(ROUTE_VIEWS).toEqual(['attention', 'board', 'chat', 'pim', 'sessions']);
+describe('Phase 18/21 routing, legacy deletions & SSE topics', () => {
+  test('ROUTE_VIEWS has 4 primary views and redirects #/activity & #/attention to chat', () => {
+    expect(ROUTE_VIEWS).toEqual(['chat', 'board', 'pim', 'sessions']);
     expect((ROUTE_VIEWS as readonly string[]).includes('activity')).toBe(false);
+    expect((ROUTE_VIEWS as readonly string[]).includes('attention')).toBe(false);
 
     const redir = parseHashRoute('#/activity');
-    expect(redir.view).toBe('attention');
+    expect(redir.view).toBe('chat');
     expect(redir.params.get('section')).toBe('news');
 
     const redirCustom = parseHashRoute('#/activity?section=actionable');
-    expect(redirCustom.view).toBe('attention');
+    expect(redirCustom.view).toBe('chat');
     expect(redirCustom.params.get('section')).toBe('actionable');
 
     expect(parseHashRoute('#/sessions?call=CL-9a4e').view).toBe('sessions');
     expect(parseHashRoute('#/sessions?call=CL-9a4e').params.get('call')).toBe('CL-9a4e');
   });
 
-  test('legacy ActivityView.svelte and SystemDrawer.svelte are deleted', () => {
+  test('legacy ActivityView, SystemDrawer, HeaderBar, AttentionView, HostDrawer are deleted', () => {
     const componentsDir = join(import.meta.dir, '..', 'src', 'components');
     expect(existsSync(join(componentsDir, 'ActivityView.svelte'))).toBe(false);
     expect(existsSync(join(componentsDir, 'SystemDrawer.svelte'))).toBe(false);
-    expect(existsSync(join(componentsDir, 'HostDrawer.svelte'))).toBe(true);
+    expect(existsSync(join(componentsDir, 'HeaderBar.svelte'))).toBe(false);
+    expect(existsSync(join(componentsDir, 'AttentionView.svelte'))).toBe(false);
+    expect(existsSync(join(componentsDir, 'HostDrawer.svelte'))).toBe(false);
+    expect(existsSync(join(componentsDir, 'BottomDock.svelte'))).toBe(true);
+    expect(existsSync(join(componentsDir, 'HostPanel.svelte'))).toBe(true);
     expect(existsSync(join(componentsDir, 'SessionsView.svelte'))).toBe(true);
     expect(existsSync(join(componentsDir, 'SessionLiveModal.svelte'))).toBe(false);
+    expect(existsSync(join(componentsDir, 'PlanPreviewModal.svelte'))).toBe(false);
     expect(existsSync(join(componentsDir, 'SessionLivePane.svelte'))).toBe(true);
     expect(existsSync(join(componentsDir, 'Modal.svelte'))).toBe(true);
   });
@@ -641,15 +647,15 @@ describe('Phase 18 Svelte 5 SSR verification', () => {
     expect(body).toContain('Dismiss');
   });
 
-  test('HeaderBar retires separate GW/LLM/Sig/Mob pills and renders single Host + Sessions link', async () => {
+  test('BottomDock replaces HeaderBar and renders single Host + 4 primary nav views', async () => {
     ensureSvelteTestPlugin();
-    const { default: HeaderBar } = await import('../src/components/HeaderBar.svelte');
+    const { default: BottomDock } = await import('../src/components/BottomDock.svelte');
 
-    const { body } = render(HeaderBar, {});
+    const { body } = render(BottomDock, {});
+    expect(body).toContain('href="#/chat"');
+    expect(body).toContain('href="#/board"');
+    expect(body).toContain('href="#/pim"');
     expect(body).toContain('href="#/sessions"');
-    expect(body).toContain('Attention');
-    expect(body).toContain('News');
-    expect(body).toContain('Work Board');
     expect(body).toContain('Host');
     expect(body).not.toContain('>GW<');
     expect(body).not.toContain('>LLM<');
@@ -657,15 +663,16 @@ describe('Phase 18 Svelte 5 SSR verification', () => {
     expect(body).not.toContain('>Mob<');
   });
 
-  test('HostDrawer has exactly 4 tabs (Inference, Processes, Devices, System Ops) without Sessions', async () => {
+  test('HostPanel has 5 tabs (Presence, Inference, Procs, Devices, System) without Sessions', async () => {
     const src = readFileSync(
-      join(import.meta.dir, '..', 'src', 'components', 'HostDrawer.svelte'),
+      join(import.meta.dir, '..', 'src', 'components', 'HostPanel.svelte'),
       'utf8',
     );
-    expect(src).toContain("{ key: 'inference', label: 'Inference' }");
-    expect(src).toContain("{ key: 'processes', label: 'Processes' }");
-    expect(src).toContain("{ key: 'devices', label: 'Devices' }");
-    expect(src).toContain("{ key: 'ops', label: 'System Ops' }");
+    expect(src).toContain("{ key: 'presence', num: 1, label: 'Presence' }");
+    expect(src).toContain("{ key: 'inference', num: 2, label: 'Inference' }");
+    expect(src).toContain("{ key: 'processes', num: 3, label: 'Procs' }");
+    expect(src).toContain("{ key: 'devices', num: 4, label: 'Devices' }");
+    expect(src).toContain("{ key: 'system', num: 5, label: 'System' }");
     expect(src).not.toContain("{ key: 'sessions'");
     expect(src).toContain('24h Model → Agent Summary');
   });

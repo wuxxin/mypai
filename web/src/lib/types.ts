@@ -1,10 +1,52 @@
-export type RouteView = 'attention' | 'board' | 'chat' | 'pim' | 'sessions';
+export type RouteView = 'chat' | 'board' | 'pim' | 'sessions';
 
 export type RoutingMode = 'auto' | 'desktop' | 'mobile' | 'dnd';
 
-export type DrawerTab = 'inference' | 'processes' | 'devices' | 'ops';
+export type HostPanelTab = 'presence' | 'inference' | 'processes' | 'devices' | 'system';
+
+/** @deprecated Alias kept for compatibility; use HostPanelTab */
+export type DrawerTab = HostPanelTab | 'ops';
 
 export type ChatTraceMode = 'split' | 'merged';
+
+export type ChatTurnKind =
+  | 'chat'
+  | 'slash_command'
+  | 'starter'
+  | 'action_resolution'
+  | 'inform_ack'
+  | 'media_inbound';
+
+export type ChatSourceChannel =
+  | 'webui'
+  | 'gnome-webview'
+  | 'signal'
+  | 'ui'
+  | 'messenger'
+  | 'terminal'
+  | 'slash';
+
+export type SessionLifecycleState =
+  | 'standby'
+  | 'idle'
+  | 'waiting'
+  | 'running'
+  | 'stalled'
+  | 'aborted'
+  | 'finished';
+
+export type HostMediaAction = 'play_pause' | 'next' | 'previous';
+
+export type ChatRightTab = 'inbox' | 'media' | 'decisions';
+
+export type ChatHalfSlot = 'trace' | 'actionable' | 'zen';
+
+export interface DiscussItemContext {
+  kind: string;
+  id: string;
+  title: string;
+  summary?: string;
+}
 
 export type AttentionUrgency = 'low' | 'normal' | 'urgent';
 export type AttentionItemKind = 'approval' | 'ask' | 'board_plan' | 'board_review' | 'inform';
@@ -414,15 +456,52 @@ export interface AttachmentRecord {
 export interface ChatTurn {
   id: number | null;
   role: 'principal' | 'assistant' | 'system' | string;
-  source_channel: string;
+  source_channel: ChatSourceChannel | string;
   content: string;
   created_at: string | null;
   attachments: Array<AttachmentRecord | string>;
-  kind?: string | null;
-  slash_command?: string | null;
+  kind?: ChatTurnKind | string | null;
+  ref_entity_id?: string | null;
+  slash_command?: string | Record<string, unknown> | null;
   metadata?: Record<string, unknown> | null;
   optimistic?: boolean;
   streaming?: boolean;
+}
+
+export interface ChatSettingsResponse {
+  ok?: boolean;
+  friction_capture_enabled: boolean;
+}
+
+export interface HostMediaControlResponse {
+  ok: boolean;
+  action: HostMediaAction;
+  desktop_music?: DesktopMusicState;
+  status?: string;
+  detail?: string;
+  error?: string;
+}
+
+export interface SessionAbortResponse {
+  ok: boolean;
+  target: string;
+  session?: string;
+  aborted?: boolean;
+  state?: string | null;
+  lifecycle_state?: SessionLifecycleState | string | null;
+  error?: string;
+}
+
+export interface WeeklyRollupsResponse {
+  weeks_requested: number;
+  retention_weeks: number;
+  timezone: string;
+  gateway: Array<Record<string, unknown>>;
+  router: {
+    available: boolean;
+    weeks: Array<Record<string, unknown>>;
+    error?: string | null;
+  };
 }
 
 export interface ChatTurnsResponse {
@@ -557,20 +636,47 @@ export interface GatewayAuditEvent {
   session_title?: string | null;
 }
 
+export interface SilentHoursStatus {
+  enabled: boolean;
+  start: string;
+  end: string;
+  timezone: string;
+  active: boolean;
+  next_change_at?: string | null;
+}
+
+export interface DesktopMusicState {
+  status: 'playing' | 'paused' | 'stopped';
+  player?: string;
+  title?: string;
+  artist?: string;
+}
+
+export interface MicRecordingState {
+  active: boolean;
+  mode: 'idle' | 'dictation' | 'voice_note' | 'live_voice' | 'passive_coach';
+}
+
 export interface PresenceSnapshot {
   preferred_channel?: string;
   last_interaction_channel?: string;
+  last_interaction_at?: string | null;
+  last_interaction_surface?: 'webui' | 'gnome-webview' | 'signal' | string | null;
   desktop_bridge_connected?: boolean;
   desktop_active?: boolean;
   desktop_available?: boolean;
+  desktop_idle_ms?: number;
   desktop_locked?: boolean;
   desktop_dnd?: boolean;
   manual_dnd?: boolean;
   manual_dnd_until?: string | null;
   burst_dnd?: boolean;
+  burst_dnd_until?: string | null;
   in_silent_hours?: boolean;
   in_meeting?: boolean;
   messenger_silent?: boolean;
+  messenger_silent_hours?: SilentHoursStatus | null;
+  high_risk_bypass_silent_hours?: boolean;
   mobile_available?: boolean;
   mobile_connected_count?: number;
   available?: boolean;
@@ -583,8 +689,12 @@ export interface PresenceSnapshot {
   phone_call_active?: boolean;
   call_state?: CallState;
   call_id?: string | null;
+  desktop_music?: DesktopMusicState | null;
+  mic_recording?: MicRecordingState | null;
   inform_target?: string;
+  inform_reason?: string;
   interactive_target?: string;
+  interactive_reason?: string;
   routing_mode?: RoutingMode;
 }
 
@@ -611,7 +721,18 @@ export interface MobileDevicesSnapshot {
   error?: string | null;
 }
 
-export interface AgentSession {
+export interface SessionStatus {
+  status?: string;
+  state?: string | null;
+  lifecycle_state?: SessionLifecycleState | string | null;
+  stall_reason?: string | null;
+  steerable?: boolean;
+  steer_target?: string | null;
+  context_tokens?: number | null;
+  max_context_tokens?: number | null;
+}
+
+export interface AgentSession extends SessionStatus {
   id: string;
   pid: number | null;
   source: string;
@@ -722,6 +843,10 @@ export interface SessionLiveDaguResponse {
   finished_at?: string | null;
   steps: SessionLiveDaguStep[];
   read_only: boolean;
+  steerable?: boolean;
+  steer_target?: string | null;
+  lifecycle_state?: SessionLifecycleState | string | null;
+  stall_reason?: string | null;
   error?: string | null;
 }
 
@@ -752,6 +877,12 @@ export interface SessionLiveRpcResponse {
   tools: SessionLiveRpcTool[];
   events: SessionLiveRpcEvent[];
   read_only: boolean;
+  steerable?: boolean;
+  steer_target?: string | null;
+  lifecycle_state?: SessionLifecycleState | string | null;
+  stall_reason?: string | null;
+  context_tokens?: number | null;
+  max_context_tokens?: number | null;
   error?: string | null;
 }
 
@@ -1058,6 +1189,11 @@ export interface ChatSseEvent {
   type?: string;
   action?: string;
   turn_id?: number | null;
+  role?: string | null;
+  kind?: ChatTurnKind | string | null;
+  ref_entity_id?: string | null;
+  slash_command?: string | Record<string, unknown> | null;
+  metadata?: Record<string, unknown> | null;
   session_id?: string | null;
   source_channel?: string;
   text?: string;

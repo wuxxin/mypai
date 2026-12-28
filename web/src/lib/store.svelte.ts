@@ -1,6 +1,7 @@
 import {
   ApiError,
   AuthRequiredError,
+  abortSession,
   approveBoardPlan,
   captureScreen,
   createBoardCard,
@@ -10,12 +11,14 @@ import {
   fetchBioFeedback,
   fetchBoardCardDetail,
   fetchChatCommands,
+  fetchChatSettings,
   fetchChatTurns,
   fetchOverview,
   fetchPim,
   fetchSession,
   fetchTelemetrySummary,
   fetchValidityCalibration,
+  hostMediaControl,
   mergeBoardCard,
   parkBoardCard,
   patchBoardCard,
@@ -34,6 +37,7 @@ import {
   steerSession,
   triggerBioFeedbackCheckin,
   updateBoardPrivacyScope,
+  updateChatSettings,
   uploadChatAttachment,
 } from './api';
 import {
@@ -52,7 +56,12 @@ import {
   writeChatTracePreference,
   type ChatScrollMemory,
 } from './reconcile';
-import { buildHashRoute, buildPimTabHash, parseHashRoute } from './router';
+import {
+  buildHashRoute,
+  buildPimTabHash,
+  detectDropdownSurface,
+  parseHashRoute,
+} from './router';
 import { createSseClient, type EventSourceLike, type SseClientHandle, type SseStatus } from './sse';
 import {
   computeHostHealth,
@@ -71,12 +80,17 @@ import type {
   BoardRevisionKind,
   BoardRiskLevel,
   BoardStageRoutes,
+  ChatHalfSlot,
   ChatLiveTraceState,
+  ChatRightTab,
   ChatSseEvent,
   ChatTraceMode,
   ChatTurn,
   DeviceActionRequest,
+  DiscussItemContext,
   DrawerTab,
+  HostMediaAction,
+  HostPanelTab,
   OverviewResponse,
   PimSubTab,
   PimUiSnapshotResponse,
@@ -99,9 +113,14 @@ class AppStore {
   bootstrapping = $state<boolean>(true);
   bootError = $state<string | null>(null);
 
-  // Navigation
-  activeView = $state<RouteView>('attention');
+  // Navigation & Global 50/50 Shell state
+  activeView = $state<RouteView>('chat');
   routeParams = $state<URLSearchParams>(new URLSearchParams());
+  isWide = $state<boolean>(true);
+  halfPane = $state<'left' | 'right'>('left');
+  inspectorFullscreen = $state<boolean>(false);
+  isDropdownSurface = $state<boolean>(false);
+  shortcutsHelpOpen = $state<boolean>(false);
 
   // Core data slices
   overview = $state<OverviewResponse | null>(null);
@@ -133,6 +152,7 @@ class AppStore {
   chatUnreadCount = $state<number>(0);
   pendingAttachments = $state<AttachmentRecord[]>([]);
   replyInform = $state<ReplyInformContext | null>(null);
+  discussContext = $state<DiscussItemContext | null>(null);
   capturingScreen = $state<boolean>(false);
   chatScrollMemory: ChatScrollMemory = { ...DEFAULT_CHAT_SCROLL_MEMORY };
   chatLiveTrace = $state<ChatLiveTraceState>(createInitialLiveTraceState());
@@ -142,6 +162,17 @@ class AppStore {
   chatCommands = $state<SlashCommandSpec[]>([]);
   chatCommandsLoaded = $state<boolean>(false);
   chatCommandsLoading = $state<boolean>(false);
+  frictionCaptureEnabled = $state<boolean>(false);
+  frictionCaptureBusy = $state<boolean>(false);
+  chatRightOpen = $state<boolean>(true);
+  chatRightTab = $state<ChatRightTab>('inbox');
+  chatHalfSlot = $state<ChatHalfSlot>('trace');
+  chatAudioDockOpen = $state<boolean>(false);
+  chatWishModalOpen = $state<boolean>(false);
+  chatFocusBox = $state<'approvals' | 'questions' | 'notices' | null>(null);
+  chatFocusSeq = $state<number>(0);
+  chatComposerFocusSeq = $state<number>(0);
+  hostMediaBusy = $state<boolean>(false);
 
   // Inbox section scroll focus trigger
   inboxFocusSection = $state<'actionable' | 'news' | null>(null);
@@ -154,9 +185,9 @@ class AppStore {
   sseStatus = $state<SseStatus>('connecting');
   lastEventTs = $state<string | null>(null);
 
-  // Host Drawer, Sessions view & Modals
+  // Host & Presence Panel, Sessions view & Modals
   drawerOpen = $state<boolean>(false);
-  drawerTab = $state<DrawerTab>('inference');
+  hostPanelTab = $state<HostPanelTab>('presence');
   sessionsTelemetryView = $state<'flat' | 'tree'>('flat');
   highlightCallId = $state<string | null>(null);
 
@@ -172,7 +203,20 @@ class AppStore {
   // Notifications
   toasts = $state<ToastItem[]>([]);
 
-  // Derived counters for compact header badges
+  // Derived counters for BottomDock & badges
+  openApprovalsCount = $derived<number>(
+    this.attention
+      ? this.attention.items.filter(
+          (i) => i.kind === 'approval' || i.kind === 'board_plan' || i.kind === 'board_review',
+        ).length
+      : (this.overview?.status_summary?.open_approvals ?? 0) +
+          (this.overview?.board?.attention_count ?? 0),
+  );
+  openAsksCount = $derived<number>(
+    this.attention
+      ? this.attention.items.filter((i) => i.kind === 'ask').length
+      : (this.overview?.status_summary?.open_asks ?? 0),
+  );
   attentionCount = $derived<number>(
     this.attention?.count ??
       (this.overview?.status_summary.open_approvals ?? 0) +
@@ -183,7 +227,15 @@ class AppStore {
   boardAttentionCount = $derived<number>(this.overview?.board?.attention_count ?? 0);
   boardActiveCount = $derived<number>(this.overview?.board?.active_count ?? 0);
   unreadInformsCount = $derived<number>(this.overview?.status_summary?.unread_informs ?? 0);
+  stalledSessionsCount = $derived<number>(
+    (this.overview?.agents ?? []).filter(
+      (a) =>
+        String(a.lifecycle_state ?? a.status ?? '').toLowerCase() === 'stalled' ||
+        Boolean(a.stall_reason),
+    ).length,
+  );
   pimTab = $derived<PimSubTab>(this.routeParams.get('tab') === 'bio' ? 'bio' : 'agenda');
+  bioFocused = $derived<boolean>(this.activeView === 'pim' && this.pimTab === 'bio');
   pimUnreadCount = $derived<number>(
     this.pim?.mail?.unread_count ?? this.overview?.pim?.unread_count ?? 0,
   );
@@ -233,14 +285,49 @@ class AppStore {
 
   syncRouteFromLocation(): void {
     if (typeof window === 'undefined') return;
+    this.isDropdownSurface = detectDropdownSurface(window.location.search, window.location.hash);
     const parsed = parseHashRoute(window.location.hash);
     this.activeView = parsed.view;
     this.routeParams = parsed.params;
+    this.inspectorFullscreen = false;
+
+    if (parsed.redirectedFrom) {
+      const canonical = buildHashRoute('chat', {
+        surface: this.isDropdownSurface ? 'dropdown' : null,
+      });
+      if (window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${canonical}`);
+      } else {
+        window.location.hash = canonical;
+      }
+      this.chatRightOpen = true;
+      this.chatRightTab = 'inbox';
+      if (parsed.params.get('section') === 'news') {
+        this.focusChatInboxBox('notices');
+      } else {
+        this.focusChatInboxBox('approvals');
+      }
+    }
+
     if (parsed.view === 'chat') {
       this.chatUnreadCount = 0;
-    } else if (this.chatFullscreen) {
-      this.chatFullscreen = false;
+      const paneParam = parsed.params.get('pane');
+      if (paneParam === 'inbox' || paneParam === 'media' || paneParam === 'decisions') {
+        this.chatRightOpen = true;
+        this.chatRightTab = paneParam;
+      }
+      if (parsed.params.get('voice') === '1') {
+        this.chatAudioDockOpen = true;
+      }
+      if (parsed.params.get('wish') === '1') {
+        this.chatWishModalOpen = true;
+      }
+    } else if (parsed.view === 'pim') {
+      this.halfPane = parsed.params.get('tab') === 'bio' ? 'right' : 'left';
+    } else {
+      this.halfPane = 'left';
     }
+
     const cardParam = parsed.params.get('card');
     if (parsed.view === 'board' && cardParam && cardParam !== this.selectedBoardCardId) {
       void this.openBoardCard(cardParam);
@@ -249,13 +336,20 @@ class AppStore {
   }
 
   navigate(view: RouteView, params?: Record<string, string | null | undefined>): void {
-    const targetHash = buildHashRoute(view, params);
+    const mergedParams: Record<string, string | null | undefined> = { ...(params ?? {}) };
+    if (this.isDropdownSurface && !mergedParams.surface) {
+      mergedParams.surface = 'dropdown';
+    }
+    const targetHash = buildHashRoute(view, mergedParams);
     this.activeView = view;
     this.routeParams = parseHashRoute(targetHash).params;
+    this.inspectorFullscreen = false;
     if (view === 'chat') {
       this.chatUnreadCount = 0;
-    } else if (this.chatFullscreen) {
-      this.chatFullscreen = false;
+    } else if (view === 'pim') {
+      this.halfPane = this.routeParams.get('tab') === 'bio' ? 'right' : 'left';
+    } else {
+      this.halfPane = 'left';
     }
     if (typeof window !== 'undefined' && window.location.hash !== targetHash) {
       window.location.hash = targetHash;
@@ -265,26 +359,22 @@ class AppStore {
 
   private async onViewActivated(view: RouteView): Promise<void> {
     if (!this.session) return;
-    if (view === 'attention') {
-      await Promise.all([this.refreshAttention(), this.refreshOverview(false)]);
-    } else if (view === 'board') {
+    if (view === 'board') {
       await Promise.all([this.refreshOverview(false), this.refreshCalibration()]);
     } else if (view === 'chat') {
       this.chatUnreadCount = 0;
-      const tasks: Promise<unknown>[] = [];
+      const tasks: Promise<unknown>[] = [this.refreshAttention(), this.refreshOverview(false)];
       if (!this.chatLoaded) {
         tasks.push(this.loadChatTurns());
       }
       if (!this.chatCommandsLoaded) {
         tasks.push(this.loadChatCommands());
       }
+      tasks.push(this.loadChatSettings());
       await Promise.all(tasks);
     } else if (view === 'pim') {
-      if (this.routeParams.get('tab') === 'bio') {
-        await this.refreshBioFeedback();
-      } else {
-        await this.refreshPim();
-      }
+      // Unified 50/50 PIM + Bio-Feedback view loads both halves together
+      await Promise.all([this.refreshPim(), this.refreshBioFeedback()]);
     } else if (view === 'sessions') {
       await Promise.all([this.refreshOverview(true), this.refreshTelemetrySummary()]);
     }
@@ -314,11 +404,7 @@ class AppStore {
 
       await Promise.all([this.refreshOverview(true), this.refreshAttention()]);
       if (this.activeView === 'pim') {
-        if (this.routeParams.get('tab') === 'bio') {
-          void this.refreshBioFeedback();
-        } else {
-          void this.refreshPim();
-        }
+        void Promise.all([this.refreshPim(), this.refreshBioFeedback()]);
       } else if (this.activeView === 'sessions') {
         void this.refreshTelemetrySummary();
       } else if (this.activeView === 'board') {
@@ -326,6 +412,7 @@ class AppStore {
       } else if (this.activeView === 'chat') {
         void this.loadChatTurns();
         void this.loadChatCommands();
+        void this.loadChatSettings();
       }
 
       this.startSse();
@@ -453,6 +540,9 @@ class AppStore {
         next.host = this.overview.host;
       }
       this.overview = next;
+      if (typeof next.chat?.friction_capture_enabled === 'boolean') {
+        this.frictionCaptureEnabled = next.chat.friction_capture_enabled;
+      }
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) {
         this.pushToast(this.formatError(err, 'Failed to refresh overview'), 'bad');
@@ -581,9 +671,95 @@ class AppStore {
     }
   }
 
-  // Host Drawer & Sessions navigation controls
+  // Host & Presence Panel, Shell Layout & Sessions navigation controls
+  setIsWide(wide: boolean): void {
+    this.isWide = wide;
+  }
+
+  setHalfPane(pane: 'left' | 'right'): void {
+    this.halfPane = pane;
+  }
+
+  toggleHalfPane(): void {
+    if (this.activeView === 'chat') {
+      this.rotateChatHalfSlot();
+      return;
+    }
+    this.halfPane = this.halfPane === 'left' ? 'right' : 'left';
+  }
+
+  setInspectorFullscreen(open: boolean): void {
+    this.inspectorFullscreen = open;
+  }
+
+  toggleInspectorFullscreen(): void {
+    this.inspectorFullscreen = !this.inspectorFullscreen;
+  }
+
+  rotateChatHalfSlot(): void {
+    const order: ChatHalfSlot[] = ['trace', 'actionable', 'zen'];
+    const idx = order.indexOf(this.chatHalfSlot);
+    this.chatHalfSlot = order[(idx + 1) % order.length];
+  }
+
+  toggleChatRightPane(): void {
+    this.chatRightOpen = !this.chatRightOpen;
+  }
+
+  setChatRightTab(tab: ChatRightTab): void {
+    this.chatRightTab = tab;
+    this.chatRightOpen = true;
+    if (!this.isWide && this.activeView === 'chat') {
+      this.chatHalfSlot = 'actionable';
+    }
+  }
+
+  focusChatInboxBox(box: 'approvals' | 'questions' | 'notices'): void {
+    this.chatFocusBox = box;
+    this.chatFocusSeq += 1;
+    this.chatRightTab = 'inbox';
+    this.chatRightOpen = true;
+    if (this.activeView !== 'chat') {
+      this.navigate('chat', { pane: 'inbox' });
+    }
+    if (!this.isWide) {
+      this.chatHalfSlot = 'actionable';
+    }
+  }
+
+  focusChatComposer(): void {
+    this.chatComposerFocusSeq += 1;
+    if (this.activeView !== 'chat') {
+      this.navigate('chat');
+    }
+  }
+
+  openHostPanel(tab: HostPanelTab = 'presence'): void {
+    this.hostPanelTab = tab;
+    this.drawerOpen = true;
+    void this.refreshOverview(true);
+  }
+
+  closeHostPanel(): void {
+    this.drawerOpen = false;
+  }
+
+  toggleHostPanel(tab?: HostPanelTab): void {
+    if (this.drawerOpen) {
+      if (tab && tab !== this.hostPanelTab) {
+        this.hostPanelTab = tab;
+      } else {
+        this.drawerOpen = false;
+      }
+      return;
+    }
+    this.openHostPanel(tab ?? 'presence');
+  }
+
   openDrawer(tab?: DrawerTab, highlightCallId?: string | null): void {
-    if (tab) this.drawerTab = tab;
+    if (tab) {
+      this.hostPanelTab = tab === 'ops' ? 'system' : tab;
+    }
     if (highlightCallId !== undefined) {
       this.highlightCallId = highlightCallId;
     }
@@ -605,7 +781,7 @@ class AppStore {
   navigateToInboxSection(section: 'actionable' | 'news'): void {
     this.inboxFocusSection = section;
     this.inboxFocusSeq += 1;
-    this.navigate('attention', { section });
+    this.focusChatInboxBox(section === 'news' ? 'notices' : 'approvals');
   }
 
   setLiveTraceOpen(open: boolean): void {
@@ -853,9 +1029,94 @@ class AppStore {
     }
   }
 
-  async markInformRead(informId: string): Promise<void> {
+  async loadChatSettings(): Promise<void> {
     try {
-      await postUiAction({ action: 'mark_inform_read', inform_id: informId });
+      const res = await fetchChatSettings({ redirectOn401: false });
+      if (typeof res?.friction_capture_enabled === 'boolean') {
+        this.frictionCaptureEnabled = res.friction_capture_enabled;
+      }
+    } catch {
+      // Fail-soft when backend chat settings endpoint is not yet enabled
+    }
+  }
+
+  async setFrictionCapture(enabled: boolean): Promise<boolean> {
+    if (this.frictionCaptureBusy) return false;
+    this.frictionCaptureBusy = true;
+    const prev = this.frictionCaptureEnabled;
+    this.frictionCaptureEnabled = enabled;
+    try {
+      const res = await updateChatSettings({ friction_capture_enabled: enabled });
+      this.frictionCaptureEnabled = Boolean(res.friction_capture_enabled);
+      this.pushToast(
+        `Friction & Issue Capture ${this.frictionCaptureEnabled ? 'enabled' : 'disabled'}`,
+        'ok',
+      );
+      return true;
+    } catch (err) {
+      this.frictionCaptureEnabled = prev;
+      this.pushToast(this.formatError(err, 'Failed to update Friction Capture setting'), 'bad');
+      return false;
+    } finally {
+      this.frictionCaptureBusy = false;
+    }
+  }
+
+  async controlHostMedia(action: HostMediaAction, player?: string | null): Promise<boolean> {
+    if (this.hostMediaBusy) return false;
+    this.hostMediaBusy = true;
+    try {
+      const res = await hostMediaControl(action, player);
+      if (!res.ok) {
+        this.pushToast(res.error || `Media action '${action}' failed`, 'bad');
+        return false;
+      }
+      if (this.overview && res.desktop_music) {
+        this.overview = {
+          ...this.overview,
+          presence: {
+            ...this.overview.presence,
+            desktop_music: res.desktop_music,
+          },
+        };
+      }
+      void this.refreshOverview(false);
+      return true;
+    } catch (err) {
+      this.pushToast(this.formatError(err, `Media action '${action}' failed`), 'bad');
+      return false;
+    } finally {
+      this.hostMediaBusy = false;
+    }
+  }
+
+  async abortActiveSession(target = 'session:principal-chat'): Promise<boolean> {
+    try {
+      const res = await abortSession(target);
+      if (!res.ok) {
+        this.pushToast(res.error || `Failed to abort ${target}`, 'bad');
+        return false;
+      }
+      if (target === 'session:principal-chat') {
+        this.chatStreamStatus = 'Aborted';
+        this.chatStreamTone = 'warn';
+      }
+      this.pushToast(`Aborted ${target}`, 'info');
+      void this.refreshOverview(false);
+      return true;
+    } catch (err) {
+      this.pushToast(this.formatError(err, `Failed to abort ${target}`), 'bad');
+      return false;
+    }
+  }
+
+  async markInformRead(informId: string, opts?: { silent?: boolean }): Promise<void> {
+    try {
+      await postUiAction({
+        action: 'mark_inform_read',
+        inform_id: informId,
+        silent: opts?.silent ? true : undefined,
+      });
       await Promise.all([this.refreshOverview(false), this.refreshAttention()]);
     } catch (err) {
       this.pushToast(this.formatError(err, 'Failed to mark inform read'), 'bad');
@@ -1123,8 +1384,26 @@ class AppStore {
   setReplyInform(ctx: ReplyInformContext | null): void {
     this.replyInform = ctx;
     if (ctx) {
+      this.discussContext = null;
       this.pinChatToLatest();
-      this.navigate('chat');
+      this.focusChatComposer();
+    }
+  }
+
+  discussItem(ctx: DiscussItemContext | null): void {
+    this.discussContext = ctx;
+    if (ctx) {
+      if (ctx.kind === 'inform') {
+        this.replyInform = {
+          inform_id: ctx.id,
+          title: ctx.title,
+          body: ctx.summary ?? '',
+        };
+      } else {
+        this.replyInform = null;
+      }
+      this.pinChatToLatest();
+      this.focusChatComposer();
     }
   }
 
@@ -1183,27 +1462,36 @@ class AppStore {
 
   async submitChatMessage(
     text: string,
-    mode: 'prompt' | 'steer' | 'follow_up' = 'prompt',
+    mode: 'prompt' | 'steer' | 'follow_up' = 'steer',
   ): Promise<boolean> {
     this.pinChatToLatest();
     const trimmed = text.trim();
     const attachments = this.pendingAttachments.slice();
     const attachmentIds = attachments.map((a) => a.id);
     const informId = this.replyInform?.inform_id ?? null;
+    const savedDiscuss = this.discussContext;
+    const sourceChannel = this.isDropdownSurface ? 'gnome-webview' : 'webui';
 
-    if (!trimmed && !attachmentIds.length && !informId) return false;
+    if (!trimmed && !attachmentIds.length && !informId && !savedDiscuss) return false;
+
+    const composedText =
+      savedDiscuss && savedDiscuss.kind !== 'inform' && !trimmed.startsWith('/')
+        ? `[Discuss ${savedDiscuss.id}: ${savedDiscuss.title}]${trimmed ? `\n${trimmed}` : ''}`
+        : trimmed;
 
     this.pendingAttachments = [];
     const savedInform = this.replyInform;
     this.replyInform = null;
+    this.discussContext = null;
 
     const optimisticTurn: ChatTurn = {
       id: null,
       role: 'principal',
-      source_channel: 'ui',
-      content: trimmed || (informId ? `[Reply to ${informId}]` : ''),
+      source_channel: sourceChannel,
+      content: composedText || (informId ? `[Reply to ${informId}]` : ''),
       created_at: new Date().toISOString(),
       attachments,
+      kind: 'chat',
       optimistic: true,
     };
     this.chatTurns = [...this.chatTurns, optimisticTurn];
@@ -1212,10 +1500,11 @@ class AppStore {
 
     try {
       const res = await sendChatTurn({
-        text: trimmed,
+        text: composedText,
         attachment_ids: attachmentIds,
         inform_id: informId,
         mode,
+        source_channel: sourceChannel,
       });
 
       // Reconcile optimistic principal turn ID
@@ -1243,11 +1532,11 @@ class AppStore {
           {
             id: res.assistant_turn_id,
             role: isSlashReply ? 'system' : 'assistant',
-            source_channel: res.source_channel ?? 'ui',
+            source_channel: res.source_channel ?? sourceChannel,
             content: res.reply ?? this.chatStreamingText,
             created_at: new Date().toISOString(),
             attachments: res.attachments ?? [],
-            kind: res.kind ?? (isSlashReply ? 'slash_command' : null),
+            kind: res.kind ?? (isSlashReply ? 'slash_command' : 'chat'),
             slash_command: res.slash_command ?? null,
             metadata: res.metadata ?? null,
           },
@@ -1259,7 +1548,7 @@ class AppStore {
           {
             id: res.assistant_turn_id ?? null,
             role: 'system',
-            source_channel: res.source_channel ?? 'ui',
+            source_channel: res.source_channel ?? sourceChannel,
             content: res.reply,
             created_at: new Date().toISOString(),
             attachments: res.attachments ?? [],
@@ -1280,6 +1569,7 @@ class AppStore {
       this.chatTurns = this.chatTurns.filter((t) => t !== optimisticTurn);
       this.pendingAttachments = attachments;
       this.replyInform = savedInform;
+      this.discussContext = savedDiscuss;
       this.chatStreamStatus = 'Idle';
       this.chatStreamTone = 'idle';
       this.pushToast(this.formatError(err, 'Failed to send chat message'), 'bad');

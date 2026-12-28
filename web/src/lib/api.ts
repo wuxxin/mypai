@@ -17,13 +17,18 @@ import type {
   BoardRunResponse,
   BoardStageRoutes,
   ChatCommandsResponse,
+  ChatSettingsResponse,
+  ChatSourceChannel,
   ChatTurnPostResponse,
   ChatTurnsResponse,
   DeviceActionRequest,
   DeviceActionResponse,
+  HostMediaAction,
+  HostMediaControlResponse,
   OverviewResponse,
   PimUiSnapshotResponse,
   RoutingMode,
+  SessionAbortResponse,
   SessionLiveDaguResponse,
   SessionLiveRpcResponse,
   SessionSteerRequest,
@@ -34,6 +39,7 @@ import type {
   UiCaptureResponse,
   UiSessionResponse,
   ValidityCalibrationResponse,
+  WeeklyRollupsResponse,
 } from './types';
 import { buildLoginRedirectUrl } from './router';
 
@@ -496,17 +502,83 @@ export function sendChatTurn(req: {
   attachment_ids?: string[];
   inform_id?: string | null;
   mode?: 'prompt' | 'steer' | 'follow_up';
+  source_channel?: ChatSourceChannel;
 }): Promise<ChatTurnPostResponse> {
   return apiFetch<ChatTurnPostResponse>('/ui/chat/turns', {
     method: 'POST',
     body: {
       text: req.text,
       attachment_ids: req.attachment_ids ?? [],
-      source_channel: 'ui',
+      source_channel: req.source_channel ?? 'webui',
       inform_id: req.inform_id ?? null,
-      mode: req.mode ?? 'prompt',
+      mode: req.mode ?? 'steer',
     },
   });
+}
+
+export function fetchChatSettings(
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<ChatSettingsResponse> {
+  return apiFetch<ChatSettingsResponse>('/ui/chat/settings', {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function updateChatSettings(
+  req: { friction_capture_enabled: boolean },
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<ChatSettingsResponse> {
+  return apiFetch<ChatSettingsResponse>('/ui/chat/settings', {
+    method: 'POST',
+    body: req,
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function hostMediaControl(
+  action: HostMediaAction,
+  player?: string | null,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<HostMediaControlResponse> {
+  const body: Record<string, unknown> = { action };
+  if (player && player.trim()) {
+    body.player = player.trim();
+  }
+  return apiFetch<HostMediaControlResponse>('/ui/host/media', {
+    method: 'POST',
+    body,
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function abortSession(
+  target: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<SessionAbortResponse> {
+  return apiFetch<SessionAbortResponse>('/ui/sessions/abort', {
+    method: 'POST',
+    body: { target },
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function fetchWeeklyRollups(
+  weeks = 12,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<WeeklyRollupsResponse> {
+  return apiFetch<WeeklyRollupsResponse>(
+    `/ui/telemetry/weekly?weeks=${encodeURIComponent(String(weeks))}`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
 }
 
 export function uploadChatAttachment(

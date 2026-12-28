@@ -3,46 +3,98 @@
   import { fmtClockTime, renderSafeMarkdown, shortHandle } from '../lib/format';
   import { resolveChatScrollTarget } from '../lib/reconcile';
   import { appStore } from '../lib/store.svelte';
-  import type { ChatTurn, SlashCommandSpec } from '../lib/types';
+  import type {
+    AttachmentRecord,
+    AttentionItem,
+    ChatHalfSlot,
+    ChatRightTab,
+    ChatTurn,
+    InformItem,
+    LiveTraceToolStatus,
+    SlashCommandSpec,
+    UiSurface,
+  } from '../lib/types';
   import AttachmentGallery from './AttachmentGallery.svelte';
-  import ChatLiveTraceOverlay from './ChatLiveTraceOverlay.svelte';
-  import VoiceModePanel from './VoiceModePanel.svelte';
+  import ChatAudioDock from './ChatAudioDock.svelte';
+  import ChatOverlays from './ChatOverlays.svelte';
+  import ChatRightPane from './ChatRightPane.svelte';
 
   interface Props {
+    wide?: boolean;
     initialCommands?: SlashCommandSpec[];
-    initialFullscreen?: boolean;
     initialDraft?: string;
     initialTurns?: ChatTurn[];
+    initialRightOpen?: boolean;
+    initialRightTab?: ChatRightTab;
+    initialHalfSlot?: ChatHalfSlot;
+    initialTraceOpen?: boolean;
+    onSubmitCommand?: (text: string, mode: 'prompt' | 'steer' | 'follow_up') => Promise<boolean> | boolean;
   }
 
-  let { initialCommands, initialFullscreen, initialDraft, initialTurns }: Props = $props();
+  let {
+    wide,
+    initialCommands,
+    initialDraft,
+    initialTurns,
+    initialRightOpen,
+    initialRightTab,
+    initialHalfSlot,
+    initialTraceOpen,
+    onSubmitCommand,
+  }: Props = $props();
 
   let draft = $state<string>(untrack(() => initialDraft ?? ''));
-  let mode = $state<'prompt' | 'steer' | 'follow_up'>('prompt');
-  let voiceModeOpen = $state<boolean>(false);
+  let mode = $state<'steer' | 'follow_up' | 'prompt'>('steer');
+  let settingsOpen = $state<boolean>(false);
+  let settingsWrapEl = $state<HTMLDivElement | null>(null);
   let messagesContainer = $state<HTMLDivElement | null>(null);
+  let toolsEl = $state<HTMLDivElement | null>(null);
+  let thinkingEl = $state<HTMLPreElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
+  let rightPaneRef = $state<{ handleFocusedBoxKey: (ev: KeyboardEvent) => boolean } | null>(null);
   let restoredInitialScroll = false;
 
+  let toolsAutoScroll = $state<boolean>(true);
+  let thinkingAutoScroll = $state<boolean>(true);
+  let manualTraceOpen = $state<boolean | null>(untrack(() => initialTraceOpen ?? null));
   let autocompleteDismissed = $state<boolean>(false);
   let selectedCmdIndex = $state<number>(0);
+  let expandedFoldedIds = $state<Record<string, boolean>>({});
+  let focusedInboxBox = $state<'approvals' | 'questions' | 'notices' | null>(null);
 
-  const isFullscreen = $derived(initialFullscreen ?? appStore.chatFullscreen);
-  const turns = $derived(initialTurns ?? appStore.chatTurns);
-  const availableCommands = $derived(initialCommands ?? appStore.chatCommands);
+  // Zero-nav overlays state
+  let reviewOverlayItem = $state<AttentionItem | null>(null);
+  let formOverlayItem = $state<AttentionItem | null>(null);
+  let formOverlaySurface = $state<UiSurface | null>(null);
+
+  const isWide = $derived<boolean>(wide ?? appStore.isWide);
+  const turns = $derived<ChatTurn[]>(initialTurns ?? appStore.chatTurns);
+  const availableCommands = $derived<SlashCommandSpec[]>(initialCommands ?? appStore.chatCommands);
+  const rightOpen = $derived<boolean>(initialRightOpen ?? appStore.chatRightOpen);
+  const rightTab = $derived<ChatRightTab>(initialRightTab ?? appStore.chatRightTab);
+  const halfSlot = $derived<ChatHalfSlot>(initialHalfSlot ?? appStore.chatHalfSlot);
+  const trace = $derived(appStore.chatLiveTrace);
 
   const isChatRunning = $derived(
     appStore.chatStreamTone === 'active' || appStore.liveTraceStreaming,
   );
-  const activeToolCount = $derived(
-    appStore.chatLiveTrace.tools.filter((t) => t.status === 'running').length,
+  const hasTraceContent = $derived(
+    trace.tools.length > 0 || trace.thinkingText.length > 0 || Boolean(trace.lastError),
   );
+  // Auto-collapses cleanly to 0px when idle unless explicitly toggled while trace has content
+  const showTracePane = $derived.by(() => {
+    if (manualTraceOpen === false) return false;
+    if (manualTraceOpen === true) return hasTraceContent || isChatRunning;
+    return isChatRunning;
+  });
 
-  // Match leading `/prefix` before any whitespace to trigger slash autocomplete popover
+  // FB-01a2aad5: Match leading `/prefix` with leading/trailing whitespace tolerance
   const slashQuery = $derived.by<string | null>(() => {
-    const match = /^\/([^\s]*)$/.exec(draft);
+    const match = /^\s*\/([^\s]*)\s*$/.exec(draft);
     if (!match) return null;
+    // If the user already typed a trailing space after a complete command name (e.g. "/steer "), close popover
+    if (/\s$/.test(draft) && match[1].length > 0) return null;
     return match[1].toLowerCase();
   });
 
@@ -66,7 +118,9 @@
   });
 
   const showSlashPopover = $derived(
-    slashQuery !== null && !autocompleteDismissed && (availableCommands.length > 0 || appStore.chatCommandsLoading),
+    slashQuery !== null &&
+      !autocompleteDismissed &&
+      (availableCommands.length > 0 || appStore.chatCommandsLoading),
   );
 
   const effectiveSelectedCmdIndex = $derived.by(() => {
@@ -76,16 +130,63 @@
     return selectedCmdIndex;
   });
 
+  const activeSlashOptionId = $derived(
+    showSlashPopover && effectiveSelectedCmdIndex >= 0
+      ? `slash-opt-${effectiveSelectedCmdIndex}`
+      : undefined,
+  );
+
   $effect(() => {
-    // Re-open autocomplete popover when slash query changes
     if (slashQuery !== null) {
       selectedCmdIndex = 0;
-      if (initialCommands === undefined && !appStore.chatCommandsLoaded && !appStore.chatCommandsLoading) {
+      if (
+        initialCommands === undefined &&
+        !appStore.chatCommandsLoaded &&
+        !appStore.chatCommandsLoading
+      ) {
         void appStore.loadChatCommands();
       }
     } else {
       autocompleteDismissed = false;
     }
+  });
+
+  // Reset manual trace override when a brand-new turn starts streaming
+  $effect(() => {
+    if (isChatRunning && manualTraceOpen === false) {
+      manualTraceOpen = null;
+    }
+  });
+
+  // Sync external focus triggers from BottomDock or App shortcuts
+  $effect(() => {
+    const seq = appStore.chatFocusSeq;
+    const box = appStore.chatFocusBox;
+    if (seq > 0 && box) {
+      focusedInboxBox = box;
+    }
+  });
+
+  $effect(() => {
+    const seq = appStore.chatComposerFocusSeq;
+    if (seq > 0) {
+      focusedInboxBox = null;
+      void tick().then(() => composerEl?.focus());
+    }
+  });
+
+  // Auto-grow composer textarea upward up to 30vh and shrink cleanly to 1 row on clear
+  $effect(() => {
+    const _val = draft;
+    const el = composerEl;
+    if (!el || typeof window === 'undefined') return;
+    el.style.height = 'auto';
+    if (!_val) {
+      el.style.height = '';
+      return;
+    }
+    const maxPx = Math.max(88, Math.round(window.innerHeight * 0.3));
+    el.style.height = `${Math.min(el.scrollHeight, maxPx)}px`;
   });
 
   interface SlashCardMeta {
@@ -95,24 +196,42 @@
     footer: string | null;
   }
 
+  /**
+   * Strictly classify slash response cards so Principal `/command` prompts are NEVER
+   * misclassified as system slash response cards (Phase 21 §2 defect #4).
+   */
   function detectSlashTurn(turn: ChatTurn, prevTurn: ChatTurn | null): SlashCardMeta {
-    const meta = (turn.metadata && typeof turn.metadata === 'object' ? turn.metadata : null) as Record<string, unknown> | null;
+    const roleLower = String(turn.role ?? '').toLowerCase();
+    // Principal's own prompt bubble is NEVER rendered as a slash response card
+    if (roleLower === 'principal') {
+      return { isSlash: false, command: null, fields: [], footer: null };
+    }
+
+    const meta = (
+      turn.metadata && typeof turn.metadata === 'object' ? turn.metadata : null
+    ) as Record<string, unknown> | null;
     const explicitKind = String(turn.kind ?? meta?.kind ?? '').toLowerCase();
+    const rawSlash = turn.slash_command ?? meta?.slash_command;
     const explicitCmd =
-      (typeof turn.slash_command === 'string' && turn.slash_command.trim()) ||
-      (typeof meta?.slash_command === 'string' && meta.slash_command.trim()) ||
-      null;
+      typeof rawSlash === 'string' && rawSlash.trim()
+        ? rawSlash.trim()
+        : rawSlash && typeof rawSlash === 'object' && typeof (rawSlash as { command?: unknown }).command === 'string'
+          ? String((rawSlash as { command: string }).command).trim()
+          : null;
+
     const prevWasSlash =
       prevTurn !== null &&
-      prevTurn.role.toLowerCase() === 'principal' &&
-      /^\/[a-z]/i.test(prevTurn.content.trim());
-    const roleLower = turn.role.toLowerCase();
+      String(prevTurn.role ?? '').toLowerCase() === 'principal' &&
+      /^\/[a-z]/i.test(String(prevTurn.content ?? '').trim());
     const contentTrim = String(turn.content ?? '').trim();
+
     const looksStructuredSlash =
       explicitKind === 'slash_command' ||
-      Boolean(explicitCmd) ||
-      turn.source_channel.toLowerCase() === 'slash' ||
-      (roleLower === 'system' && (prevWasSlash || /^SLASH\s*·\s*\//i.test(contentTrim)));
+      (roleLower === 'system' &&
+        (Boolean(explicitCmd) ||
+          prevWasSlash ||
+          turn.source_channel.toLowerCase() === 'slash' ||
+          /^SLASH\s*·\s*\//i.test(contentTrim)));
 
     if (!looksStructuredSlash) {
       return { isSlash: false, command: null, fields: [], footer: null };
@@ -146,7 +265,8 @@
       }
     }
 
-    const footer = typeof meta?.footer === 'string' && meta.footer.trim() ? meta.footer.trim() : null;
+    const footer =
+      typeof meta?.footer === 'string' && meta.footer.trim() ? meta.footer.trim() : null;
     return {
       isSlash: true,
       command: command || '/command',
@@ -155,14 +275,41 @@
     };
   }
 
+  function isFoldedTurn(turn: ChatTurn): boolean {
+    const k = String(turn.kind ?? '').toLowerCase();
+    return k === 'action_resolution' || k === 'inform_ack';
+  }
+
+  function starterTopic(turn: ChatTurn): string | null {
+    if (String(turn.kind ?? '').toLowerCase() !== 'starter') return null;
+    const meta = (turn.metadata ?? {}) as Record<string, unknown>;
+    const topic = typeof meta.topic === 'string' ? meta.topic.trim() : '';
+    return topic || 'Conversation Starter';
+  }
+
   const turnRows = $derived(
-    turns.map((turn, idx) => ({
-      turn,
-      idx,
-      key: turn.id ?? `opt-${idx}`,
-      slashMeta: detectSlashTurn(turn, idx > 0 ? turns[idx - 1] : null),
-    })),
+    turns.map((turn, idx) => {
+      const key = String(turn.id ?? `opt-${idx}`);
+      return {
+        turn,
+        idx,
+        key,
+        slashMeta: detectSlashTurn(turn, idx > 0 ? turns[idx - 1] : null),
+        folded: isFoldedTurn(turn),
+        starter: starterTopic(turn),
+        expanded: Boolean(expandedFoldedIds[key]),
+        isPrincipal: turn.role.toLowerCase() === 'principal',
+      };
+    }),
   );
+
+  function channelLabel(ch: string): string {
+    const norm = String(ch || 'webui').toLowerCase();
+    if (norm === 'messenger' || norm === 'signal') return 'Signal';
+    if (norm === 'gnome-webview') return 'Quake';
+    if (norm === 'slash') return 'Slash';
+    return 'WebUI';
+  }
 
   function categoryBadgeClass(cmd: SlashCommandSpec): string {
     const cat = cmd.category.toLowerCase();
@@ -175,15 +322,7 @@
     if (cat.includes('rout') || cat.includes('mode') || cat.includes('presence')) {
       return 'border-violet-500/45 bg-violet-500/15 text-violet-700 dark:text-violet-300';
     }
-    if (cat.includes('board') || cat.includes('work')) {
-      return 'border-slate-300 bg-slate-200/80 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300';
-    }
     return 'border-sky-500/45 bg-sky-500/15 text-sky-700 dark:text-sky-300';
-  }
-
-  function categoryBadgeLabel(cmd: SlashCommandSpec): string {
-    if (cmd.name === '/system') return 'HIGH-RISK';
-    return cmd.category || 'Command';
   }
 
   function commandTakesArgs(cmd: SlashCommandSpec): boolean {
@@ -205,30 +344,215 @@
     });
   }
 
-  function toggleFullscreen(): void {
-    appStore.toggleChatFullscreen();
+  function handleDraftInput(): void {
+    autocompleteDismissed = false;
+    selectedCmdIndex = 0;
   }
 
-  function exitFullscreen(): void {
-    appStore.setChatFullscreen(false);
-  }
-
-  function handleGlobalKeydown(ev: KeyboardEvent): void {
-    if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'f') {
-      ev.preventDefault();
-      toggleFullscreen();
+  async function handleSubmit(ev?: Event): Promise<void> {
+    if (ev) ev.preventDefault();
+    const text = draft;
+    if (!text.trim() && !appStore.pendingAttachments.length && !appStore.replyInform && !appStore.discussContext) {
       return;
     }
+    draft = '';
+    autocompleteDismissed = false;
+    const ok = onSubmitCommand
+      ? await onSubmitCommand(text, mode)
+      : await appStore.submitChatMessage(text, mode);
+    if (!ok && !draft) {
+      draft = text;
+    }
+  }
+
+  /**
+   * Capture-phase key handler fixing FB-01a2aad5: intercepts Tab/Enter/ArrowUp/ArrowDown/Escape
+   * BEFORE browser focus traversal or form handlers can hijack them.
+   */
+  function handleComposerKeydownCapture(ev: KeyboardEvent): void {
+    if (ev.isComposing) return;
+
+    if (showSlashPopover && filteredCommands.length > 0) {
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectedCmdIndex = (effectiveSelectedCmdIndex + 1) % filteredCommands.length;
+        return;
+      }
+      if (ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectedCmdIndex =
+          (effectiveSelectedCmdIndex - 1 + filteredCommands.length) % filteredCommands.length;
+        return;
+      }
+      if (ev.key === 'Tab') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const chosen = filteredCommands[effectiveSelectedCmdIndex];
+        if (chosen) selectSlashCommand(chosen, false);
+        return;
+      }
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const chosen = filteredCommands[effectiveSelectedCmdIndex];
+        if (chosen) selectSlashCommand(chosen, true);
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        autocompleteDismissed = true;
+        return;
+      }
+    }
+
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void handleSubmit();
+    }
+  }
+
+  function handlePaste(ev: ClipboardEvent): void {
+    const items = ev.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      void appStore.uploadChatFiles(files);
+    }
+  }
+
+  function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName.toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+  }
+
+  function handleWindowKeydown(ev: KeyboardEvent): void {
+    if (ev.isComposing) return;
+    // Never steal chords when Host Panel is open
+    if (appStore.drawerOpen) return;
+
+    // Left-hand German QWERTZ Alt+<key> chords (§4.2)
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+      const k = ev.key.toLowerCase();
+      if (k === 'y') {
+        ev.preventDefault();
+        focusedInboxBox = null;
+        composerEl?.focus();
+        return;
+      }
+      if (k === '1') {
+        ev.preventDefault();
+        appStore.focusChatInboxBox('approvals');
+        focusedInboxBox = 'approvals';
+        return;
+      }
+      if (k === '2') {
+        ev.preventDefault();
+        appStore.focusChatInboxBox('questions');
+        focusedInboxBox = 'questions';
+        return;
+      }
+      if (k === '3') {
+        ev.preventDefault();
+        appStore.focusChatInboxBox('notices');
+        focusedInboxBox = 'notices';
+        return;
+      }
+      if (k === '4') {
+        ev.preventDefault();
+        appStore.setChatRightTab('decisions');
+        focusedInboxBox = null;
+        return;
+      }
+      if (k === 'w') {
+        ev.preventDefault();
+        appStore.toggleChatRightPane();
+        return;
+      }
+      if (k === 'a') {
+        ev.preventDefault();
+        manualTraceOpen = !showTracePane;
+        return;
+      }
+      if (k === 'e') {
+        ev.preventDefault();
+        appStore.chatAudioDockOpen = !appStore.chatAudioDockOpen;
+        return;
+      }
+      if (k === 'c') {
+        ev.preventDefault();
+        void appStore.triggerCaptureScreen();
+        return;
+      }
+      if (k === 'x') {
+        ev.preventDefault();
+        void appStore.abortActiveSession('session:principal-chat');
+        return;
+      }
+      if (k === 'd') {
+        ev.preventDefault();
+        if (focusedInboxBox) {
+          rightPaneRef?.handleFocusedBoxKey(new KeyboardEvent('keydown', { key: 'd' }));
+        }
+        return;
+      }
+    }
+
+    // Layered Esc (§4.2): Overlay -> Popover -> Focus Composer -> Quake retract
     if (ev.key === 'Escape') {
+      if (reviewOverlayItem || formOverlayItem || appStore.chatWishModalOpen) {
+        return; // Modal.svelte handles topmost overlay
+      }
+      if (settingsOpen) {
+        ev.preventDefault();
+        settingsOpen = false;
+        return;
+      }
       if (showSlashPopover) {
         ev.preventDefault();
         autocompleteDismissed = true;
         return;
       }
-      if (isFullscreen) {
+      if (appStore.chatAudioDockOpen) {
         ev.preventDefault();
-        exitFullscreen();
+        appStore.chatAudioDockOpen = false;
+        return;
       }
+      if (document.activeElement !== composerEl) {
+        ev.preventDefault();
+        focusedInboxBox = null;
+        composerEl?.focus();
+        return;
+      }
+      if (appStore.isDropdownSurface && !draft.trim()) {
+        // Notify host Quake WebView (if bridge listens on title/postMessage)
+        window.dispatchEvent(new CustomEvent('mypai:dropdown-retract'));
+      }
+      return;
+    }
+
+    // Focused Box single-key actions (w/s, 1-4, a/x/e/d/c) when NOT typing in an input
+    if (!ev.altKey && !ev.ctrlKey && !ev.metaKey && !isEditableTarget(ev.target) && focusedInboxBox) {
+      const handled = rightPaneRef?.handleFocusedBoxKey(ev) ?? false;
+      if (handled) {
+        ev.preventDefault();
+      }
+    }
+  }
+
+  function handleWindowClick(ev: MouseEvent): void {
+    if (settingsOpen && settingsWrapEl && !settingsWrapEl.contains(ev.target as Node)) {
+      settingsOpen = false;
     }
   }
 
@@ -292,66 +616,40 @@
     }
   });
 
-  function channelBadge(ch: string): string {
-    const norm = String(ch || 'ui').toLowerCase();
-    if (norm === 'messenger' || norm === 'signal') return 'Signal';
-    if (norm === 'terminal') return 'Terminal';
-    if (norm === 'slash') return 'Slash';
-    return 'WebUI';
+  // Independent autoscroll for Tools and Thinking dual panes
+  $effect(() => {
+    const _count = trace.tools.length;
+    if (showTracePane && toolsAutoScroll && _count > 0 && toolsEl) {
+      void tick().then(() => {
+        if (toolsEl && toolsAutoScroll) toolsEl.scrollTop = toolsEl.scrollHeight;
+      });
+    }
+  });
+
+  $effect(() => {
+    const _len = trace.thinkingText.length;
+    if (showTracePane && thinkingAutoScroll && _len > 0 && thinkingEl) {
+      void tick().then(() => {
+        if (thinkingEl && thinkingAutoScroll) thinkingEl.scrollTop = thinkingEl.scrollHeight;
+      });
+    }
+  });
+
+  function handleToolsScroll(): void {
+    if (!toolsEl) return;
+    toolsAutoScroll = toolsEl.scrollHeight - toolsEl.scrollTop - toolsEl.clientHeight <= 24;
   }
 
-  function handleDraftInput(): void {
-    autocompleteDismissed = false;
-    selectedCmdIndex = 0;
+  function handleThinkingScroll(): void {
+    if (!thinkingEl) return;
+    thinkingAutoScroll =
+      thinkingEl.scrollHeight - thinkingEl.scrollTop - thinkingEl.clientHeight <= 24;
   }
 
-  async function handleSubmit(ev?: Event): Promise<void> {
-    if (ev) ev.preventDefault();
-    const text = draft;
-    draft = '';
-    autocompleteDismissed = false;
-    const ok = await appStore.submitChatMessage(text, mode);
-    if (!ok && !draft) {
-      draft = text;
-    }
-  }
-
-  function handleKeydown(ev: KeyboardEvent): void {
-    if (showSlashPopover && filteredCommands.length > 0 && !ev.isComposing) {
-      if (ev.key === 'ArrowDown') {
-        ev.preventDefault();
-        selectedCmdIndex = (effectiveSelectedCmdIndex + 1) % filteredCommands.length;
-        return;
-      }
-      if (ev.key === 'ArrowUp') {
-        ev.preventDefault();
-        selectedCmdIndex =
-          (effectiveSelectedCmdIndex - 1 + filteredCommands.length) % filteredCommands.length;
-        return;
-      }
-      if (ev.key === 'Tab') {
-        ev.preventDefault();
-        const chosen = filteredCommands[effectiveSelectedCmdIndex];
-        if (chosen) selectSlashCommand(chosen, false);
-        return;
-      }
-      if (ev.key === 'Enter' && !ev.shiftKey) {
-        ev.preventDefault();
-        const chosen = filteredCommands[effectiveSelectedCmdIndex];
-        if (chosen) selectSlashCommand(chosen, true);
-        return;
-      }
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        autocompleteDismissed = true;
-        return;
-      }
-    }
-
-    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
-      ev.preventDefault();
-      void handleSubmit();
-    }
+  function toolStatusDot(status: LiveTraceToolStatus): string {
+    if (status === 'running') return 'animate-pulse bg-sky-400';
+    if (status === 'error') return 'bg-rose-500';
+    return 'bg-emerald-400';
   }
 
   async function handleFileChange(ev: Event): Promise<void> {
@@ -362,475 +660,662 @@
     }
   }
 
-  async function handleVoiceContinue(transcriptText: string): Promise<void> {
-    await appStore.submitChatMessage(transcriptText, 'prompt');
+  function handleDiscussAttention(item: AttentionItem): void {
+    appStore.discussItem({
+      kind: item.kind,
+      id: item.short_id || item.id,
+      title: item.title,
+      summary: item.summary,
+    });
+    void tick().then(() => composerEl?.focus());
+  }
+
+  function handleDiscussInform(inf: InformItem): void {
+    void appStore.markInformRead(inf.id, { silent: false });
+    appStore.setReplyInform({
+      inform_id: inf.id,
+      title: inf.title || inf.source || shortHandle(inf.id),
+      body: inf.body,
+    });
+    void tick().then(() => composerEl?.focus());
+  }
+
+  function handleDiscussFolded(turn: ChatTurn): void {
+    const refId = turn.ref_entity_id || `turn-${turn.id ?? 'x'}`;
+    appStore.discussItem({
+      kind: String(turn.kind ?? 'resolution'),
+      id: shortHandle(refId) || refId,
+      title: turn.content.slice(0, 80),
+    });
+    void tick().then(() => composerEl?.focus());
+  }
+
+  function handleInsertAttachment(att: AttachmentRecord): void {
+    if (!appStore.pendingAttachments.some((a) => a.id === att.id)) {
+      appStore.pendingAttachments = [...appStore.pendingAttachments, att];
+    }
+    void tick().then(() => composerEl?.focus());
   }
 </script>
 
-<svelte:window onkeydown={handleGlobalKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onclick={handleWindowClick} />
 
 <section
-  class={isFullscreen
-    ? 'flex h-[100dvh] w-full flex-col gap-2.5 overflow-hidden bg-slate-50 px-3 py-2.5 sm:px-5 dark:bg-slate-950'
-    : 'mx-auto flex h-[calc(100vh-92px)] max-w-5xl flex-col gap-3'}
-  data-fullscreen={isFullscreen ? 'true' : 'false'}
+  data-unified-chat="true"
+  data-layout={isWide ? 'wide-5050' : 'half-screen'}
+  class="grid h-full min-h-0 w-full gap-2.5 overflow-hidden {isWide && rightOpen
+    ? 'grid-cols-2'
+    : 'grid-cols-1'}"
 >
-  <!-- Chat Header -->
-  <div
-    class="flex flex-wrap items-center justify-between gap-2 {isFullscreen
-      ? 'rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-xs dark:border-slate-800 dark:bg-slate-900/90'
-      : ''}"
-  >
-    <div class="flex flex-wrap items-center gap-2.5">
-      {#if isFullscreen}
-        <span
-          class="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 text-[11px] font-bold text-white shadow-xs"
-        >
-          MP
-        </span>
-      {/if}
-      <h1 class="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-        Principal Chat
-      </h1>
-      <span
-        class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition {isChatRunning
-          ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300'
-          : appStore.chatStreamTone === 'warn'
-            ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200'
-            : appStore.chatStreamTone === 'bad'
-              ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200'
-              : isFullscreen
-                ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                : 'border-slate-300 bg-white text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300'}"
-      >
-        <span
-          class="h-1.5 w-1.5 rounded-full {isChatRunning
-            ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
-            : appStore.chatStreamTone === 'warn'
-              ? 'bg-amber-400'
-              : appStore.chatStreamTone === 'bad'
-                ? 'bg-rose-500'
-                : isFullscreen
-                  ? 'bg-emerald-400'
-                  : 'bg-slate-400 dark:bg-slate-500'}"
-        ></span>
-        <span>
-          {isFullscreen && !isChatRunning && appStore.chatStreamStatus === 'Idle'
-            ? 'Connected · session:principal-chat'
-            : appStore.chatStreamStatus}
-        </span>
-      </span>
-
-      {#if isFullscreen}
-        <span
-          class="rounded-full border border-sky-500/45 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-500/15 dark:text-sky-300"
-        >
-          100dvh Focus Mode
-        </span>
-      {/if}
-    </div>
-
-    <div class="flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        disabled={appStore.chatLoading || !appStore.chatHasMore}
-        onclick={() => void handleLoadEarlier()}
-        class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-      >
-        {appStore.chatLoading
-          ? 'Loading…'
-          : appStore.chatHasMore
-            ? 'Load Earlier'
-            : 'Start of History'}
-      </button>
-
-      <button
-        type="button"
-        onclick={() => appStore.toggleLiveTrace()}
-        aria-pressed={appStore.liveTraceOpen}
-        title="Tools & Thinking Live Trace"
-        class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition {appStore.liveTraceOpen
-          ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-700 ring-1 ring-emerald-400/40 shadow-[0_0_12px_rgba(16,185,129,0.28)] dark:text-emerald-300'
-          : appStore.liveTraceStreaming
-            ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
-            : 'border-slate-300 bg-white text-slate-700 hover:border-sky-500/50 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:text-white'}"
-      >
-        {#if appStore.liveTraceStreaming || isFullscreen}
-          <span
-            class="h-2 w-2 rounded-full {appStore.liveTraceStreaming
-              ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
-              : 'bg-emerald-400'}"
-          ></span>
-        {/if}
-        <span>Live Trace</span>
-      </button>
-
-      <button
-        type="button"
-        onclick={() => (voiceModeOpen = !voiceModeOpen)}
-        aria-pressed={voiceModeOpen}
-        class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition {voiceModeOpen
-          ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:border-sky-400 dark:bg-sky-500/20 dark:text-sky-100'
-          : 'border-slate-300 bg-white text-slate-700 hover:border-sky-500/50 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:text-white'}"
-      >
-        <span>🎙</span>
-        <span>Voice Mode</span>
-      </button>
-
-      <button
-        type="button"
-        onclick={toggleFullscreen}
-        aria-pressed={isFullscreen}
-        aria-label={isFullscreen ? 'Exit Fullscreen Focus Mode' : 'Enter Fullscreen Focus Mode'}
-        title="Toggle Fullscreen Focus Mode (Ctrl+Shift+F)"
-        class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition {isFullscreen
-          ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 hover:bg-sky-500/25 dark:border-sky-400/60 dark:bg-sky-500/20 dark:text-sky-100'
-          : 'border-slate-300 bg-white text-slate-700 hover:border-sky-500/50 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:text-white'}"
-      >
-        {#if isFullscreen}
-          <span>Exit Fullscreen · Esc</span>
-        {:else}
-          <span>Focus Mode</span>
-        {/if}
-      </button>
-    </div>
-  </div>
-
-  <!-- Integrated Voice Mode Panel -->
-  {#if voiceModeOpen}
-    <VoiceModePanel
-      onContinueInChat={handleVoiceContinue}
-      onClose={() => (voiceModeOpen = false)}
-    />
-  {/if}
-
-  <!-- Messages Stream -->
-  <div
-    bind:this={messagesContainer}
-    onscroll={handleMessagesScroll}
-    class="thin-scroll flex-1 space-y-3 overflow-y-auto rounded-xl border border-slate-200 bg-white/80 p-4 dark:border-slate-800/90 dark:bg-slate-900/50"
-  >
-    {#if turns.length === 0 && !appStore.chatStreamingText}
-      <div class="flex h-full flex-col items-center justify-center text-center text-slate-500 dark:text-slate-400">
-        <p class="text-sm font-medium text-slate-700 dark:text-slate-300">No messages yet</p>
-        <p class="mt-1 text-xs">
-          Send a message, type <code>/</code> to browse commands, capture your screen, or toggle Voice Mode to talk to <code>principal-chat</code>.
-        </p>
-      </div>
-    {:else}
-      {#each turnRows as { turn, key, slashMeta } (key)}
-        {#if slashMeta.isSlash}
-          <!-- Inline deterministic slash-command response card -->
-          <article class="flex flex-col items-start" data-slash-card="true">
-            <div class="w-full max-w-[92%] rounded-xl border border-violet-500/40 bg-violet-50/60 px-3.5 py-2.5 text-slate-900 sm:max-w-[78%] dark:border-violet-400/35 dark:bg-violet-950/25 dark:text-slate-100">
-              <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="rounded-full border border-violet-500/45 bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-violet-800 dark:text-violet-200">
-                    SLASH · {slashMeta.command}
-                  </span>
-                  <span class="rounded-full border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200">
-                    Deterministic · 0 LLM tokens
-                  </span>
-                </div>
-                <span class="text-slate-500 dark:text-slate-400">
-                  {turn.optimistic ? 'running…' : fmtClockTime(turn.created_at)}
-                </span>
-              </div>
-
-              {#if slashMeta.fields.length > 0}
-                <div class="mb-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {#each slashMeta.fields as field (`${field.label}-${field.value}`)}
-                    <div class="rounded-lg border border-slate-200/90 bg-white/85 px-2.5 py-1.5 dark:border-slate-700/80 dark:bg-slate-950/70">
-                      <div class="text-[9px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
-                        {field.label}
-                      </div>
-                      <div
-                        class="mt-0.5 truncate font-mono text-[11px] font-semibold {field.tone === 'ok'
-                          ? 'text-emerald-700 dark:text-emerald-300'
-                          : field.tone === 'warn'
-                            ? 'text-amber-700 dark:text-amber-300'
-                            : field.tone === 'accent'
-                              ? 'text-sky-700 dark:text-sky-300'
-                              : 'text-slate-800 dark:text-slate-100'}"
-                      >
-                        {field.value}
-                      </div>
-                    </div>
-                  {/each}
-                </div>
-              {/if}
-
-              {#if turn.content}
-                <div class="md-prose text-xs">
-                  {@html renderSafeMarkdown(turn.content)}
-                </div>
-              {/if}
-
-              {#if slashMeta.footer}
-                <p class="mt-2 border-t border-violet-500/20 pt-1.5 text-[10px] text-slate-600 dark:text-slate-400">
-                  {slashMeta.footer}
-                </p>
-              {/if}
-
-              <AttachmentGallery attachments={turn.attachments} />
-            </div>
-          </article>
-        {:else}
-          <article
-            class="flex flex-col {turn.role.toLowerCase() === 'principal' ? 'items-end' : 'items-start'}"
-          >
-            <div
-              class="max-w-[90%] rounded-xl border px-3.5 py-2.5 sm:max-w-[80%] {turn.role.toLowerCase() === 'principal'
-                ? 'border-sky-300 bg-sky-50 text-slate-900 dark:border-sky-500/35 dark:bg-sky-950/50 dark:text-slate-100'
-                : 'border-slate-200 bg-slate-50 text-slate-900 dark:border-slate-800 dark:bg-slate-900/95 dark:text-slate-100'}"
-            >
-              <div class="mb-1 flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                <strong class="font-semibold text-slate-800 dark:text-slate-200">
-                  {turn.role.toLowerCase() === 'principal' ? 'Principal' : 'Assistant'}
-                </strong>
-                <span class="rounded bg-slate-200/80 px-1.5 py-0.2 text-[10px] text-slate-700 dark:bg-slate-800/90 dark:text-slate-300">
-                  {channelBadge(turn.source_channel)}
-                </span>
-                <span>{turn.optimistic ? 'sending…' : fmtClockTime(turn.created_at)}</span>
-              </div>
-
-              {#if turn.content}
-                <div class="md-prose">
-                  {@html renderSafeMarkdown(turn.content)}
-                </div>
-              {/if}
-
-              <AttachmentGallery attachments={turn.attachments} />
-            </div>
-          </article>
-        {/if}
-      {/each}
-
-      {#if appStore.chatStreamingText}
-        <article class="flex flex-col items-start">
-          <div class="max-w-[90%] rounded-xl border border-emerald-500/50 bg-white px-3.5 py-2.5 ring-1 ring-emerald-400/30 sm:max-w-[80%] dark:bg-slate-900/95">
-            <div class="mb-1 flex items-center gap-2 text-[11px] text-emerald-700 dark:text-emerald-300">
-              <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
-              <strong class="font-semibold">Assistant</strong>
-              <span>streaming…</span>
-            </div>
-            <div class="md-prose">
-              {@html renderSafeMarkdown(appStore.chatStreamingText)}
-            </div>
-          </div>
-        </article>
-      {/if}
-    {/if}
-  </div>
-
-  <!-- Live Trace: tucked away pill bar in Focus Mode until explicitly toggled -->
-  {#if isFullscreen && !appStore.liveTraceOpen}
-    <div class="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white/90 px-3 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900/85">
-      <div class="flex items-center gap-2 text-slate-600 dark:text-slate-400">
-        <span
-          class="h-2 w-2 rounded-full {appStore.liveTraceStreaming
-            ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
-            : 'bg-emerald-500/80'}"
-        ></span>
-        <span>
-          Live Trace tucked away in Focus Mode · {activeToolCount} active tool call{activeToolCount === 1 ? '' : 's'}
-        </span>
-      </div>
-      <button
-        type="button"
-        onclick={() => appStore.setLiveTraceOpen(true)}
-        class="rounded-md border border-slate-300 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-      >
-        Show Live Trace ▴
-      </button>
-    </div>
-  {:else}
-    <ChatLiveTraceOverlay />
-  {/if}
-
-  <!-- Reply-to-Inform Banner -->
-  {#if appStore.replyInform}
+  <!-- Left 50% (or Full-Width on Half-Screen / Right-Closed): Stream + Tools|Thinking + Audio Dock + Fused Deck -->
+  <div class="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
+    <!-- Conversation Stream (Zero Top Header Chrome!) -->
     <div
-      class="flex items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs"
+      bind:this={messagesContainer}
+      onscroll={handleMessagesScroll}
+      class="thin-scroll flex-1 space-y-2.5 overflow-y-auto rounded-xl border border-slate-200/90 bg-white/85 px-3 pt-2.5 pb-3 dark:border-slate-800/90 dark:bg-slate-900/55"
     >
-      <div class="min-w-0 flex-1 truncate text-slate-800 dark:text-slate-200">
-        <code class="mr-1.5 rounded bg-sky-500/15 px-1.5 py-0.5 text-[11px] text-sky-700 dark:bg-sky-500/20 dark:text-sky-200">
-          {shortHandle(appStore.replyInform.inform_id)}
-        </code>
-        <span class="font-medium">{appStore.replyInform.title}</span>
-        {#if appStore.replyInform.body}
-          <span class="ml-1.5 text-slate-500 dark:text-slate-400">— {appStore.replyInform.body.slice(0, 120)}</span>
-        {/if}
-      </div>
-      <button
-        type="button"
-        onclick={() => appStore.setReplyInform(null)}
-        class="text-xs text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
-      >
-        ✕
-      </button>
-    </div>
-  {/if}
-
-  <!-- Pending Attachments Pills -->
-  {#if appStore.pendingAttachments.length > 0}
-    <div class="flex flex-wrap items-center gap-1.5">
-      {#each appStore.pendingAttachments as att (att.id)}
-        <span
-          class="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs text-sky-800 dark:bg-sky-500/15 dark:text-sky-100"
-        >
-          <span class="max-w-[200px] truncate">{att.filename || att.id}</span>
-          <code class="text-[10px] text-sky-700 dark:text-sky-300">{att.id}</code>
+      {#if appStore.chatHasMore}
+        <div class="flex justify-center pb-1">
           <button
             type="button"
-            onclick={() => appStore.removePendingAttachment(att.id)}
-            aria-label={`Remove ${att.id}`}
-            class="ml-0.5 text-sky-700 hover:text-slate-950 dark:text-sky-300 dark:hover:text-white"
+            disabled={appStore.chatLoading}
+            onclick={() => void handleLoadEarlier()}
+            class="rounded-full border border-slate-300 bg-slate-50 px-3 py-0.5 text-[11px] text-slate-600 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
           >
-            ✕
+            {appStore.chatLoading ? 'Loading…' : 'Load earlier messages'}
           </button>
-        </span>
-      {/each}
-    </div>
-  {/if}
-
-  <!-- Floating / Command Autocomplete Popover + Composer -->
-  <div class="relative shrink-0">
-    {#if showSlashPopover}
-      <div
-        id="slash-command-listbox"
-        role="listbox"
-        aria-label="Slash commands"
-        class="mb-2 overflow-hidden rounded-xl border border-sky-500/50 bg-white shadow-xl dark:border-sky-500/45 dark:bg-slate-900"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[10px] dark:border-slate-800 dark:bg-slate-950/80">
-          <div class="flex items-center gap-2">
-            <span class="font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
-              Slash Commands
-            </span>
-            <code class="rounded bg-slate-200/80 px-1.5 py-0.2 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-              GET /ui/chat/commands
-            </code>
-            <span class="text-slate-500 dark:text-slate-400">
-              {filteredCommands.length} matching
-            </span>
-          </div>
-          <span class="hidden text-slate-500 sm:inline dark:text-slate-400">
-            ↑/↓ Navigate · Tab / Enter Select · Esc Dismiss
-          </span>
         </div>
+      {/if}
 
-        {#if appStore.chatCommandsLoading && filteredCommands.length === 0}
-          <p class="px-3 py-3 text-xs text-slate-500 dark:text-slate-400">Loading commands…</p>
-        {:else if filteredCommands.length === 0}
-          <p class="px-3 py-3 text-xs text-slate-500 dark:text-slate-400">
-            No commands match <code>{draft.trim()}</code>.
+      {#if turns.length === 0 && !appStore.chatStreamingText}
+        <div class="flex h-full flex-col items-center justify-center text-center text-slate-500 dark:text-slate-400">
+          <p class="text-sm font-medium text-slate-700 dark:text-slate-300">Unified Chat</p>
+          <p class="mt-1 text-xs">
+            Message <code>principal-chat</code> or type <code>/</code> for commands.
           </p>
-        {:else}
-          <div class="thin-scroll max-h-60 divide-y divide-slate-200/70 overflow-y-auto dark:divide-slate-800/70">
-            {#each filteredCommands as cmd, i (cmd.name)}
+        </div>
+      {:else}
+        {#each turnRows as { turn, key, slashMeta, folded, starter, expanded, isPrincipal } (key)}
+          {#if folded}
+            <!-- Compact 1-line folded action_resolution / inform_ack pill (0 LLM) -->
+            <article data-folded-turn={turn.kind} class="flex flex-col items-center">
+              <div class="flex max-w-[92%] flex-wrap items-center gap-2 rounded-full border border-slate-200 bg-slate-100/90 px-3 py-1 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300">
+                <span class="font-semibold text-emerald-700 dark:text-emerald-300">
+                  {turn.kind === 'inform_ack' ? '✓ READ' : '✓ RESOLVED'}
+                </span>
+                {#if turn.ref_entity_id}
+                  <code class="font-mono text-[10px] text-sky-700 dark:text-sky-300">
+                    {shortHandle(turn.ref_entity_id)}
+                  </code>
+                {/if}
+                <span class="max-w-[340px] truncate">{turn.content}</span>
+                <span class="font-mono text-[10px] text-slate-400">0 LLM</span>
+                <span class="text-[10px] text-slate-400">{fmtClockTime(turn.created_at)}</span>
+                {#if turn.content.length > 80}
+                  <button
+                    type="button"
+                    onclick={() =>
+                      (expandedFoldedIds = { ...expandedFoldedIds, [key]: !expanded })}
+                    class="text-[10px] font-medium text-slate-500 hover:text-slate-900 dark:hover:text-slate-200"
+                  >
+                    {expanded ? 'Collapse' : 'Expand'}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  onclick={() => handleDiscussFolded(turn)}
+                  class="rounded bg-sky-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-sky-700 hover:bg-sky-500/25 dark:text-sky-200"
+                >
+                  Discuss
+                </button>
+              </div>
+              {#if expanded}
+                <div class="mt-1 max-w-[85%] rounded-lg border border-slate-200 bg-white p-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+                  <div class="md-prose">{@html renderSafeMarkdown(turn.content)}</div>
+                </div>
+              {/if}
+            </article>
+          {:else if slashMeta.isSlash}
+            <!-- Deterministic Slash-Command Response Card (never principal prompts) -->
+            <article class="flex flex-col items-start" data-slash-card="true">
+              <div class="w-full max-w-[78%] rounded-xl border border-violet-500/40 bg-violet-50/60 px-3 py-2 text-slate-900 dark:border-violet-400/35 dark:bg-violet-950/25 dark:text-slate-100">
+                <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                  <div class="flex items-center gap-1.5">
+                    <span class="rounded-full border border-violet-500/45 bg-violet-500/15 px-2 py-0.2 font-mono font-semibold text-violet-800 dark:text-violet-200">
+                      SLASH · {slashMeta.command}
+                    </span>
+                    <span class="rounded-full border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.2 font-semibold text-emerald-800 dark:text-emerald-200">
+                      0 LLM
+                    </span>
+                  </div>
+                  <span class="text-slate-500 dark:text-slate-400">
+                    {turn.optimistic ? 'running…' : fmtClockTime(turn.created_at)}
+                  </span>
+                </div>
+
+                {#if slashMeta.fields.length > 0}
+                  <div class="mb-1.5 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                    {#each slashMeta.fields as field (`${field.label}-${field.value}`)}
+                      <div class="rounded-md border border-slate-200/90 bg-white/85 px-2 py-1 dark:border-slate-700/80 dark:bg-slate-950/70">
+                        <div class="text-[9px] font-semibold tracking-wider text-slate-500 uppercase">
+                          {field.label}
+                        </div>
+                        <div
+                          class="truncate font-mono text-[11px] font-semibold {field.tone === 'ok'
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : field.tone === 'warn'
+                              ? 'text-amber-700 dark:text-amber-300'
+                              : field.tone === 'accent'
+                                ? 'text-sky-700 dark:text-sky-300'
+                                : 'text-slate-800 dark:text-slate-100'}"
+                        >
+                          {field.value}
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+
+                {#if turn.content}
+                  <div class="md-prose text-xs">{@html renderSafeMarkdown(turn.content)}</div>
+                {/if}
+
+                {#if slashMeta.footer}
+                  <p class="mt-1.5 border-t border-violet-500/20 pt-1 text-[10px] text-slate-500">
+                    {slashMeta.footer}
+                  </p>
+                {/if}
+
+                <AttachmentGallery attachments={turn.attachments} />
+              </div>
+            </article>
+          {:else}
+            <!-- Messenger-Style Asymmetric Bubbles (max-w-[78%], inline bottom-right metadata) -->
+            <article
+              data-bubble-role={isPrincipal ? 'principal' : 'assistant'}
+              class="flex flex-col {isPrincipal ? 'items-end' : 'items-start'}"
+            >
+              <div
+                class="max-w-[78%] rounded-2xl border px-3 py-2 {isPrincipal
+                  ? 'rounded-br-sm border-sky-500/40 bg-sky-600 text-white dark:border-sky-400/40 dark:bg-sky-600/90'
+                  : 'rounded-bl-sm border-slate-200 bg-slate-50 text-slate-900 dark:border-slate-800 dark:bg-slate-900/95 dark:text-slate-100'}"
+              >
+                {#if starter}
+                  <div class="mb-1 inline-flex items-center gap-1 rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.2 text-[9px] font-bold tracking-wide text-indigo-700 uppercase dark:text-indigo-200">
+                    <span>STARTER</span>
+                    <span>·</span>
+                    <span>{starter}</span>
+                  </div>
+                {/if}
+
+                {#if turn.content}
+                  {#if isPrincipal}
+                    <div class="whitespace-pre-wrap break-words text-sm leading-snug">
+                      {turn.content}
+                    </div>
+                  {:else}
+                    <div class="md-prose text-sm">{@html renderSafeMarkdown(turn.content)}</div>
+                  {/if}
+                {/if}
+
+                <AttachmentGallery attachments={turn.attachments} />
+
+                <div
+                  class="mt-1 flex items-center justify-end gap-1.5 text-[10px] {isPrincipal
+                    ? 'text-sky-100/85'
+                    : 'text-slate-400 dark:text-slate-500'}"
+                >
+                  <span>{channelLabel(turn.source_channel)}</span>
+                  <span>·</span>
+                  <span>{turn.optimistic ? 'sending…' : fmtClockTime(turn.created_at)}</span>
+                  {#if isPrincipal && !turn.optimistic}
+                    <span aria-hidden="true">✓✓</span>
+                  {/if}
+                </div>
+              </div>
+            </article>
+          {/if}
+        {/each}
+
+        {#if appStore.chatStreamingText}
+          <article class="flex flex-col items-start">
+            <div class="max-w-[78%] rounded-2xl rounded-bl-sm border border-emerald-500/55 bg-white px-3 py-2 ring-1 ring-emerald-400/30 dark:bg-slate-900/95">
+              <div class="md-prose text-sm">
+                {@html renderSafeMarkdown(appStore.chatStreamingText)}
+              </div>
+              <div class="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
+                <span>streaming…</span>
+              </div>
+            </div>
+          </article>
+        {/if}
+      {/if}
+    </div>
+
+    <!-- Lower Swappable Dual-Slot (Half-Screen) OR Auto-Collapsing Tools (4) | Thinking Dual Pane (Wide) -->
+    {#if !isWide && halfSlot === 'actionable'}
+      <div class="h-[240px] shrink-0 overflow-hidden" data-half-slot="actionable">
+        <ChatRightPane
+          bind:this={rightPaneRef}
+          compact={true}
+          activeTab={rightTab}
+          focusedBox={focusedInboxBox}
+          onFocusBoxChange={(b) => (focusedInboxBox = b)}
+          onOpenReviewOverlay={(item) => (reviewOverlayItem = item)}
+          onOpenFormOverlay={(item, surf) => {
+            formOverlayItem = item;
+            formOverlaySurface = surf;
+          }}
+          onDiscussAttention={handleDiscussAttention}
+          onDiscussInform={handleDiscussInform}
+          onInsertAttachment={handleInsertAttachment}
+        />
+      </div>
+    {:else if (isWide || halfSlot === 'trace') && showTracePane}
+      <!-- Equal-size Tools (4 visible rows) | Thinking dual pane (~166px), 0px when idle -->
+      <div
+        data-live-trace-pane="true"
+        class="grid h-[166px] shrink-0 grid-cols-2 gap-2 overflow-hidden rounded-xl border border-slate-200 bg-slate-50/90 p-2 dark:border-slate-800 dark:bg-slate-950/75"
+      >
+        <!-- Left 50%: Tools (4 rows comfortably visible) -->
+        <div class="flex min-h-0 flex-col overflow-hidden rounded-lg border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900/70">
+          <div class="flex shrink-0 items-center justify-between border-b border-slate-200/80 px-2 py-1 text-[10px] font-semibold text-slate-600 dark:border-slate-800 dark:text-slate-300">
+            <span>Tools ({trace.tools.length})</span>
+            {#if !toolsAutoScroll}
               <button
                 type="button"
-                role="option"
-                aria-selected={i === effectiveSelectedCmdIndex}
-                onclick={() => selectSlashCommand(cmd, true)}
-                onmouseenter={() => (selectedCmdIndex = i)}
-                class="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition {i ===
-                effectiveSelectedCmdIndex
-                  ? 'bg-sky-500/12 text-slate-950 dark:bg-sky-500/15 dark:text-white'
-                  : 'text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/60'}"
+                onclick={() => {
+                  toolsAutoScroll = true;
+                  if (toolsEl) toolsEl.scrollTop = toolsEl.scrollHeight;
+                }}
+                class="text-sky-600 hover:underline dark:text-sky-400"
               >
-                <div class="min-w-0 flex-1 sm:flex sm:items-center sm:gap-3">
-                  <div class="shrink-0 font-mono font-semibold text-sky-700 sm:w-56 dark:text-sky-300">
-                    {cmd.usage || cmd.name}
-                  </div>
-                  <div class="truncate text-[11px] text-slate-600 dark:text-slate-400">
-                    {cmd.summary}
-                    {#if cmd.aliases && cmd.aliases.length > 0}
-                      <span class="ml-1 opacity-75">(alias: {cmd.aliases.join(', ')})</span>
+                ↓ Latest
+              </button>
+            {/if}
+          </div>
+          <div
+            bind:this={toolsEl}
+            onscroll={handleToolsScroll}
+            class="thin-scroll flex-1 space-y-1 overflow-y-auto p-1.5"
+          >
+            {#if trace.tools.length === 0}
+              <p class="py-4 text-center text-[10px] text-slate-400">Waiting for tool calls…</p>
+            {:else}
+              {#each trace.tools as tool (tool.id)}
+                <div class="flex items-center justify-between gap-1.5 rounded border border-slate-200/80 bg-slate-50/80 px-2 py-1 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
+                  <div class="flex min-w-0 items-center gap-1.5">
+                    <span class="h-1.5 w-1.5 shrink-0 rounded-full {toolStatusDot(tool.status)}"></span>
+                    <span class="truncate font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {tool.tool}
+                    </span>
+                    {#if tool.argsPreview || tool.resultPreview}
+                      <span class="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                        {tool.resultPreview || tool.argsPreview}
+                      </span>
                     {/if}
                   </div>
+                  {#if tool.durationMs !== null}
+                    <span class="shrink-0 font-mono text-[10px] text-slate-400">
+                      {tool.durationMs < 1000
+                        ? `${tool.durationMs}ms`
+                        : `${(tool.durationMs / 1000).toFixed(1)}s`}
+                    </span>
+                  {/if}
                 </div>
-                <span
-                  class="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold {categoryBadgeClass(cmd)}"
-                >
-                  {categoryBadgeLabel(cmd)}
-                </span>
-              </button>
-            {/each}
+              {/each}
+            {/if}
           </div>
-        {/if}
+        </div>
+
+        <!-- Right 50%: Equal-height Thinking stream -->
+        <div class="flex min-h-0 flex-col overflow-hidden rounded-lg border border-slate-200/80 bg-white dark:border-slate-800 dark:bg-slate-900/70">
+          <div class="flex shrink-0 items-center justify-between border-b border-slate-200/80 px-2 py-1 text-[10px] font-semibold text-slate-600 dark:border-slate-800 dark:text-slate-300">
+            <span>Thinking</span>
+            <button
+              type="button"
+              onclick={() => (manualTraceOpen = false)}
+              class="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              title="Collapse trace (Alt+A)"
+            >
+              ×
+            </button>
+          </div>
+          <pre
+            bind:this={thinkingEl}
+            onscroll={handleThinkingScroll}
+            class="thin-scroll flex-1 overflow-y-auto p-2 font-mono text-[11px] leading-snug whitespace-pre-wrap text-slate-700 dark:text-slate-300"
+          >{trace.thinkingText || (isChatRunning ? 'Reasoning…' : 'Idle')}</pre>
+        </div>
       </div>
     {/if}
 
-    <form
-      onsubmit={handleSubmit}
-      class="rounded-xl border border-slate-200 bg-white p-2.5 shadow-sm dark:border-slate-800 dark:bg-slate-900/90"
-    >
-      <textarea
-        bind:this={composerEl}
-        rows="2"
-        bind:value={draft}
-        oninput={handleDraftInput}
-        onkeydown={handleKeydown}
-        role="combobox"
-        aria-autocomplete="list"
-        aria-controls="slash-command-listbox"
-        aria-expanded={showSlashPopover}
-        placeholder="Type a slash command (/) or message principal-chat…"
-        class="w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-900 placeholder-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder-slate-500"
-      ></textarea>
+    <!-- Slim Inline Audio Dock (Alt+E / 🎙) -->
+    {#if appStore.chatAudioDockOpen}
+      <ChatAudioDock
+        onContinueInChat={async (txt) => {
+          await appStore.submitChatMessage(txt, mode);
+        }}
+        onClose={() => (appStore.chatAudioDockOpen = false)}
+      />
+    {/if}
 
-      <div class="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2 dark:border-slate-800/80">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <input
-            bind:this={fileInputEl}
-            type="file"
-            multiple
-            onchange={handleFileChange}
-            class="hidden"
-          />
+    <!-- Naturally Fused Bottom Command Deck (One Rounded Surface) -->
+    <div
+      data-command-deck="true"
+      class="relative shrink-0 overflow-visible rounded-xl border border-slate-300/90 bg-white shadow-sm focus-within:border-sky-500/70 dark:border-slate-700/90 dark:bg-slate-900"
+    >
+      <!-- Seamless Conditional `/` Slash Command Top Shelf (FB-01a2aad5) -->
+      {#if showSlashPopover}
+        <div
+          id="slash-command-listbox"
+          role="listbox"
+          aria-label="Slash commands"
+          class="border-b border-sky-500/40 bg-slate-50/95 dark:bg-slate-950/90"
+        >
+          <div class="flex items-center justify-between border-b border-slate-200/80 px-2.5 py-1 text-[10px] dark:border-slate-800">
+            <span class="font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+              Commands · {filteredCommands.length}
+            </span>
+            <span class="text-slate-500 dark:text-slate-400">
+              ↑/↓ · Tab/Enter · Esc
+            </span>
+          </div>
+
+          {#if appStore.chatCommandsLoading && filteredCommands.length === 0}
+            <p class="px-3 py-2 text-xs text-slate-500">Loading commands…</p>
+          {:else if filteredCommands.length === 0}
+            <p class="px-3 py-2 text-xs text-slate-500">
+              No commands match <code>{draft.trim()}</code>.
+            </p>
+          {:else}
+            <div class="thin-scroll max-h-48 divide-y divide-slate-200/70 overflow-y-auto dark:divide-slate-800/70">
+              {#each filteredCommands as cmd, i (cmd.name)}
+                <button
+                  id={`slash-opt-${i}`}
+                  type="button"
+                  role="option"
+                  tabindex="-1"
+                  aria-selected={i === effectiveSelectedCmdIndex}
+                  onmousedown={(e) => e.preventDefault()}
+                  onclick={() => selectSlashCommand(cmd, true)}
+                  onmouseenter={() => (selectedCmdIndex = i)}
+                  class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition {i ===
+                  effectiveSelectedCmdIndex
+                    ? 'bg-sky-500/15 text-slate-950 dark:bg-sky-500/20 dark:text-white'
+                    : 'text-slate-800 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800/60'}"
+                >
+                  <div class="flex min-w-0 flex-1 items-center gap-2">
+                    <span class="shrink-0 font-mono font-semibold text-sky-700 dark:text-sky-300">
+                      {cmd.usage || cmd.name}
+                    </span>
+                    <span class="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      {cmd.summary}
+                    </span>
+                  </div>
+                  <span
+                    class="shrink-0 rounded-full border px-1.5 py-0.2 text-[9px] font-semibold {categoryBadgeClass(cmd)}"
+                  >
+                    {cmd.name === '/system' ? 'HIGH-RISK' : cmd.category || 'Cmd'}
+                  </span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- Conditional Context Banner (Reply-to-Inform / Discuss Item / Pending Attachments) -->
+      {#if appStore.replyInform || appStore.discussContext || appStore.pendingAttachments.length > 0}
+        <div class="flex flex-wrap items-center gap-1.5 border-b border-slate-200/80 px-2.5 py-1.5 text-[11px] dark:border-slate-800">
+          {#if appStore.replyInform}
+            <span class="inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/12 px-2 py-0.5 text-sky-800 dark:text-sky-200">
+              <code class="font-mono text-[10px]">{shortHandle(appStore.replyInform.inform_id)}</code>
+              <span class="max-w-[180px] truncate font-medium">{appStore.replyInform.title}</span>
+              <button
+                type="button"
+                onclick={() => appStore.setReplyInform(null)}
+                aria-label="Clear notice context"
+                class="ml-0.5 opacity-70 hover:opacity-100"
+              >
+                ×
+              </button>
+            </span>
+          {:else if appStore.discussContext}
+            <span class="inline-flex items-center gap-1 rounded-full border border-indigo-500/40 bg-indigo-500/12 px-2 py-0.5 text-indigo-800 dark:text-indigo-200">
+              <code class="font-mono text-[10px]">{appStore.discussContext.id}</code>
+              <span class="max-w-[180px] truncate font-medium">{appStore.discussContext.title}</span>
+              <button
+                type="button"
+                onclick={() => appStore.discussItem(null)}
+                aria-label="Clear discuss context"
+                class="ml-0.5 opacity-70 hover:opacity-100"
+              >
+                ×
+              </button>
+            </span>
+          {/if}
+
+          {#each appStore.pendingAttachments as att (att.id)}
+            <span class="inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              <span class="max-w-[140px] truncate">{att.filename || shortHandle(att.id)}</span>
+              <button
+                type="button"
+                onclick={() => appStore.removePendingAttachment(att.id)}
+                aria-label={`Remove ${att.id}`}
+                class="opacity-70 hover:opacity-100"
+              >
+                ×
+              </button>
+            </span>
+          {/each}
+        </div>
+      {/if}
+
+      <!-- Single-Row Upward-Growing Composer Row (`steer` Default) -->
+      <form onsubmit={handleSubmit} class="flex items-end gap-1.5 px-2 py-1.5">
+        <input
+          bind:this={fileInputEl}
+          type="file"
+          multiple
+          onchange={handleFileChange}
+          class="hidden"
+        />
+
+        <!-- Left inline action icons -->
+        <div class="flex shrink-0 items-center gap-0.5 pb-0.5">
           <button
             type="button"
             onclick={() => fileInputEl?.click()}
-            class="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:bg-slate-700"
+            title="Attach file"
+            aria-label="Attach file"
+            class="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sm text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
-            📎 Attach
+            📎
           </button>
-
           <button
             type="button"
             disabled={appStore.capturingScreen}
             onclick={() => void appStore.triggerCaptureScreen()}
-            title="Capture interactive GNOME screenshot and attach AT-<id>"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:bg-slate-700"
+            title="Capture screen (Alt+C)"
+            aria-label="Capture screen"
+            class="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sm text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
-            <span>📷</span>
-            <span>{appStore.capturingScreen ? 'Capturing…' : 'Capture Screen'}</span>
+            📷
           </button>
-
-          <select
-            aria-label="Turn dispatch mode"
-            bind:value={mode}
-            class="rounded-lg border border-slate-300 bg-slate-50 px-2 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300"
+          <button
+            type="button"
+            onclick={() => (appStore.chatAudioDockOpen = !appStore.chatAudioDockOpen)}
+            aria-pressed={appStore.chatAudioDockOpen}
+            title="Voice & Live Coach Dock (Alt+E)"
+            aria-label="Toggle Audio Dock"
+            class="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sm transition {appStore.chatAudioDockOpen
+              ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-200'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'}"
           >
-            <option value="prompt">prompt</option>
-            <option value="steer">steer</option>
-            <option value="follow_up">follow_up</option>
-          </select>
-
-          <span class="hidden pl-1 text-[11px] text-slate-500 md:inline dark:text-slate-400">
-            Shift+Enter newline · Ctrl+Shift+F focus mode · / commands
-          </span>
+            🎙
+          </button>
         </div>
 
-        <button
-          type="submit"
-          class="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500"
-        >
-          Send
-        </button>
-      </div>
-    </form>
+        <!-- Upward-growing 1-row textarea with capture-phase FB-01a2aad5 handler -->
+        <textarea
+          bind:this={composerEl}
+          rows="1"
+          bind:value={draft}
+          oninput={handleDraftInput}
+          onkeydowncapture={handleComposerKeydownCapture}
+          onpaste={handlePaste}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-controls="slash-command-listbox"
+          aria-expanded={showSlashPopover}
+          aria-activedescendant={activeSlashOptionId}
+          placeholder="Message principal-chat or type / for commands…"
+          class="thin-scroll max-h-[30vh] min-h-[28px] flex-1 resize-none bg-transparent py-1 text-sm leading-snug text-slate-900 placeholder-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder-slate-500"
+        ></textarea>
+
+        <!-- Right: ⚙ Settings Popover + Send / Abort -->
+        <div class="flex shrink-0 items-center gap-1 pb-0.5">
+          <div class="relative" bind:this={settingsWrapEl}>
+            <button
+              type="button"
+              onclick={() => (settingsOpen = !settingsOpen)}
+              aria-expanded={settingsOpen}
+              aria-haspopup="menu"
+              title="Composer settings (mode, friction capture, UI wish)"
+              aria-label="Composer settings"
+              class="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sm transition {settingsOpen
+                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-200'
+                : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'}"
+            >
+              ⚙
+            </button>
+
+            {#if settingsOpen}
+              <div
+                role="menu"
+                aria-label="Composer settings"
+                class="absolute right-0 bottom-full z-50 mb-2 w-64 space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 text-xs shadow-xl dark:border-slate-700 dark:bg-slate-900"
+              >
+                <div>
+                  <div class="mb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                    Dispatch Mode
+                  </div>
+                  <div class="grid grid-cols-3 gap-1">
+                    {#each [
+                      { key: 'steer', label: 'Steer' },
+                      { key: 'follow_up', label: 'Follow-up' },
+                      { key: 'prompt', label: 'Prompt' },
+                    ] as const as dm (dm.key)}
+                      <button
+                        type="button"
+                        onclick={() => (mode = dm.key)}
+                        aria-pressed={mode === dm.key}
+                        class="rounded border px-1.5 py-1 text-[11px] font-medium {mode === dm.key
+                          ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-200'
+                          : 'border-slate-200 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300'}"
+                      >
+                        {dm.label}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+
+                <div class="flex items-center justify-between border-t border-slate-200 pt-2 dark:border-slate-800">
+                  <div>
+                    <div class="font-semibold text-slate-800 dark:text-slate-200">
+                      Friction Capture
+                    </div>
+                    <div class="text-[10px] text-slate-500">File session friction to Ideas</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={appStore.frictionCaptureEnabled}
+                    disabled={appStore.frictionCaptureBusy}
+                    onclick={() => void appStore.setFrictionCapture(!appStore.frictionCaptureEnabled)}
+                    class="rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold transition {appStore.frictionCaptureEnabled
+                      ? 'border-emerald-500 bg-emerald-500/20 text-emerald-700 dark:text-emerald-200'
+                      : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'}"
+                  >
+                    {appStore.frictionCaptureEnabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+
+                <div class="border-t border-slate-200 pt-2 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onclick={() => {
+                      settingsOpen = false;
+                      appStore.chatWishModalOpen = true;
+                    }}
+                    class="flex w-full items-center justify-between rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-1.5 text-left font-semibold text-violet-700 hover:bg-violet-500/20 dark:text-violet-200"
+                  >
+                    <span>Capture UI Wish</span>
+                    <span class="font-mono text-[10px]">/wish</span>
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          {#if isChatRunning}
+            <button
+              type="button"
+              onclick={() => void appStore.abortActiveSession('session:principal-chat')}
+              title="Abort active turn (Alt+X)"
+              aria-label="Abort active turn"
+              class="inline-flex h-7 items-center justify-center rounded-lg bg-rose-600 px-2.5 text-xs font-bold text-white hover:bg-rose-500"
+            >
+              ■
+            </button>
+          {:else}
+            <button
+              type="submit"
+              title={`Send (${mode})`}
+              aria-label="Send message"
+              class="inline-flex h-7 items-center justify-center rounded-lg bg-sky-600 px-2.5 text-xs font-bold text-white hover:bg-sky-500"
+            >
+              ↵
+            </button>
+          {/if}
+        </div>
+      </form>
+    </div>
   </div>
+
+  <!-- Right 50% Pane on Wide (toggleable via Alt+W) -->
+  {#if isWide && rightOpen}
+    <ChatRightPane
+      bind:this={rightPaneRef}
+      activeTab={rightTab}
+      focusedBox={focusedInboxBox}
+      onFocusBoxChange={(b) => (focusedInboxBox = b)}
+      onOpenReviewOverlay={(item) => (reviewOverlayItem = item)}
+      onOpenFormOverlay={(item, surf) => {
+        formOverlayItem = item;
+        formOverlaySurface = surf;
+      }}
+      onDiscussAttention={handleDiscussAttention}
+      onDiscussInform={handleDiscussInform}
+      onInsertAttachment={handleInsertAttachment}
+    />
+  {/if}
 </section>
+
+<!-- Zero-Nav Centered Overlays (Plan/Diff & Proofs, A2UI Form, Capture UI Wish) -->
+<ChatOverlays
+  reviewItem={reviewOverlayItem}
+  formItem={formOverlayItem}
+  formSurface={formOverlaySurface}
+  wishOpen={appStore.chatWishModalOpen}
+  onCloseReview={() => (reviewOverlayItem = null)}
+  onCloseForm={() => {
+    formOverlayItem = null;
+    formOverlaySurface = null;
+  }}
+  onCloseWish={() => (appStore.chatWishModalOpen = false)}
+  onDiscussItem={handleDiscussAttention}
+/>

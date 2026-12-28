@@ -413,9 +413,9 @@ function makeDedupAsk(overrides: Partial<AttentionItem> = {}): AttentionItem {
   };
 }
 
-describe('Phase 19 routing & HeaderBar 4-item constraint', () => {
-  test('#/bio deep-links cleanly to PIM Bio-Feedback sub-tab without adding top-level nav views', () => {
-    expect(ROUTE_VIEWS).toEqual(['attention', 'board', 'chat', 'pim', 'sessions']);
+describe('Phase 19/21 routing & BottomDock 4-view constraint', () => {
+  test('#/bio deep-links cleanly to PIM Bio-Feedback half without adding top-level nav views', () => {
+    expect(ROUTE_VIEWS).toEqual(['chat', 'board', 'pim', 'sessions']);
     const bioRoute = parseHashRoute('#/bio');
     expect(bioRoute.view).toBe('pim');
     expect(bioRoute.params.get('tab')).toBe('bio');
@@ -428,17 +428,18 @@ describe('Phase 19 routing & HeaderBar 4-item constraint', () => {
     expect(buildPimTabHash('bio')).toBe('#/bio');
   });
 
-  test('HeaderBar keeps exactly 4 center navigation items (Attention/News, Work Board, Chat, PIM)', async () => {
+  test('BottomDock keeps exactly 4 primary navigation items (Chat, Board, PIM, Sess)', async () => {
     ensureSvelteTestPlugin();
-    const { default: HeaderBar } = await import('../src/components/HeaderBar.svelte');
-    const { body } = render(HeaderBar, {});
+    const { default: BottomDock } = await import('../src/components/BottomDock.svelte');
+    const { body } = render(BottomDock, {});
     const navMatch = body.match(/<nav[^>]*aria-label="Primary views"[^>]*>([\s\S]*?)<\/nav>/i);
     expect(navMatch).not.toBeNull();
     const navHtml = navMatch?.[1] ?? '';
-    expect(navHtml).toContain('Attention');
-    expect(navHtml).toContain('Work Board');
     expect(navHtml).toContain('Chat');
+    expect(navHtml).toContain('Board');
     expect(navHtml).toContain('PIM');
+    expect(navHtml).toContain('Sess');
+    expect(navHtml).not.toContain('Attention');
     expect(navHtml).not.toContain('Bio-Feedback');
     expect(navHtml).not.toContain('href="#/bio"');
   });

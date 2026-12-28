@@ -122,7 +122,11 @@ export function computeRmsLevel(samples: Float32Array): number {
 }
 
 export function buildRealtimeWsUrl(locationLike?: Pick<Location, 'protocol' | 'host'>): string {
-  const loc = locationLike ?? window.location;
+  const loc =
+    locationLike ??
+    (typeof window !== 'undefined'
+      ? window.location
+      : { protocol: 'http:', host: '127.0.0.1:22085' });
   const proto = loc.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${loc.host}/ui/voice/realtime`;
 }
