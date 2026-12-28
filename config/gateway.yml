@@ -303,7 +303,10 @@ sessions:
     auto_reset_on_caller_change: true
   - name: agy-ops
     kind: agent
-    enabled: true
+    # Disabled inside lifeos-mounted mypai-gateway (P0-2): stays disabled until
+    # hosted in an isolated non-private sandbox with mypai-dbus-secrets-proxy
+    # and zero mounts.private.
+    enabled: false
     start: on_demand
     unload_on_idle: 1800
     bin: headless-agy

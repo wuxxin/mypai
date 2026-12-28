@@ -17,6 +17,7 @@ from starlette.routing import Route, WebSocketRoute
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.pulse_proxy import PulseReverseProxy
+from mypai.gateway.role_auth import is_cloud_capable_identity
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 
 log = logging.getLogger(__name__)
@@ -290,9 +291,22 @@ def _is_cloud_caller_request(
     *,
     default_cloud: bool = False,
 ) -> bool:
-    """Fail-closed cloud-caller detection from request state, headers, and payload markers."""
-    if default_cloud or bool(getattr(request.state, "is_cloud_caller", False)):
+    """Fail-closed server-side cloud-caller classification (headers can only escalate, never downgrade)."""
+    if default_cloud:
         return True
+    state_cloud = getattr(request.state, "is_cloud_caller", None)
+    if state_cloud is True:
+        return True
+    if state_cloud is None:
+        identity = getattr(request.state, "caller_identity", None)
+        token_id = getattr(request.state, "token_id", None)
+        caller_role = getattr(request.state, "caller_role", None)
+        if is_cloud_capable_identity(
+            identity,
+            role=caller_role if isinstance(caller_role, str) else None,
+            token_id=token_id if isinstance(token_id, str) else None,
+        ):
+            return True
     if (request.headers.get("x-mypai-caller-llm") or "").strip().lower() == "cloud":
         return True
     if (request.headers.get("x-mypai-cloud-harness") or "").strip().lower() in (

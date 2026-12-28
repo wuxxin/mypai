@@ -32,7 +32,6 @@ from mypai.feedback_queue import FeedbackQueue, FeedbackSurface, contains_privat
 from mypai.gateway.backends import ChatController, ChatTurnInput
 from mypai.gateway.board_schemas import BoardCardCreateRequest
 from mypai.gateway.config import DecisionConfidence, GatewayConfig
-from mypai.gateway.ids import short_handle
 from mypai.gateway.schemas import (
     VoiceNoteIngestRequest,
     VoiceNoteIngestResponse,
@@ -44,6 +43,7 @@ from mypai.http_clients import (
     extract_openai_choice_text,
     strip_code_fence,
 )
+from mypai.ids import short_handle
 from mypai.prompts import load_prompt_asset
 
 if TYPE_CHECKING:

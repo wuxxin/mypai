@@ -94,10 +94,18 @@ def test_pulse_rewrite_helpers_avoid_double_prefixing() -> None:
         rewrite_pulse_location("http://127.0.0.1:31337/pulse/telos", upstream_origin=origin)
         == "/pulse/telos"
     )
+    # External and scheme-relative redirects are strictly confined to /pulse (anti open-redirect)
+    assert rewrite_pulse_location("https://external.example/ok", upstream_origin=origin) == "/pulse"
+    assert rewrite_pulse_location("//external.example/phish", upstream_origin=origin) == "/pulse"
     assert (
-        rewrite_pulse_location("https://external.example/ok", upstream_origin=origin)
-        == "https://external.example/ok"
+        rewrite_pulse_location("http://127.0.0.1:31337@evil.example/pwn", upstream_origin=origin)
+        == "/pulse"
     )
+    assert (
+        rewrite_pulse_location("http://127.0.0.1:31337.evil.example/pwn", upstream_origin=origin)
+        == "/pulse"
+    )
+    assert rewrite_pulse_location("javascript:alert(1)", upstream_origin=origin) == "/pulse"
 
     html = (
         b'<link href="/_next/static/app.css" />'

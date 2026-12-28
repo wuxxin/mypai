@@ -30,7 +30,6 @@ from mypai.gateway.delivery import (
 )
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.formatting import format_for_desktop, resolve_desktop_icon
-from mypai.gateway.ids import new_ask_id, short_handle
 from mypai.gateway.informs import InformService
 from mypai.gateway.mesh_client import OmpMeshPusher, parse_caller_pid
 from mypai.gateway.presence import PrincipalPresenceState
@@ -46,6 +45,7 @@ from mypai.gateway.system_dispatch import (
 from mypai.gateway.system_dispatch import (
     request_system_op as _request_system_op,
 )
+from mypai.ids import new_ask_id, short_handle
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:

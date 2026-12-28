@@ -19,8 +19,8 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from mypai.defaults import resolve_gateway_url
-from mypai.gateway.ids import new_call_id
 from mypai.http_clients import sanitize_call_id
+from mypai.ids import new_call_id
 
 CALL_ID_ENV = "MYPAI_CALL_ID"
 PARENT_CALL_ID_ENV = "MYPAI_PARENT_CALL_ID"

@@ -16,7 +16,7 @@ from mypai.gateway.formatting import (
     format_spoiler_block,
     format_structured_card,
 )
-from mypai.gateway.ids import PREFIX_ASK, is_valid_entity_id
+from mypai.ids import PREFIX_ASK, is_valid_entity_id
 
 
 class _FakeChannel:

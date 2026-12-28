@@ -23,13 +23,13 @@ from mypai.gateway.delivery import (
     surface_from_resolved_by,
 )
 from mypai.gateway.formatting import format_markdown_for_signal
-from mypai.gateway.ids import new_approval_id, short_handle, short_suffix
 from mypai.gateway.schemas import (
     AttentionUrgency,
     TargetChannel,
     resolve_approval_urgency,
 )
 from mypai.gateway.workflow import parse_dagu_callback_url
+from mypai.ids import new_approval_id, short_handle, short_suffix
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:

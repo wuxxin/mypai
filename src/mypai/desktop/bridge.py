@@ -40,10 +40,7 @@ from mypai.defaults import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_ROUTER_BASE_URL,
     default_desktop_bridge_socket,
-    default_lifeos_cwd,
-    default_lifeos_dir,
     normalize_router_base_url,
-    resolve_gateway_token,
 )
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
 from mypai.desktop.dictation import (
@@ -2475,7 +2472,12 @@ class DesktopBridgeService:
             return {"ok": False, "launched": False, "error": str(exc)}
 
     async def trigger_biofeedback_checkin(self) -> dict[str, Any]:
-        """Trigger instant on-demand ``(Bio)-Feedback`` A2UI check-in and focus Unified Chat inbox."""
+        """Trigger instant on-demand ``(Bio)-Feedback`` A2UI check-in via Gateway (role='limited').
+
+        Never spawns ``BioFeedback.ts`` directly with ``MYPAI_TOKEN_DESKTOP_BRIDGE``
+        (``principal_verified=True``). Delegates to ``POST /v1/biofeedback/checkin`` so
+        ``mypai-gateway`` spawns the check-in with strictly ``role="limited"``.
+        """
         triggered = False
         trigger_error: str | None = None
         try:
@@ -2485,37 +2487,23 @@ class DesktopBridgeService:
                 if asyncio.iscoroutine(res):
                     await res
                 triggered = True
+            elif self._http_client is None:
+                trigger_error = "Gateway HTTP client unavailable"
             else:
-                lifeos_dir = default_lifeos_dir()
-                bio_script = lifeos_dir / "TOOLS" / "BioFeedback.ts"
-                bun_bin = shutil.which("bun")
-                if not bio_script.is_file():
-                    trigger_error = f"BioFeedback tool not found at {bio_script}"
-                elif not bun_bin:
-                    trigger_error = "'bun' executable not found on PATH"
-                else:
-                    env = dict(os.environ)
-                    self._apply_child_auth_env(env)
-                    env.setdefault("LIFEOS_DIR", str(lifeos_dir))
-                    env.setdefault("LIFEOS_CWD", str(default_lifeos_cwd()))
-                    tok = (
-                        self._desktop_bridge_token or self._gateway_token or resolve_gateway_token()
-                    )
-                    if tok:
-                        env["MYPAI_GATEWAY_TOKEN"] = tok
-                    await asyncio.create_subprocess_exec(
-                        bun_bin,
-                        str(bio_script),
-                        "checkin",
-                        "--source",
-                        "desktop",
-                        stdin=asyncio.subprocess.DEVNULL,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                        env=env,
-                        start_new_session=True,
-                    )
+                resp = await self._http_client.post(
+                    "/v1/biofeedback/checkin",
+                    json={"source": "desktop"},
+                    headers=self._auth_headers(),
+                )
+                if 200 <= resp.status_code < 300:
                     triggered = True
+                else:
+                    detail = ""
+                    with contextlib.suppress(Exception):
+                        payload = resp.json()
+                        if isinstance(payload, dict):
+                            detail = str(payload.get("error") or payload.get("detail") or "")
+                    trigger_error = detail or f"Gateway returned HTTP {resp.status_code}"
         except Exception as exc:
             trigger_error = str(exc)
             log.warning("Failed to trigger Bio-Feedback check-in: %s", exc)
@@ -2664,7 +2652,10 @@ class DesktopBridgeService:
     async def _run_dialog_subprocess(
         self, request_id: str, spec: dict[str, Any]
     ) -> dict[str, Any] | None:
-        env = dict(os.environ)
+        from mypai.gateway.role_auth import sanitize_child_gateway_env
+
+        env = sanitize_child_gateway_env(os.environ, role=None)
+        env.pop("PRINCIPAL_GATEWAY_TOKEN", None)
         src_dir = str(Path(__file__).resolve().parent.parent.parent)
         existing_py = env.get("PYTHONPATH", "")
         if src_dir not in existing_py.split(":"):

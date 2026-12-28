@@ -16,9 +16,9 @@ from typing import Any
 import pytest
 
 from mypai.cli import agy_hook
-from mypai.gateway.ids import is_valid_entity_id
 from mypai.gateway.schemas import InformCreateRequest
 from mypai.gateway.telemetry import TurnTelemetryUpsertRequest
+from mypai.ids import is_valid_entity_id
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SAMPLE_UUID = "ba576d94-58e8-4dcf-83dd-808dcc700ddb"

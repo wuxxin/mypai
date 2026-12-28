@@ -62,9 +62,9 @@ from mypai.gateway.board_schemas import (
     validate_lane_runner,
 )
 from mypai.gateway.config import DecisionConfidence
-from mypai.gateway.ids import new_plan_id, short_handle
 from mypai.gateway.schemas import BoardDedupProposal
 from mypai.http_clients import extract_openai_choice_text, strip_code_fence
+from mypai.ids import new_plan_id, short_handle
 from mypai.prompts import load_prompt_asset
 
 AUTHORIZE_TIMEOUT_SECONDS = 5.0

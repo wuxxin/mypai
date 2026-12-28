@@ -16,9 +16,9 @@ from mypai.defaults import DEFAULT_HTTP_TIMEOUT_SECONDS
 from mypai.gateway.attachments import is_inline_safe_mime
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.ids import PREFIX_INFORM, resolve_handle, short_handle
 from mypai.gateway.media import StagedAttachment
 from mypai.http_clients import strip_code_fence
+from mypai.ids import PREFIX_INFORM, resolve_handle, short_handle
 from mypai.prompts import load_prompt_asset
 from mypai.rpc.process import iso_utc
 

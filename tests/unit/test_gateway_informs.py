@@ -15,10 +15,10 @@ from mypai.gateway.api import create_http_app
 from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import InboundAttachment, OutboundResult
 from mypai.gateway.config import GatewayConfig, PresenceConfig, SilentHoursConfig
-from mypai.gateway.ids import PREFIX_ATTACHMENT, PREFIX_INFORM, is_valid_entity_id
 from mypai.gateway.informs import InformService
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.presence import PrincipalPresenceState
+from mypai.ids import PREFIX_ATTACHMENT, PREFIX_INFORM, is_valid_entity_id
 from tests.unit.gateway_stubs import StubChatController
 
 

@@ -16,12 +16,6 @@ from mypai.gateway.board_schemas import (
     resolve_card_work_root_for_scope,
 )
 from mypai.gateway.config import GatewayConfig, load_gateway_file
-from mypai.gateway.ids import (
-    PREFIX_TURN,
-    is_valid_entity_id,
-    new_turn_id,
-    short_handle,
-)
 from mypai.gateway.schemas import (
     ApprovalPlanResponse,
     AttentionItemResponse,
@@ -29,6 +23,12 @@ from mypai.gateway.schemas import (
     MobilePresenceUpdateRequest,
     SessionSendRequest,
     SessionTurnResponse,
+)
+from mypai.ids import (
+    PREFIX_TURN,
+    is_valid_entity_id,
+    new_turn_id,
+    short_handle,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

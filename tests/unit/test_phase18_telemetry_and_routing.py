@@ -24,7 +24,6 @@ from mypai.gateway.config import (
     SilentHoursConfig,
 )
 from mypai.gateway.events import UiEvent, UiEventBus
-from mypai.gateway.ids import is_valid_entity_id
 from mypai.gateway.overview import build_overview
 from mypai.gateway.presence import (
     ROUTING_SIGNATURE_KEYS,
@@ -37,6 +36,7 @@ from mypai.gateway.rpc_session_base import SessionLiveTraceBuffer, redact_trace_
 from mypai.gateway.sessions import NamedSessionManager
 from mypai.gateway.telemetry import compute_finished_agents, sanitize_call_id
 from mypai.gateway.ui_auth import UiAuthManager
+from mypai.ids import is_valid_entity_id
 
 
 class _FakeChannel:

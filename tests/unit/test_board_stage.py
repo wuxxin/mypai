@@ -14,7 +14,7 @@ import yaml
 
 from mypai.cli import board_stage
 from mypai.gateway.board_schemas import default_stage_routes
-from mypai.gateway.ids import new_approval_id, new_work_card_id
+from mypai.ids import new_approval_id, new_work_card_id
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BOARD_DAGS = (

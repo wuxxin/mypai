@@ -205,6 +205,7 @@ def test_repo_gateway_yml_wave1b_schema() -> None:
 
     agy = by_name["agy-ops"]
     assert agy.kind == "agent"
+    assert agy.enabled is False
     assert agy.bin == "headless-agy"
     assert agy.lane == "cloud"
     assert agy.peers_role == "peer"

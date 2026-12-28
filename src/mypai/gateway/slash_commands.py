@@ -43,16 +43,16 @@ from mypai.gateway.board_schemas import (
 )
 from mypai.gateway.chat_memory import STATE_KEY_FRICTION_CAPTURE
 from mypai.gateway.config import GatewayConfig, RoutingMode, parse_idle_duration
-from mypai.gateway.ids import (
+from mypai.gateway.media import StagedAttachment
+from mypai.gateway.mesh_client import OmpMeshPusher
+from mypai.gateway.overview import compute_status_summary, format_status_ribbon
+from mypai.gateway.schemas import SlashCommandSpec, SlashCommandSurface
+from mypai.ids import (
     PREFIX_APPROVAL,
     format_ambiguous_handle_error,
     resolve_handle,
     short_handle,
 )
-from mypai.gateway.media import StagedAttachment
-from mypai.gateway.mesh_client import OmpMeshPusher
-from mypai.gateway.overview import compute_status_summary, format_status_ribbon
-from mypai.gateway.schemas import SlashCommandSpec, SlashCommandSurface
 from mypai.omp_mesh import probe_mesh_peers
 
 if TYPE_CHECKING:
@@ -639,6 +639,7 @@ async def dispatch_session_steer(
                         mode=mode,
                         wait_reply=False,
                         sender=sender_label,
+                        principal_verified=True,
                     )
                 except KeyError:
                     return SessionSteerOutcome(

@@ -34,8 +34,10 @@ from mypai.gateway.role_auth import (
 )
 from mypai.gateway.role_auth import (
     compute_mcp_tool_surface,
+    is_reserved_principal_sender,
 )
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
+from mypai.gateway.rpc_session_base import sanitize_peer_sender
 from mypai.mcp.peers.policy import SESSION_ADDR_RE, Role
 from mypai.media_client import (
     ALLOWED_AUDIO_FORMATS,
@@ -47,6 +49,9 @@ from mypai.media_client import (
     DEFAULT_LOCAL_TTS_MODEL,
     MAX_AUDIO_BYTES,
     LocalMediaClient,
+    _default_output_dir,
+    validate_media_input_path,
+    validate_media_output_path,
 )
 
 log = logging.getLogger(__name__)
@@ -214,6 +219,25 @@ def build_mcp_bridge_routes(
         lazy_hub[0] = hub
         return hub
 
+    def _allowed_media_input_roots(media: LocalMediaClient) -> tuple[Path, ...]:
+        """Strict allowlist for caller-supplied /v1/media/{stt,extract-document} paths."""
+        return (
+            (Path.home() / "agent-shared").resolve(),
+            ctx.config.inbox_dir.expanduser().resolve(),
+            ctx.config.syncthing.inbox_dir.expanduser().resolve(),
+            ctx.config.attachments_dir.expanduser().resolve(),
+            _default_output_dir(),
+            media.output_dir.expanduser().resolve(),
+        )
+
+    def _allowed_media_output_roots(media: LocalMediaClient) -> tuple[Path, ...]:
+        """Strict allowlist for caller-supplied /v1/media/{tts,image,extract-document} output_path."""
+        return (
+            (Path.home() / "agent-shared").resolve(),
+            _default_output_dir(),
+            media.output_dir.expanduser().resolve(),
+        )
+
     def _get_media() -> LocalMediaClient:
         if lazy_media[0] is not None:
             return lazy_media[0]
@@ -318,6 +342,19 @@ def build_mcp_bridge_routes(
         if sender is None:
             hdr_sender = request.headers.get("x-mypai-peer-sender", "").strip()
             sender = hdr_sender or None
+        clean_sender = sanitize_peer_sender(sender)
+        principal_verified = bool(getattr(request.state, "principal_verified", False))
+        if not principal_verified and (
+            is_reserved_principal_sender(sender) or is_reserved_principal_sender(clean_sender)
+        ):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Sender prefix 'principal:' requires verified token:desktop-bridge",
+                },
+                status_code=403,
+                headers=NO_STORE_HEADERS,
+            )
 
         hub = _get_hub()
         try:
@@ -598,13 +635,19 @@ def build_mcp_bridge_routes(
                     temp_path = Path(fh.name)
                 audio_path = str(temp_path)
             else:
-                audio_path = str(body.get("audio_path") or "").strip()
-                if not audio_path:
+                raw_audio_path = str(body.get("audio_path") or "").strip()
+                if not raw_audio_path:
                     return JSONResponse(
                         {"ok": False, "error": "audio_path or audio_b64 is required"},
                         status_code=422,
                         headers=NO_STORE_HEADERS,
                     )
+                audio_path = str(
+                    validate_media_input_path(
+                        raw_audio_path,
+                        allowed_roots=_allowed_media_input_roots(media),
+                    )
+                )
 
             res = await media.transcribe_audio(
                 audio_path=audio_path,
@@ -664,6 +707,13 @@ def build_mcp_bridge_routes(
         )
         media = _get_media()
         try:
+            if output_path is not None:
+                output_path = str(
+                    validate_media_output_path(
+                        output_path,
+                        allowed_roots=_allowed_media_output_roots(media),
+                    )
+                )
             res = await media.speak_text(
                 text=text,
                 voice=voice,
@@ -745,6 +795,16 @@ def build_mcp_bridge_routes(
         )
         media = _get_media()
         try:
+            if output_path is not None:
+                out_roots = _allowed_media_output_roots(media)
+                validated_out = validate_media_output_path(output_path, allowed_roots=out_roots)
+                if raw_n > 1:
+                    for idx in range(raw_n):
+                        suffixed = validated_out.with_name(
+                            f"{validated_out.stem}_{idx + 1}{validated_out.suffix or '.png'}"
+                        )
+                        validate_media_output_path(str(suffixed), allowed_roots=out_roots)
+                output_path = str(validated_out)
             res = await media.generate_image(
                 prompt=prompt,
                 model=model,
@@ -814,8 +874,19 @@ def build_mcp_bridge_routes(
         )
         media = _get_media()
         try:
+            validated_doc = validate_media_input_path(
+                document_path,
+                allowed_roots=_allowed_media_input_roots(media),
+            )
+            if output_path is not None:
+                output_path = str(
+                    validate_media_output_path(
+                        output_path,
+                        allowed_roots=_allowed_media_output_roots(media),
+                    )
+                )
             res = await media.extract_document(
-                document_path=document_path,
+                document_path=str(validated_doc),
                 content_format=content_format,
                 ocr=ocr,
                 force_ocr=force_ocr,

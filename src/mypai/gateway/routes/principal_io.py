@@ -16,9 +16,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from mypai.defaults import default_lifeos_cwd
+from mypai.gateway.biofeedback import spawn_biofeedback_checkin
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.context import GatewayContext
-from mypai.gateway.ids import short_handle
 from mypai.gateway.schemas import (
     ApprovalCreateRequest,
     ApprovalPlanResponse,
@@ -46,6 +46,7 @@ from mypai.gateway.schemas import (
     resolve_session_meta,
     strip_reserved_metadata,
 )
+from mypai.ids import short_handle
 
 log = logging.getLogger(__name__)
 
@@ -1076,6 +1077,67 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             headers={"Cache-Control": "no-store"},
         )
 
+    def _caller_role(request: Request) -> str:
+        raw = getattr(request.state, "caller_role", None)
+        return str(raw).strip().lower() if isinstance(raw, str) else ""
+
+    async def trigger_biofeedback_checkin(request: Request) -> JSONResponse:
+        """Role-gated async trigger for local ``BioFeedback.ts checkin`` (spawns with role='limited')."""
+        if _caller_role(request) not in ("admin", "coordinator", "desktop-bridge"):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Bio-Feedback check-in requires admin, coordinator, or desktop-bridge role token",
+                },
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not ctx.config.biofeedback.enabled:
+            return JSONResponse(
+                {"ok": False, "error": "Bio-Feedback is disabled in gateway config"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        source = "desktop"
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("source"), str):
+                    cand = parsed["source"].strip().lower()
+                    if cand in ("desktop", "ui", "api", "cli", "signal"):
+                        source = cand
+            except ValueError:
+                return JSONResponse(
+                    {"ok": False, "error": "Invalid JSON body"},
+                    status_code=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+        reader = (
+            ctx.biofeedback
+            or getattr(request.app.state, "biofeedback", None)
+            or ctx.get_biofeedback_reader()
+        )
+        state_dir = getattr(reader, "state_dir", ctx.config.biofeedback.state_dir)
+        ok, detail = await spawn_biofeedback_checkin(source=source, state_dir=state_dir)
+        if not ok:
+            lowered = detail.lower()
+            err_status = (
+                409 if "already in progress" in lowered else (429 if "recently" in lowered else 503)
+            )
+            return JSONResponse(
+                {"ok": False, "triggered": False, "error": detail},
+                status_code=err_status,
+                headers={"Cache-Control": "no-store"},
+            )
+        if ctx.presence is not None and source in ("desktop", "ui"):
+            ctx.presence.record_interaction("desktop")
+        return JSONResponse(
+            {"ok": True, "triggered": True, "detail": detail},
+            status_code=202,
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def get_presence(_request: Request) -> JSONResponse:
         if ctx.presence is None:
             return JSONResponse({"error": "Presence state not configured"}, status_code=503)
@@ -1118,6 +1180,14 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         return JSONResponse(snap)
 
     async def set_dnd(request: Request) -> JSONResponse:
+        if _caller_role(request) not in ("admin", "coordinator", "desktop-bridge"):
+            return JSONResponse(
+                {
+                    "error": "Presence control route requires admin, coordinator, or desktop-bridge role token"
+                },
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
         if ctx.presence is None:
             return JSONResponse({"error": "Presence state not configured"}, status_code=503)
         try:
@@ -1129,6 +1199,14 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         return JSONResponse(snap, headers={"Cache-Control": "no-store"})
 
     async def set_routing_mode(request: Request) -> JSONResponse:
+        if _caller_role(request) not in ("admin", "coordinator", "desktop-bridge"):
+            return JSONResponse(
+                {
+                    "error": "Presence control route requires admin, coordinator, or desktop-bridge role token"
+                },
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
         if ctx.presence is None:
             return JSONResponse({"error": "Presence state not configured"}, status_code=503)
         try:
@@ -1181,6 +1259,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/desktop/dismissed", desktop_dismissed, methods=["POST"]),
         Route("/v1/pim/summary", get_pim_summary, methods=["GET"]),
         Route("/v1/biofeedback/summary", get_biofeedback_summary, methods=["GET"]),
+        Route("/v1/biofeedback/checkin", trigger_biofeedback_checkin, methods=["POST"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/presence/desktop", update_desktop_presence, methods=["POST"]),
         Route("/v1/presence/mobile", update_mobile_presence, methods=["POST"]),

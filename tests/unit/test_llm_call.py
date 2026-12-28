@@ -20,7 +20,7 @@ from mypai.cli.telemetry import (
     TurnTelemetry,
     build_telemetry_child_env,
 )
-from mypai.gateway.ids import is_valid_entity_id
+from mypai.ids import is_valid_entity_id
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LLM_CALL_BIN = REPO_ROOT / "bin" / "llm-call"

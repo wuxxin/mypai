@@ -28,7 +28,6 @@ from mypai.gateway.config import (
     GatewayConfig,
     load_gateway_file,
 )
-from mypai.gateway.ids import new_feedback_id as gateway_new_feedback_id
 from mypai.gateway.schemas import (
     BioFeedbackMindDimension,
     BioFeedbackSummaryResponse,
@@ -52,16 +51,12 @@ MINIMAL_PNG = (
 )
 
 
-def test_feedback_id_prefix_and_gateway_reexport() -> None:
+def test_feedback_id_prefix() -> None:
     fb_id = new_feedback_id()
     assert fb_id.startswith("FB-")
     assert is_valid_entity_id(fb_id, prefix=PREFIX_FEEDBACK)
     assert not is_valid_entity_id(fb_id, prefix="IN")
     assert short_handle(fb_id).startswith("FB-")
-
-    gw_fb_id = gateway_new_feedback_id()
-    assert gw_fb_id.startswith("FB-")
-    assert is_valid_entity_id(gw_fb_id, prefix="FB")
 
 
 def test_default_feedback_dir_env_override(tmp_path: Path) -> None:

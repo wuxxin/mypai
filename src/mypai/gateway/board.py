@@ -59,17 +59,6 @@ from mypai.gateway.chat_memory import append_timeline_fold
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.decisions import derive_presence_state
 from mypai.gateway.delivery import surface_from_resolved_by
-from mypai.gateway.ids import (
-    PREFIX_EVIDENCE_PACK,
-    PREFIX_WORK_CARD,
-    format_ambiguous_handle_error,
-    new_approval_id,
-    new_evidence_pack_id,
-    new_plan_id,
-    new_work_card_id,
-    resolve_handle,
-    short_handle,
-)
 from mypai.gateway.ui_surface import (
     build_board_card_evidence_surface,
     build_evidence_pack_surface,
@@ -79,6 +68,17 @@ from mypai.gateway.work_redact import (
     redact_card_fields,
     redact_text,
     should_redact_card,
+)
+from mypai.ids import (
+    PREFIX_EVIDENCE_PACK,
+    PREFIX_WORK_CARD,
+    format_ambiguous_handle_error,
+    new_approval_id,
+    new_evidence_pack_id,
+    new_plan_id,
+    new_work_card_id,
+    resolve_handle,
+    short_handle,
 )
 
 if TYPE_CHECKING:

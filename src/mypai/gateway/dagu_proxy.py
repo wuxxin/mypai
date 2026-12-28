@@ -16,6 +16,8 @@ from mypai.gateway.ui_auth import UiAuthManager
 
 log = logging.getLogger(__name__)
 
+DAGU_STREAM_IDLE_TIMEOUT_SECONDS = 120.0
+
 _HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
@@ -76,18 +78,29 @@ class DaguReverseProxy:
         config: GatewayConfig,
         ui_auth: UiAuthManager,
         *,
+        idle_timeout_seconds: float = DAGU_STREAM_IDLE_TIMEOUT_SECONDS,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._cfg = config
         self._ui_auth = ui_auth
         self._upstream_origin = _dagu_origin(config.dagu_base_url)
         self._upstream_host = _dagu_host(config.dagu_base_url)
+        self._idle_timeout_seconds = max(1.0, float(idle_timeout_seconds))
         self._transport = transport
+
+    @property
+    def idle_timeout_seconds(self) -> float:
+        return self._idle_timeout_seconds
 
     def _make_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             base_url=self._upstream_origin,
-            timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
+            timeout=httpx.Timeout(
+                connect=10.0,
+                read=self._idle_timeout_seconds,
+                write=30.0,
+                pool=10.0,
+            ),
             follow_redirects=False,
             transport=self._transport,
         )
@@ -171,11 +184,12 @@ class DaguReverseProxy:
         resp_headers: dict[str, str] = {}
         for k, v in upstream_resp.headers.items():
             lk = k.lower()
-            # Never forward WWW-Authenticate (prevents browser Basic Auth prompts)
+            # Never forward WWW-Authenticate or upstream Set-Cookie headers
             if lk in _HOP_BY_HOP_HEADERS or lk in (
                 "www-authenticate",
                 "content-length",
                 "content-encoding",
+                "set-cookie",
             ):
                 continue
             resp_headers[k] = v
@@ -190,6 +204,8 @@ class DaguReverseProxy:
             try:
                 async for chunk in upstream_resp.aiter_bytes():
                     yield chunk
+            except httpx.ReadTimeout:
+                log.debug("Dagu proxy stream idle timeout reached for %s", target_path)
             finally:
                 await upstream_resp.aclose()
                 await client.aclose()

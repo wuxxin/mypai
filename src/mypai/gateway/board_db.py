@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Protocol, runtime_checkable
 
 from mypai.gateway.board_schemas import MERGEABLE_LANES, parse_string_list_json
-from mypai.gateway.ids import short_handle
+from mypai.ids import short_handle
 
 
 class BoardMergeConflictError(Exception):

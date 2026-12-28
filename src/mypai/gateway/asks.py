@@ -16,8 +16,8 @@ from mypai.gateway.delivery import (
     publish_event_safe,
     surface_from_resolved_by,
 )
-from mypai.gateway.ids import new_ask_id, short_handle
 from mypai.gateway.schemas import AttentionUrgency, TargetChannel, resolve_ask_urgency
+from mypai.ids import new_ask_id, short_handle
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:

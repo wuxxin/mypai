@@ -9,8 +9,8 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
-from mypai.gateway.ids import short_handle
 from mypai.gateway.work_redact import redact_card_fields
+from mypai.ids import short_handle
 
 BoardLane = Literal["LOCAL", "CLOUD"]
 BoardRunner = Literal["lifeos-local", "omp-cloud", "agy"]

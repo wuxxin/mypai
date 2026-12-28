@@ -32,7 +32,7 @@ import httpx
 
 from mypai.defaults import default_lifeos_cwd, resolve_gateway_url
 from mypai.gateway.board_schemas import BoardCardCreateRequest
-from mypai.gateway.ids import short_handle
+from mypai.ids import short_handle
 from mypai.prompts import load_prompt_asset
 
 MAX_HARVEST_IDEAS = 3

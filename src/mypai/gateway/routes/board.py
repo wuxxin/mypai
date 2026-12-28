@@ -28,8 +28,8 @@ from mypai.gateway.board_schemas import (
     BoardStageCompleteRequest,
 )
 from mypai.gateway.context import GatewayContext
-from mypai.gateway.ids import short_handle
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
+from mypai.ids import short_handle
 
 _DIFF_HTML_HEADERS: dict[str, str] = {
     "Content-Type": "text/html; charset=utf-8",
