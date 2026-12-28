@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from mypai.gateway.ids import short_handle
+from mypai.ids import short_handle
 
 UI_SURFACE_VERSION = "a2ui/0.8"
 

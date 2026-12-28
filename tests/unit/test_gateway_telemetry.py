@@ -11,8 +11,8 @@ from starlette.testclient import TestClient
 from mypai.gateway.api import create_http_app
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.events import UiEventBus
-from mypai.gateway.ids import is_valid_entity_id, short_handle
 from mypai.gateway.lifecycle import LifecycleEngine
+from mypai.ids import is_valid_entity_id, short_handle
 
 
 class _FakeChannel:

@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.ids import PREFIX_ATTACHMENT, is_valid_entity_id, new_attachment_id
+from mypai.ids import PREFIX_ATTACHMENT, is_valid_entity_id, new_attachment_id
 from mypai.rpc.process import iso_utc
 
 log = logging.getLogger(__name__)

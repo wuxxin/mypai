@@ -15,12 +15,13 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 
-from mypai.defaults import DEFAULT_TTS_VOICE, normalize_router_base_url
+from mypai.defaults import DEFAULT_TTS_VOICE, default_lifeos_cwd, normalize_router_base_url
 from mypai.http_clients import RouterClient
 
 DEFAULT_LOCAL_STT_MODEL = "stt"
@@ -73,14 +74,102 @@ def _default_output_dir() -> Path:
     return (base / "mypai-media").resolve()
 
 
+def _is_forbidden_private_media_path(resolved: Path) -> bool:
+    """Defense-in-depth check blocking ~/agent-private and $LIFEOS_CWD paths."""
+    if any(part.lower() == "agent-private" for part in resolved.parts):
+        return True
+    private_root = (Path.home() / "agent-private").resolve()
+    if resolved == private_root or private_root in resolved.parents:
+        return True
+    try:
+        lifeos_root = default_lifeos_cwd().expanduser().resolve()
+        if resolved == lifeos_root or lifeos_root in resolved.parents:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _normalize_allowed_roots(allowed_roots: Sequence[Path]) -> tuple[Path, ...]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for root in allowed_roots:
+        resolved = Path(root).expanduser().resolve()
+        if _is_forbidden_private_media_path(resolved):
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return tuple(out)
+
+
+def validate_media_input_path(
+    raw_path: str,
+    *,
+    allowed_roots: Sequence[Path],
+) -> Path:
+    """Validate a caller-supplied media input path strictly under *allowed_roots*.
+
+    Checks containment both before and after strict symlink resolution so callers cannot
+    probe file existence outside allowed roots or escape via symlinks.
+    """
+    cleaned = str(raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError("Invalid media input path")
+    roots = _normalize_allowed_roots(allowed_roots)
+    expanded = Path(cleaned).expanduser()
+    pre_resolved = expanded.resolve(strict=False)
+    if _is_forbidden_private_media_path(pre_resolved) or not any(
+        pre_resolved != root and root in pre_resolved.parents for root in roots
+    ):
+        raise PermissionError(f"Media input path is outside allowed roots: {raw_path}")
+    try:
+        resolved = expanded.resolve(strict=True)
+    except OSError as exc:
+        raise FileNotFoundError(f"Media input file not found: {raw_path}") from exc
+    if _is_forbidden_private_media_path(resolved) or not any(
+        resolved != root and root in resolved.parents for root in roots
+    ):
+        raise PermissionError(f"Media input path escapes allowed roots: {raw_path}")
+    if not resolved.is_file():
+        raise ValueError(f"Media input path is not a regular file: {raw_path}")
+    return resolved
+
+
+def validate_media_output_path(
+    raw_path: str,
+    *,
+    allowed_roots: Sequence[Path],
+) -> Path:
+    """Validate a caller-supplied media ``output_path`` strictly inside *allowed_roots*."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError("Invalid media output_path")
+    roots = _normalize_allowed_roots(allowed_roots)
+    expanded = Path(cleaned).expanduser()
+    resolved = expanded.resolve(strict=False)
+    if _is_forbidden_private_media_path(resolved) or not any(
+        resolved != root and root in resolved.parents for root in roots
+    ):
+        raise PermissionError(f"Media output_path is outside allowed roots: {raw_path}")
+    if resolved.exists() and resolved.is_dir():
+        raise ValueError(f"Media output_path cannot be a directory: {raw_path}")
+    return resolved
+
+
 def _resolve_output_path(
     output_path: str | None,
     output_dir: Path,
     prefix: str,
     extension: str,
+    *,
+    allowed_output_roots: Sequence[Path] | None = None,
 ) -> Path:
     if output_path:
-        target = Path(output_path).expanduser().resolve()
+        if allowed_output_roots is not None:
+            target = validate_media_output_path(output_path, allowed_roots=allowed_output_roots)
+        else:
+            target = Path(output_path).expanduser().resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -100,11 +189,23 @@ class LocalMediaClient:
         timeout_seconds: float = 120.0,
         client_id: str | None = None,
         call_id: str | None = None,
+        allowed_input_roots: Sequence[Path] | None = None,
+        allowed_output_roots: Sequence[Path] | None = None,
     ) -> None:
         self.base_url = normalize_router_base_url(base_url)
         self.output_dir = output_dir or _default_output_dir()
         self._external_client = http_client
         self._timeout = timeout_seconds
+        self.allowed_input_roots: tuple[Path, ...] | None = (
+            tuple(Path(p).expanduser().resolve() for p in allowed_input_roots)
+            if allowed_input_roots is not None
+            else None
+        )
+        self.allowed_output_roots: tuple[Path, ...] | None = (
+            tuple(Path(p).expanduser().resolve() for p in allowed_output_roots)
+            if allowed_output_roots is not None
+            else None
+        )
         self.client_id = (
             (client_id or "").strip()
             or (os.environ.get("MYPAI_ROUTER_CLIENT_ID") or "").strip()
@@ -156,11 +257,14 @@ class LocalMediaClient:
         model: str = DEFAULT_LOCAL_STT_MODEL,
         prompt: str | None = None,
     ) -> dict[str, Any]:
-        path = Path(audio_path).expanduser().resolve()
-        if not path.exists():
-            raise ValueError(f"Audio file not found: {path}")
-        if not path.is_file():
-            raise ValueError(f"Path is not a regular file: {path}")
+        if self.allowed_input_roots is not None:
+            path = validate_media_input_path(audio_path, allowed_roots=self.allowed_input_roots)
+        else:
+            path = Path(audio_path).expanduser().resolve()
+            if not path.exists():
+                raise ValueError(f"Audio file not found: {path}")
+            if not path.is_file():
+                raise ValueError(f"Path is not a regular file: {path}")
         size = path.stat().st_size
         if size == 0:
             raise ValueError(f"Audio file is empty: {path}")
@@ -206,6 +310,9 @@ class LocalMediaClient:
         if not (0.25 <= speed <= 4.0):
             raise ValueError(f"speed must be between 0.25 and 4.0, got {speed}")
 
+        if output_path and self.allowed_output_roots is not None:
+            validate_media_output_path(output_path, allowed_roots=self.allowed_output_roots)
+
         payload = {
             "model": model,
             "input": text,
@@ -214,7 +321,13 @@ class LocalMediaClient:
             "speed": speed,
         }
         resp = await self._request("POST", "/audio/speech", json=payload)
-        target = _resolve_output_path(output_path, self.output_dir, "tts", fmt)
+        target = _resolve_output_path(
+            output_path,
+            self.output_dir,
+            "tts",
+            fmt,
+            allowed_output_roots=self.allowed_output_roots,
+        )
         target.write_bytes(resp.content)
         return {
             "output_path": str(target),
@@ -264,6 +377,9 @@ class LocalMediaClient:
         if not (1 <= n <= 4):
             raise ValueError(f"n must be between 1 and 4, got {n}")
 
+        if output_path and self.allowed_output_roots is not None:
+            validate_media_output_path(output_path, allowed_roots=self.allowed_output_roots)
+
         payload = {
             "model": model,
             "prompt": prompt,
@@ -284,13 +400,31 @@ class LocalMediaClient:
                 raise RuntimeError("Image response entry missing b64_json payload")
             raw_bytes = base64.b64decode(b64_data)
             if output_path and n == 1:
-                target = _resolve_output_path(output_path, self.output_dir, "img", "png")
+                target = _resolve_output_path(
+                    output_path,
+                    self.output_dir,
+                    "img",
+                    "png",
+                    allowed_output_roots=self.allowed_output_roots,
+                )
             elif output_path:
                 base = Path(output_path).expanduser().resolve()
                 suffixed = base.with_name(f"{base.stem}_{idx + 1}{base.suffix or '.png'}")
-                target = _resolve_output_path(str(suffixed), self.output_dir, "img", "png")
+                target = _resolve_output_path(
+                    str(suffixed),
+                    self.output_dir,
+                    "img",
+                    "png",
+                    allowed_output_roots=self.allowed_output_roots,
+                )
             else:
-                target = _resolve_output_path(None, self.output_dir, "img", "png")
+                target = _resolve_output_path(
+                    None,
+                    self.output_dir,
+                    "img",
+                    "png",
+                    allowed_output_roots=self.allowed_output_roots,
+                )
             target.write_bytes(raw_bytes)
             saved_files.append(str(target))
 
@@ -332,9 +466,14 @@ class LocalMediaClient:
                     f"Invalid ocr_language {ocr_language!r}; must match ^[A-Za-z0-9_+-]+$"
                 )
 
-        path = Path(document_path).expanduser().resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"Document file not found: {path}")
+        if self.allowed_input_roots is not None:
+            path = validate_media_input_path(document_path, allowed_roots=self.allowed_input_roots)
+        else:
+            path = Path(document_path).expanduser().resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"Document file not found: {path}")
+        if output_path and self.allowed_output_roots is not None:
+            validate_media_output_path(output_path, allowed_roots=self.allowed_output_roots)
         size = path.stat().st_size
         if size == 0:
             raise ValueError(f"Document file is empty: {path}")
@@ -367,10 +506,14 @@ class LocalMediaClient:
         if pdf_page_limit is not None:
             cmd.extend(["--pdf-page-limit", str(pdf_page_limit)])
 
+        from mypai.gateway.role_auth import sanitize_child_gateway_env
+
+        xberg_env = sanitize_child_gateway_env(os.environ, role=None)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=xberg_env,
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self._timeout)
@@ -407,7 +550,13 @@ class LocalMediaClient:
         saved_path: Path | None = None
         if output_path or truncated:
             ext = {"markdown": "md", "plain": "txt", "html": "html", "djot": "djot"}[fmt]
-            saved_path = _resolve_output_path(output_path, self.output_dir, "doc", ext)
+            saved_path = _resolve_output_path(
+                output_path,
+                self.output_dir,
+                "doc",
+                ext,
+                allowed_output_roots=self.allowed_output_roots,
+            )
             saved_path.write_text(full_text, encoding="utf-8")
 
         tables = doc_payload.get("tables")
@@ -440,5 +589,8 @@ __all__ = [
     "AudioFormat",
     "DocumentContentFormat",
     "LocalMediaClient",
+    "_default_output_dir",
     "_find_xberg_binary",
+    "validate_media_input_path",
+    "validate_media_output_path",
 ]

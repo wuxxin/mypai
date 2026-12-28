@@ -20,7 +20,6 @@ from mypai.gateway.board_schemas import (
     parse_stage_routes,
 )
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.ids import generate_uuidv7
 from mypai.http_clients import (
     DAGU_STATUS_ABORTED,
     DAGU_STATUS_FAILED,
@@ -32,6 +31,7 @@ from mypai.http_clients import (
     DAGU_STATUS_SUCCESS,
     DAGU_STATUS_WAITING,
 )
+from mypai.ids import generate_uuidv7
 
 if TYPE_CHECKING:
     from mypai.gateway.events import UiEventBus

@@ -42,6 +42,7 @@ from urllib.parse import urlparse
 import httpx
 
 from mypai.defaults import DEFAULT_GATEWAY_URL, DEFAULT_HTTP_TIMEOUT_SECONDS
+from mypai.gateway.ui_auth import sanitize_next_path
 
 log = logging.getLogger("mypai.desktop.dropdown")
 
@@ -146,10 +147,20 @@ __all__ = [
     "main",
     "normalize_focus_target",
     "resolve_dropdown_token",
+    "resolve_open_full_url",
     "run_dropdown_daemon",
     "send_dbus_command",
     "should_grant_permission",
 ]
+
+
+def resolve_open_full_url(raw_route: Any, *, gateway_url: str) -> str:
+    """Validate an ``open_full`` JS route via ``sanitize_next_path`` before joining ``gateway_url``."""
+    route = str(raw_route or "/ui#/chat").strip()
+    if route.startswith("#"):
+        route = f"/ui{route}"
+    safe_route = sanitize_next_path(route)
+    return f"{gateway_url.rstrip('/')}{safe_route}"
 
 
 class DropdownError(RuntimeError):
@@ -866,10 +877,12 @@ def run_dropdown_daemon(
             if action == "hide":
                 controller.hide()
             elif action == "open_full":
-                route = str(payload.get("route") or "/ui#/chat").strip()
-                if route.startswith("#"):
-                    route = f"/ui{route}"
-                open_external_url(f"{controller.gateway_url}{route}")
+                open_external_url(
+                    resolve_open_full_url(
+                        payload.get("route"),
+                        gateway_url=controller.gateway_url,
+                    )
+                )
 
         def _on_dbus_method_call(
             self,

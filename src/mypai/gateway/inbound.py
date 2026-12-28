@@ -29,7 +29,6 @@ from mypai.gateway.board_schemas import (
 from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment, InboundEvent
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.ids import short_handle
 from mypai.gateway.informs import InformService
 from mypai.gateway.media import MediaPipeline, StagedAttachment
 from mypai.gateway.slash_commands import (
@@ -37,6 +36,7 @@ from mypai.gateway.slash_commands import (
     format_ask_stepper_card,
     handle_slash_command,
 )
+from mypai.ids import short_handle
 from mypai.rpc.process import iso_utc
 
 log = logging.getLogger(__name__)

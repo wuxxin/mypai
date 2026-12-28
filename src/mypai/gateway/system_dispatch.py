@@ -2,76 +2,27 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, Literal
 
 from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.desktop_client import DesktopBridgeClient
+from mypai.privileged_profiles import (
+    PRIVILEGED_PROFILES,
+    PrivilegedProfileSpec,
+    compute_privileged_digest,
+)
 
 log = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class PrivilegedProfileSpec:
-    """Pre-declared host-brokered privileged capability profile (callers never pass kpxc:// URIs)."""
-
-    name: str
-    description: str
-    secret_keys: tuple[str, ...]
-    max_args: int = 16
-
-
-PRIVILEGED_PROFILES: dict[str, PrivilegedProfileSpec] = {
-    "git-push": PrivilegedProfileSpec(
-        name="git-push",
-        description="Push verified commits to remote using ephemeral host credentials",
-        secret_keys=("GH_TOKEN",),
-        max_args=12,
-    ),
-    "gh-pr-merge": PrivilegedProfileSpec(
-        name="gh-pr-merge",
-        description="Merge an approved GitHub pull request using ephemeral GH_TOKEN",
-        secret_keys=("GH_TOKEN",),
-        max_args=12,
-    ),
-    "web-task": PrivilegedProfileSpec(
-        name="web-task",
-        description="Run an authenticated ephemeral web-automation task",
-        secret_keys=("WEB_TASK_CREDENTIAL",),
-        max_args=16,
-    ),
-}
 
 _FORBIDDEN_KPXC_RE = re.compile(r"kpxc://", re.IGNORECASE)
 _FORBIDDEN_SHELL_RE = re.compile(r"(?:[;|`]|\$\(|\&\&|\x00|\r|\n)")
 _FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {"secret", "secrets", "secret_keys", "kpxc", "kpxc_uri", "kpxc_uris", "env_secrets"}
 )
-
-
-def compute_privileged_digest(
-    *,
-    profile: str,
-    args: Sequence[str],
-    secret_keys: Sequence[str],
-) -> str:
-    """Compute canonical SHA-256 TOCTOU digest over ``{profile, args, secret_keys}``."""
-    canonical = json.dumps(
-        {
-            "args": [str(a) for a in args],
-            "profile": profile.strip(),
-            "secret_keys": sorted(str(k) for k in secret_keys),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _contains_kpxc_uri(value: Any) -> bool:

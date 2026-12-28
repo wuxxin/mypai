@@ -11,12 +11,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from mypai.gateway.ids import new_call_id, short_handle
 from mypai.gateway.schemas import (
     TelemetrySummaryRange,
     TelemetrySummaryResponse,
     TelemetryUsageBucket,
 )
+from mypai.ids import new_call_id, short_handle
 from mypai.iso_week import (
     ROLLUP_TIMEZONE_NAME,
     WEEKLY_ROLLUP_RETENTION_WEEKS,

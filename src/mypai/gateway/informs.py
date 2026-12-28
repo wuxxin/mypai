@@ -34,7 +34,6 @@ from mypai.gateway.formatting import (
     format_structured_card,
     resolve_desktop_icon,
 )
-from mypai.gateway.ids import new_inform_id, short_handle
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.mesh_client import OmpMeshPusher, parse_caller_pid
 from mypai.gateway.presence import PrincipalPresenceState
@@ -50,6 +49,7 @@ from mypai.gateway.schemas import (
     resolve_inform_urgency,
     validate_callback_url,
 )
+from mypai.ids import new_inform_id, short_handle
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:

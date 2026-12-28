@@ -18,7 +18,7 @@ from mypai.gateway.board_schemas import (
     ValidityCalibrationResponse,
 )
 from mypai.gateway.config import BoardConfig, GatewayConfig
-from mypai.gateway.ids import new_evidence_pack_id, new_plan_id
+from mypai.ids import new_evidence_pack_id, new_plan_id
 from tests.unit.gateway_stubs import StubChatController
 from tests.unit.test_board import InMemoryBoardDb
 

@@ -131,6 +131,34 @@ _BRIDGE_ONLY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _DEVICE_ACTION_RULE = ("POST", re.compile(r"^/v1/devices/[^/]+/action$"))
+_SESSION_MANAGE_RULE = ("POST", re.compile(r"^/v1/sessions/[^/]+/(?:start|stop|abort)$"))
+_PRESENCE_MUTATE_RULE = ("POST", re.compile(r"^/v1/presence/(?:dnd|routing)$"))
+_BIOFEEDBACK_CHECKIN_RULE = ("POST", re.compile(r"^/v1/biofeedback/checkin$"))
+
+# Fail-closed server-side cloud classification: tokens shared with cloud sandboxes
+# (antigravity-gui, headless-agy, ephemeral cloud) default to cloud_caller=True and
+# can NEVER be downgraded to local by client headers.
+CLOUD_CAPABLE_TOKEN_IDS: frozenset[GatewayRoleTokenId] = frozenset(
+    {
+        "token:admin",
+        "token:peer",
+        "token:limited",
+    }
+)
+LOCAL_ONLY_TOKEN_IDS: frozenset[GatewayRoleTokenId] = frozenset(
+    {
+        "token:coordinator",
+        "token:dagu-internal",
+        "token:desktop-bridge",
+    }
+)
+LOCAL_ONLY_ROLES: frozenset[GatewayTokenRole] = frozenset(
+    {
+        "coordinator",
+        "dagu-internal",
+        "desktop-bridge",
+    }
+)
 
 _LIMITED_ALLOWED_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"^/v1/mcp/capabilities$")),
@@ -515,6 +543,32 @@ class RoleTokenRegistry:
         return None
 
 
+def is_cloud_capable_identity(
+    identity: CallerIdentity | None = None,
+    *,
+    role: str | None = None,
+    token_id: str | None = None,
+) -> bool:
+    """Return True if a caller token is shared with cloud sandboxes (fail-closed)."""
+    if identity is not None:
+        return identity.token_id not in LOCAL_ONLY_TOKEN_IDS
+    clean_tid = (token_id or "").strip().lower()
+    if clean_tid:
+        return clean_tid not in LOCAL_ONLY_TOKEN_IDS
+    clean_role = (role or "").strip().lower()
+    if clean_role:
+        return clean_role not in LOCAL_ONLY_ROLES
+    return True
+
+
+def is_reserved_principal_sender(sender: str | None) -> bool:
+    """Return True when a sender identifier claims the reserved ``principal:`` identity."""
+    if not isinstance(sender, str):
+        return False
+    norm = sender.strip().lower()
+    return norm == "principal" or norm.startswith("principal:")
+
+
 def _is_ui_cookie_or_public_path(path: str) -> bool:
     return (
         path == "/health"
@@ -559,6 +613,32 @@ def _check_route_authorization(
         if identity.role in ("admin", "coordinator", "desktop-bridge"):
             return True, ""
         return False, "Device action route requires admin or coordinator role token"
+
+    # 4b. Managed session lifecycle (start/stop/abort): strictly admin or coordinator.
+    if effective_method == _SESSION_MANAGE_RULE[0] and _SESSION_MANAGE_RULE[1].match(path):
+        if identity.role in ("admin", "coordinator"):
+            return True, ""
+        return False, "Session lifecycle route requires admin or coordinator role token"
+
+    # 4c. Presence DND & routing mode mutations: strictly admin, coordinator, or desktop-bridge.
+    if effective_method == _PRESENCE_MUTATE_RULE[0] and _PRESENCE_MUTATE_RULE[1].match(path):
+        if identity.role in ("admin", "coordinator", "desktop-bridge"):
+            return True, ""
+        return (
+            False,
+            "Presence control route requires admin, coordinator, or desktop-bridge role token",
+        )
+
+    # 4d. Bio-Feedback check-in trigger: strictly admin, coordinator, or desktop-bridge.
+    if effective_method == _BIOFEEDBACK_CHECKIN_RULE[0] and _BIOFEEDBACK_CHECKIN_RULE[1].match(
+        path
+    ):
+        if identity.role in ("admin", "coordinator", "desktop-bridge"):
+            return True, ""
+        return (
+            False,
+            "Bio-Feedback check-in requires admin, coordinator, or desktop-bridge role token",
+        )
 
     # 5. /v1/workflows/*: denied for limited token.
     if path == "/v1/workflows" or path.startswith("/v1/workflows/"):
@@ -610,6 +690,7 @@ class RoleBearerAuthMiddleware(BaseHTTPMiddleware):
         request.state.token_id = None
         request.state.principal_verified = False
         request.state.caller_capabilities = ()
+        request.state.is_cloud_caller = True
 
         path = request.url.path
         if _is_ui_cookie_or_public_path(path):
@@ -647,6 +728,7 @@ class RoleBearerAuthMiddleware(BaseHTTPMiddleware):
         request.state.token_id = identity.token_id
         request.state.principal_verified = identity.principal_verified
         request.state.caller_capabilities = identity.capabilities
+        request.state.is_cloud_caller = is_cloud_capable_identity(identity)
         return await call_next(request)
 
 
@@ -733,9 +815,18 @@ def compute_mcp_tool_surface(role: str | None, *, ephemeral: bool = False) -> di
     }
 
 
+_PIM_SECRET_ENV_KEYS: tuple[str, ...] = (
+    "PIM_IMAP_PASSWORD",
+    "PIM_CALDAV_PASSWORD",
+    "PIM_CARDDAV_PASSWORD",
+)
+
 _GATEWAY_PRIVATE_ENV_KEYS: tuple[str, ...] = (
     *ROLE_TOKEN_ENV_VARS.values(),
+    *_PIM_SECRET_ENV_KEYS,
+    "SIGNAL_OWNER_UUID",
     "PRINCIPAL_GATEWAY_UI_PASSWORD",
+    "DAGU_AUTH_BASIC_USERNAME",
     "DAGU_AUTH_BASIC_PASSWORD",
     "MYPAI_PULSE_TOKEN",
     "PULSE_TOKEN",
@@ -746,24 +837,36 @@ def sanitize_child_gateway_env(
     base_env: Mapping[str, str] | None = None,
     *,
     role: str | None = None,
+    include_pim: bool = False,
 ) -> dict[str, str]:
     """Build a child subprocess env stripping all Gateway server secrets and injecting one role token.
 
-    Never leaks ``MYPAI_TOKEN_*``, ``PRINCIPAL_GATEWAY_UI_PASSWORD``,
-    ``DAGU_AUTH_BASIC_PASSWORD``, or ``MYPAI_PULSE_TOKEN`` into child agents/sessions.
-    When *role* is provided and the corresponding ``MYPAI_TOKEN_<ROLE>`` is present in
-    *base_env*, sets ``MYPAI_GATEWAY_TOKEN`` strictly to that scoped role token.
+    Never leaks ``MYPAI_TOKEN_*``, ``PIM_*_PASSWORD``, ``SIGNAL_OWNER_UUID``,
+    ``PRINCIPAL_GATEWAY_UI_PASSWORD``, ``DAGU_AUTH_BASIC_*``, or ``MYPAI_PULSE_TOKEN``
+    into child agents/sessions. When *role* is provided and the corresponding
+    ``MYPAI_TOKEN_<ROLE>`` is present in *base_env*, sets ``MYPAI_GATEWAY_TOKEN``
+    strictly to that scoped role token.
+
+    Set ``include_pim=True`` ONLY for strictly local-only PIM tasks with a non-limited
+    role (``admin``, ``coordinator``, or ``peer``); never permitted for ``limited`` or
+    unscoped child environments.
     """
     source = os.environ if base_env is None else base_env
     child = dict(source)
+    norm_role = role.strip().lower() if isinstance(role, str) and role.strip() else ""
+    if include_pim and norm_role not in ("admin", "coordinator", "peer"):
+        raise ValueError(
+            "include_pim=True is only permitted for local non-limited roles (admin, coordinator, peer)"
+        )
     scoped_token = ""
-    if role:
-        norm = role.strip().lower()
-        token_id = ROLE_TO_TOKEN_ID.get(norm)  # type: ignore[arg-type]
+    if norm_role:
+        token_id = ROLE_TO_TOKEN_ID.get(norm_role)  # type: ignore[arg-type]
         if token_id is not None:
             env_key = ROLE_TOKEN_ENV_VARS[token_id]
             scoped_token = (source.get(env_key) or "").strip()
     for secret_key in _GATEWAY_PRIVATE_ENV_KEYS:
+        if include_pim and secret_key in _PIM_SECRET_ENV_KEYS:
+            continue
         child.pop(secret_key, None)
     if scoped_token:
         child["MYPAI_GATEWAY_TOKEN"] = scoped_token
@@ -774,8 +877,11 @@ def sanitize_child_gateway_env(
 
 __all__ = [
     "ALL_MCP_TOOLS",
+    "CLOUD_CAPABLE_TOKEN_IDS",
     "DEFAULT_ROLE_CAPABILITIES",
     "DEFAULT_TOKEN_ASSIGNMENTS",
+    "LOCAL_ONLY_ROLES",
+    "LOCAL_ONLY_TOKEN_IDS",
     "ROLE_TOKEN_ENV_VARS",
     "ROLE_TOKEN_IDS",
     "ROLE_TO_TOKEN_ID",
@@ -786,5 +892,7 @@ __all__ = [
     "RoleTokenRegistry",
     "compute_mcp_tool_surface",
     "hash_role_token",
+    "is_cloud_capable_identity",
+    "is_reserved_principal_sender",
     "sanitize_child_gateway_env",
 ]

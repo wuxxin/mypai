@@ -13,6 +13,7 @@ from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.form_bridge import build_ui_cancel_response
+from mypai.gateway.role_auth import is_reserved_principal_sender
 from mypai.gateway.rpc_session_base import (
     DEFAULT_MAX_TRACKED_TURNS,
     GATEWAY_ROUTER_CLIENT_ID,
@@ -22,6 +23,7 @@ from mypai.gateway.rpc_session_base import (
     TurnMode,
     TurnStatus,
     bind_router_client_id,
+    ensure_agy_namespace_safe,
     format_peer_envelope,
     is_agy_backend,
     normalize_turn_status,
@@ -98,6 +100,7 @@ class ManagedSession(Protocol):
         wait_reply: bool = True,
         timeout_s: float = 120.0,
         sender: str | None = None,
+        principal_verified: bool = False,
     ) -> dict[str, Any]: ...
 
     def list_turns(self, *, limit: int = 20) -> list[dict[str, Any]]: ...
@@ -183,7 +186,9 @@ class DisabledSessionEntry:
         wait_reply: bool = True,
         timeout_s: float = 120.0,
         sender: str | None = None,
+        principal_verified: bool = False,
     ) -> dict[str, Any]:
+        del principal_verified
         raise SessionDisabledError(f"Session {self._spec.name!r} is disabled")
 
     def list_turns(self, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -537,6 +542,8 @@ class ManagedAgentSession(BaseRpcSession):
         wire_message: str,
     ) -> dict[str, Any]:
         """Execute one RPC prompt turn to full completion under lock (serialized single-active-caller)."""
+        if self._is_agy_backend:
+            ensure_agy_namespace_safe(self._spec.name)
         async with self._lock:
             self._rpc.cancel_idle_timer()
             await self._maybe_auto_reset_before_turn(rec.sender)
@@ -637,8 +644,11 @@ class ManagedAgentSession(BaseRpcSession):
         wait_reply: bool = True,
         timeout_s: float = 120.0,
         sender: str | None = None,
+        principal_verified: bool = False,
     ) -> dict[str, Any]:
         """Dispatch a tracked prompt, mid-turn steer, or follow_up to this named agent session."""
+        if self._is_agy_backend:
+            ensure_agy_namespace_safe(self._spec.name)
         clean_sender = sanitize_peer_sender(sender)
         wire_message = format_peer_envelope(message, clean_sender)
 
@@ -648,7 +658,7 @@ class ManagedAgentSession(BaseRpcSession):
             or clean_sender is None
             or self._active_caller is None
             or clean_sender == self._active_caller
-            or clean_sender.startswith("principal:")
+            or (principal_verified and is_reserved_principal_sender(clean_sender))
         )
         if (
             mode in ("steer", "follow_up")
@@ -976,6 +986,7 @@ class NamedSessionManager:
         wait_reply: bool = True,
         timeout_s: float = 120.0,
         sender: str | None = None,
+        principal_verified: bool = False,
     ) -> dict[str, Any]:
         sess = self._sessions.get(name)
         if sess is None:
@@ -987,6 +998,7 @@ class NamedSessionManager:
             wait_reply=wait_reply,
             timeout_s=timeout_s,
             sender=sender,
+            principal_verified=principal_verified,
         )
 
     def list_turns(self, name: str, *, limit: int = 20) -> list[dict[str, Any]]:

@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
-from mypai.gateway.ids import new_call_id, new_turn_id
 from mypai.gateway.telemetry import (
     TurnTelemetryService,
     TurnTelemetryStatus,
@@ -32,6 +31,7 @@ from mypai.gateway.watchdog import (
     compute_steerability,
     derive_lifecycle_state,
 )
+from mypai.ids import new_call_id, new_turn_id
 from mypai.rpc.process import (
     OmpRpcProcess,
     extract_assistant_text,
@@ -835,8 +835,24 @@ def is_private_lifeos_path(path: Path | str | None) -> bool:
     return False
 
 
+def is_lifeos_mounted_in_namespace(home_dir: Path | None = None) -> bool:
+    """Return True if ``~/agent-private/lifeos`` exists in the current mount namespace."""
+    base = Path.home() if home_dir is None else home_dir
+    return (base / "agent-private" / "lifeos").exists()
+
+
+def ensure_agy_namespace_safe(session_name: str, *, home_dir: Path | None = None) -> None:
+    """Fail closed if a cloud ``agy`` session would launch inside a lifeos-mounted namespace."""
+    if is_lifeos_mounted_in_namespace(home_dir=home_dir):
+        raise PermissionError(
+            f"Refusing to launch cloud agy session {session_name!r}: "
+            "~/agent-private/lifeos is mounted in the current mount namespace"
+        )
+
+
 def build_agy_rpc_command(spec: NamedSessionConfig, session_id: str) -> list[str]:
     """Build a cloud non-private ``agy`` / ``headless-agy`` streaming command (zero lifeos mount)."""
+    ensure_agy_namespace_safe(spec.name)
     if is_private_lifeos_path(spec.cwd):
         raise ValueError(
             f"Cloud agy session {spec.name!r} cannot use private LifeOS cwd: {spec.cwd}"
@@ -875,11 +891,15 @@ def sanitize_agy_child_env(
     *,
     session_name: str,
 ) -> dict[str, str]:
-    """Strip LifeOS/private env vars and stamp cloud ``headless-agy`` attribution metadata."""
+    """Strip LifeOS/private/server-secret env vars and stamp cloud ``headless-agy`` metadata."""
+    from mypai.gateway.role_auth import _GATEWAY_PRIVATE_ENV_KEYS
+
     child_env = dict(os.environ) if env is None else dict(env)
     for key in list(child_env.keys()):
         if key == "LIFEOS_CWD" or key.startswith("LIFEOS_"):
             child_env.pop(key, None)
+    for secret_key in _GATEWAY_PRIVATE_ENV_KEYS:
+        child_env.pop(secret_key, None)
     child_env["MYPAI_CALLER_LLM"] = "cloud"
     child_env["MYPAI_CALLER_TYPE"] = "headless-harness"
     child_env["MYPAI_CALLER_SOURCE"] = f"{os.getpid()}/agy"
@@ -909,6 +929,7 @@ def bind_agy_backend(
         env: dict[str, str] | None = None,
         headless_notifications: bool = True,
     ) -> asyncio.subprocess.Process:
+        ensure_agy_namespace_safe(spec.name)
         if cwd is not None and is_private_lifeos_path(cwd):
             raise ValueError(f"Cloud agy session {spec.name!r} refused private cwd: {cwd}")
         clean_env = sanitize_agy_child_env(env, session_name=spec.name)
@@ -1760,6 +1781,8 @@ class BaseRpcSession:
 
     async def ensure_running(self) -> dict[str, Any]:
         """Wake the RPC session if currently idle."""
+        if self._is_agy_backend:
+            ensure_agy_namespace_safe(self._spec.name)
         async with self._lock:
             woke = await self._rpc.ensure_awake()
             if woke:
@@ -1882,11 +1905,13 @@ __all__ = [
     "bind_router_client_id",
     "bind_turn_context_env",
     "build_agy_rpc_command",
+    "ensure_agy_namespace_safe",
     "extract_thinking_delta",
     "format_peer_envelope",
     "format_tool_args_preview",
     "format_tool_output_preview",
     "is_agy_backend",
+    "is_lifeos_mounted_in_namespace",
     "is_private_lifeos_path",
     "normalize_turn_status",
     "redact_trace_preview",

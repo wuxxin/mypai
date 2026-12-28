@@ -161,7 +161,7 @@ def test_load_named_sessions_from_repo_gateway_yml(
 
     agy_ops = next(s for s in sessions if s.name == "agy-ops")
     assert agy_ops.kind == "agent"
-    assert agy_ops.enabled is True
+    assert agy_ops.enabled is False
     assert agy_ops.bin == "headless-agy"
     assert agy_ops.lane == "cloud"
     assert agy_ops.start == "on_demand"
@@ -953,8 +953,15 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
-async def test_agy_ops_cloud_backend_privacy_guard_and_stream_json(tmp_path: Path) -> None:
+async def test_agy_ops_cloud_backend_privacy_guard_and_stream_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """session:agy-ops runs headless-agy cloud backend, strips LIFEOS_* env, and rejects private cwd."""
+    isolated_home = tmp_path / "isolated-home"
+    isolated_home.mkdir()
+    monkeypatch.setenv("HOME", str(isolated_home))
+
     agy_spec = NamedSessionConfig(
         name="agy-ops",
         kind="agent",

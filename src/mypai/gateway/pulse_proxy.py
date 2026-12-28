@@ -109,25 +109,56 @@ def rewrite_pulse_location(
     upstream_origin: str,
     mount_prefix: str = PULSE_MOUNT_PREFIX,
 ) -> str:
-    """Rewrite upstream Location headers so redirects stay single-origin under ``/pulse``."""
+    """Rewrite upstream Location headers strictly under ``/pulse/*`` (blocks open redirects)."""
     raw = location.strip()
     if not raw:
-        return raw
-    prefix = mount_prefix.rstrip("/")
-    origin = upstream_origin.rstrip("/")
+        return ""
+    prefix = mount_prefix.rstrip("/") or PULSE_MOUNT_PREFIX
+    if "\\" in raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return prefix
 
-    if raw.startswith(origin):
-        rel = raw[len(origin) :] or "/"
-        if rel == prefix or rel.startswith(f"{prefix}/"):
+    parsed = urlparse(raw)
+    origin_parsed = urlparse(upstream_origin.rstrip("/"))
+
+    # Same-origin upstream absolute URL (exact scheme + netloc match; rejects userinfo/host suffix tricks)
+    if (
+        parsed.scheme
+        and parsed.netloc
+        and parsed.scheme.lower() == origin_parsed.scheme.lower()
+        and parsed.netloc.lower() == origin_parsed.netloc.lower()
+    ):
+        rel = parsed.path or "/"
+        if parsed.query:
+            rel = f"{rel}?{parsed.query}"
+        if parsed.fragment:
+            rel = f"{rel}#{parsed.fragment}"
+        if (
+            rel == prefix
+            or rel.startswith(f"{prefix}/")
+            or rel.startswith(f"{prefix}?")
+            or rel.startswith(f"{prefix}#")
+        ):
             return rel
         return f"{prefix}{rel}" if rel.startswith("/") else f"{prefix}/{rel}"
 
-    if raw.startswith("/") and not raw.startswith("//"):
-        if raw == prefix or raw.startswith(f"{prefix}/"):
+    # Block external URLs, scheme-relative // redirects, and non-HTTP schemes (javascript:, data:, etc.)
+    if parsed.scheme or parsed.netloc or raw.startswith("//"):
+        return prefix
+
+    if raw.startswith("/"):
+        if (
+            raw == prefix
+            or raw.startswith(f"{prefix}/")
+            or raw.startswith(f"{prefix}?")
+            or raw.startswith(f"{prefix}#")
+        ):
             return raw
         return f"{prefix}{raw}"
 
-    return raw
+    # Relative path without leading slash: confine under /pulse/ unless it tries to traverse up
+    if ".." in parsed.path.split("/"):
+        return prefix
+    return f"{prefix}/{raw.lstrip('/')}"
 
 
 def rewrite_pulse_body(

@@ -691,9 +691,11 @@ async def test_gateway_media_xberg_desktop_sound_and_mpris_routes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    audio_file = tmp_path / "voice.wav"
+    media_out = tmp_path / "out"
+    media_out.mkdir()
+    audio_file = media_out / "voice.wav"
     audio_file.write_bytes(b"RIFF....WAVEfmt ")
-    doc_file = tmp_path / "report.pdf"
+    doc_file = media_out / "report.pdf"
     doc_file.write_bytes(b"%PDF-1.4 sample")
 
     # Fake executable xberg binary

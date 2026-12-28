@@ -13,7 +13,16 @@ from mypai.gateway.attachments import (
     sanitize_attachment_filename,
 )
 from mypai.gateway.config import GatewayConfig, load_gateway_file
-from mypai.gateway.ids import (
+from mypai.gateway.schemas import (
+    ApprovalCreateRequest,
+    AskAnswerRequest,
+    AskCreateRequest,
+    ChatTurnCreateRequest,
+    InformCreateRequest,
+    RoutingModeUpdateRequest,
+    SessionSendRequest,
+)
+from mypai.ids import (
     format_ambiguous_handle_error,
     is_valid_entity_id,
     new_approval_id,
@@ -23,15 +32,6 @@ from mypai.gateway.ids import (
     resolve_handle,
     short_handle,
     short_suffix,
-)
-from mypai.gateway.schemas import (
-    ApprovalCreateRequest,
-    AskAnswerRequest,
-    AskCreateRequest,
-    ChatTurnCreateRequest,
-    InformCreateRequest,
-    RoutingModeUpdateRequest,
-    SessionSendRequest,
 )
 
 

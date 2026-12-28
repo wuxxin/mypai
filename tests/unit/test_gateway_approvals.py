@@ -18,9 +18,9 @@ from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import InboundAttachment, OutboundResult
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.ids import PREFIX_APPROVAL, is_valid_entity_id, short_handle
 from mypai.gateway.informs import InformService
 from mypai.gateway.presence import PrincipalPresenceState
+from mypai.ids import PREFIX_APPROVAL, is_valid_entity_id, short_handle
 from tests.unit.gateway_stubs import StubChatController
 
 # Opt-in dedicated test DB only — NEVER connect unit tests to the live production

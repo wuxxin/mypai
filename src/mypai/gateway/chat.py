@@ -477,8 +477,10 @@ class PrincipalChatController(BaseRpcSession):
         wait_reply: bool = True,
         timeout_s: float = 120.0,
         sender: str | None = None,
+        principal_verified: bool = False,
     ) -> dict[str, Any]:
         """Uniform /v1/sessions/{name}/send entrypoint for chat sessions (non-wedging)."""
+        del principal_verified
         clean_sender = sanitize_peer_sender(sender)
         wire_msg = format_peer_envelope(message, clean_sender)
 

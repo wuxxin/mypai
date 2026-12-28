@@ -38,12 +38,12 @@ from mypai.gateway.config import (
     DecisionRiskLevel,
     GatewayConfig,
 )
-from mypai.gateway.ids import generate_uuidv7
 from mypai.http_clients import (
     RouterClient,
     extract_openai_choice_text,
     strip_code_fence,
 )
+from mypai.ids import generate_uuidv7
 from mypai.prompts import load_prompt_asset, resolve_prompt_path
 
 if TYPE_CHECKING:
