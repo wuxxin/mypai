@@ -1,6 +1,6 @@
 # Phase 21 — Whole-WebUI 50/50 GUI & Clutter Audit Specification
 
-> **Status:** Locked via Dedicated Whole-WebUI 50/50 GUI Design & Clutter Audit `/grill-me` (baseline `fbc7944` on `main`, 2026-12-28). Extends the locked [Phase 21 (Part 1): Unified Chat & Signal Spec](phase21-unified-chat-spec.md) (`docs/images/phase21/01..14*.png`) and [Target Architecture & Phase 21/22 Roadmap](target-architecture.md) (§4.1, §4.3, §10.2) across every remaining WebUI screen: **`Work Board` (`#/board`)**, **`PIM` (`#/pim`, `#/bio`)**, **`Sessions & Telemetry` (`#/sessions`)**, and **`Host & Presence`**.
+> **Status:** Locked via Dedicated Whole-WebUI 50/50 GUI Design & Clutter Audit `/grill-me` (baseline `fbc7944` on `main`, 2026-12-28). Extends the locked [Phase 21 (Part 1): Unified Chat & Signal Spec](milestone21-unified-chat-spec.md) (`docs/images/phase21/01..14*.png`) and [Target Architecture & Phase 21/22 Roadmap](milestone21-target-architecture.md) (§4.1, §4.3, §10.2) across every remaining WebUI screen: **`Work Board` (`#/board`)**, **`PIM` (`#/pim`, `#/bio`)**, **`Sessions & Telemetry` (`#/sessions`)**, and **`Host & Presence`**.
 
 ---
 
@@ -103,7 +103,7 @@ No mode switching required on fullscreen — PIM and Bio-Feedback live side-by-s
 
 - **Left 50% — Compact Usage Bar, Formal Session Roster & Recent Finished:**
   - **Ultra-compact 1-line Usage KPI bar:** `24h | 7d | 30d` segmented switch + `Tokens` · `Cache %` · `Turns` · `Est. API ($ actual)` + `[Breakdown ▸]` (toggles collapsible `Harness → Model → Agent` drawer directly underneath, zero endpoint/filename noise).
-  - **Active & Named Sessions Roster:** Displays formal lifecycle state badges from [Target Architecture §4.1](target-architecture.md#41-formal-session-state-machine-two-stage-stall-watchdog) (`RUNNING`, `IDLE`, `WAITING`, `STANDBY`, `STALLED`, `ABORTED`, `FINISHED`), named-session metadata (`ctx Xk/32k`, idle standby countdown), and **Two-Stage Stall Watchdog** highlights (`rose` border + elapsed stall duration + 1-click `[Live]` `[Abort]`).
+  - **Active & Named Sessions Roster:** Displays formal lifecycle state badges from [Target Architecture §4.1](milestone21-target-architecture.md#41-formal-session-state-machine-two-stage-stall-watchdog) (`RUNNING`, `IDLE`, `WAITING`, `STANDBY`, `STALLED`, `ABORTED`, `FINISHED`), named-session metadata (`ctx Xk/32k`, idle standby countdown), and **Two-Stage Stall Watchdog** highlights (`rose` border + elapsed stall duration + 1-click `[Live]` `[Abort]`).
   - **Recent Finished (5):** Compact monospace rows; clicking any row filters `Turn Telemetry` to that session/call.
 - **Right 50% — Tabbed Contextual Slot (`1 Telemetry | 2 Weekly (2y) | 3 Live: <target>`):**
   - **Tab 1 — `Telemetry`:** Unified Turn Telemetry (`Flat | Call Tree`, filter `All | Sessions | Hooks | One-Offs`) with responsive columns (zero 960px horizontal overflow); expanding any turn fetches linked `local-router` HTTP sub-requests.
@@ -113,7 +113,7 @@ No mode switching required on fullscreen — PIM and Bio-Feedback live side-by-s
     - **Strict Read-Only vs. Optional Inline Steer Boundary:**
       - Non-steerable targets (`dagu:*`, `agy:*`, `pulse`, `stopped`/`finished`) display a crisp `READ-ONLY` badge and **zero steer/input bar**.
       - Steerable live targets (`session:principal-chat`, `session:lifeos-ops`, `session:agy-ops`, live `omp` `pid:*` peers) render a fused bottom **Inline Steer Bar** (`Steer | Follow-up` mode toggle + single-line auto-grow input + `[■ Abort]` + `[Send ↵]`), strictly **HttpOnly cookie + `X-CSRF-Token` + Same-Origin** gated (`POST /ui/sessions/steer`) and audit-logged to `principal_events`.
-  - **Tab 2 — `Weekly (2y)` (2-Year ISO-Week `Mo–So` Rollup Comparison — [Target Architecture §4.3](target-architecture.md#43-long-horizon-weekly-rollup-statistics-mypai-gateway-local-router)):**
+  - **Tab 2 — `Weekly (2y)` (2-Year ISO-Week `Mo–So` Rollup Comparison — [Target Architecture §4.3](milestone21-target-architecture.md#43-long-horizon-weekly-rollup-statistics-mypai-gateway-local-router)):**
     - Supports both **`mypai-gateway`** and **`local-router (:21080)`** 104-week (`Monday–Sunday`, `Europe/Berlin`) weekly rollups — toggled via a slim switch in 50/50 mode and displayed **side-by-side** in **`⤢ Fullscreen` (`Alt+F`)**.
     - **Controls:** Horizon pills (`12W` default | `26W` | `52W` | `104W (2y)`), clickable ISO-week bar chart (`Click` sets **Week A**, `Shift+Click` or dropdown sets **Week B**, default `W` vs `W-1`, plus 1-click **`YoY (W-52)`** button).
     - **Gateway metrics (`principal_turn_telemetry` + `pricing.yml`):** `Tokens & Lane (Local vs Cloud)` | `Est. API / Actual ($)` | `Turns & Errors/Timeouts` | `Board & Signal Activity`. Breakdown diff table uses strictly real Gateway columns: **`Harness / Model` | `Turns` | `Tokens` | `Cache %` | `Est. API $` | `WoW Δ`** (keeping Work Board / Ask counts in dedicated KPI cards rather than mixing units inside the token table).
@@ -139,7 +139,7 @@ No mode switching required on fullscreen — PIM and Bio-Feedback live side-by-s
 
 ## 4. Unified Left-Hand German QWERTZ Keyboard Map Extensions
 
-Extends the locked Unified Chat keymap ([Phase 21 Part 1 §4](phase21-unified-chat-spec.md#4-locked-left-hand-german-qwertz-keyboard-map)) across the entire WebUI with **zero key collisions**, keeping every primary chord on the left-hand German QWERTZ cluster:
+Extends the locked Unified Chat keymap ([Phase 21 Part 1 §4](milestone21-unified-chat-spec.md#4-locked-left-hand-german-qwertz-keyboard-map)) across the entire WebUI with **zero key collisions**, keeping every primary chord on the left-hand German QWERTZ cluster:
 
 | Scope | Shortcut | Behavior |
 | :--- | :--- | :--- |
@@ -158,33 +158,33 @@ Editable `.json` and `.figcraft` sources live in `scratch/phase21-webui-wirefram
 
 ### 5.1 Work Board (`#/board`) 50/50 Split — Pipeline Queue & Live Card Inspector (Dark & Light)
 
-![Work Board 50/50 Pipeline & Card Inspector — Dark](images/phase21-webui/01-board-5050-dark.png)
+![Work Board 50/50 Pipeline & Card Inspector — Dark](../images/phase21-webui/01-board-5050-dark.png)
 
-![Work Board 50/50 Pipeline & Card Inspector — Light](images/phase21-webui/02-board-5050-light.png)
+![Work Board 50/50 Pipeline & Card Inspector — Light](../images/phase21-webui/02-board-5050-light.png)
 
 ### 5.2 Unified PIM (`#/pim` Left 50%) & Bio-Feedback (`#/bio` Right 50%) — Dark & Light
 
-![Unified PIM & Bio-Feedback 50/50 — Dark](images/phase21-webui/03-pim-bio-5050-dark.png)
+![Unified PIM & Bio-Feedback 50/50 — Dark](../images/phase21-webui/03-pim-bio-5050-dark.png)
 
-![Unified PIM & Bio-Feedback 50/50 — Light](images/phase21-webui/04-pim-bio-5050-light.png)
+![Unified PIM & Bio-Feedback 50/50 — Light](../images/phase21-webui/04-pim-bio-5050-light.png)
 
 ### 5.3 Sessions (`#/sessions`) 50/50 Roster, Watchdog & Live View with Optional Inline Steer (Dark & Light)
 
-![Sessions 50/50 Roster & Live View with Optional Inline Steer — Dark](images/phase21-webui/05-sessions-live-steer-dark.png)
+![Sessions 50/50 Roster & Live View with Optional Inline Steer — Dark](../images/phase21-webui/05-sessions-live-steer-dark.png)
 
-![Sessions 50/50 Roster & Live View with Optional Inline Steer — Light](images/phase21-webui/06-sessions-live-steer-light.png)
+![Sessions 50/50 Roster & Live View with Optional Inline Steer — Light](../images/phase21-webui/06-sessions-live-steer-light.png)
 
 ### 5.4 Sessions (`#/sessions`) 2-Year ISO-Week (`Mo–So`) Weekly Rollups — Gateway & Local Router (Dark & Light)
 
-![Sessions 2-Year ISO-Week Weekly Rollups — Dark](images/phase21-webui/07-sessions-weekly-rollups-dark.png)
+![Sessions 2-Year ISO-Week Weekly Rollups — Dark](../images/phase21-webui/07-sessions-weekly-rollups-dark.png)
 
-![Sessions 2-Year ISO-Week Weekly Rollups — Light](images/phase21-webui/08-sessions-weekly-rollups-light.png)
+![Sessions 2-Year ISO-Week Weekly Rollups — Light](../images/phase21-webui/08-sessions-weekly-rollups-light.png)
 
 ### 5.5 Host Debug & Presence Overview Panel — Right 50% over Unified Chat (Dark & Light)
 
-![Host Debug & Presence Overview Panel — Dark](images/phase21-webui/09-host-presence-debug-dark.png)
+![Host Debug & Presence Overview Panel — Dark](../images/phase21-webui/09-host-presence-debug-dark.png)
 
-![Host Debug & Presence Overview Panel — Light](images/phase21-webui/10-host-presence-debug-light.png)
+![Host Debug & Presence Overview Panel — Light](../images/phase21-webui/10-host-presence-debug-light.png)
 
 ---
 
@@ -208,7 +208,7 @@ Every UI surface across the entire `mypai` ecosystem is now accounted for and sp
 
 | UI Surface | Spec / Owner | Phase 21 Disposition |
 | :--- | :--- | :--- |
-| **Unified Chat (`#/chat`, Browser & `mypai-dropdown` Quake WebView)** | [Phase 21 Part 1](phase21-unified-chat-spec.md) (`01..08*.png`) | **Locked** — primary landing view + centered Plan/Diff/A2UI/Wish overlays + inline Audio Dock |
+| **Unified Chat (`#/chat`, Browser & `mypai-dropdown` Quake WebView)** | [Phase 21 Part 1](milestone21-unified-chat-spec.md) (`01..08*.png`) | **Locked** — primary landing view + centered Plan/Diff/A2UI/Wish overlays + inline Audio Dock |
 | **Work Board (`#/board` + `Calibration`)** | This spec (§3.1, `01..02*.png`) | **Locked** — 50/50 Pipeline Queue + Live Card Inspector (`⤢ Fullscreen` expand) |
 | **Unified PIM & Bio-Feedback (`#/pim`, `#/bio`)** | This spec (§3.2, `03..04*.png`) | **Locked** — single 50/50 view (PIM Left, Bio-Feedback Right, Upper passive / Lower interactive) |
 | **Sessions, Telemetry, Live View/Steer & 2y Rollups (`#/sessions`)** | This spec (§3.3, `05..08*.png`) | **Locked** — 50/50 Roster + tabbed Telemetry / Weekly (2y) / Live View + optional CSRF Steer |

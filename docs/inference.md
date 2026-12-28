@@ -6,7 +6,7 @@ MyPAI's local inference plane runs inside a dedicated deny-by-default `sandbox-c
 flowchart LR
     CLR["Harnesses · Gateway · Dagu · Zed"]
     RTR["local-router (:21080)"]
-    STR["Strata dGPU hip0 (:20080)"]
+    STR["Strata v0.2.44 dGPU hip0 (:20080)"]
     TNY["local-tiny iGPU (:20081)"]
     EMB["local-embedding iGPU (:20082)"]
     FIM["local-fim iGPU (:20083)"]
@@ -25,8 +25,8 @@ Every backend is addressed strictly by its **logical alias** in `config/inferenc
 
 | Service | Port | Logical Alias | Engine & Model | Device / Isolation |
 | :--- | :---: | :---: | :--- | :--- |
-| **`local-router`** | `21080` | — | FastAPI / `uvicorn` (`src/mypai/inference/router.py`) | CPU (`hardware: false`, RO models) |
-| **`local-chat-strata`** | `20080` | `chat` | `strata` `v0.2.36.1` (`qwen3.8-flash-next` + vision) | dGPU `gfx1100` (`hip0`, `concurrency=1`) |
+| **`local-router`** | `21080` | — | FastAPI / `uvicorn` (`src/mypai/inference/router.py`) | CPU (`hardware: false`, RO models & `pricing.yml`) |
+| **`local-chat-strata`** | `20080` | `chat` | `strata` `v0.2.44` (`qwen3.8-flash-next` + vision) | dGPU `gfx1100` (`hip0`, `concurrency=1`) |
 | **`local-tiny`** | `20081` | `tiny` | `llama-server` (`Nanbeige4.3-3B-Q4_K_M`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
 | **`local-embedding`** | `20082` | `embedding` | `llama-server` (`Qwen3-Embedding-0.6B-Q8_0`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
 | **`local-fim`** | `20083` | `fim` | `llama-server` (`Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV) | iGPU `Vulkan0` (`0 MiB` dGPU) |
@@ -47,18 +47,25 @@ Target host: AMD RX 7900 XTX (**24,560 MiB** dGPU VRAM, `gfx1100` / `hip0`), int
 
 ---
 
-## 3. `local-router` (`:21080`) & SSOT Pricing (`config/pricing.yml`)
+## 3. `local-router` (`:21080`), 2-Year Weekly Rollups & Resilience
 
-- **Core routes:** `GET /ui` (SSE-driven non-polling dashboard with grouped `model → |_ agent` table), `GET /v1/events` (localhost-only SSE), `GET /health`, `GET /v1/models`, `GET /v1/usage` (SQLite WAL), `GET /v1/usage/requests?call_id=...` (drill-down), `GET /v1/usage/audit`, `GET /v1/metrics`, `POST /v1/{chat/completions,completions,infill,embeddings,audio/transcriptions,audio/dictations,audio/speech}`, `WS /v1/realtime`.
-- **Correlation & telemetry:** Extracts `X-Client-Id`, `X-MyPAI-Call-Id`, and `X-MyPAI-Parent-Call-Id` (strict ASCII `^[A-Za-z0-9._:-]{1,128}$`) into SQLite `request_events` (`call_id`, `parent_call_id`, `resolved_model`, `endpoint`, `error`). Periodic flushes gate on `_db_dirty` for zero idle disk writes.
-- **SSOT pricing (`config/pricing.yml` + `src/mypai/pricing.py`):** Deployed to `~/.config/mypai/pricing.yml` and mounted read-only in both `local-router` and `mypai-gateway` (no hardcoded `PRICING_REGISTRY`). Defines USD per 1M token reference rates for `local_services` (`chat`, `tiny`, `fim`, `embedding`, `rerank`, `image`, `tts`, `stt`) and `cloud_models` (`gemini-4-neon*`, `gemini-pro*`, `gemini-4-hydrogen*`, `gemini-helium*`, `gemini-flash-lite*`, `gemini-flash*`, `deepseek-*`). Monthly `pricing-check.yaml` DAG validates bounds (`0 <= rate <= 1000`), staleness (`>90d`), and public vendor URLs without auto-overwriting.
+- **Core routes:** `GET /ui` (SSE-driven non-polling dashboard with grouped `model → |_ agent` table), `GET /v1/events` (localhost-only SSE), `GET /health`, `GET /v1/models`, `GET /v1/usage` (SQLite WAL), `GET /v1/usage/requests?call_id=...&service=...&exclude_service=...` (limit cap `1000`), `GET /v1/usage/audit` (with `service`/`exclude_service` filters + `1000` cap), **`GET /v1/usage/weekly?weeks=1..104`**, `GET /v1/metrics`, `POST /v1/{chat/completions,completions,infill,embeddings,audio/transcriptions,audio/dictations,audio/speech}`, `WS /v1/realtime`.
+- **2-Year ISO-Week Rollups (`weekly_aggregates`):** Persists up to `104` ISO-week (`Monday–Sunday`, `Europe/Berlin`) snapshots matching real `request_events` / `daily_aggregates` metrics (`service`, `model`, `agent`, calls, prompt/cached/completion tokens, cache-hit %, median/p95 `tok/s` & duration, HTTP error counts) with incremental upsert and periodic rollup refresh, surfaced alongside Gateway rollups in `#/sessions → Weekly (2y)`.
+- **Timeout, disconnect & FIM fast-shed resilience (Milestone 21 Live Bug #2 fix):**
+
+  - Catches `httpx.TimeoutException` cleanly as HTTP **`504`** (instead of generic `500 proxy_error`).
+  - Detects client disconnects as HTTP **`499`** with immediate concurrency-slot release.
+  - Fast-sheds saturated `fim` queues with HTTP **`429`** so background editor completions never pile up behind 30 s read timeouts.
+- **Explicit token budgets (Milestone 21 Live Bug #4 & #5 fix):** `omp/agent/models.yml` enables `compat.alwaysSendMaxTokens: true` on `chat` and `tiny`, `llm-call --local` and `dictation.py` send explicit role-aware `max_tokens` (with `/v1` URL normalization), and zero callers POST to bare `/v1`.
+- **Correlation & SSOT pricing (`config/pricing.yml`):** Extracts `X-Client-Id`, `X-MyPAI-Call-Id`, and `X-MyPAI-Parent-Call-Id` (`^[A-Za-z0-9._:-]{1,128}$`) into SQLite `request_events` (gating periodic flushes on `_db_dirty` for zero idle disk writes). Loads reference rates exclusively from `~/.config/mypai/pricing.yml` (`src/mypai/pricing.py`); monthly `pricing-check.yaml` checks drift without auto-overwriting.
 
 ---
 
-## 4. `local-chat-strata` (`:20080`), NVMe Spill & S3 Sleep Reclaim
+## 4. `local-chat-strata` (`:20080`), `v0.2.44`, NVMe Spill & S3 Sleep Reclaim
 
 Configured via `config/inference/strata.json` and 48-row `gfx1100` `hipBLASLt 100500` table `config/inference/strata-hipblaslt.txt` (`bin/strata-launcher` expands paths, sets `ENGINE_ENV_DEFAULTS`, and removes `memlock`/`as`/`data` limits):
 
+- **Strata `v0.2.44` (`464a7bd`) improvements:** RDNA3 TTM host KV cap deduction, Linux HIP VMM remap/fault fix, non-fatal elastic KV OOM, persistent SSD spill across restarts, solo `STOP` session restore, serve watchdog beats during slow spill I/O, and regenerated `strata-clear-cache.patch` (`CLEAR_CACHE` for S3 `SIGUSR1` reclaim).
 - **Hybrid memory:** 24 GiB dGPU holds dense layers, attention, elastic `--kv k8v4 --kv-grow` KV cache, bilingual MTP speculative draft head (`--drafting mtp --spec 4`), projective control vector, and `strata-vision-hip` BF16 projector (`1,244 MiB`). Host RAM (`~89 GiB` RSS) holds the `42,000 MiB` expert arena (`STRATA_ARENA_RELEASE=0`), RAM-locked PLE n-gram table, and `8` in-RAM conversation slots (`16,384 MiB` cap, `4,096` min-tokens filter).
 - **Persistent NVMe spill (`24,576 MiB` LRU):** Spills evicted contexts to `~/.local/state/strata/spill/` (dedicated ZFS `recordsize=1M` dataset) surviving restarts.
 - **S3 suspend reclaim (`bin/strata-sleep-hook`):** Installs `/usr/lib/systemd/system-sleep/local-chat-strata.sh` + `SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=false`. Pre-suspend sends `SIGUSR1` (flushes cache, unloads GPU/vision weights, touches `strata-reclaimed`); wake accepts `SIGUSR2` as a no-op and reloads transparently on next request.
@@ -68,8 +75,8 @@ Configured via `config/inference/strata.json` and 48-row `gfx1100` `hipBLASLt 10
 ## 5. Confined iGPU Backends (`:20081–:20083`)
 
 - **`local-tiny` (`:20081`, `Nanbeige4.3-3B-Q4_K_M`):** `--ctx-size 16384 --parallel 2 --cache-type-k q4_0 --cache-type-v q4_0 --jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0`. Powers `omp` utility roles, Gateway idle summaries (`chat.summary_model: tiny`), `intake-local` privacy classification, dictation cleanup, and **lightweight LifeOS hooks** (`PromptProcessing.hook.ts`, lightweight `MicroIntegrity.hook.ts`) — dropping hook stalls from `~18.6 s` dGPU contention to `<2 s` on `Vulkan0`. *Security note: `DecisionEngine` judges stay pinned to `chat` (`medium` reasoning).*
-- **`local-embedding` (`:20082`, `Qwen3-Embedding-0.6B-Q8_0`):** L2-normalized **1024-dim** vectors (`--pooling last --embd-normalize 2`, `iyanello` GGUF with `add_eos_token`). Feeds Postgres `pgvector` RRF recall, Mnemopi, and `local-tools-mcp:embed_text`.
-- **`local-fim` (`:20083`, `Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV):** **Invariant:** Keep `--cache-type-k f16 --cache-type-v f16` (`q4_0` breaks attention on 2-KV-head GQA). Merge `config/zed/settings.fim.json` into Zed with full `api_url: "http://127.0.0.1:21080/v1/completions"`, `"prompt_format": "qwen"`, and dummy `ZED_OPEN_AI_COMPATIBLE_EDIT_PREDICTION_API_KEY="local-router"`.
+- **`local-embedding` (`:20082`, `Qwen3-Embedding-0.6B-Q8_0`):** L2-normalized **1024-dim** vectors (`--pooling last --embd-normalize 2`, `iyanello` GGUF with `add_eos_token`). Feeds Postgres `pgvector` RRF recall, Mnemopi, and unified `mypai` MCP `embed_text`.
+- **`local-fim` (`:20083`, `Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV):** **Invariant:** Keep `--cache-type-k f16 --cache-type-v f16` (`q4_0` breaks attention on 2-KV-head GQA). Merge `config/zed/settings.fim.json` into Zed with `"mode": "subtle"`, full `api_url: "http://127.0.0.1:21080/v1/completions"`, `"prompt_format": "qwen"`, and dummy `ZED_OPEN_AI_COMPATIBLE_EDIT_PREDICTION_API_KEY="local-router"`.
 
 ---
 
@@ -82,7 +89,7 @@ Configured via `config/inference/strata.json` and 48-row `gfx1100` `hipBLASLt 10
 
 ```mermaid
 sequenceDiagram
-    participant User as WebUI Voice Mode
+    participant User as WebUI / Quake Audio Dock
     participant Gateway as Gateway WS /ui/voice/realtime
     participant Router as Router WS /v1/realtime
     participant STT as sherpa-stt (:20090)
@@ -110,6 +117,7 @@ local-download active-models --dry-run          # inspect planned artifacts & SH
 local-download active-models                    # download all missing active models
 local-download active-models --only fim,stt     # subset download
 curl -sf http://127.0.0.1:21080/health | jq
+curl -sf "http://127.0.0.1:21080/v1/usage/weekly?weeks=12" | jq
 curl -sf "http://127.0.0.1:21080/usage?range=today&format=text"
 python3 -m mypai.pricing check --json           # validate SSOT config/pricing.yml bounds
 ```

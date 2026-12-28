@@ -1,6 +1,6 @@
 # Sandbox, Services, Host Topology & Upgrades
 
-Authoritative reference for **`sandbox-ctl` v2**, the **4 declarative sandbox manifests** (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`), the **3-layer systemd `--user` split**, **Dagu `v2.31.1` 7-queue topology & 23 canonical DAGs**, host ports/VRAM/performance envelopes, the **Installed-Files Single Source of Truth Map**, and the **Core-Technology Upgrade Flow**.
+Authoritative reference for **`sandbox-ctl` v2** (including `run --secret` transient privileged workers), the **4 declarative sandbox manifests** (`mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml`), the **3-layer systemd `--user` split** & **3 host helpers**, **Dagu `v2.32.1` 7-queue topology & 25 canonical DAGs**, host ports/VRAM/performance envelopes, the **Installed-Files Single Source of Truth Map**, and the **Core-Technology Upgrade Flow**.
 
 > For contracts and identifiers, see [Naming & Contracts SSOT](naming-and-contracts.md). For live verification and troubleshooting, see [Operations & E2E](operations.md).
 
@@ -10,29 +10,31 @@ Authoritative reference for **`sandbox-ctl` v2**, the **4 declarative sandbox ma
 
 Every config, script, prompt, and DAG has **one** canonical home in the repository. Live `~/.omp`, `~/.gemini`, `~/.config/{mypai,dagu,systemd/user}`, `~/.local/share/mypai/src`, and `~/.local/bin` are strictly derived copies. MyPAI supports two explicit install modes with zero runtime repo-path lookups or implicit magic:
 
-- **Dev-repo mode (`LAUNCHER_INSTALL_SOURCE=<repo>`):** `sandbox-ctl scriptcopy` and `sandbox-ctl install <manifest> --new-config-from .` (or `/system upgrade`) deploy code, compiled `web-dist`, `diff-renderer`, and binaries into `~/.local/{bin,share/mypai}` alongside user configs in `~/.config/{mypai,dagu,systemd/user}`. Dev-repo paths under `~/.local/` take explicit precedence over system paths (`_bootstrap_src()` prepends `~/.local/share/mypai/src`).
-- **AUR `mypai-git` system-package mode (`LAUNCHER_INSTALL_SOURCE=/usr/share/mypai`):** `pacman` installs `/usr/bin/*` (excluding `omp`/`agy`/`claude`/`codex`), `/usr/lib/python*/site-packages/mypai/`, and `/usr/share/mypai/*`, while `sandbox-ctl install <app> --new-config-from /usr/share/mypai/manifests` deploys only user-scoped configs, skills, workflows, and user PATH wrappers (`~/.local/bin/{omp,agy,claude,codex}`), expanding `${LAUNCHER_BIN_DIR}` to `/usr/bin`.
+- **Dev-repo mode (`LAUNCHER_INSTALL_SOURCE=<repo>`):** `sandbox-ctl scriptcopy` and `sandbox-ctl install <manifest> --new-config-from .` (or `/system upgrade`) deploy code, compiled `web-dist`, `diff-renderer`, GNOME extension, and binaries into `~/.local/{bin,share/mypai}` alongside user configs in `~/.config/{mypai,dagu,systemd/user}`. Dev-repo paths under `~/.local/` take explicit precedence over system paths (`_bootstrap_src()` prepends `~/.local/share/mypai/src`).
+- **AUR `mypai-git` system-package mode (`LAUNCHER_INSTALL_SOURCE=/usr/share/mypai`):** `pacman` installs `/usr/bin/*` (excluding `omp`/`agy`/`codex`), `/usr/lib/python*/site-packages/mypai/`, and `/usr/share/mypai/*`, while `sandbox-ctl install <app> --new-config-from /usr/share/mypai/manifests` deploys only user-scoped configs, skills, workflows, and user PATH wrappers (`~/.local/bin/{omp,agy,codex}`), expanding `${LAUNCHER_BIN_DIR}` to `/usr/bin`.
 
 | Canonical Source / Owner | Dev-Repo Derived Path | AUR `mypai-git` FHS Path | Notes |
 | :--- | :--- | :--- | :--- |
-| `src/mypai/` | `~/.local/share/mypai/src/mypai/` | `/usr/lib/python*/site-packages/mypai/` | Python package (`gateway`, `desktop`, `inference`, `mcp`, `cli`, `rpc`, `pricing.py`, `omp_mesh.py`); mirrored into `~/.local/sandbox/local-inference/.local/share/mypai/src/mypai/` |
+| `src/mypai/` | `~/.local/share/mypai/src/mypai/` | `/usr/lib/python*/site-packages/mypai/` | Python package (`gateway`, `desktop`, `inference`, `mcp/unified.py`, `cli`, `rpc`, `ids.py`, `iso_week.py`, `privileged_profiles.py`, `pricing.py`, `media_client.py`, `omp_mesh.py`); mirrored into `~/.local/sandbox/local-inference/.local/share/mypai/src/mypai/` |
 | `tools/diff-renderer/` | `~/.local/share/mypai/diff-renderer/` | `/usr/share/mypai/diff-renderer/` | Pure-JS Bun package (`diff2html` + `highlight.js`) for `render-diff-html` |
-| `web/` | `~/.local/share/mypai/web-dist/` | `/usr/share/mypai/web-dist/` | Svelte 5 + Tailwind v4 SPA (`bun run build`; resolved `MYPAI_UI_DIST_DIR` -> `ui.dist_dir` -> `~/.local/share/mypai/web-dist` -> `/usr/share/mypai/web-dist`) |
-| `bin/*` | `~/.local/bin/*` | `/usr/bin/*` *(except `omp`/`agy`/`claude`/`codex`)* | `sandbox-ctl`, `omp-call`, `agy-call`, `agy-hook`, `llm-call`, `local-media`, `local-pim`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, `lifeos-state-prune`, `*-mcp`, `mypai-{gateway,desktop-bridge,dbus-secrets-proxy,ui-open,attention,capture,feedback,hotkey-setup}`, `principal-{inform,approval,ask,chat}`, `signal-ctl`, `local-router`, `strata-launcher`, `sherpa-stt-ctl`, `kokoro-ctl`, `local-download`, `strata-sleep-hook` |
-| `bin/{omp,agy,lifeos,claude-shim,codex-shim}` | `~/.local/bin/{omp,agy,lifeos,claude,codex}` | `/usr/share/mypai/wrappers/{omp,agy}` -> `~/.local/bin/{omp,agy,claude,codex}` | User-scoped PATH wrappers (`claude` -> `claude-shim`, `codex` -> `codex-shim`); never installed in `/usr/bin/` |
-| `mypai.yml` (`install` / `host_install`) | `~/.codex/auth.json` & `~/.local/share/applications/` | Same (user-scoped) | Synthetic `0600` `~/.codex/auth.json` for `codex-shim`, plus `.desktop` entries (`antigravity`, `mypai-control-plane.desktop`, `mypai-attention.desktop`) |
+| `web/` | `~/.local/share/mypai/web-dist/` | `/usr/share/mypai/web-dist/` | Zero-top-chrome 50/50 Svelte 5 + Tailwind v4 SPA built via Vite 8 Rolldown (`bun run build`; resolved `MYPAI_UI_DIST_DIR` -> `ui.dist_dir` -> `~/.local/share/mypai/web-dist` -> `/usr/share/mypai/web-dist`) |
+| `desktop/gnome-extension/mypai-dropdown@mypai` | `~/.local/share/gnome-shell/extensions/mypai-dropdown@mypai/` | Same (user-scoped) | Minimal GNOME Shell 51 Mutter Quake positioning + strictly non-PII top-bar LED/badge extension (installed by `mypai.yml` `host_install`) |
+| `bin/*` (34 binaries / 14 Python launchers) | `~/.local/bin/*` | `/usr/bin/*` *(except `omp`/`agy`/`codex`)* | `sandbox-ctl`, `mypai-mcp`, `mypai-{gateway,desktop-bridge,dropdown,dbus-secrets-proxy,ui-open,capture,feedback,hotkey-setup}`, `principal-{inform,approval,ask}`, `omp-call`, `agy-call`, `agy-hook`, `llm-call`, `local-media`, `local-pim`, `board-stage`, `render-diff-html`, `lifeos-signal-harvest`, `lifeos-state-prune`, `signal-ctl`, `local-router`, `strata-launcher`, `sherpa-stt-ctl`, `kokoro-ctl`, `local-download`, `strata-sleep-hook` |
+| `bin/{omp,agy,lifeos,codex-shim}` | `~/.local/bin/{omp,agy,lifeos,codex}` | `/usr/share/mypai/wrappers/{omp,agy}` -> `~/.local/bin/{omp,agy,codex}` | User-scoped PATH wrappers (`codex` -> `codex-shim`); never installed in `/usr/bin/` |
+| `mypai.yml` (`install` / `host_install`) | `~/.codex/auth.json` & `~/.local/share/applications/` | Same (user-scoped) | Synthetic `0600` `~/.codex/auth.json` for `codex-shim`, plus `.desktop` entries (`antigravity`, `mypai-control-plane.desktop`) |
 | `config/gateway.yml` | `~/.config/mypai/gateway.yml` | `/usr/share/mypai/config/gateway.yml` -> `~/.config/mypai/gateway.yml` | Runtime config for `mypai-gateway` (`:22085`) |
 | `config/pricing.yml` | `~/.config/mypai/pricing.yml` | `/usr/share/mypai/config/pricing.yml` -> `~/.config/mypai/pricing.yml` | SSOT pricing registry mounted read-only into both `mypai-gateway` and `local-router` |
-| `config/inference/` & `config/zed/` | `~/.config/mypai/inference/` | `/usr/share/mypai/config/` -> `~/.config/mypai/inference/` | `router.yml`, `strata.json`, `strata-hipblaslt.txt` (mirrored into `local-inference` sandbox) + `zed/settings.fim.json` |
-| `workflows/dagu/` | `~/.config/dagu/` | `/usr/share/mypai/workflows/dagu/` -> `~/.config/dagu/` | `config.yaml`, `base.yaml`, and **23 canonical `dags/*.yaml`** (incl. `pricing-check`, `morning-brief`, `evening-review`, `hitl-smoke` + 8 Work Board stage DAGs) |
+| `config/inference/` & `config/zed/` | `~/.config/mypai/inference/` | `/usr/share/mypai/config/` -> `~/.config/mypai/inference/` | `router.yml`, `strata.json`, `strata-hipblaslt.txt` (mirrored into `local-inference` sandbox) + `zed/settings.fim.json` (`"mode": "subtle"`) |
+| `workflows/dagu/` | `~/.config/dagu/` | `/usr/share/mypai/workflows/dagu/` -> `~/.config/dagu/` | `config.yaml`, `base.yaml`, and **25 canonical `dags/*.yaml`** (incl. `board-dedup-triage`, `hillclimb-local`, `pricing-check`, `morning-brief`, `evening-review`, `hitl-smoke` + 8 Work Board stage DAGs) |
 | `mypai.yml`, `signal.yml`, `syncthing.yml`, `local-inference.yml` | `~/.config/systemd/user/` | `/usr/share/mypai/manifests/` -> `~/.config/systemd/user/` | Installed manifests and generated `*.slice`, `*.target`, `*.timer`, `*.service` units |
-| `omp/agent/` + `src/omp-extensions/` + `skills/`, `plugins/` | `~/.omp/agent/` | `/usr/share/mypai/{omp/agent,omp-extensions,skills,plugins}` -> `~/.omp/agent/` | `omp` configs, overlays, `agents/`, `extensions/`, `prompts/`, `rules/`, `omp`-only `skills/{local-pim,chat-history-recall}/SKILL.md` + `PERSONA.local.md` (`0600`), shared skills/plugins (`~/.claude` -> `~/.omp`) |
-| `gemini/` + `skills/`, `plugins/` | `~/.gemini/` | `/usr/share/mypai/{gemini,skills,plugins}` -> `~/.gemini/` | Antigravity config, `GEMINI.md`, `hooks.json` (`SessionStart`/`PreInvocation`/`Stop` -> `agy-hook`), shared skills/plugins (never receives `local-pim` or `chat-history-recall`), `mcp_config.json` (4 core runtime MCP servers) |
-| LifeOS upstream + `src/omp-lifeos-overlay/` | `~/.omp/LIFEOS/` | Same (user-scoped) | Vendor tree (untracked in `~/.omp` git; drift checked via `tools/lifeos-diff.ts`) |
+| `omp/agent/` + `src/omp-extensions/` + `skills/`, `plugins/` | `~/.omp/agent/` | `/usr/share/mypai/{omp/agent,omp-extensions,skills,plugins}` -> `~/.omp/agent/` | `omp` configs, overlays, single `mypai` MCP `mcp.json`, `agents/`, `extensions/`, `prompts/`, `rules/`, `omp`-only `skills/{local-pim,chat-history-recall}/SKILL.md` + `PERSONA.local.md` (`0600`), shared skills/plugins (`~/.claude` -> `~/.omp`) |
+| `gemini/` + `skills/`, `plugins/` | `~/.gemini/` | `/usr/share/mypai/{gemini,skills,plugins}` -> `~/.gemini/` | Antigravity config, `GEMINI.md`, `hooks.json` (`SessionStart`/`PreInvocation`/`Stop` -> `agy-hook`), shared skills/plugins (never receives `local-pim` or `chat-history-recall`), `mcp_config.json` (single `mypai` MCP server) |
+| LifeOS upstream + `src/omp-lifeos-overlay/` | `~/.omp/LIFEOS/` | Same (user-scoped) | Vendor tree + modular overlay (`TranscriptSource.ts`, direct `Inference.ts`, `AgentJob.ts`, `SecretCanary.ts`, `BioFeedback/SKILL.md`; drift checked via `tools/lifeos-diff.ts`) |
+| `tools/` | Repo-local dev utilities | N/A | `tools/test-pg.sh` (isolated `mypai_gateway_test`), `tools/diff-renderer/`, `tools/benchmarks/` (`bench_working_spec.py`, `bench_fim.py`, `bench_tts_de.py`, `bench_pipeline_cost.py`) |
 | Host local git repo (no remote) | `~/agent-private/lifeos/` | Same (user-scoped) | Private `USER/`, `MEMORY/`, `PIM/`, `TELOS.md`, `AGENTS.md`, `WORK/<card_id>/` (`private_required`); kernel-mounted only into `local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, `mypai-dagu-cron` |
 | `non_private` Work Board root | `~/.local/state/mypai/work/<card_id>/` | Same | `$XDG_STATE_HOME/mypai/work/<card_id>/` (`plans/`, `worktree/`, `evidence/`) |
 | Sandbox persistent homes | `~/.local/sandbox/*` | Same | Per-sandbox container homes (`mypai`, `signal-cli`, `syncthing`, `local-inference`) |
-| Host companion runtime dir | `$XDG_RUNTIME_DIR/{mypai,local-inference}/` | Same | `desktop-bridge.sock` + `0600` `callback.token` (`mypai-gateway` only); `dbus-secrets.sock` (`mypai-dagu` & `headless-agy` only); `local-inference/strata-reclaimed` (`local-chat-strata` only) |
+| Host companion runtime dir | `$XDG_RUNTIME_DIR/{mypai,local-inference}/` | Same | `desktop-bridge.sock` (`mypai-gateway` only); `dbus-secrets.sock` (`mypai-dagu` & `headless-agy` only); `local-inference/strata-reclaimed` (`local-chat-strata` only) |
 | Transient unit secrets | `%t/sandbox-ctl/*.env` | Same | `0600` RAM-only env files populated from KeePassXC by `*-secrets.service` (`RemainAfterExit=yes`) |
 
 ---
@@ -58,7 +60,7 @@ flowchart LR
 
 ---
 
-## 2. `sandbox-ctl` v2 Engine
+## 2. `sandbox-ctl` v2 Engine & Privileged Ephemeral Workers
 
 ### Session Self-Check (For Agents)
 
@@ -77,7 +79,7 @@ echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}
 | `🎨` | `--gui` | Wayland/X11, audio, DRI/GPU, IPC |
 | `🚨` | `hotrun --all-access` / `hotshell --all-access` | Host `$HOME` RW at `~/real_home`, host `/run/user/<id>` (containment intentionally bypassed) |
 
-### Core Subcommands & Engines
+### Core Subcommands, `run --secret` & Engines
 
 ```bash
 sandbox-ctl scriptcopy                                   # copy sandbox-ctl to ~/.local/bin/
@@ -91,11 +93,11 @@ sandbox-ctl edit|cat|selftest|uninstall|destroy <app>
 sandbox-ctl system sandbox-sudo.rules install|uninstall|status|cat
 ```
 
-- **Dual execution engines (`engine: auto | systemd | bwrap`):** `systemd` uses `systemd-run --user` (cgroups v2, journald); `bwrap` provides namespace isolation fallback. Nested `bwrap` works out of the box (`RestrictSUIDSGID=no` in transient units preserves `openat2(2)`; `bwrap` preserves unprivileged user namespaces).
+- **Host-brokered Privileged Ephemeral Workers (`sandbox-ctl run --secret KEY=kpxc://...`):** Launches a transient `mypai-priv-<uuid>.service` unit via valueless `systemd-run --user --setenv=KEY` (never on argv, never on disk) with `ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, and output secret scrubbing. Used by `mypai-desktop-bridge` to execute pre-declared capability profiles from `src/mypai/privileged_profiles.py` (`git-push`, `gh-pr-merge`, `web-task`) after SHA-256 TOCTOU + `HIGH-RISK` Principal approval.
+- **Dual execution engines (`engine: auto | systemd | bwrap`):** `systemd` uses `systemd-run --user` (cgroups v2, journald); `bwrap` provides namespace isolation fallback. Nested `bwrap` works out of the box (`RestrictSUIDSGID=no` in transient units preserves `openat2(2)`).
 - **Dual-mode resolution (`LAUNCHER_INSTALL_SOURCE` / `${LAUNCHER_BIN_DIR}`):** Normalizes `--new-config-from /usr/share/mypai/manifests` to `/usr/share/mypai` and expands `${LAUNCHER_BIN_DIR}` to `/usr/bin` (AUR) or `$HOME/.local/bin` (dev-repo).
-- **Ad-hoc `--mount` & `--secret`:** Supported on `exec`, `run`, `shell`, `hotshell`, `guishell`. Secrets resolve in-memory and pass via valueless `--setenv=KEY` + child env (never on argv or disk).
 - **Podman integration (`capabilities.user_podman: true` or `hotshell`):** Forwards host rootless `$XDG_RUNTIME_DIR/podman/podman.sock`, exports `CONTAINER_HOST`, auto-creates `containers.conf` (`remote = true`), and keeps `NoNewPrivileges=yes` + empty `CapabilityBoundingSet`.
-- **Privilege escalation (`sudo`/`pkexec`) audit note:** In-container setuid is kernel-blocked; `cmd_sudo()` routes via `/run/dbus/system_bus_socket` to host PID 1 (`sandbox-sudo.slice`, `SYSTEMD_BUS_TIMEOUT=infinity`), failing closed unless `SANDBOX_SUDO_ENABLED="true"` (`hotshell --sudo`). *Known audit issue:* `40-sandbox-sudo.rules` currently pre-arms the 5-minute JS cache before returning `AUTH_ADMIN_KEEP` — planned fix removes the pre-armed timer in favor of per-command `AUTH_ADMIN` or post-exit-0 host caching.
+- **Privilege escalation (`sudo`/`pkexec`) audit note:** In-container setuid is kernel-blocked; `cmd_sudo()` routes via `/run/dbus/system_bus_socket` to host PID 1 (`sandbox-sudo.slice`, `SYSTEMD_BUS_TIMEOUT=infinity`), failing closed unless `SANDBOX_SUDO_ENABLED="true"` (`hotshell --sudo`).
 
 ### Schema v2 Key Reference & Resource Limits
 
@@ -121,8 +123,7 @@ sandbox-ctl secret run --secret TOKEN="kpxc://mypai/mypai@dagu.localhost" -- env
 sandbox-ctl secret-export mypai --all [--refresh]
 ```
 
-- **URI format:** `kpxc://[<group>/][<user>@]<target>[:<field>]` (`password` default, `username`/`login`, `url`, `totp`, or custom `KPH: ` string fields when enabled in KeePassXC **Browser Integration → Advanced**).
-- **Socket forwarding (`capabilities.keepassxc_browser_socket`):** Forwards only the encrypted `BrowserServer` socket (`KEEPASSXC_BROWSER_SOCKET_PATH`), never `/tmp/keepassxc-*.socket`.
+- **URI format:** `kpxc://[<group>/][<user>@]<target>[:<field>]` (`?kpxc://...` optional secret syntax; `password` default, `username`/`login`, `url`, `totp`, or custom `KPH: ` string fields when enabled).
 - **RAM-only reuse:** `*-secrets.service` (`Type=oneshot`, `RemainAfterExit=yes`) writes `0600` `%t/sandbox-ctl/<unit>.env`. `secret-export` reuses matching RAM files (`--refresh` forces re-resolution), preventing post-resume restart failures.
 
 ---
@@ -131,7 +132,7 @@ sandbox-ctl secret-export mypai --all [--refresh]
 
 | Manifest | `persistent_home` | Slice / Target | Services / Helpers / Profiles |
 | :--- | :--- | :--- | :--- |
-| `mypai.yml` | `~/.local/sandbox/mypai` | `mypai.{slice,target}` + `mypai.timer` (`60s`) -> `mypai-{io,core,workflows}` | Helpers: `mypai-desktop-bridge`, `mypai-dbus-secrets-proxy`. Services: `mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`. Profiles: `antigravity-gui`, `headless-agy`, `local-lifeos`. |
+| `mypai.yml` | `~/.local/sandbox/mypai` | `mypai.{slice,target}` + `mypai.timer` (`60s`) -> `mypai-{io,core,workflows}` | Helpers: `mypai-desktop-bridge`, `mypai-dropdown`, `mypai-dbus-secrets-proxy`. Services: `mypai-gateway`, `mypai-pulse`, `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron`. Profiles: `antigravity-gui`, `headless-agy`, `local-lifeos`. |
 | `signal.yml` | `~/.local/sandbox/signal-cli` | `mypai-io.{slice,target}` | `mypai-signal-cli` (`:20888`). No `private_basepath` or `secrets_wait_unlock`. |
 | `syncthing.yml` | `~/.local/sandbox/syncthing` | `mypai-io.{slice,target}` | `syncthing` (`:8384`/`22000`; exact unit name for GNOME applet). Config/state strictly in `persistent_home`; mounts sync roots (`~/agent-shared`, `~/device`, `~/public`) only. |
 | `local-inference.yml` | `~/.local/sandbox/local-inference` | `local-inference.{slice,target}` | Enabled: `local-router` (`:21080`), `local-chat-strata` (`:20080`), `local-tiny` (`:20081`), `local-embedding` (`:20082`), `local-fim` (`:20083`), `local-stt` (`:20090`), `local-tts` (`:20095`). Disabled: `local-rerank` (`:20086`), `local-image` (`:20100`). |
@@ -155,15 +156,14 @@ All four manifests set **only `network: true`** under `general.capabilities`; ev
 ### Confinement & Hardening Guarantees
 
 - **Explicit `private: [lifeos]` allowlist (5 entries only):** `profiles.local-lifeos`, `services.mypai-gateway`, `services.mypai-pulse`, `services.mypai-dagu-local`, `services.mypai-dagu-cron`. Never mounted in `general`, `antigravity-gui`, `headless-agy`, or `mypai-dagu` (which explicitly nulls `LIFEOS_*` env vars).
+- **Zero `DAGU_AUTH_BASIC_*` in agent sandboxes:** Only `mypai-gateway` and `mypai-dagu*` carry Dagu loopback credentials; all agents reach Dagu strictly through `bin/mypai-mcp` → `mypai-gateway`.
 - **`xdg_runtime: false` on all daemons:** `sandbox-ctl` unsets `XDG_RUNTIME_DIR` and masks `/run/user/<uid>`, using a private `TemporaryFileSystem` only for explicit `expose_sockets`, PipeWire/Pulse sockets (`audio: true`), or `local-chat-strata`'s `$XDG_RUNTIME_DIR/local-inference` reclaim marker dir.
 - **Uniform systemd hardening:** `ProtectProc=invisible` (never `noaccess`, preserves `omp` `seccomp`), `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`, `SystemCallArchitectures=native`, `InaccessiblePaths=-/run/dbus/system_bus_socket`.
-- **Symlink-escape & atomic install guards:** `_ensure_mount_target` / `_validate_and_mkdir_under` / `_safe_target_under` reject `..` and escaping symlinks; `_atomic_copy_exec` writes atomically (`fsync` + `os.replace`); `cmd_install` fails closed on hook errors.
-- **Regression gate:** `tests/unit/test_sandbox_confinement.py` enforces all invariants across all 4 manifests in CI.
-- **Antigravity inner sandbox (`Auto` vs `Turbo`):** Outer containment is enforced by `sandbox-ctl`. Keep **Auto** (~0%–2% token overhead) for normal coding; switch to **Turbo** for heavy localhost/network sessions to skip retry turns.
+- **Regression gate:** `tests/unit/test_sandbox_confinement.py` and `tests/unit/test_sandbox_manifests.py` enforce all invariants across all 4 manifests in CI.
 
 ---
 
-## 4. 3-Layer Systemd `--user` Split, Services & Helpers
+## 4. 3-Layer Systemd `--user` Split, Services & 3 Host Helpers
 
 ```mermaid
 flowchart TD
@@ -171,35 +171,35 @@ flowchart TD
     Target --> IO["mypai-io.target (gw, signal, syncthing)"]
     Target --> Core["mypai-core.target (pulse :31337)"]
     Target --> WFT["mypai-workflows.target (dagu + workers)"]
-    Bridge["mypai-desktop-bridge (host)"] -. "desktop-bridge.sock" .-> IO
+    Bridge["mypai-desktop-bridge + mypai-dropdown (host)"] -. "desktop-bridge.sock" .-> IO
     Proxy["mypai-dbus-secrets-proxy (host)"] -. "dbus-secrets.sock" .-> WFT
 ```
 
 `mypai.timer` (`startup_delay: 60s`) lets KeePassXC unlock before automatic boot; manual `systemctl --user start mypai.target` starts immediately. All services use `restart: always`, `restart_sec: 5`, `timeout_stop_sec: 30`, plus exponential backoff (`RestartMaxDelaySec=120`, `RestartSteps=5`, `StartLimitIntervalSec=600`, `StartLimitBurst=10`).
 
-### Helper Sockets & Least-Privilege Env Passthrough
+### Helper Sockets & Least-Privilege Secret Scoping
 
-| Socket / Token | Provider | Mounted Only Into |
+| Socket / Helper | Provider | Mounted Only Into / Role |
 | :--- | :--- | :--- |
-| `$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock` | `mypai-desktop-bridge` | `mypai-gateway` |
-| `$XDG_RUNTIME_DIR/mypai/desktop-bridge/callback.token` (`0600`) | `mypai-desktop-bridge` | `mypai-gateway` (rejects `PRINCIPAL_GATEWAY_TOKEN` on bridge callbacks) |
+| `$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock` | `mypai-desktop-bridge` (`token:desktop-bridge`) | `mypai-gateway` (`/v1/privileged/run`, `/v1/media/{control,status,sound}`, `/v1/led-state`, notifications, presence) |
+| `org.mypai.Dropdown` (`mypai-dropdown.service`) | `mypai-dropdown` (`token:desktop-bridge` → `/v1/ui/tickets`) | Host GTK4 + ephemeral `WebKitGTK 6.0` Quake Dropdown paired with GNOME Shell 51 `mypai-dropdown@mypai` |
 | `$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock` | `mypai-dbus-secrets-proxy` | `mypai-dagu`, `profiles.headless-agy` (**never** `-local` or `-cron`) |
 | `$XDG_RUNTIME_DIR/local-inference` | `local-chat-strata` | `local-chat-strata` only (`strata-reclaimed` S3 marker) |
 
-- **Secrets scoping:** Local-only `PIM_{IMAP,CALDAV,CARDDAV}_PASSWORD` are injected strictly in `mypai.yml` on `profiles.local-lifeos`, `mypai-gateway`, `mypai-dagu-local`, and `mypai-dagu-cron` — never into `general.secrets`, `antigravity-gui`, `headless-agy`, or `mypai-dagu`. In Dagu, PIM credentials are declared strictly at DAG level inside `pim-sync-local.yaml` (`secrets:`), never globally in `base.yaml`.
+- **Role-bound token scoping:** Each sandbox, service, and profile receives strictly its single `MYPAI_GATEWAY_TOKEN` (`token:admin`, `token:coordinator`, `token:peer`, `token:limited`, `token:dagu-internal`, or `token:desktop-bridge`). Local-only `PIM_{IMAP,CALDAV,CARDDAV}_PASSWORD` stay scoped to local private units and `pim-sync-local.yaml` (`secrets:`).
 - **Dagu `env_passthrough` (`workflows/dagu/config.yaml`):** Strictly `LOCAL_ROUTER_BASE_URL`, `OPENAI_BASE_URL`, `PI_AGY_PATH`, `OMP_PYTHON_VENV`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `SANDBOX`, `SANDBOX_NAME`, `MYPAI_ROUTER_CLIENT_ID`, and `MYPAI_PARENT_CALL_ID` (zero global `LIFEOS_*` passthrough).
 
 ### GSConnect Mobile Integration (`gnome-shell-extension-gsconnect`)
 
-Do **not** install `kdeconnectd` (conflicts on ports `1714–1764`). Enable GSConnect natively on the host (`sudo pacman -S --needed gnome-shell-extension-gsconnect && gnome-extensions enable gsconnect@andyholmes.github.io`); pairing state stays outside sandboxes with zero re-pairing across upgrades. `mypai-desktop-bridge` reads `org.gnome.Shell.Extensions.GSConnect` with `NO_AUTOSTART` and posts state to `POST /v1/presence/mobile`. Verify with `python3 -m mypai.desktop.gsconnect --check`.
+Do **not** install `kdeconnectd` (conflicts on ports `1714–1764`). Enable GSConnect natively on the host (`sudo pacman -S --needed gnome-shell-extension-gsconnect && gnome-extensions enable gsconnect@andyholmes.github.io`). `mypai-desktop-bridge` reads `org.gnome.Shell.Extensions.GSConnect` with `NO_AUTOSTART` (handling `isCancel`, call-end tokens, disconnects, invalidated properties, `muteCall` removals, and authoritative idle refreshes cleanly so stale `IN CALL` states never stick) and posts to `POST /v1/presence/mobile`. Verify with `python3 -m mypai.desktop.gsconnect --check`.
 
 ### Gateway-Triggered `/system` Upgrade & Restart
 
-Agents and Signal users request restarts/upgrades through `mypai-gateway` (`:22085`) instead of running host `systemctl`/`sandbox-ctl` directly:
+Agents and Signal/WebUI users request restarts/upgrades through `mypai-gateway` (`:22085`) instead of running host `systemctl`/`sandbox-ctl` directly:
 
-- **HTTP / MCP / Signal:** `POST /v1/system/restart` (`{"target": "<unit>"}`), `POST /v1/system/upgrade` (`{"target": "mypai|signal|syncthing|local-inference|all"}`), MCP `gateway_system_{upgrade,restart}` (`PEERS_ROLE=admin`), or Signal/chat `/system upgrade|restart ...`. Requires `system_ops.allow_agent_requests: true`, `X-MyPAI-Peers-Role: admin`, and Bearer `$PRINCIPAL_GATEWAY_TOKEN`.
-- **Preflight, TOCTOU digest & `HIGH-RISK` approval:** `mypai-desktop-bridge` (`--enable-system-ops --upgrade-source ...`) runs preflight, validates manifests under `python3 -I`, and computes a SHA-256 `preflight_digest`. Only after `HIGH-RISK` (`cc_both`) Principal approval does it verify the digest and launch a detached `systemd-run --user` transient unit (`mypai-sysop-*`) executing `scriptcopy -> sandbox-ctl install -> systemctl --user restart` (or manifest-reinstall-only in AUR `/usr/share/mypai` mode).
-- **Allowlisted units (`src/mypai/desktop/system_ops.py`):** `mypai.target`, `mypai-{io,core,workflows}.target`, `mypai-{gateway,pulse,dagu,dagu-local,dagu-cron,desktop-bridge,dbus-secrets-proxy,signal-cli}.service`, `syncthing.service`, `local-inference.target`, and `local-{router,chat-strata,tiny,embedding,fim,stt,tts,rerank,image}.service`.
+- **HTTP / MCP / Chat:** `POST /v1/system/restart` (`{"target": "<unit>"}`), `POST /v1/system/upgrade` (`{"target": "mypai|signal|syncthing|local-inference|all"}`), unified `mypai` MCP `gateway_system_{upgrade,restart}` (`token:admin`), or `/system upgrade|restart ...`. Requires `system_ops.allow_agent_requests: true` and `token:admin` `MYPAI_GATEWAY_TOKEN`.
+- **Preflight, TOCTOU digest & `HIGH-RISK` approval:** `mypai-desktop-bridge` (`--enable-system-ops --upgrade-source ...`) runs preflight, validates manifests under `python3 -I`, and computes a SHA-256 `preflight_digest`. Only after `HIGH-RISK` (`cc_both`) Principal approval does it verify the digest and launch a detached `systemd-run --user` transient unit (`mypai-sysop-*`).
+- **Allowlisted units (`src/mypai/desktop/system_ops.py`):** `mypai.target`, `mypai-{io,core,workflows}.target`, `mypai-{gateway,pulse,dagu,dagu-local,dagu-cron,desktop-bridge,dropdown,dbus-secrets-proxy,signal-cli}.service`, `syncthing.service`, `local-inference.target`, and `local-{router,chat-strata,tiny,embedding,fim,stt,tts,rerank,image}.service`.
 
 ### Suspend / Resume Resilience
 
@@ -207,41 +207,41 @@ Agents and Signal users request restarts/upgrades through `mypai-gateway` (`:220
 
 ---
 
-## 5. Dagu `v2.31.1` Workflows (7 Queues, 23 Canonical DAGs)
+## 5. Dagu `v2.32.1` Workflows (7 Queues, 25 Canonical DAGs)
 
-`workflows/dagu/config.yaml` sets `experimental_connections: false` and `base_path: "/dagu"` (`:22080/dagu`, MCP `:22080/dagu/mcp`, gRPC coordinator `127.0.0.1:50055`, `peer.insecure: true`). `workflows/dagu/base.yaml` holds shared `consts` (`PRINCIPAL_GATEWAY`, `LOCAL_ROUTER`, `DAGU_URL`), `defaults` (`300s` timeout, backoff retry), `MYPAI_ROUTER_CLIENT_ID: "dagu"`, `LIFEOS_*` paths, and default `handler_on: failure:` (`principal-inform --from-dagu --step failure`).
+`workflows/dagu/config.yaml` sets `experimental_connections: false` and `base_path: "/dagu"` (`:22080/dagu`, MCP `:22080/dagu/mcp`, gRPC coordinator `127.0.0.1:50055`, `peer.insecure: true`; **held strictly on `v2.32.1` before `v3.0`**). `workflows/dagu/base.yaml` holds shared `consts`, `defaults` (`300s` timeout, backoff retry), `MYPAI_ROUTER_CLIENT_ID: "dagu"`, `LIFEOS_*` paths, and default `handler_on: failure:` (`principal-inform --from-dagu --step failure`).
 
-### 7-Queue Topology
+### 7-Queue Topology (Strictly 2 Persistent Worker Classes)
 
 | Queue | `max_concurrency` | Worker / Coordinator | Assigned DAGs |
 | :--- | :---: | :--- | :--- |
-| `cron-local` | `2` | `mypai-dagu-cron` (`lane=local,lifeos=true,tier=cron`) | `lifeos-vigil-tick`, `lifeos-cost-aggregation`, `lifeos-proposal-gc`, `lifeos-state-log-pruning`, `lifeos-security-hygiene`, `pim-sync-local`, `pricing-check` |
+| `cron-local` | `2` | `mypai-dagu-cron` (`lane=local,lifeos=true,tier=cron`) | `lifeos-vigil-tick`, `lifeos-cost-aggregation`, `lifeos-proposal-gc`, `lifeos-state-log-pruning`, `lifeos-security-hygiene`, `pim-sync-local`, `pricing-check`, **`board-dedup-triage`** |
 | `intake-local` | `1` | `mypai-dagu-local` (`lane=local,lifeos=true,tier=exec`) | `intake-local` |
-| `exec-local` | `1` | `mypai-dagu-local` (`lane=local,lifeos=true,tier=exec`) | `plan-local`, `build-local`, `verify-local`, `morning-brief`, `evening-review`, `weekly-review`, `monthly-review`, `lifeos-memory-consolidation`, `multimodal-ingest`, `assay-evals` |
-| `plan-cloud` | `3` | `mypai-dagu` (coordinator) | `plan-cloud` |
-| `build-cloud` | `3` | `mypai-dagu` (coordinator) | `build-cloud` |
-| `verify-cloud` | `3` | `mypai-dagu` (coordinator) | `verify-cloud` |
+| `exec-local` | `1` | `mypai-dagu-local` (`lane=local,lifeos=true,tier=exec`) | `plan-local`, `build-local`, `verify-local`, `morning-brief`, `evening-review`, `weekly-review`, `monthly-review`, `lifeos-memory-consolidation`, `multimodal-ingest`, `assay-evals`, **`hillclimb-local`** |
+| `plan-cloud` | `3` | `mypai-dagu` (coordinator, no `lifeos`) | `plan-cloud` |
+| `build-cloud` | `3` | `mypai-dagu` (coordinator, no `lifeos`) | `build-cloud` |
+| `verify-cloud` | `3` | `mypai-dagu` (coordinator, no `lifeos`) | `verify-cloud` |
 | `ship-serial` | `1` | `mypai-dagu-cron` (`lane=local,lifeos=true,tier=cron`) | `ship-serial` |
 
-### Scheduled, On-Demand & General HITL DAGs (15 DAGs)
+### Scheduled, On-Demand, Optimization & General HITL DAGs (17 DAGs)
 
-*(Retired: `morning-review.yaml` & `evening-review.yaml` in Phase 18; static `daily-digest.yaml` in Phase 19.)*
-
-| DAG | Schedule / Queue | Notes / Key Phase 20 Behavior |
+| DAG | Schedule / Queue | Purpose & Key Contract |
 | :--- | :--- | :--- |
 | `lifeos-vigil-tick` | `*/5 * * * *` · `cron-local` | `bun "$LIFEOS_DIR/VIGIL/Tick.ts"` |
 | `lifeos-cost-aggregation` | `*/15 * * * *` · `cron-local` | `cost-aggregator.ts` |
-| `pim-sync-local` | `*/30 * * * *` · `cron-local` | DAG-level `secrets:` for `PIM_*_PASSWORD`; optional env-placeholder stripping; runs `local-pim sync --skip-missing-secrets --json` + `local-pim snapshot [--sync-error ...]` (clean degraded skip, zero 30m alert spam) |
-| `pricing-check` | `0 9 1 * *` (`24h`, `latest`) · `cron-local` | Read-only `python3 -m mypai.pricing check --fetch --report-gateway --json` against public vendor URLs in `config/pricing.yml` (`0 <= rate <= 1000`); never overwrites `pricing.yml`, files idempotent `non_private` Work Board `ideas` card on drift/staleness (`>90d`) |
-| `lifeos-memory-consolidation` | `0 3 * * *` (`3h`, `latest`) · `exec-local` | `SessionHarvester.ts` -> `lifeos-signal-harvest` -> `LearningPatternSynthesis.ts` -> `MemoryVerify.ts run` |
+| `pim-sync-local` | `*/30 * * * *` · `cron-local` | DAG-level `secrets:` for `PIM_*_PASSWORD`; runs `local-pim sync --skip-missing-secrets --json` + `local-pim snapshot [--sync-error ...]` |
+| `pricing-check` | `0 9 1 * *` (`24h`, `latest`) · `cron-local` | Read-only `python3 -m mypai.pricing check --fetch --report-gateway --json` against public vendor URLs; files `non_private` `ideas` card on drift/staleness (`>90d`) |
+| **`board-dedup-triage`** | `15 7 * * *` (`6h`, `latest`) · `cron-local` | Runs `board-stage dedup-ideas` to emit non-destructive `AK-` merge proposals for duplicate Work Board `ideas` |
+| `lifeos-memory-consolidation` | `0 3 * * *` (`3h`, `latest`) · `exec-local` | `SessionHarvester.ts` (`TranscriptSource`) -> `lifeos-signal-harvest` -> `LearningPatternSynthesis.ts` -> `MemoryVerify.ts run` |
 | `lifeos-state-log-pruning` | `30 3 * * *` (`3h`, `latest`) · `cron-local` | `bin/lifeos-state-prune --json` |
 | `lifeos-proposal-gc` | `45 3 * * *` (`3h`, `latest`) · `cron-local` | `ProposalGC.ts --auto` |
-| `lifeos-security-hygiene` | `15 4 * * *` (`3h`, `latest`) · `cron-local` | `EVAL_CONCURRENCY=1`, `SECRET_CANARY_CASE_TIMEOUT_MS=180000`, `timeout_sec: 1800`, `retry_policy`, fast-fail `local-router` `/v1/models` preflight; urgent failure inform |
-| `morning-brief` | `30 8 * * *` (`12h`, `latest`) · `exec-local` | Least-privilege `local-pim recap --style detailed --no-refresh --mail-limit 10` (zero PIM secrets needed) + `State.ts` + `BioFeedback.ts` + `board-stage list-ideas` -> `session:principal-chat` |
-| `evening-review` | `30 21 * * *` (`6h`, `latest`) · `exec-local` | Least-privilege `local-pim recap --style compact --no-refresh` + `State.ts` + `BioFeedback.ts` + `/v1/board/summary` -> `session:principal-chat` |
+| `lifeos-security-hygiene` | `15 4 * * *` (`3h`, `latest`) · `cron-local` | `EVAL_CONCURRENCY=1`, `SECRET_CANARY_CASE_TIMEOUT_MS=180000`, `timeout_sec: 1800`, fast-fail `local-router` `/v1/models` preflight; urgent failure inform |
+| `morning-brief` | `30 8 * * *` (`12h`, `latest`) · `exec-local` | Least-privilege `local-pim recap --style detailed --no-refresh` + `State.ts` + `BioFeedback.ts` + `OpenLoops` + `board-stage list-ideas` -> `POST /v1/chat/starters` (`2h` continuity) |
+| `evening-review` | `30 21 * * *` (`6h`, `latest`) · `exec-local` | Least-privilege `local-pim recap --style compact --no-refresh` + `State.ts` + `BioFeedback.ts` + `/v1/board/summary` -> `POST /v1/chat/starters` (`2h` continuity) |
 | `weekly-review` | `0 19 * * 0` (`6h`, `latest`) · `exec-local` | `Review.ts weekly` (`codex-shim`) + `Review.ts list` |
 | `monthly-review` | `30 19 1 * *` (`12h`, `latest`) · `exec-local` | `Review.ts monthly` |
 | `assay-evals` | `30 23 * * 0` · `exec-local` | Weekly evaluation battery (`EVAL_CONCURRENCY=1`) |
+| **`hillclimb-local`** | On-demand · `exec-local` | Bounded local `HillClimb.ts` (`survey -> start --budget N -> exp/measure -> plateau -> close`, `lifeos=true`), submitting winning held diffs as Gateway `AP-` approvals |
 | `multimodal-ingest` | On-demand · `exec-local` | `local-media transcribe|extract` -> `llm-call --local` -> optional `speak|briefing` + `principal-inform --from-dagu` |
 | `hitl-smoke` | On-demand · *(processless gate)* | General-purpose `action: human.task` + `push_back` rewind smoke test for `HitlBridge` |
 
@@ -251,10 +251,10 @@ Orchestrated by `BoardDispatcher` + `BoardService` (Path A; retries/rewinds repo
 
 | DAG | Queue | Worker | Purpose |
 | :--- | :---: | :--- | :--- |
-| `intake-local` | `intake-local` | `mypai-dagu-local` | Classifies `privacy_scope` via `tiny` (`:20081`); writes sanitized spec to `~/.local/state/mypai/work/<id>` when `non_private` |
+| `intake-local` | `intake-local` | `mypai-dagu-local` | Classifies `privacy_scope` via `tiny` (`:20081`); writes `WorkRedact`-sanitized spec to `~/.local/state/mypai/work/<id>` when `non_private` |
 | `plan-local` / `plan-cloud` | `exec-local` / `plan-cloud` | `-local` / `mypai-dagu` | Generates `plans/<PL-uuidv7>.json` |
-| `build-local` / `build-cloud` | `exec-local` / `build-cloud` | `-local` / `mypai-dagu` | Idempotent `_ensure_build_worktree()` (`git worktree prune`, safe stale cleanup/reuse on retry); `build-cloud` runs `agy-call --probe` + parameterized `--heartbeat-seconds` (`BUILD_HEARTBEAT_SECONDS=60`) and structured error classification |
-| `verify-local` / `verify-cloud` | `exec-local` / `verify-cloud` | `-local` / `mypai-dagu` | Deterministic tests (`verify-local` runs read-only `bun run "${REVIEW_TS}" proofs`) + `changes.patch`/`diff.html` + fresh-context `llm-call` audit |
+| `build-local` / `build-cloud` | `exec-local` / `build-cloud` | `-local` / `mypai-dagu` | Idempotent `_ensure_build_worktree()`; `build-cloud` runs `agy-call --probe` + `--heartbeat-seconds` (`60`) and structured error classification |
+| `verify-local` / `verify-cloud` | `exec-local` / `verify-cloud` | `-local` / `mypai-dagu` | Deterministic tests (`verify-local` runs read-only `bun run "${REVIEW_TS}" proofs`) + `changes.patch`/`diff.html` + measured-keep `verify-audit` (`VERIFY_STOP_REASONS`) |
 | `ship-serial` | `ship-serial` | `mypai-dagu-cron` | 0-LLM serialized merge, worktree cleanup, and optional local LifeOS memory note |
 
 ---
@@ -265,21 +265,21 @@ All local services bind loopback `127.0.0.1` in **`20000`–`29000`** (plus Puls
 
 | Port | Service | Status | Role |
 | ---: | :--- | :--- | :--- |
-| `22085` | `mypai-gateway` (`mypai-io.slice`) | Active | Principal Gateway, Work Board, `DecisionEngine`, `HitlBridge`, `slash_commands.py`, Svelte 5 SPA (`/ui`), `/dagu/` proxy |
-| `22080` | `mypai-dagu` (`mypai-workflows.slice`) | Active | Dagu `v2.31.1` UI (`/dagu`), REST `/dagu/api/v1`, `/dagu/mcp`, gRPC `:50055` |
-| `31337` | `mypai-pulse` (`mypai-core.slice`) | Active | LifeOS HTTP guard hooks (`/hooks/*`), Observability & VoiceServer |
-| `21080` | `local-router` (`local-inference.slice`) | Active | OpenAI-compatible router, SSOT `pricing.yml`, `/v1/usage/{requests,audit}`, `/v1/events` SSE, `/v1/audio/{speech,dictations}`, `WS /v1/realtime`, `/infill` |
-| `20080` | `local-chat-strata` | Active | Resident dGPU MoE (`chat`, Strata `v0.2.36.1`, `concurrency=1`, S3 sleep `SIGUSR1`) |
+| `22085` | `mypai-gateway` (`mypai-io.slice`) | Active | Principal Gateway, 6 role-bound tokens, unified MCP control plane, Work Board, `DecisionEngine`, `HitlBridge`, Watchdog, Svelte 5 50/50 SPA (`/ui`), cookie-only `/dagu/*` & `/pulse/*` proxies |
+| `22080` | `mypai-dagu` (`mypai-workflows.slice`) | Active | Dagu `v2.32.1` UI (`/dagu`), REST `/dagu/api/v1`, `/dagu/mcp`, gRPC `:50055` |
+| `31337` | `mypai-pulse` (`mypai-core.slice`) | Active | LifeOS HTTP guard hooks (`/hooks/*`), Observability & VoiceServer (proxied at `:22085/pulse/*`) |
+| `21080` | `local-router` (`local-inference.slice`) | Active | OpenAI-compatible router, SSOT `pricing.yml`, `/v1/usage/{requests,audit,weekly}`, `/v1/events` SSE, `/v1/audio/{speech,dictations}`, `WS /v1/realtime`, `/infill` |
+| `20080` | `local-chat-strata` | Active | Resident dGPU MoE (`chat`, `Strata v0.2.44`, `concurrency=1`, S3 sleep `SIGUSR1`) |
 | `20081` | `local-tiny` | Active | iGPU `Vulkan0` `tiny` (`16K` ctx, `parallel=2`, `--reasoning-budget 0`; hooks, summaries, dictation cleanup, `intake-local`) |
 | `20082` | `local-embedding` | Active | iGPU `Vulkan0` `embedding` (`Q8_0`, 8K ctx, `parallel=1`) |
-| `20083` | `local-fim` | Active | iGPU `Vulkan0` `fim` (8K ctx, `parallel=2`, `f16` KV for Zed) |
+| `20083` | `local-fim` | Active | iGPU `Vulkan0` `fim` (8K ctx, `parallel=2`, `f16` KV for Zed `"subtle"`) |
 | `20086` | `local-rerank` | Disabled | `Qwen3-Reranker-0.6B` |
 | `20090` | `local-stt` | Active | CPU `sherpa-onnx` `parakeet-tdt-0.6b-v3-int8` (`0 MiB` VRAM) |
 | `20095` | `local-tts` | Active | CPU `kokoro-onnx` (DE `df_victoria`, EN `af_heart`, `0 MiB` VRAM) |
 | `20100` | `local-image` | Disabled | `sd-server` (`z_image_turbo-Q8_0`, `vulkan0,te=cpu`) |
-| `20888` | `mypai-signal-cli` (`signal.yml`) | Active | Signal JSON-RPC + SSE daemon |
+| `20888` | `mypai-signal-cli` (`signal.yml`) | Active | Signal JSON-RPC + SSE daemon (`signal-cli master` + `libsignal-client 0.109.2`) |
 | `8384` / `22000` | `syncthing` (`syncthing.yml`) | Active | P2P sync (`~/device/inbox`) |
-| `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` durable state (`mypai_gateway_test` for `make test-pg`) |
+| `5432` | PostgreSQL 18 (`pgvector` + `pgroonga`) | Active | `mypai_gateway` durable state (`mypai_gateway_test` via `tools/test-pg.sh`) |
 
 ### VRAM & RAM Co-Running Budget
 
@@ -306,8 +306,6 @@ Measured live via `python3 tools/benchmarks/bench_working_spec.py --mode live` (
 - **Strata queue envelope:** `concurrency=1` gives `538.1 ms` p50 / `610.1 ms` p95 (`110.4 runs/min`); `concurrency=2` inflates p95 by **`1.52x`**, confirming `EVAL_CONCURRENCY=1` and `exec-local` `max_concurrency: 1`.
 - **Parallel contention:** Concurrent `dgpu_strata` (`0.0 MiB` dGPU delta), `igpu_tiny`, `igpu_embedding`, `igpu_fim`, and `cpu_tts` stay within `8,192 MiB` iGPU UMA.
 
-*(Retired Gen-2 ports: `28080`/`28081` `aoe`, `28823`/`28824` `amux-server`, `9810` `cc-connect`. Retired Pulse schedulers: `workflows-dispatcher`, `lifeos-workflows-tick`, `statusline-refresh`, Linux `SchedulerWatch`/`CloudPager`.)*
-
 ---
 
 ## 7. Core-Technology Update & Feature Integration Flow
@@ -329,13 +327,13 @@ flowchart TD
 | :--- | :--- | :--- |
 | **oh-my-pi (`omp`)** | `python scripts/update-oh-my-pi-status.py --days 7 --write` | Patch snapshot chain -> warm-cache `makepkg` (never `git clean -fd`) -> `namcap` -> `pacman -U` -> Gateway upgrade |
 | **Strata** | `python scripts/update-strata-status.py --days 7 --write` | Patch snapshot chain -> `AMDGPU_TARGETS="gfx1030;gfx1100" makepkg -C --nocheck` -> `ldd`/`strings`/`BUILD.json` -> `pacman -U` -> restart `local-inference` |
-| **Dagu** | `python scripts/update-dagu-status.py --days 14 --write` | AUR `dagu` (verify Tailwind v4 CSS) -> Gateway restart `mypai-dagu*` |
+| **Dagu** | `python scripts/update-dagu-status.py --days 14 --write` | AUR `dagu` (pin `v2.32.x`, hold before `v3.0`) -> Gateway restart `mypai-dagu*` |
 | **`mypai-git`** | `makepkg` + `namcap -i` + isolated FHS smoke test | `pyproject.toml` SemVer tag -> `vercmp > 0` -> `makepkg -C` -> `namcap -i` -> `pacman -U` -> manifest-reinstall upgrade |
 | **`ggml` / `llama-cpp` / `whisper-cpp`** | `python scripts/update-llama-status.py --days 14 --write` | `sudo pacman -Syu` -> `llama-cli --list-devices` -> restart `local-{tiny,embedding,fim}` |
-| **Signal (`signal-cli` / `libsignal-client`)** | `python scripts/update-signal-status.py --days 30 --write` | Upgrade `libsignal-client` first -> `signal-cli` -> restart `mypai-signal-cli` -> `signal-ctl test` |
+| **Signal (`signal-cli` / `libsignal-client`)** | `python scripts/update-signal-status.py --days 30 --write` | Upgrade `libsignal-client` (`0.109.2`, hold before `0.110.0`) strictly before `signal-cli` -> restart `mypai-signal-cli` -> `signal-ctl test` |
 
 ### Key Release & Build Hygiene Rules
 
 - **Snapshot-chain patch regen:** Never hand-fix hunk offsets; apply patches in `prepare()` order in a clean `scratch/` worktree, export diffs between snapshot SHAs, and verify the chain tip `git write-tree` hash matches.
 - **Monotonic SemVer (`mypai-git`):** `[project].version` in `pyproject.toml` + annotated tag `vX.Y.Z` on `main` drives `pkgver()` (`<tag>.r<commits>.g<short7>`). Always check `vercmp <new> <prev> > 0` (zero `epoch` bumps), run `make all && make overlay-test && make docs` plus isolated `--no-system-site-packages` `make ci`, and commit updated `PKGBUILD`/`.SRCINFO`.
-- **Separate upgrades (Stages 1–5) from feature adoption (Stage 6):** Track candidate capabilities in [Backlog & TODO](todo.md), verify SSOT/sandbox/VRAM constraints, and roll out one capability per tested change.
+- **Separate upgrades (Stages 1–5) from feature adoption (Stage 8):** Track candidate capabilities in [Core Technologies](core-technologies.md) and [Backlog & TODO](todo.md), verify SSOT/sandbox/VRAM constraints, and roll out one capability per tested change.
