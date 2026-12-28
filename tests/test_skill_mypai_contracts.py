@@ -246,7 +246,7 @@ def test_board_create_mcp_signature_matches_schema_and_skill_docs() -> None:
                 f"board_create.{field_name} default {param.default!r} != {field_info.default!r}"
             )
 
-    # Verify the live registered MCP tool inputSchema offline via build_server().
+    # Verify the live registered MCP tool input_schema offline via build_server().
     server = build_server(
         UnifiedGatewayClient(base_url="http://127.0.0.1:22085", bearer_token="test-token"),
         initial_capabilities={
@@ -257,7 +257,7 @@ def test_board_create_mcp_signature_matches_schema_and_skill_docs() -> None:
     )
     tools = asyncio.run(server.list_tools())
     assert [t.name for t in tools] == ["board_create"]
-    input_schema = tools[0].inputSchema
+    input_schema = tools[0].input_schema
     props = input_schema.get("properties")
     required = input_schema.get("required")
     assert isinstance(props, dict)
@@ -558,4 +558,3 @@ def test_skill_mypai_internal_links_and_mkdocs_lists() -> None:
 
     assert not link_failures, "Broken links under skills/mypai/:\n" + "\n".join(link_failures)
     assert not list_failures, "MkDocs list spacing violations:\n" + "\n".join(list_failures)
-
