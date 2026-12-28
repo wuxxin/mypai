@@ -429,30 +429,34 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
     expect(unsafeRender.body).not.toContain('Open in Dagu');
   });
 
-  test('PlanPreviewModal renders structured PL-* plan JSON in read-only board mode', async () => {
+  test('BoardInspectorPane Plan tab renders structured PL-* plan JSON (replacing retired PlanPreviewModal)', async () => {
     ensureSvelteTestPlugin();
-    const { default: PlanPreviewModal } = await import(
-      '../src/components/PlanPreviewModal.svelte'
+    const { default: BoardInspectorPane } = await import(
+      '../src/components/BoardInspectorPane.svelte'
     );
+    const card = makeCard({
+      id: 'WK-1',
+      short_id: 'WK-0001',
+      title: 'Refactor board reliability',
+      status: 'needs_plan_approval',
+    });
 
-    const { body } = render(PlanPreviewModal, {
+    const { body } = render(BoardInspectorPane, {
       props: {
-        open: true,
-        boardPlan: {
+        card,
+        detail: { card, evidence_packs: [], events: [] },
+        activeTab: 'plan',
+        initialPlan: {
           plan_id: 'PL-00000000-0000-7000-8000-0000000000aa',
           plan_short_id: 'PL-00aa',
           plan_path: 'plans/PL-00aa.json',
           plan_summary: 'Refactor board reliability cleanly.',
           plan: { steps: ['plan', 'build', 'verify'] },
         },
-        onClose: () => {},
       },
     });
 
-    expect(body).toContain('Structured Plan Preview');
-    expect(body).toContain('Read-only');
     expect(body).toContain('PL-00aa');
-    expect(body).toContain('plans/PL-00aa.json');
     expect(body).toContain('Refactor board reliability cleanly.');
     expect(body).toContain('"steps"');
   });
