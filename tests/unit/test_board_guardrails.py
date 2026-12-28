@@ -536,3 +536,37 @@ async def test_v1_board_parity_routes_diff_html_readonly_run_and_merge_409(tmp_p
         headers=hdr,
     )
     assert r_sym.status_code == 403
+
+
+def test_http_board_write_boundary_redacts_non_private_cards(tmp_path: Path) -> None:
+    """POST/PATCH /v1/board/cards redacts PII, tokens, and private paths on non_private cards."""
+    client, _board, _db = _build_client(tmp_path)
+    hdr = {"Authorization": "Bearer gw-secret-token"}
+
+    r_create = client.post(
+        "/v1/board/cards",
+        headers=hdr,
+        json={
+            "title": "Cloud card for user@example.com",
+            "description": "Use sk-1234567890abcdef12345678 and ~/agent-private/lifeos/USER/a.md",
+            "privacy_scope": "non_private",
+            "status": "ideas",
+        },
+    )
+    assert r_create.status_code in (200, 201)
+    created = r_create.json()
+    card_obj = created.get("card", created)
+    assert "user@example.com" not in card_obj["title"]
+    assert "sk-1234567890" not in card_obj["description"]
+    assert "agent-private" not in card_obj["description"]
+
+    r_patch = client.patch(
+        f"/v1/board/cards/{card_obj['id']}",
+        headers=hdr,
+        json={"description": "Check MoodProtocol.md and call +1-415-555-0144"},
+    )
+    assert r_patch.status_code == 200
+    patched = r_patch.json()
+    patched_card = patched.get("card", patched)
+    assert "MoodProtocol.md" not in patched_card["description"]
+    assert "555-0144" not in patched_card["description"]

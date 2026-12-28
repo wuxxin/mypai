@@ -8,6 +8,8 @@ params:
   - STAGE_LANE: "CLOUD"
   - RUNNER: "agy"
   - VERIFY_LANE: "AUTO"
+  - MAX_ATTEMPTS: "2"
+  - STOP_REASON: ""
 
 preconditions:
   - condition: 'test -n "${CARD_ID}"'
@@ -114,6 +116,10 @@ steps:
     run: |
       set -euo pipefail
       ERR_FILE="${WORK_ROOT}/.runs/${DAG_RUN_ID}/stage-error.log"
+      STOP_ARGS=()
+      if [[ -n "${STOP_REASON:-}" ]]; then
+        STOP_ARGS+=(--stop-reason "${STOP_REASON}")
+      fi
       board-stage verify-audit \
         --card-id "${CARD_ID}" \
         --stage-lane CLOUD \
@@ -122,6 +128,8 @@ steps:
         --work-root "${WORK_ROOT}" \
         --plan-id "${PLAN_ID}" \
         --attempt-no auto \
+        --max-attempts "${MAX_ATTEMPTS:-2}" \
+        "${STOP_ARGS[@]}" \
         --evidence-dir "${EVIDENCE_DIR}" \
         --build-sha "${BUILD_COMMIT_SHA}" \
         --card-json "${WORK_ROOT}/.runs/${DAG_RUN_ID}/card.json" \

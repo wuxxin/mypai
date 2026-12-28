@@ -7,9 +7,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from mypai.gateway.ids import short_handle
+from mypai.gateway.work_redact import redact_card_fields
 
 BoardLane = Literal["LOCAL", "CLOUD"]
 BoardRunner = Literal["lifeos-local", "omp-cloud", "agy"]
@@ -58,6 +59,14 @@ BoardStage = Literal["intake", "plan", "build", "verify", "ship"]
 GoalStatus = Literal["pass", "partial", "fail"]
 TestStatus = Literal["pass", "fail", "none"]
 CriterionVerdict = Literal["PASS", "FAIL", "UNVERIFIED"]
+VerifyStopReason = Literal["plateau", "target", "budget", "abort", "reviewed"]
+VERIFY_STOP_REASONS: tuple[VerifyStopReason, ...] = (
+    "plateau",
+    "target",
+    "budget",
+    "abort",
+    "reviewed",
+)
 
 DEFAULT_RUNNER_BY_LANE: dict[BoardLane, BoardRunner] = {
     "LOCAL": "lifeos-local",
@@ -347,6 +356,12 @@ class BoardCardCreateRequest(BaseModel):
     repo_path: str | None = Field(default=None, max_length=1024)
     idempotency_key: str | None = Field(default=None, max_length=256)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    _redacted_categories: tuple[str, ...] = PrivateAttr(default=())
+
+    @property
+    def redacted_categories(self) -> tuple[str, ...]:
+        """Categories redacted at the write boundary for non-private/hybrid cards."""
+        return self._redacted_categories
 
     @field_validator("title", "description")
     @classmethod
@@ -368,6 +383,21 @@ class BoardCardCreateRequest(BaseModel):
     def _check_privacy_routes(self) -> BoardCardCreateRequest:
         if self.stage_routes is not None:
             self.stage_routes.enforce_privacy_scope(self.privacy_scope)
+        redacted = redact_card_fields(
+            privacy_scope=self.privacy_scope,
+            stage_routes=self.stage_routes,
+            title=self.title,
+            description=self.description,
+            repo_path=self.repo_path,
+            metadata=self.metadata,
+        )
+        if redacted.applied:
+            self.title = (redacted.title or self.title).strip()
+            self.description = (redacted.description or self.description).strip()
+            self.repo_path = redacted.repo_path
+            if redacted.metadata is not None:
+                self.metadata = redacted.metadata
+            self._redacted_categories = redacted.categories
         return self
 
 
@@ -472,6 +502,8 @@ class GoalEvidencePayload(BaseModel):
     summary: str = ""
     criteria: list[GoalCriterionResult] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+    stop_reason: VerifyStopReason | None = None
+    measured_keep: bool | None = None
 
 
 class TestCommandResult(BaseModel):

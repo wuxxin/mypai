@@ -1,0 +1,191 @@
+description: "Bounded local LifeOS HillClimbing pass (queue: exec-local, lifeos=true): survey -> start --budget N -> exp/measure -> plateau -> close -> Gateway AP- approval for winning diffs."
+queue: exec-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: exec
+
+params:
+  - TARGET: ""
+  - TARGET_TYPE: "eval"
+  - METRIC: "pass_to_k"
+  - DIRECTION: "higher"
+  - BUDGET: "3"
+  - EXPERIMENT_DIR: ""
+  - WHY: "Bounded local HillClimbing experiment pass"
+
+env:
+  - EVAL_CONCURRENCY: "1"
+  - ASSAY_SUBJECT_TIMEOUT_MS: "300000"
+  - ASSAY_JUDGE_TIMEOUT_MS: "180000"
+
+preconditions:
+  - condition: 'test -n "${TARGET}"'
+  - condition: 'test "${BUDGET}" -ge 1 -a "${BUDGET}" -le 20'
+
+steps:
+  - name: survey
+    description: "Run HillClimb.ts survey to record baseline landscape before starting bounded climb"
+    timeout_sec: 120
+    run: |
+      set -euo pipefail
+      HC_TOOL="${LIFEOS_DIR}/../skills/HillClimb/Tools/HillClimb.ts"
+      if [[ ! -f "${HC_TOOL}" ]]; then
+        echo "HillClimb tool not found: ${HC_TOOL}" >&2
+        exit 1
+      fi
+      RUN_DIR="${EXPERIMENT_DIR:-${LIFEOS_DIR}/MEMORY/STATE/HillClimb/_runs/${DAG_RUN_ID}}"
+      mkdir -p "${RUN_DIR}"
+      bun "${HC_TOOL}" survey --json > "${RUN_DIR}/survey.json"
+      echo "${RUN_DIR}"
+    output: RUN_DIR
+
+  - name: start_climb
+    depends:
+      - survey
+    description: "Start a bounded HillClimb ledger entry with explicit --budget N"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      HC_TOOL="${LIFEOS_DIR}/../skills/HillClimb/Tools/HillClimb.ts"
+      START_OUT="$(bun "${HC_TOOL}" start \
+        --type "${TARGET_TYPE}" \
+        --target "${TARGET}" \
+        --metric "${METRIC}" \
+        --direction "${DIRECTION}" \
+        --why "${WHY}" \
+        --budget "${BUDGET}")"
+      printf '%s\n' "${START_OUT}" > "${RUN_DIR}/start.txt"
+      CLIMB_ID="$(printf '%s\n' "${START_OUT}" | awk '/^[0-9]{4}-[0-9]{2}-[0-9]{2}/ {print $1; exit}')"
+      if [[ -z "${CLIMB_ID}" ]]; then
+        CLIMB_ID="$(printf '%s\n' "${START_OUT}" | head -n 1 | tr -d '[:space:]')"
+      fi
+      if [[ -z "${CLIMB_ID}" ]]; then
+        echo "Failed to parse CLIMB_ID from HillClimb start output" >&2
+        exit 1
+      fi
+      echo "${CLIMB_ID}"
+    output: CLIMB_ID
+
+  - name: exp_measure
+    depends:
+      - start_climb
+    description: "Run bounded experiment/measurement rounds up to BUDGET with measured-keep discipline"
+    timeout_sec: 3600
+    run: |
+      set -euo pipefail
+      HC_TOOL="${LIFEOS_DIR}/../skills/HillClimb/Tools/HillClimb.ts"
+      mkdir -p "${RUN_DIR}/rounds"
+      ROUND=0
+      STOP_REASON="budget"
+      while [[ "${ROUND}" -lt "${BUDGET}" ]]; do
+        ROUND=$((ROUND + 1))
+        ROUND_LOG="${RUN_DIR}/rounds/round-${ROUND}.log"
+        if [[ -n "${EXPERIMENT_DIR:-}" && -x "${EXPERIMENT_DIR}/measure.sh" ]]; then
+          "${EXPERIMENT_DIR}/measure.sh" "${CLIMB_ID}" "${ROUND}" "${RUN_DIR}" > "${ROUND_LOG}" 2>&1 || true
+        else
+          bun "${HC_TOOL}" status "${CLIMB_ID}" > "${ROUND_LOG}" 2>&1 || true
+        fi
+        set +e
+        PLATEAU_OUT="$(bun "${HC_TOOL}" plateau "${CLIMB_ID}" 2>&1)"
+        PLATEAU_RC=$?
+        set -e
+        printf '%s\n' "${PLATEAU_OUT}" > "${RUN_DIR}/rounds/plateau-${ROUND}.txt"
+        if [[ "${PLATEAU_RC}" -eq 0 ]] && grep -qi 'plateaued' "${RUN_DIR}/rounds/plateau-${ROUND}.txt"; then
+          STOP_REASON="plateau"
+          break
+        fi
+        if grep -qi 'target' "${ROUND_LOG}" && grep -qi 'keep' "${ROUND_LOG}"; then
+          STOP_REASON="target"
+          break
+        fi
+      done
+      echo "${STOP_REASON}"
+    output: MEASURED_STOP_REASON
+
+  - name: plateau_check
+    depends:
+      - exp_measure
+    description: "Evaluate final HillClimb plateau state and resolve canonical STOP_REASON (plateau|target|budget|abort|reviewed)"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      HC_TOOL="${LIFEOS_DIR}/../skills/HillClimb/Tools/HillClimb.ts"
+      set +e
+      bun "${HC_TOOL}" plateau "${CLIMB_ID}" > "${RUN_DIR}/plateau.txt" 2>&1
+      P_RC=$?
+      set -e
+      RESOLVED="${MEASURED_STOP_REASON:-budget}"
+      if [[ "${P_RC}" -eq 0 ]] && grep -qi 'plateaued' "${RUN_DIR}/plateau.txt"; then
+        RESOLVED="plateau"
+      fi
+      case "${RESOLVED}" in
+        plateau|target|budget|abort|reviewed) ;;
+        *) RESOLVED="abort" ;;
+      esac
+      echo "${RESOLVED}"
+    output: RESOLVED_STOP_REASON
+
+  - name: close_climb
+    depends:
+      - plateau_check
+    description: "Close HillClimb ledger with explicit --stop reason and capture held diff summary"
+    timeout_sec: 120
+    run: |
+      set -euo pipefail
+      HC_TOOL="${LIFEOS_DIR}/../skills/HillClimb/Tools/HillClimb.ts"
+      set +e
+      bun "${HC_TOOL}" close "${CLIMB_ID}" \
+        --stop "${RESOLVED_STOP_REASON}" \
+        --reason "Bounded hillclimb-local run ${DAG_RUN_ID} (${RESOLVED_STOP_REASON}, budget=${BUDGET})" \
+        --no-upgrade \
+        > "${RUN_DIR}/close.txt" 2>&1
+      CLOSE_RC=$?
+      set -e
+      if [[ "${CLOSE_RC}" -ne 0 ]]; then
+        bun "${HC_TOOL}" close "${CLIMB_ID}" \
+          --stop abort \
+          --reason "Bounded hillclimb-local run ${DAG_RUN_ID} fallback abort (close rc=${CLOSE_RC})" \
+          --no-upgrade \
+          > "${RUN_DIR}/close.txt" 2>&1 || true
+      fi
+      cat "${RUN_DIR}/close.txt"
+
+  - name: submit_approval
+    depends:
+      - close_climb
+    description: "Submit winning held diff as a Principal Gateway AP- approval via MYPAI_GATEWAY_TOKEN"
+    timeout_sec: 60
+    run: |
+      set -euo pipefail
+      DIFF_FILE="${RUN_DIR}/winning.patch"
+      if [[ ! -s "${DIFF_FILE}" && -n "${EXPERIMENT_DIR:-}" && -s "${EXPERIMENT_DIR}/winning.patch" ]]; then
+        cp -f "${EXPERIMENT_DIR}/winning.patch" "${DIFF_FILE}"
+      fi
+      if [[ ! -s "${DIFF_FILE}" ]]; then
+        echo "No winning held diff produced for ${CLIMB_ID} (stop=${RESOLVED_STOP_REASON}); skipping AP- approval."
+        exit 0
+      fi
+      if [[ -z "${MYPAI_GATEWAY_TOKEN:-}" ]]; then
+        echo "MYPAI_GATEWAY_TOKEN is required to submit winning HillClimb diff for AP- approval" >&2
+        exit 1
+      fi
+      SUMMARY_FILE="${RUN_DIR}/approval-summary.md"
+      {
+        printf '## HillClimb Winning Diff Ready for Review\n\n'
+        printf -- '- **Climb ID:** `%s`\n' "${CLIMB_ID}"
+        printf -- '- **Target:** `%s` (`%s`)\n' "${TARGET}" "${TARGET_TYPE}"
+        printf -- '- **Metric:** `%s` (%s)\n' "${METRIC}" "${DIRECTION}"
+        printf -- '- **Stop Reason:** `%s` (budget=%s)\n' "${RESOLVED_STOP_REASON}" "${BUDGET}"
+        printf -- '- **Held Diff:** `%s`\n\n' "${DIFF_FILE}"
+        printf '```diff\n'
+        head -n 120 "${DIFF_FILE}"
+        printf '\n```\n'
+      } > "${SUMMARY_FILE}"
+      principal-approval \
+        --from-dagu \
+        --step submit_approval \
+        --title "HillClimb win · ${TARGET} (${CLIMB_ID})" \
+        --file "${SUMMARY_FILE}" \
+        --risk normal \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"

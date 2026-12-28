@@ -360,6 +360,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
     }
     exec_dags = {
         "assay-evals.yaml",
+        "hillclimb-local.yaml",
         "morning-brief.yaml",
         "evening-review.yaml",
         "weekly-review.yaml",
@@ -495,6 +496,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         "membank-ctl",
         "mypai-attention",
         "principal-chat",
+        "claude-shim",
     ):
         assert retired not in install_blob, f"Retired {retired} still in hooks.install"
         assert retired not in host_install_blob, f"Retired {retired} still in hooks.host_install"
@@ -502,6 +504,8 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         assert retired not in host_uninstall_blob, (
             f"Retired {retired} still in hooks.host_uninstall"
         )
+    assert not (REPO_ROOT / "bin" / "claude-shim").exists()
+    assert not (REPO_ROOT / "src" / "mypai" / "cli" / "claude_shim.py").exists()
     assert "principal-inform" in install_blob and "principal-inform" in host_install_blob
     assert "mypai-gateway" in install_blob
     for retired_bin in (
