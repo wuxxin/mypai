@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import quote
 
 from mypai.gateway.config import NamedSessionConfig
+from mypai.gateway.role_auth import sanitize_child_gateway_env
 
 log = logging.getLogger(__name__)
 
@@ -770,7 +771,7 @@ class OmpRpcProcess:
 
         sid = str(uuid.uuid4())
         cmd = self.resolve_cmd(sid)
-        env = dict(os.environ)
+        env = sanitize_child_gateway_env(os.environ, role=self.spec.peers_role)
         if self.spec.quiet:
             env["OMP_VOICE"] = "0"
         env["PEERS_ROLE"] = self.spec.peers_role

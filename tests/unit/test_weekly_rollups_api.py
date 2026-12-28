@@ -414,7 +414,7 @@ def test_http_ui_telemetry_weekly_cookie_only_clamping_and_fail_soft_router(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """GET /ui/telemetry/weekly enforces cookie-only + same-origin, clamps weeks, and proxies router fail-soft."""
-    cfg = GatewayConfig(bearer_token="tel-secret", ui_password="ui-secret-password")
+    cfg = GatewayConfig(token_admin="tel-secret", ui_password="ui-secret-password")
     cfg.telemetry = TelemetryConfig(retention_days=30)
 
     db = _WeeklyStubDb()

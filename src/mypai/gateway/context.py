@@ -35,7 +35,11 @@ if TYPE_CHECKING:
     from mypai.gateway.board_dispatcher import BoardDispatcher
     from mypai.gateway.decisions import DecisionEngine
     from mypai.gateway.inference_bridge import InferenceEventBridge
+    from mypai.gateway.mesh_client import GatewayMeshHub
+    from mypai.gateway.pulse_proxy import PulseReverseProxy
+    from mypai.gateway.role_auth import RoleTokenRegistry
     from mypai.gateway.voice_notes import VoiceNoteRouter
+    from mypai.gateway.watchdog import SessionStallWatchdog
 
 log = logging.getLogger(__name__)
 
@@ -96,6 +100,11 @@ class GatewayContext:
     pim: Any = None
     biofeedback: BioFeedbackSnapshotReader | Any | None = None
     voice_notes: VoiceNoteRouter | Any | None = None
+    pulse_proxy: PulseReverseProxy | None = None
+    role_tokens: RoleTokenRegistry | None = None
+    mesh_hub: GatewayMeshHub | None = None
+    desktop_bridge: Any | None = None
+    watchdog: SessionStallWatchdog | None = None
     probe_external_overview: bool = True
     ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
 

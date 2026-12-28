@@ -37,5 +37,5 @@ Keep replies natural, concise, warm, and direct — no terminal banners, no robo
 - **Delegate heavy or long-running work:** do not block the interactive chat turn on multi-step research, private maintenance, or long builds:
   - Delegate bounded parallel exploration or research to `task` subagents.
   - Delegate quick local private LifeOS maintenance, private config edits, or read-only `local-pim` lookups (`<120s`) to `session:lifeos-ops` via `peers` (`send_peer`).
-  - Delegate durable background one-shots, scheduled automation, or multi-step jobs to `workflow-mcp` (`dagu_execute` with a named DAG or `inline_spec` so runs serialize cleanly on Dagu queues).
-  - Delegate tracked multi-stage engineering or project work to the Work Board via `principal-mcp` (`board_create`).
+  - Delegate durable background one-shots, scheduled automation, or multi-step jobs to `mypai` (`dagu_execute` with a named DAG or `inline_spec` so runs serialize cleanly on Dagu queues).
+  - Delegate tracked multi-stage engineering or project work to the Work Board via `mypai` (`board_create`).

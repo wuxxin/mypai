@@ -168,7 +168,8 @@ def _make_app_client(
     board_cfg: BoardConfig | None = None,
 ) -> tuple[TestClient, _StubDesktopBridge]:
     cfg = GatewayConfig(
-        bearer_token="secret-bearer",
+        token_peer="secret-bearer",
+        token_coordinator="coord-bearer",
         ui_password="ui-secret-password",
         ui=UiConfig(enabled=True, dist_dir=dist_dir),
         board=board_cfg or BoardConfig(),
@@ -602,11 +603,11 @@ def test_ui_capture_and_device_action_routes(tmp_path: Path) -> None:
     )
     assert r_bad_url.status_code == 422
 
-    # Bearer POST /v1/devices/{id}/action enforces X-MyPAI-Peers-Role: admin|coordinator
-    bearer_hdrs = {"Authorization": "Bearer secret-bearer"}
+    # Bearer POST /v1/devices/{id}/action enforces token role (peer rejected even with spoofed header; coordinator accepted)
+    peer_hdrs = {"Authorization": "Bearer secret-bearer"}
     assert (
         client.post(
-            "/v1/devices/phone123/action", json={"action": "ping"}, headers=bearer_hdrs
+            "/v1/devices/phone123/action", json={"action": "ping"}, headers=peer_hdrs
         ).status_code
         == 403
     )
@@ -614,14 +615,14 @@ def test_ui_capture_and_device_action_routes(tmp_path: Path) -> None:
         client.post(
             "/v1/devices/phone123/action",
             json={"action": "ping"},
-            headers={**bearer_hdrs, "X-MyPAI-Peers-Role": "peer"},
+            headers={**peer_hdrs, "X-MyPAI-Peers-Role": "coordinator"},
         ).status_code
         == 403
     )
     r_v1_ok = client.post(
         "/v1/devices/phone123/action",
         json={"action": "ping"},
-        headers={**bearer_hdrs, "X-MyPAI-Peers-Role": "coordinator"},
+        headers={"Authorization": "Bearer coord-bearer"},
     )
     assert r_v1_ok.status_code == 200
     assert r_v1_ok.json()["ok"] is True
@@ -657,7 +658,8 @@ def test_ui_board_phase17_parity_routes_and_deleted_routing_alias(tmp_path: Path
     cloud_root = tmp_path / "cloud-work"
 
     cfg = GatewayConfig(
-        bearer_token="secret-bearer",
+        token_peer="secret-bearer",
+        token_coordinator="coord-bearer",
         ui_password="ui-secret-password",
         ui=UiConfig(enabled=True, dist_dir=dist_dir),
         board=BoardConfig(local_work_root=local_root, cloud_work_root=cloud_root),

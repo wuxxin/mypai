@@ -766,9 +766,9 @@ def main(
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
-    token = (effective_env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
+    token = (effective_env.get("MYPAI_GATEWAY_TOKEN") or "").strip()
     if not token:
-        print("lifeos-signal-harvest error: PRINCIPAL_GATEWAY_TOKEN is not set", file=sys.stderr)
+        print("lifeos-signal-harvest error: MYPAI_GATEWAY_TOKEN is not set", file=sys.stderr)
         return 1
 
     gateway_url = resolve_gateway_url(args.gateway_url, env=effective_env)

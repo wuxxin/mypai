@@ -67,7 +67,7 @@ steps:
       }).encode("utf-8")
       headers = {
           "Content-Type": "application/json",
-          "Authorization": "Bearer " + os.environ.get("PRINCIPAL_GATEWAY_TOKEN", ""),
+          "Authorization": "Bearer " + os.environ.get("MYPAI_GATEWAY_TOKEN", ""),
           "X-MyPAI-Caller-Source": "workflow:morning-brief",
           "X-MyPAI-Caller-Type": "workflow",
       }

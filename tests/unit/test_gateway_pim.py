@@ -175,7 +175,7 @@ async def test_pim_privacy_split_routes_and_overview(tmp_path: Path) -> None:
     _write_snapshot(snap_path, _sample_snapshot(now))
 
     pim = PimSnapshotReader(PimConfig(enabled=True, snapshot_path=snap_path), tz=timezone.utc)
-    cfg = GatewayConfig(bearer_token="bearer-secret", ui_password="ui-password")
+    cfg = GatewayConfig(token_admin="bearer-secret", ui_password="ui-password")
 
     class _FakeDb:
         async def ping(self) -> bool:

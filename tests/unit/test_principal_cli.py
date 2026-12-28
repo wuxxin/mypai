@@ -87,7 +87,7 @@ def test_principal_inform_approval_ask_from_dagu_end_to_end(tmp_path: Path) -> N
         env = _hermetic_env(
             tmp_path,
             {
-                "PRINCIPAL_GATEWAY_TOKEN": "tok-cli",
+                "MYPAI_GATEWAY_TOKEN": "tok-cli",
                 "DAG_NAME": "daily-digest",
                 "DAG_RUN_ID": "run-77",
                 "DAG_RUN_STEP_NAME": "seed_step",

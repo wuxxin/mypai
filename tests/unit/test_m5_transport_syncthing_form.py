@@ -226,7 +226,7 @@ async def test_syncthing_watermark_debounce_and_storm_cap(tmp_path: Path) -> Non
     old_file = inbox / "old_before_boot.txt"
     old_file.write_text("already here", encoding="utf-8")
 
-    cfg = GatewayConfig(bearer_token="tok")
+    cfg = GatewayConfig(token_admin="tok")
     cfg.syncthing.enabled = True
     cfg.syncthing.inbox_dir = inbox
     cfg.syncthing.debounce_seconds = 0.05
@@ -308,7 +308,7 @@ async def test_syncthing_watermark_debounce_and_storm_cap(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_router_handles_syncthing_file_without_signal_reactions(tmp_path: Path) -> None:
-    cfg = GatewayConfig(bearer_token="tok", inbox_dir=tmp_path / "staged")
+    cfg = GatewayConfig(token_admin="tok", inbox_dir=tmp_path / "staged")
     ch = _FakeChannel()
     db = _FakeDedupDb()
     media = MediaPipeline(cfg, None)
@@ -371,7 +371,7 @@ async def test_signal_account_autodiscovery_v0102_object_format() -> None:
             )
         return httpx.Response(404)
 
-    cfg = GatewayConfig(bearer_token="tok", signal_account="", signal_owner_uuid="owner-1")
+    cfg = GatewayConfig(token_admin="tok", signal_account="", signal_owner_uuid="owner-1")
 
     async def _on_ev(_ev: InboundEvent) -> None:
         return None
@@ -389,14 +389,14 @@ def test_signal_burst_auto_dnd_only_when_xyz_configured() -> None:
     base = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
 
     # Unconfigured (None) -> never triggers
-    cfg_off = GatewayConfig(bearer_token="tok")
+    cfg_off = GatewayConfig(token_admin="tok")
     p_off = PrincipalPresenceState(cfg_off.presence)
     for i in range(10):
         assert p_off.record_messenger_outbound(now=base + timedelta(seconds=i)) is False
     assert p_off.is_messenger_silent(base + timedelta(seconds=10)) is False
 
     # Partially configured (missing dnd_minutes) -> still disabled (no implicit magic)
-    cfg_partial = GatewayConfig(bearer_token="tok")
+    cfg_partial = GatewayConfig(token_admin="tok")
     cfg_partial.presence.messenger_burst_dnd.max_messages = 2
     cfg_partial.presence.messenger_burst_dnd.window_minutes = 5.0
     p_partial = PrincipalPresenceState(cfg_partial.presence)
@@ -405,7 +405,7 @@ def test_signal_burst_auto_dnd_only_when_xyz_configured() -> None:
     assert p_partial.burst_dnd is False
 
     # All 3 configured: > 3 msgs in 2 min -> DND for 15 min
-    cfg_on = GatewayConfig(bearer_token="tok")
+    cfg_on = GatewayConfig(token_admin="tok")
     cfg_on.presence.messenger_burst_dnd.max_messages = 3
     cfg_on.presence.messenger_burst_dnd.window_minutes = 2.0
     cfg_on.presence.messenger_burst_dnd.dnd_minutes = 15.0
@@ -492,7 +492,7 @@ async def test_signal_remote_delete_and_last_event_id_resume() -> None:
         return httpx.Response(404)
 
     cfg = GatewayConfig(
-        bearer_token="tok",
+        token_admin="tok",
         signal_account="+4312345",
         signal_owner_uuid="owner-uuid-1",
         sse_reconnect_min_seconds=0.01,
@@ -530,7 +530,7 @@ async def test_signal_remote_delete_and_last_event_id_resume() -> None:
 
 @pytest.mark.asyncio
 async def test_ask_cleanup_modes_and_init_without_callback() -> None:
-    cfg = GatewayConfig(bearer_token="tok")
+    cfg = GatewayConfig(token_admin="tok")
 
     ch_ok = _FakeChannel(remote_delete_ok=True)
     svc = AskService(cfg, cast(Any, _FakeDedupDb()), ch_ok)
@@ -596,7 +596,7 @@ class _FakeAsksForRouter:
 
 @pytest.mark.asyncio
 async def test_multiselect_ask_reaction_finalization_and_split_outcome_ux() -> None:
-    cfg = GatewayConfig(bearer_token="tok")
+    cfg = GatewayConfig(token_admin="tok")
 
     # Case 1: External Dagu multi-select ask -> vote keeps pending, 👍 finalizes + emits 🟢 bubble
     ch = _FakeChannel()
@@ -858,7 +858,7 @@ class _FakeRoutingForFormBridge:
 
 @pytest.mark.asyncio
 async def test_chat_form_dialog_rpc_bridge_signal_desktop_parked_and_cancel() -> None:
-    cfg = GatewayConfig(bearer_token="tok")
+    cfg = GatewayConfig(token_admin="tok")
     spec = NamedSessionConfig(name="principal-chat", kind="chat")
     ch = _FakeChannel()
     ctrl = PrincipalChatController(cfg, None, ch, session_config=spec)

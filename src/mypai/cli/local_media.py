@@ -1,7 +1,7 @@
-"""CLI counterpart to `local-tools-mcp` (`local-media`).
+"""CLI for local media & document extraction (``local-media``).
 
 Directly imports and reuses ``LocalMediaClient`` (including ``extract_document``)
-from ``mypai.mcp.local_tools`` with zero duplicated HTTP or xberg logic.
+from ``mypai.media_client`` with zero duplicated HTTP or xberg logic.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from mypai.inference.dictation import (
     detect_transcript_language,
     strip_thinking_tags,
 )
-from mypai.mcp.local_tools import (
+from mypai.media_client import (
     DEFAULT_DOCUMENT_MAX_CHARS,
     MAX_AUDIO_BYTES,
     LocalMediaClient,

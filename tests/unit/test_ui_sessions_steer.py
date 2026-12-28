@@ -198,7 +198,7 @@ class _StubRouting:
 
 def _make_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     cfg = GatewayConfig(
-        bearer_token="bearer-secret",
+        token_admin="bearer-secret",
         ui_password="ui-secret-password",
         ui=UiConfig(enabled=True, dist_dir=tmp_path / "web-dist"),
     )

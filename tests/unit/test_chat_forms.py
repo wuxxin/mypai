@@ -101,12 +101,9 @@ def test_omp_agent_config_and_shared_mcp_env_keying() -> None:
 
     mcp = json.loads((REPO_ROOT / "omp" / "agent" / "mcp.json").read_text(encoding="utf-8"))
     servers = mcp["mcpServers"]
-    assert servers["peers"]["env"]["PEERS_ROLE"] == "${PEERS_ROLE:-limited}"
-    assert servers["peers"]["env"]["MYPAI_CALLER_SOURCE"] == "${MYPAI_CALLER_SOURCE:-}"
-    assert servers["peers"]["env"]["MYPAI_SESSION_ID"] == "${MYPAI_SESSION_ID:-}"
-    assert servers["principal"]["env"]["PEERS_ROLE"] == "${PEERS_ROLE:-limited}"
-    assert servers["principal"]["env"]["MYPAI_CALLER_SOURCE"] == "${MYPAI_CALLER_SOURCE:-}"
-    assert servers["principal"]["env"]["MYPAI_SESSION_ID"] == "${MYPAI_SESSION_ID:-}"
-    assert servers["workflow"]["env"]["PEERS_ROLE"] == "${PEERS_ROLE:-limited}"
-    # Stateless media server stays un-keyed per session so it remains shared across concurrent sessions
-    assert "env" not in servers["local-tools"]
+    assert set(servers.keys()) == {"mypai"}
+    assert servers["mypai"]["command"] == "mypai-mcp"
+    assert servers["mypai"]["env"]["MYPAI_GATEWAY_TOKEN"] == "${MYPAI_GATEWAY_TOKEN:-}"
+    assert servers["mypai"]["env"]["MYPAI_CALLER_SOURCE"] == "${MYPAI_CALLER_SOURCE:-}"
+    assert servers["mypai"]["env"]["MYPAI_SESSION_ID"] == "${MYPAI_SESSION_ID:-}"
+    assert servers["mypai"]["env"]["AGY_EPHEMERAL"] == "${AGY_EPHEMERAL:-}"

@@ -270,6 +270,18 @@ class ChatSectionConfig(BaseModel):
 
     restart_context_hours: int = Field(default=DEFAULT_CHAT_RESTART_CONTEXT_HOURS, ge=1, le=168)
     summary_model: str = Field(default="tiny", min_length=1)
+    friction_capture_enabled: bool = False
+
+
+class WatchdogSectionConfig(BaseModel):
+    """Two-Stage Stall Watchdog timeouts and escalation cooldowns (from config/gateway.yml)."""
+
+    default_turn_timeout_seconds: float = Field(
+        default=DEFAULT_SESSION_TURN_TIMEOUT_SECONDS, ge=5.0, le=7200.0
+    )
+    hard_abort_ceiling_seconds: float | None = Field(default=900.0, ge=10.0, le=14400.0)
+    workflow_idle_stall_seconds: float = Field(default=120.0, ge=5.0, le=3600.0)
+    alert_cooldown_seconds: float = Field(default=300.0, ge=10.0, le=86400.0)
 
 
 class SyncthingConfig(BaseModel):
@@ -500,6 +512,7 @@ class NamedSessionConfig(BaseModel):
     start: Literal["on_demand", "always"] = "on_demand"
     unload_on_idle: float | None = DEFAULT_SESSION_UNLOAD_IDLE_SECONDS
     bin: str = "lifeos"
+    lane: Literal["local", "cloud"] | None = None
     config_overlay: Path | None = None
     cwd: Path = Field(default_factory=default_lifeos_cwd)
     peers_role: Literal["limited", "peer", "coordinator", "admin"] = "peer"
@@ -512,6 +525,9 @@ class NamedSessionConfig(BaseModel):
     preamble_file: Path | None = None
     restart_on_crash: bool | None = None
     turn_timeout_seconds: float | None = None
+    hard_turn_timeout_seconds: float | None = None
+    max_context_tokens: int | None = None
+    auto_reset_on_caller_change: bool | None = None
 
     @field_validator("unload_on_idle", mode="before")
     @classmethod
@@ -643,6 +659,7 @@ class GatewayFileConfig(BaseModel):
     voice_notes: VoiceNotesConfig = Field(default_factory=VoiceNotesConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
+    watchdog: WatchdogSectionConfig = Field(default_factory=WatchdogSectionConfig)
     sessions: list[NamedSessionConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -693,9 +710,29 @@ class GatewayConfig(BaseSettings):
     )
     session_supervisor_interval_seconds: float = 30.0
 
-    # Auth & principal allowlist (read from unprefixed canonical env vars as fallback)
-    bearer_token: str = Field(
-        default_factory=lambda: os.environ.get("PRINCIPAL_GATEWAY_TOKEN", ""),
+    # Role-bound Gateway token secrets (6 cryptographic role identities, zero shared tokens)
+    token_admin: str = Field(
+        default_factory=lambda: os.environ.get("MYPAI_TOKEN_ADMIN", ""),
+    )
+    token_coordinator: str = Field(
+        default_factory=lambda: os.environ.get("MYPAI_TOKEN_COORDINATOR", ""),
+    )
+    token_peer: str = Field(
+        default_factory=lambda: os.environ.get("MYPAI_TOKEN_PEER", ""),
+    )
+    token_limited: str = Field(
+        default_factory=lambda: os.environ.get("MYPAI_TOKEN_LIMITED", ""),
+    )
+    token_dagu_internal: str = Field(
+        default_factory=lambda: os.environ.get("MYPAI_TOKEN_DAGU_INTERNAL", ""),
+    )
+    token_desktop_bridge: str = Field(
+        default_factory=lambda: os.environ.get("MYPAI_TOKEN_DESKTOP_BRIDGE", ""),
+    )
+    pulse_token: str = Field(
+        default_factory=lambda: (
+            os.environ.get("MYPAI_PULSE_TOKEN") or os.environ.get("PULSE_TOKEN") or ""
+        ),
     )
     ui_password: str = Field(
         default_factory=lambda: os.environ.get("PRINCIPAL_GATEWAY_UI_PASSWORD", ""),
@@ -789,6 +826,38 @@ class GatewayConfig(BaseSettings):
     voice_notes: VoiceNotesConfig = Field(default_factory=VoiceNotesConfig)
     system_ops: SystemOpsConfig = Field(default_factory=SystemOpsConfig)
     board: BoardConfig = Field(default_factory=BoardConfig)
+    watchdog: WatchdogSectionConfig = Field(default_factory=WatchdogSectionConfig)
+
+    def role_token_env_map(self) -> dict[str, str]:
+        """Return configured MYPAI_TOKEN_* mapping from this GatewayConfig."""
+        pairs = (
+            ("MYPAI_TOKEN_ADMIN", self.token_admin),
+            ("MYPAI_TOKEN_COORDINATOR", self.token_coordinator),
+            ("MYPAI_TOKEN_PEER", self.token_peer),
+            ("MYPAI_TOKEN_LIMITED", self.token_limited),
+            ("MYPAI_TOKEN_DAGU_INTERNAL", self.token_dagu_internal),
+            ("MYPAI_TOKEN_DESKTOP_BRIDGE", self.token_desktop_bridge),
+        )
+        return {key: val.strip() for key, val in pairs if isinstance(val, str) and val.strip()}
+
+    def token_for_role(self, role: str) -> str:
+        """Return raw token string configured for a specific role (empty if unconfigured)."""
+        norm = (role or "").strip().lower()
+        mapping = {
+            "admin": self.token_admin,
+            "coordinator": self.token_coordinator,
+            "peer": self.token_peer,
+            "limited": self.token_limited,
+            "dagu-internal": self.token_dagu_internal,
+            "desktop-bridge": self.token_desktop_bridge,
+        }
+        return (mapping.get(norm) or "").strip()
+
+    def build_role_token_registry(self, *, db: Any = None) -> Any:
+        """Construct a ``RoleTokenRegistry`` seeded strictly from configured role tokens."""
+        from mypai.gateway.role_auth import RoleTokenRegistry
+
+        return RoleTokenRegistry.from_env(env=self.role_token_env_map(), db=db)
 
     def apply_file_config(self, file_cfg: GatewayFileConfig) -> None:
         """Hydrate structured sections from gateway.yml."""
@@ -810,6 +879,9 @@ class GatewayConfig(BaseSettings):
         self.voice_notes = file_cfg.voice_notes
         self.system_ops = file_cfg.system_ops
         self.board = file_cfg.board
+        self.watchdog = file_cfg.watchdog
+        if file_cfg.watchdog.default_turn_timeout_seconds:
+            self.chat_turn_timeout_seconds = file_cfg.watchdog.default_turn_timeout_seconds
 
 
 def resolve_config_file(explicit: Path | None = None) -> Path:

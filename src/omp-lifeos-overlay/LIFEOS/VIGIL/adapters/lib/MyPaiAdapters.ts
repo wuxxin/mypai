@@ -117,7 +117,7 @@ export function gatewayBaseUrl(
 export function gatewayToken(
   env: Record<string, string | undefined> = process.env,
 ): string | null {
-  const token = env.PRINCIPAL_GATEWAY_TOKEN?.trim();
+  const token = env.MYPAI_GATEWAY_TOKEN?.trim();
   return token && token.length > 0 ? token : null;
 }
 
@@ -134,7 +134,7 @@ async function fetchGatewayJson<T>(
   const env = opts.env ?? process.env;
   const token = gatewayToken(env);
   if (!token) {
-    throw new Error("PRINCIPAL_GATEWAY_TOKEN is not set");
+    throw new Error("MYPAI_GATEWAY_TOKEN is not set");
   }
   const url = `${gatewayBaseUrl(env)}${path}`;
   const fetchFn = opts.fetchImpl ?? fetch;

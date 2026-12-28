@@ -12,8 +12,8 @@ import pytest
 
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.media import StagedAttachment
+from mypai.gateway.routes.workflows import DaguMcpForwarder
 from mypai.gateway.workflow import DaguWorkflowTrigger, parse_dagu_callback_url
-from mypai.mcp.workflow import DaguMcpProxy
 
 
 def test_parse_dagu_callback_url() -> None:
@@ -173,7 +173,8 @@ async def test_dagu_list_trigger_status_and_resolve_step() -> None:
         await client.aclose()
 
 
-def test_dagu_mcp_proxy_json_sse_session_and_auth() -> None:
+@pytest.mark.asyncio
+async def test_dagu_mcp_forwarder_json_sse_session_and_auth() -> None:
     seen_headers: list[dict[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -187,13 +188,13 @@ def test_dagu_mcp_proxy_json_sse_session_and_auth() -> None:
                 json={
                     "jsonrpc": "2.0",
                     "id": payload["id"],
-                    "result": {"protocolVersion": "2026-07-28"},
+                    "result": {"protocolVersion": "2025-03-26"},
                 },
             )
-        if method == "tools/list":
+        if method == "tools/call":
             sse = (
-                'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":['
-                '{"name":"dagu_read"},{"name":"dagu_watch"}]}}\n\n'
+                'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"content":['
+                '{"type":"text","text":"ok"}]}}\n\n'
             )
             return httpx.Response(
                 200,
@@ -202,42 +203,22 @@ def test_dagu_mcp_proxy_json_sse_session_and_auth() -> None:
             )
         return httpx.Response(202)
 
-    client = httpx.Client(
-        auth=httpx.BasicAuth("mypai", "pw123"),
-        transport=httpx.MockTransport(handler),
+    cfg = GatewayConfig(
+        dagu_base_url="http://127.0.0.1:22080/dagu",
+        dagu_auth_user="mypai",
+        dagu_auth_password="pw123",
     )
-    proxy = DaguMcpProxy(
-        "http://127.0.0.1:22080/mcp", username="mypai", password="pw123", client=client
-    )
-    try:
-        out1 = proxy.forward_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
-        assert len(out1) == 1
-        assert json.loads(out1[0])["result"]["protocolVersion"] == "2026-07-28"
-
-        out2 = proxy.forward_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-        assert len(out2) == 1
-        tools = json.loads(out2[0])["result"]["tools"]
-        assert [t["name"] for t in tools] == ["dagu_read", "dagu_watch"]
-        assert "Example:" in tools[0]["description"]
-        assert "waitTimeoutSeconds" in tools[1]["description"]
-        assert seen_headers[1].get("mcp-session-id") == "sess-42"
-
-        # Default proxy timeout accommodates max dagu_watch waitTimeoutSeconds (300 s)
-        default_proxy = DaguMcpProxy("http://127.0.0.1:22080/mcp")
-        try:
-            assert (default_proxy._client.timeout.read or 0.0) >= 300.0
-        finally:
-            default_proxy.close()
-
-        out3 = proxy.forward_line(
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        )
-        assert out3 == []
-    finally:
-        client.close()
+    forwarder = DaguMcpForwarder(cfg, transport=httpx.MockTransport(handler))
+    res = await forwarder.call_tool("dagu_read", {"target": "dags"})
+    assert res["result"]["content"][0]["text"] == "ok"
+    expected_auth = "Basic " + base64.b64encode(b"mypai:pw123").decode("ascii")
+    assert all(hdr.get("authorization") == expected_auth for hdr in seen_headers)
+    assert seen_headers[-1].get("mcp-session-id") == "sess-42"
+    assert (forwarder._timeout.read or 0.0) >= 300.0
 
 
-def test_dagu_mcp_proxy_recovers_from_404_stale_session() -> None:
+@pytest.mark.asyncio
+async def test_dagu_mcp_forwarder_recovers_from_404_stale_session() -> None:
     calls: list[tuple[str, str | None]] = []
     session_counter = {"n": 0}
 
@@ -256,27 +237,22 @@ def test_dagu_mcp_proxy_recovers_from_404_stale_session() -> None:
                 },
                 json={"jsonrpc": "2.0", "id": payload["id"], "result": {"ok": True}},
             )
-        if method == "tools/list":
+        if method == "tools/call":
             if sid == "sess-1":
                 return httpx.Response(404, text="session not found")
             return httpx.Response(
                 200,
                 headers={"Content-Type": "application/json"},
-                json={"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": []}},
+                json={"jsonrpc": "2.0", "id": payload["id"], "result": {"content": []}},
             )
         return httpx.Response(202)
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    proxy = DaguMcpProxy("http://127.0.0.1:22080/mcp", client=client)
-    try:
-        proxy.forward_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
-        out = proxy.forward_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-        assert len(out) == 1
-        assert json.loads(out[0])["result"] == {"tools": []}
-        assert ("tools/list", "sess-1") in calls
-        assert ("tools/list", "sess-2") in calls
-    finally:
-        client.close()
+    cfg = GatewayConfig(dagu_base_url="http://127.0.0.1:22080/dagu")
+    forwarder = DaguMcpForwarder(cfg, transport=httpx.MockTransport(handler))
+    out = await forwarder.call_tool("dagu_read", {"target": "dags"})
+    assert out["result"] == {"content": []}
+    assert ("tools/call", "sess-1") in calls
+    assert ("tools/call", "sess-2") in calls
 
 
 def test_dagu_shell_helpers(tmp_path: Any) -> None:

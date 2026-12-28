@@ -214,7 +214,7 @@ def test_compute_active_runs_summary_scenarios() -> None:
 
 @pytest.mark.asyncio
 async def test_overview_routes_expose_active_runs_without_extra_db_queries() -> None:
-    cfg = GatewayConfig(bearer_token="ov-tok", ui_password="ov-ui-password")
+    cfg = GatewayConfig(token_admin="ov-tok", ui_password="ov-ui-password")
     db = _CountingDb(
         board_cards=[
             _card("c-build", "building"),

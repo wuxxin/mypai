@@ -247,7 +247,7 @@ async def test_bridge_tray_wish_capture_and_voice_note_no_socket_routes(tmp_path
 
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
-        callback_token="cb-tok",
+        desktop_bridge_token="cb-tok",
         wish_capture_runner=_fake_wish_capture,
         wish_dialog_launcher=lambda p, src: launched_dialogs.append((p, src)),
         voice_note=cast(Any, _StubVoiceNote()),

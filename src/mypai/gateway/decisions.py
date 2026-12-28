@@ -751,7 +751,9 @@ class DecisionEngine:
                     await asyncio.wait_for(self._tool_runner(cmd, sla), timeout=sla + 1.0)
                 )
             else:
-                child_env = dict(os.environ)
+                from mypai.gateway.role_auth import sanitize_child_gateway_env
+
+                child_env = sanitize_child_gateway_env(os.environ, role="limited")
                 child_env["MYPAI_ROUTER_CLIENT_ID"] = "mypai"
                 cwd_str = (
                     str(judge_cfg.cwd)

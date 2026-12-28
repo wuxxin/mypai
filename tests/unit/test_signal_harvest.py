@@ -198,7 +198,7 @@ def test_signal_harvest_dry_run_skips_post_and_empty_window_skips_llm(
                 "--dry-run",
                 "--json",
             ],
-            env={"PRINCIPAL_GATEWAY_TOKEN": "tok", "MYPAI_LLM_CALL_BIN": str(fake_llm)},
+            env={"MYPAI_GATEWAY_TOKEN": "tok", "MYPAI_LLM_CALL_BIN": str(fake_llm)},
             client=client,
         )
     finally:

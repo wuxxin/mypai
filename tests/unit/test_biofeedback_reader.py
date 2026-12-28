@@ -298,7 +298,7 @@ def test_biofeedback_http_routes_cookie_only_and_bearer_summary(
         encoding="utf-8",
     )
 
-    cfg = GatewayConfig(bearer_token="bf-secret", ui_password="ui-secret-password")
+    cfg = GatewayConfig(token_admin="bf-secret", ui_password="ui-secret-password")
     cfg.biofeedback = BioFeedbackConfig(enabled=True, state_dir=state_dir, day_start="05:00")
     db = _StubDb()
     ui_auth = UiAuthManager(db=cast(Any, db), ui_password=cfg.ui_password)

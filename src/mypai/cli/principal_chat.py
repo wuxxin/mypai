@@ -8,7 +8,7 @@ import json
 import os
 import signal
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, TextIO
@@ -17,7 +17,7 @@ import httpx
 from httpx_sse import aconnect_sse
 
 from mypai.defaults import (
-    resolve_bridge_callback_token,
+    resolve_desktop_bridge_host_token,
     resolve_gateway_token,
     resolve_gateway_url,
 )
@@ -196,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--token",
         default=None,
-        help="Gateway Bearer token (default: host desktop-bridge callback.token, then PRINCIPAL_GATEWAY_TOKEN).",
+        help="Gateway Bearer token (default: MYPAI_TOKEN_DESKTOP_BRIDGE, then MYPAI_GATEWAY_TOKEN).",
     )
     parser.add_argument(
         "--no-stream",
@@ -759,17 +759,11 @@ def resolve_principal_chat_token(
     explicit_token: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
-    callback_token_paths: Sequence[Path] | None = None,
 ) -> str:
-    """Resolve auth token for principal-chat: explicit --token > host callback.token > PRINCIPAL_GATEWAY_TOKEN.
-
-    Prefers the host-only ``0600`` desktop-bridge ``callback.token`` when readable on the host so
-    Principal slash commands on ``POST /v1/chat/turns`` authenticate with ``principal_verified=True``.
-    Falls back to ``PRINCIPAL_GATEWAY_TOKEN`` when ``callback.token`` is unavailable.
-    """
+    """Resolve auth token for principal-chat: explicit --token > MYPAI_TOKEN_DESKTOP_BRIDGE > MYPAI_GATEWAY_TOKEN."""
     if explicit_token is not None:
         return explicit_token.strip()
-    bridge_tok = resolve_bridge_callback_token(env=env, callback_token_paths=callback_token_paths)
+    bridge_tok = resolve_desktop_bridge_host_token(env=env)
     if bridge_tok:
         return bridge_tok
     return resolve_gateway_token(env=env)
@@ -792,7 +786,7 @@ async def run_cli(
     token = resolve_principal_chat_token(args.token)
     if not token:
         err_stream.write(
-            "Error: gateway bearer token missing (set PRINCIPAL_GATEWAY_TOKEN or pass --token)\n"
+            "Error: gateway bearer token missing (set MYPAI_GATEWAY_TOKEN or pass --token)\n"
         )
         return 2
 

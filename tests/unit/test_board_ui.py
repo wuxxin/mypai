@@ -180,7 +180,7 @@ def test_build_board_card_evidence_surface_with_validity_gate_and_pillow_render(
 def test_board_v1_routes_crud_revision_and_privacy_scope(tmp_path: Path) -> None:
     """Directly exercise /v1/board/* routes cleanly without touching T1 routes/ui.py."""
     cfg = GatewayConfig(
-        bearer_token="secret-bearer",
+        token_admin="secret-bearer",
         ui_password="pw",
         board=BoardConfig(
             local_work_root=tmp_path / "local-work",

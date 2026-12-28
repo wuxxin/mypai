@@ -485,7 +485,8 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
             return {"ok": True, "card_id": cid}
 
     cfg = GatewayConfig()
-    cfg.bearer_token = "gw-tok"
+    cfg.token_admin = "gw-tok"
+    cfg.token_desktop_bridge = "cb-tok"
     cfg.system_ops.allow_agent_requests = True
     presence = PrincipalPresenceState(cfg.presence)
 
@@ -502,13 +503,12 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
         chat=cast(Any, _StubChat()),
         board=cast(Any, _StubBoard()),
         event_bus=bus,
-        bridge_callback_token="cb-tok",
         probe_external_overview=False,
     )
 
     gw_hdr = {"Authorization": "Bearer gw-tok"}
     cb_hdr = {"Authorization": "Bearer cb-tok"}
-    admin_hdr = {"Authorization": "Bearer gw-tok", "X-MyPAI-Peers-Role": "admin"}
+    admin_hdr = {"Authorization": "Bearer gw-tok"}
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://gateway"
@@ -697,7 +697,8 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
             ),
         ]
         for method, path, body in board_calls:
-            resp = await client.request(method, path, json=body, headers=gw_hdr)
+            hdrs = cb_hdr if path.startswith("/internal/") else gw_hdr
+            resp = await client.request(method, path, json=body, headers=hdrs)
             assert resp.status_code in (200, 201), (
                 f"{method} {path} -> {resp.status_code}: {resp.text}"
             )

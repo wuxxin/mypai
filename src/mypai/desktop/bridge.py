@@ -16,7 +16,6 @@ import logging
 import mimetypes
 import os
 import re
-import secrets
 import shutil
 import subprocess
 import sys
@@ -165,16 +164,13 @@ __all__ = [
     "main",
     "resolve_desktop_bridge_token",
     "sanitize_desktop_attachment_name",
-    "write_callback_token",
 ]
 
 
 def resolve_desktop_bridge_token(*, env: Mapping[str, str] | None = None) -> str:
-    """Resolve Phase 21 role-bound desktop-bridge token with clear token-first precedence.
+    """Resolve Phase 21 role-bound desktop-bridge token strictly (zero legacy fallback).
 
     Precedence: ``MYPAI_TOKEN_DESKTOP_BRIDGE`` -> ``MYPAI_GATEWAY_TOKEN``.
-    Returns empty string when neither role-bound token is configured so Wave 1A
-    deployments can fall back cleanly to legacy ``callback.token`` / ``PRINCIPAL_GATEWAY_TOKEN``.
     """
     source = os.environ if env is None else env
     for key in ("MYPAI_TOKEN_DESKTOP_BRIDGE", "MYPAI_GATEWAY_TOKEN"):
@@ -359,26 +355,6 @@ def default_desktop_attachments_dir(socket_path: Path | None = None) -> Path:
     return base / "attachments"
 
 
-def write_callback_token(socket_path: Path) -> tuple[Path, str]:
-    """Generate and atomically write a 0600 bridge callback token next to desktop-bridge.sock."""
-    token = secrets.token_urlsafe(32)
-    token_path = socket_path.parent / "callback.token"
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".callback.token.", dir=str(socket_path.parent))
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(token + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, token_path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
-    return token_path, token
-
-
 class DesktopBridgeService:
     """Core bridge state machine: event-driven presence, notifications, attachments, dialogs."""
 
@@ -388,7 +364,6 @@ class DesktopBridgeService:
         gateway_url: str = DEFAULT_GATEWAY_URL,
         gateway_token: str = "",
         desktop_bridge_token: str = "",
-        callback_token: str = "",
         afk_threshold_ms: int = DEFAULT_DESKTOP_IDLE_AFK_SECONDS * 1000,
         dbus_backend: DesktopDbusBackend | None = None,
         gsconnect_monitor: GSConnectMonitor | None = None,
@@ -409,7 +384,6 @@ class DesktopBridgeService:
         http_client: httpx.AsyncClient | None = None,
         system_ops: SystemOpsManager | None = None,
         attachments_dir: Path | None = None,
-        callback_token_path: Path | None = None,
         max_attachment_bytes: int = DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES,
         attachment_ttl_seconds: float = float(DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS),
         router_base_url: str | None = None,
@@ -426,8 +400,6 @@ class DesktopBridgeService:
         )
         self._desktop_bridge_token = desktop_bridge_token.strip()
         self._gateway_token = gateway_token.strip()
-        self._callback_token = callback_token.strip()
-        self._callback_token_path = callback_token_path
         self._media_cmd_runner = media_command_runner or _default_bridge_command
         self._sound_cmd_runner = sound_command_runner or _default_bridge_command
         self._which = which
@@ -574,8 +546,8 @@ class DesktopBridgeService:
 
     @property
     def active_auth_token(self) -> str:
-        """Return effective Gateway Bearer token (Phase 21 role-bound token first)."""
-        return self._desktop_bridge_token or self._callback_token or self._gateway_token
+        """Return effective Gateway Bearer token (role-bound ``token:desktop-bridge``)."""
+        return self._desktop_bridge_token or self._gateway_token
 
     @property
     def desktop_music(self) -> dict[str, Any]:
@@ -676,7 +648,7 @@ class DesktopBridgeService:
         return await self._voice_note.toggle()
 
     async def set_routing_mode(self, mode: RoutingMode) -> dict[str, Any] | None:
-        """Update Gateway routing mode via host-only callback.token ``POST /v1/presence/routing``."""
+        """Update Gateway routing mode via verified ``token:desktop-bridge`` ``POST /v1/presence/routing``."""
         res = await self._gateway_post("/v1/presence/routing", {"mode": mode})
         if isinstance(res, dict):
             eff_mode = str(res.get("routing_mode") or mode).strip().lower()
@@ -869,13 +841,11 @@ class DesktopBridgeService:
         return {"Authorization": f"Bearer {token}"} if token else {}
 
     def _apply_child_auth_env(self, env: dict[str, str]) -> None:
-        """Inject Phase 21 role-bound token (and Wave 1A callback path compat) for host helpers."""
+        """Inject role-bound ``token:desktop-bridge`` env vars for host helpers."""
         env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
         if self._desktop_bridge_token:
             env["MYPAI_TOKEN_DESKTOP_BRIDGE"] = self._desktop_bridge_token
             env["MYPAI_GATEWAY_TOKEN"] = self._desktop_bridge_token
-        if self._callback_token_path is not None:
-            env["MYPAI_BRIDGE_CALLBACK_TOKEN_PATH"] = str(self._callback_token_path)
 
     async def _gateway_get(self, path: str) -> dict[str, Any] | None:
         if self._http_client is None:
@@ -1864,7 +1834,7 @@ class DesktopBridgeService:
             return {"ok": False, "launched": False, "error": str(exc)}
 
     async def open_control_plane_ui(self, next_path: str = "/ui") -> dict[str, Any]:
-        """Mint a 30s one-time UI launch ticket via gateway callback.token and open in browser."""
+        """Mint a 30s one-time UI launch ticket via ``token:desktop-bridge`` and open in browser."""
         clean_next = (
             next_path.strip() if isinstance(next_path, str) and next_path.strip() else "/ui"
         )
@@ -2117,8 +2087,7 @@ class DesktopBridgeService:
                         self._desktop_bridge_token or self._gateway_token or resolve_gateway_token()
                     )
                     if tok:
-                        env.setdefault("MYPAI_GATEWAY_TOKEN", tok)
-                        env["PRINCIPAL_GATEWAY_TOKEN"] = tok
+                        env["MYPAI_GATEWAY_TOKEN"] = tok
                     await asyncio.create_subprocess_exec(
                         bun_bin,
                         str(bio_script),
@@ -2751,16 +2720,6 @@ def main(argv: list[str] | None = None) -> int:
         sock_path.unlink()
 
     role_token = resolve_desktop_bridge_token()
-    legacy_token = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
-    cb_path: Path | None = None
-    cb_token = ""
-    if not role_token:
-        # Wave 1A graceful compatibility fallback until Wave 1B removes callback.token.
-        cb_path, cb_token = write_callback_token(sock_path)
-    else:
-        env_cb_path = os.environ.get("MYPAI_BRIDGE_CALLBACK_TOKEN_PATH", "").strip()
-        if env_cb_path:
-            cb_path = Path(env_cb_path).expanduser()
     sys_ops = SystemOpsManager(
         enabled=bool(args.enable_system_ops),
         upgrade_source=Path(args.upgrade_source) if args.upgrade_source else None,
@@ -2769,9 +2728,6 @@ def main(argv: list[str] | None = None) -> int:
     service = DesktopBridgeService(
         gateway_url=args.gateway_url,
         desktop_bridge_token=role_token,
-        gateway_token=legacy_token,
-        callback_token=cb_token,
-        callback_token_path=cb_path,
         afk_threshold_ms=args.afk_seconds * 1000,
         system_ops=sys_ops,
         attachments_dir=default_desktop_attachments_dir(sock_path),

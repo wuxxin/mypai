@@ -228,7 +228,7 @@ class TurnTelemetry:
         if gateway_token is not None:
             self._token: str = gateway_token.strip()
         else:
-            self._token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
+            self._token = (env.get("MYPAI_GATEWAY_TOKEN") or "").strip()
         self._timeout: float = min(max(0.05, float(timeout_seconds)), MAX_TELEMETRY_TIMEOUT_SECONDS)
         self._post_fn: PostFn = post_fn or _default_post_turn
         self._disabled: bool = is_telemetry_disabled(env)

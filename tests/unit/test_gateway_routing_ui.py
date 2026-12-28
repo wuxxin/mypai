@@ -392,7 +392,7 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe(tmp_path
         ],
     )
     cfg = GatewayConfig(
-        bearer_token="tok",
+        token_admin="tok",
         routing=RoutingConfig(controller_sla_seconds=1.0),
         decisions=decisions_cfg,
     )
@@ -508,7 +508,7 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe(tmp_path
 
 
 def test_control_plane_ui_and_overview_auth() -> None:
-    cfg = GatewayConfig(bearer_token="secret-bearer", ui_password="ui-secret-password")
+    cfg = GatewayConfig(token_admin="secret-bearer", ui_password="ui-secret-password")
     ch = _MemChannel()
     db = _FakeDb()
     approvals = _FakeApprovals()
@@ -581,7 +581,7 @@ def test_control_plane_ui_and_overview_auth() -> None:
 
 
 def test_retired_park_and_unpark_endpoints_return_404() -> None:
-    cfg = GatewayConfig(bearer_token="secret-bearer")
+    cfg = GatewayConfig(token_admin="secret-bearer")
     ch = _MemChannel()
     db = _FakeDb()
     approvals = _FakeApprovals()
@@ -684,7 +684,7 @@ async def test_stateless_oneshot_policy_judge_and_sla_failsafe(tmp_path: Path) -
         ],
     )
     cfg = GatewayConfig(
-        bearer_token="tok",
+        token_admin="tok",
         routing=RoutingConfig(controller_sla_seconds=1.0),
         decisions=decisions_cfg,
     )
@@ -780,7 +780,7 @@ def test_neutral_gateway_routes_a2ui_hook_and_status_ribbon() -> None:
     from mypai.gateway.informs import InformService
     from mypai.gateway.overview import format_status_ribbon
 
-    cfg = GatewayConfig(bearer_token="secret-bearer")
+    cfg = GatewayConfig(token_admin="secret-bearer")
     ch = _MemChannel()
     db = _FakeDb()
     approvals = _FakeApprovals()

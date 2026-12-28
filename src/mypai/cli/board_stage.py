@@ -184,9 +184,9 @@ def _resolve_gateway_url(explicit: str | None, env: Mapping[str, str]) -> str:
 
 
 def _require_gateway_token(env: Mapping[str, str]) -> str:
-    token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
+    token = (env.get("MYPAI_GATEWAY_TOKEN") or "").strip()
     if not token:
-        raise BoardStageError("PRINCIPAL_GATEWAY_TOKEN is not set")
+        raise BoardStageError("MYPAI_GATEWAY_TOKEN is not set")
     return token
 
 
@@ -2255,7 +2255,7 @@ def cmd_list_ideas(
 ) -> str:
     """Fail-open helper for morning-brief to surface pending batched Ideas."""
     gateway_url = _resolve_gateway_url(args.gateway_url, env)
-    token = (env.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
+    token = (env.get("MYPAI_GATEWAY_TOKEN") or "").strip()
     if not token:
         return ""
     params: dict[str, str] = {"status": "ideas", "limit": str(args.limit)}

@@ -554,7 +554,7 @@ def test_cli_wrappers_propagate_headers_and_rich_telemetry_fields(
     try:
         monkeypatch.delenv("MYPAI_TELEMETRY_DISABLE", raising=False)
         monkeypatch.setenv("PRINCIPAL_GATEWAY_URL", f"http://127.0.0.1:{port}")
-        monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "tok-p18")
+        monkeypatch.setenv("MYPAI_GATEWAY_TOKEN", "tok-p18")
         monkeypatch.setenv("MYPAI_SESSION_TITLE", "Phase 18 Verification")
 
         # 1. llm-call --local forwards X-MyPAI-Parent-Call-Id and captures X-MyPAI-Resolved-Model
@@ -715,7 +715,7 @@ def test_cli_wrappers_propagate_headers_and_rich_telemetry_fields(
         captured_hook: list[dict[str, Any]] = []
         rc_hook = agy_hook.run_hook(
             environ={
-                "PRINCIPAL_GATEWAY_TOKEN": "tok-hook",
+                "MYPAI_GATEWAY_TOKEN": "tok-hook",
                 "ANTIGRAVITY_CONVERSATION_ID": SAMPLE_UUID,
                 "ANTIGRAVITY_APP_DATA_DIR": str(tmp_path / "agy-data"),
                 "ANTIGRAVITY_CONVERSATION_TITLE": "Phase 18 T2",

@@ -77,7 +77,7 @@ class CalibrationBoardDb(InMemoryBoardDb):
 
 def _make_board(tmp_path: Path) -> tuple[BoardService, CalibrationBoardDb, GatewayConfig]:
     cfg = GatewayConfig(
-        bearer_token="bearer-secret",
+        token_admin="bearer-secret",
         ui_password="ui-password",
         board=BoardConfig(
             local_work_root=tmp_path / "local-work",

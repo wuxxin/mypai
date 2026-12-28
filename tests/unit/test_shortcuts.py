@@ -98,7 +98,7 @@ async def test_bridge_biofeedback_shortcut_triggers_checkin_and_focuses_attentio
 
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
-        callback_token="cb-tok",
+        desktop_bridge_token="cb-tok",
         biofeedback_launcher=_fake_biofeedback,
         attention_launcher=_fake_attention,
         attachments_dir=tmp_path / "att",

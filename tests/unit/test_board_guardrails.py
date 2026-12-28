@@ -32,7 +32,7 @@ def _build_client(
     bearer_token: str = "gw-secret-token",
 ) -> tuple[TestClient, BoardService, InMemoryBoardDb]:
     cfg = GatewayConfig(
-        bearer_token=bearer_token,
+        token_dagu_internal=bearer_token,
         board=BoardConfig(
             local_work_root=tmp_path / "private-lifeos" / "WORK",
             cloud_work_root=tmp_path / "cloud-state" / "work",

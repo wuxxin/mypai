@@ -985,7 +985,6 @@ class SystemOpsManager:
         for env_key in (
             "MYPAI_TOKEN_DESKTOP_BRIDGE",
             "MYPAI_GATEWAY_TOKEN",
-            "PRINCIPAL_GATEWAY_TOKEN",
         ):
             if os.environ.get(env_key, "").strip():
                 cmd.append(f"--setenv={env_key}")

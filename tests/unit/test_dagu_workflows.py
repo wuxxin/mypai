@@ -364,6 +364,9 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
         ("evening-review.yaml", []),
         ("lifeos-security-hygiene.yaml", []),
     ]
+    import os
+
+    dry_env = {**os.environ, "MYPAI_GATEWAY_TOKEN": "dagu-dry-run-token"}
     for dag_name, extra_args in dry_cases:
         dry_proc = subprocess.run(
             [
@@ -376,6 +379,7 @@ def test_dagu_cli_validate_and_dry_run_all_workflows(tmp_path: Path) -> None:
                 str(dagu_copy / "dags" / dag_name),
                 *extra_args,
             ],
+            env=dry_env,
             capture_output=True,
             text=True,
             check=False,

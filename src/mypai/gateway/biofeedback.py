@@ -866,7 +866,9 @@ async def spawn_biofeedback_checkin(
     cmd = [bun_exe, str(tool_path), "checkin", "--source", source]
     cwd_path = (lifeos_cwd or default_lifeos_cwd()).expanduser()
     cwd_str = str(cwd_path) if cwd_path.is_dir() else None
-    child_env = dict(os.environ)
+    from mypai.gateway.role_auth import sanitize_child_gateway_env
+
+    child_env = sanitize_child_gateway_env(os.environ, role="limited")
     if state_dir is not None:
         child_env["LIFEOS_STATE_DIR"] = str(state_dir)
     try:

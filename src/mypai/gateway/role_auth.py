@@ -582,11 +582,11 @@ def _check_route_authorization(
 
 
 class RoleBearerAuthMiddleware(BaseHTTPMiddleware):
-    """Drop-in replacement for BearerAuthMiddleware enforcing 6 role-bound Gateway tokens.
+    """ASGI auth middleware enforcing the 6 cryptographically role-bound Gateway tokens.
 
-    Permanently ignores X-MyPAI-Peers-Role, shared PRINCIPAL_GATEWAY_TOKEN, and callback.token.
-    Populates request.state.{caller_role, token_id, principal_verified, caller_capabilities,
-    caller_identity} strictly from constant-time SHA-256 verification against RoleTokenRegistry.
+    Derives ``request.state.{caller_role, token_id, principal_verified, caller_capabilities,
+    caller_identity}`` strictly from constant-time SHA-256 verification against
+    ``RoleTokenRegistry`` (zero client role header trust).
     """
 
     def __init__(
@@ -650,11 +650,12 @@ class RoleBearerAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-def compute_mcp_tool_surface(role: str, *, ephemeral: bool = False) -> dict[str, Any]:
+def compute_mcp_tool_surface(role: str | None, *, ephemeral: bool = False) -> dict[str, Any]:
     """Compute server-side role-gated tool surface for unified ``bin/mypai-mcp``.
 
-    Role policy:
-    - ``limited`` or ``ephemeral=True``: minimal inform/ask/media only; zero workflow or peer mutations.
+    Role policy (fail-closed):
+    - Unknown/missing role, ``limited``, or ``ephemeral=True``: minimal inform/ask/health + media only;
+      zero workflow, board, peer, desktop, privileged, or system tools.
     - ``peer``: principal-io, board, media, read/send peers, workflows (read/watch/execute), priv-run;
       no peer start/abort/stop, no workflow change, no MPRIS/sound, no system ops.
     - ``coordinator``: peer + peer manage (start/abort/stop), workflow change, MPRIS/sound;
@@ -663,64 +664,112 @@ def compute_mcp_tool_surface(role: str, *, ephemeral: bool = False) -> dict[str,
     """
     raw_role = str(role or "").strip().lower()
     norm_role: str = raw_role if raw_role in ROLE_TO_TOKEN_ID else "limited"
-    eff_role = "limited" if ephemeral else norm_role
+    is_ephemeral = bool(ephemeral)
+    eff_role = "limited" if is_ephemeral else norm_role
 
-    groups: dict[str, list[str]] = {}
-    if eff_role in ("limited", "desktop-bridge"):
-        groups["principal_io"] = list(_MCP_PRINCIPAL_IO_MINIMAL)
-        groups["media"] = list(_MCP_MEDIA_TOOLS)
-    elif eff_role == "dagu-internal":
-        groups["principal_io"] = [*_MCP_PRINCIPAL_IO_MINIMAL, *_MCP_PRINCIPAL_IO_EXTENDED]
-        groups["board"] = list(_MCP_BOARD_TOOLS)
-        groups["media"] = list(_MCP_MEDIA_TOOLS)
-        groups["privileged"] = list(_MCP_PRIVILEGED_RUN_TOOLS)
+    principal_io: list[str] = list(_MCP_PRINCIPAL_IO_MINIMAL)
+    media: list[str] = list(_MCP_MEDIA_TOOLS)
+    board: list[str] = []
+    peers: list[str] = []
+    workflows: list[str] = []
+    desktop: list[str] = []
+    privileged: list[str] = []
+    system: list[str] = []
+
+    if eff_role == "dagu-internal":
+        principal_io.extend(_MCP_PRINCIPAL_IO_EXTENDED)
+        board.extend(_MCP_BOARD_TOOLS)
+        privileged.extend(_MCP_PRIVILEGED_RUN_TOOLS)
     elif eff_role == "peer":
-        groups["principal_io"] = [*_MCP_PRINCIPAL_IO_MINIMAL, *_MCP_PRINCIPAL_IO_EXTENDED]
-        groups["board"] = list(_MCP_BOARD_TOOLS)
-        groups["media"] = list(_MCP_MEDIA_TOOLS)
-        groups["peers"] = list(_MCP_PEERS_READ_TOOLS)
-        groups["workflows"] = list(_MCP_WORKFLOW_READ_EXEC_TOOLS)
-        groups["privileged"] = list(_MCP_PRIVILEGED_RUN_TOOLS)
+        principal_io.extend(_MCP_PRINCIPAL_IO_EXTENDED)
+        board.extend(_MCP_BOARD_TOOLS)
+        peers.extend(_MCP_PEERS_READ_TOOLS)
+        workflows.extend(_MCP_WORKFLOW_READ_EXEC_TOOLS)
+        privileged.extend(_MCP_PRIVILEGED_RUN_TOOLS)
     elif eff_role == "coordinator":
-        groups["principal_io"] = [*_MCP_PRINCIPAL_IO_MINIMAL, *_MCP_PRINCIPAL_IO_EXTENDED]
-        groups["board"] = list(_MCP_BOARD_TOOLS)
-        groups["media"] = list(_MCP_MEDIA_TOOLS)
-        groups["peers"] = [*_MCP_PEERS_READ_TOOLS, *_MCP_PEERS_MANAGE_TOOLS]
-        groups["workflows"] = [*_MCP_WORKFLOW_READ_EXEC_TOOLS, *_MCP_WORKFLOW_CHANGE_TOOLS]
-        groups["desktop_audio"] = list(_MCP_MPRIS_AUDIO_TOOLS)
-        groups["privileged"] = list(_MCP_PRIVILEGED_RUN_TOOLS)
+        principal_io.extend(_MCP_PRINCIPAL_IO_EXTENDED)
+        board.extend(_MCP_BOARD_TOOLS)
+        peers.extend([*_MCP_PEERS_READ_TOOLS, *_MCP_PEERS_MANAGE_TOOLS])
+        workflows.extend([*_MCP_WORKFLOW_READ_EXEC_TOOLS, *_MCP_WORKFLOW_CHANGE_TOOLS])
+        desktop.extend(_MCP_MPRIS_AUDIO_TOOLS)
+        privileged.extend(_MCP_PRIVILEGED_RUN_TOOLS)
     elif eff_role == "admin":
-        groups["principal_io"] = [*_MCP_PRINCIPAL_IO_MINIMAL, *_MCP_PRINCIPAL_IO_EXTENDED]
-        groups["board"] = list(_MCP_BOARD_TOOLS)
-        groups["media"] = list(_MCP_MEDIA_TOOLS)
-        groups["peers"] = [*_MCP_PEERS_READ_TOOLS, *_MCP_PEERS_MANAGE_TOOLS]
-        groups["workflows"] = [*_MCP_WORKFLOW_READ_EXEC_TOOLS, *_MCP_WORKFLOW_CHANGE_TOOLS]
-        groups["desktop_audio"] = list(_MCP_MPRIS_AUDIO_TOOLS)
-        groups["privileged"] = list(_MCP_PRIVILEGED_RUN_TOOLS)
-        groups["system_ops"] = list(_MCP_SYSTEM_OPS_TOOLS)
+        principal_io.extend(_MCP_PRINCIPAL_IO_EXTENDED)
+        board.extend(_MCP_BOARD_TOOLS)
+        peers.extend([*_MCP_PEERS_READ_TOOLS, *_MCP_PEERS_MANAGE_TOOLS])
+        workflows.extend([*_MCP_WORKFLOW_READ_EXEC_TOOLS, *_MCP_WORKFLOW_CHANGE_TOOLS])
+        desktop.extend(_MCP_MPRIS_AUDIO_TOOLS)
+        privileged.extend(_MCP_PRIVILEGED_RUN_TOOLS)
+        system.extend(_MCP_SYSTEM_OPS_TOOLS)
 
-    allowed_tools: list[str] = []
-    seen: set[str] = set()
-    for tool_list in groups.values():
-        for name in tool_list:
-            if name not in seen:
-                seen.add(name)
-                allowed_tools.append(name)
+    groups: dict[str, list[str]] = {
+        "principal_io": sorted(principal_io),
+        "board": sorted(board),
+        "peers": sorted(peers),
+        "workflows": sorted(workflows),
+        "media": sorted(media),
+        "desktop": sorted(desktop),
+        "privileged": sorted(privileged),
+        "system": sorted(system),
+    }
 
-    denied_tools = [name for name in ALL_MCP_TOOLS if name not in seen]
+    allowed_tools = sorted({name for tool_list in groups.values() for name in tool_list})
+    allowed_set = set(allowed_tools)
+    denied_tools = [name for name in sorted(ALL_MCP_TOOLS) if name not in allowed_set]
 
     return {
         "role": norm_role,
         "effective_role": eff_role,
-        "ephemeral": bool(ephemeral),
+        "ephemeral": is_ephemeral,
         "tools": allowed_tools,
+        "tool_count": len(allowed_tools),
         "groups": groups,
+        "categories": groups,
         "denied_tools": denied_tools,
         "can_system_ops": eff_role == "admin",
         "can_manage_peers": eff_role in ("coordinator", "admin"),
         "can_mutate_workflows": eff_role in ("coordinator", "admin"),
         "can_privileged_run": eff_role in ("peer", "coordinator", "admin", "dagu-internal"),
     }
+
+
+_GATEWAY_PRIVATE_ENV_KEYS: tuple[str, ...] = (
+    *ROLE_TOKEN_ENV_VARS.values(),
+    "PRINCIPAL_GATEWAY_UI_PASSWORD",
+    "DAGU_AUTH_BASIC_PASSWORD",
+    "MYPAI_PULSE_TOKEN",
+    "PULSE_TOKEN",
+)
+
+
+def sanitize_child_gateway_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    role: str | None = None,
+) -> dict[str, str]:
+    """Build a child subprocess env stripping all Gateway server secrets and injecting one role token.
+
+    Never leaks ``MYPAI_TOKEN_*``, ``PRINCIPAL_GATEWAY_UI_PASSWORD``,
+    ``DAGU_AUTH_BASIC_PASSWORD``, or ``MYPAI_PULSE_TOKEN`` into child agents/sessions.
+    When *role* is provided and the corresponding ``MYPAI_TOKEN_<ROLE>`` is present in
+    *base_env*, sets ``MYPAI_GATEWAY_TOKEN`` strictly to that scoped role token.
+    """
+    source = os.environ if base_env is None else base_env
+    child = dict(source)
+    scoped_token = ""
+    if role:
+        norm = role.strip().lower()
+        token_id = ROLE_TO_TOKEN_ID.get(norm)  # type: ignore[arg-type]
+        if token_id is not None:
+            env_key = ROLE_TOKEN_ENV_VARS[token_id]
+            scoped_token = (source.get(env_key) or "").strip()
+    for secret_key in _GATEWAY_PRIVATE_ENV_KEYS:
+        child.pop(secret_key, None)
+    if scoped_token:
+        child["MYPAI_GATEWAY_TOKEN"] = scoped_token
+    else:
+        child.pop("MYPAI_GATEWAY_TOKEN", None)
+    return child
 
 
 __all__ = [
@@ -737,4 +786,5 @@ __all__ = [
     "RoleTokenRegistry",
     "compute_mcp_tool_surface",
     "hash_role_token",
+    "sanitize_child_gateway_env",
 ]

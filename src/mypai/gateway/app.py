@@ -38,13 +38,18 @@ from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
+from mypai.gateway.mesh_client import GatewayMeshHub, OmpMeshPusher
 from mypai.gateway.pim import PimSnapshotReader
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import MobilePresenceUpdateRequest
 from mypai.gateway.sessions import NamedSessionManager
-from mypai.gateway.telemetry import DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS
+from mypai.gateway.telemetry import (
+    DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS,
+    TurnTelemetryService,
+)
 from mypai.gateway.voice_notes import VoiceNoteRouter
+from mypai.gateway.watchdog import SessionStallWatchdog, WatchdogConfig
 from mypai.gateway.workflow import DaguWorkflowTrigger
 
 log = logging.getLogger(__name__)
@@ -84,6 +89,18 @@ def build_app(
     pim = PimSnapshotReader(cfg.pim)
     biofeedback = BioFeedbackSnapshotReader(cfg.biofeedback)
     desktop_bridge = DesktopBridgeClient(cfg.presence.desktop_bridge_socket)
+    role_tokens = cfg.build_role_token_registry(db=db)
+    mesh_hub = GatewayMeshHub(cfg.omp_daemon_dir, pulse_url=cfg.ui.pulse_url)
+    mesh_pusher = OmpMeshPusher(cfg.omp_daemon_dir, mesh_hub=mesh_hub)
+    watchdog = SessionStallWatchdog(
+        WatchdogConfig(
+            default_turn_timeout_seconds=cfg.watchdog.default_turn_timeout_seconds,
+            hard_abort_ceiling_seconds=cfg.watchdog.hard_abort_ceiling_seconds,
+            workflow_idle_stall_seconds=cfg.watchdog.workflow_idle_stall_seconds,
+            alert_cooldown_seconds=cfg.watchdog.alert_cooldown_seconds,
+        ),
+        event_bus=event_bus,
+    )
 
     router_holder: list[InboundRouter] = []
 
@@ -122,6 +139,7 @@ def build_app(
         event_bus=event_bus,
         attachments=attachments,
         presence=presence,
+        watchdog=watchdog,
     )
     chat = session_mgr.primary_chat
     approvals = ApprovalService(cfg, db, channel, workflows=workflows, event_bus=event_bus)
@@ -136,6 +154,13 @@ def build_app(
         sessions=session_mgr,
         workflows=workflows,
         media=media,
+        event_bus=event_bus,
+        mesh_pusher=mesh_pusher,
+    )
+    watchdog.attach_services(
+        informs=informs,
+        approvals=approvals,
+        asks=asks,
         event_bus=event_bus,
     )
     decision_engine = DecisionEngine(cfg, db=db)
@@ -167,6 +192,7 @@ def build_app(
         sessions=session_mgr,
         desktop_bridge=desktop_bridge,
         decision_engine=decision_engine,
+        mesh_pusher=mesh_pusher,
     )
     hitl_bridge = HitlBridge(
         cfg,
@@ -287,6 +313,11 @@ def build_app(
             ", ".join(session_mgr.names) or "none",
         )
         await db.connect()
+        try:
+            synced = await role_tokens.sync_to_db(db)
+            log.info("Synced %d role-bound Gateway token(s) to principal_role_tokens", synced)
+        except Exception:
+            log.warning("Could not sync role-bound Gateway tokens to DB on startup", exc_info=True)
         await presence.load_persisted_state()
         try:
             desktop_snap = await routing.desktop_bridge.get_presence()
@@ -323,6 +354,16 @@ def build_app(
                 log.info("Reaped %d stale running turn telemetry row(s) on startup", reaped_turns)
         except Exception:
             log.debug("Initial stale turn telemetry reaping skipped", exc_info=True)
+        try:
+            telemetry_svc = TurnTelemetryService(
+                db,
+                event_bus=event_bus,
+                retention_days=cfg.telemetry.retention_days,
+            )
+            await telemetry_svc.refresh_weekly_rollups()
+        except Exception:
+            log.debug("Initial weekly telemetry rollup refresh skipped", exc_info=True)
+        await mesh_hub.start()
         await channel.start()
         await syncthing_watcher.start()
         await lifecycle.start()
@@ -345,6 +386,7 @@ def build_app(
                 ("lifecycle", lifecycle.stop),
                 ("presence", presence.stop),
                 ("sessions", session_mgr.stop),
+                ("mesh_hub", mesh_hub.stop),
                 ("informs", informs.stop),
                 ("approvals", approvals.stop),
                 ("channel", channel.stop),
@@ -379,6 +421,10 @@ def build_app(
         board_dispatcher=board_dispatcher,
         inference_bridge=inference_bridge,
         pim=pim,
+        role_tokens=role_tokens,
+        mesh_hub=mesh_hub,
+        desktop_bridge=desktop_bridge,
+        watchdog=watchdog,
         lifespan=lifespan,
     )
     app.state.biofeedback = biofeedback

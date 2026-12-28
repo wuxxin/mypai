@@ -144,8 +144,8 @@ def test_load_named_sessions_from_repo_gateway_yml(
     assert "review-judge" in file_cfg.decisions.judges
     assert "--tools" in file_cfg.decisions.judges["policy-judge"].command
     sessions = file_cfg.sessions
-    assert len(sessions) == 2
-    assert {s.name for s in sessions} == {"principal-chat", "lifeos-ops"}
+    assert len(sessions) == 3
+    assert {s.name for s in sessions} == {"principal-chat", "lifeos-ops", "agy-ops"}
     assert all(s.name != "peer-controller" for s in sessions)
 
     ops = next(s for s in sessions if s.name == "lifeos-ops")
@@ -154,8 +154,22 @@ def test_load_named_sessions_from_repo_gateway_yml(
     assert ops.start == "on_demand"
     assert ops.unload_on_idle == 1800.0
     assert ops.peers_role == "peer"
+    assert ops.max_context_tokens == 32000
+    assert ops.auto_reset_on_caller_change is True
     assert ops.approver is None
     assert ops.preamble_file is not None and ops.preamble_file.name == "lifeos-ops.md"
+
+    agy_ops = next(s for s in sessions if s.name == "agy-ops")
+    assert agy_ops.kind == "agent"
+    assert agy_ops.enabled is True
+    assert agy_ops.bin == "headless-agy"
+    assert agy_ops.lane == "cloud"
+    assert agy_ops.start == "on_demand"
+    assert agy_ops.unload_on_idle == 1800.0
+    assert agy_ops.peers_role == "peer"
+    assert agy_ops.max_context_tokens == 32000
+    assert agy_ops.auto_reset_on_caller_change is True
+    assert "agent-private" not in str(agy_ops.cwd)
 
     chat = next(s for s in sessions if s.name == "principal-chat")
     assert chat.kind == "chat"
@@ -364,7 +378,7 @@ async def test_named_session_manager_always_on_on_demand_and_crash_restart(
 @pytest.mark.asyncio
 async def test_gateway_sessions_http_endpoints_and_peers_mcp_visibility(tmp_path: Path) -> None:
     mock_script = _write_mock_agent_script(tmp_path)
-    cfg = GatewayConfig(bearer_token="secret-tok")
+    cfg = GatewayConfig(token_admin="secret-tok")
     specs = [
         NamedSessionConfig(
             name="principal-chat",
@@ -582,7 +596,7 @@ async def test_turn_telemetry_rows_carry_turn_id_and_duration(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_named_session_edge_cases_multiple_chat_and_missing_bin(tmp_path: Path) -> None:
-    cfg = GatewayConfig(bearer_token="secret-tok")
+    cfg = GatewayConfig(token_admin="secret-tok")
 
     # Multiple enabled kind='chat' entries must fail clearly
     with pytest.raises(ValueError, match="Multiple enabled"):
@@ -675,7 +689,7 @@ for line in sys.stdin:
     )
     slow_script.chmod(0o755)
 
-    cfg = GatewayConfig(bearer_token="secret-tok")
+    cfg = GatewayConfig(token_admin="secret-tok")
     spec = NamedSessionConfig(
         name="lifeos-ops",
         kind="agent",

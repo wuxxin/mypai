@@ -241,7 +241,7 @@ class PrincipalChatController(BaseRpcSession):
             self._typing_task.cancel()
         self._typing_task = None
 
-    def note_outbound_reply(self, text: str, *, source: str = "principal-mcp") -> bool:
+    def note_outbound_reply(self, text: str, *, source: str = "mypai-mcp") -> bool:
         """Record that THIS chat session delivered a reply via principal_inform / principal_ask_question."""
         if not self._rpc.busy:
             return False
@@ -1125,7 +1125,7 @@ class PrincipalChatController(BaseRpcSession):
                 "error": (
                     f"Timed out after {int(limit)}s (interactive chat turn cap). "
                     "For long-running or multi-step work, delegate via a Dagu workflow "
-                    "(workflow-mcp dagu_execute) or create a Work Board card (board_create)."
+                    "(dagu_execute) or create a Work Board card (board_create)."
                 ),
             }
         finally:

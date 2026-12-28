@@ -414,7 +414,7 @@ async def test_inform_work_complete_switch_four_actions_read_clearing_and_delete
         return httpx.Response(200, json={"ok": True})
 
     cfg = GatewayConfig(
-        bearer_token="tok",
+        token_admin="tok",
         attachments_dir=tmp_path / "attachments",
         inbox_dir=tmp_path / "inbox",
     )
@@ -557,7 +557,7 @@ async def test_inform_silent_hours_quiet_queue_and_tts_voice_note(
         return httpx.Response(200, content=b"ID3-fake-mp3-audio")
 
     cfg = GatewayConfig(
-        bearer_token="tok",
+        token_admin="tok",
         attachments_dir=tmp_path / "attachments",
         inbox_dir=tmp_path / "inbox",
         presence=PresenceConfig(
@@ -618,7 +618,8 @@ async def test_inform_silent_hours_quiet_queue_and_tts_voice_note(
 
 def test_http_informs_and_attachment_security_headers(tmp_path: Path) -> None:
     cfg = GatewayConfig(
-        bearer_token="agent-tok",
+        token_admin="agent-tok",
+        token_desktop_bridge="bridge-tok",
         ui_password="ui-pw",
         attachments_dir=tmp_path / "attachments",
         inbox_dir=tmp_path / "inbox",
@@ -655,7 +656,6 @@ def test_http_informs_and_attachment_security_headers(tmp_path: Path) -> None:
         chat=StubChatController(),
         presence=pres,
         probe_external_overview=False,
-        bridge_callback_token="bridge-tok",
     )
     client = TestClient(app)
     agent_hdr = {"Authorization": "Bearer agent-tok"}
@@ -759,7 +759,7 @@ async def test_inform_m3_rich_previews_native_flags_read_modes_and_quote_subques
     tmp_path: Path,
 ) -> None:
     cfg = GatewayConfig(
-        bearer_token="tok",
+        token_admin="tok",
         attachments_dir=tmp_path / "attachments",
         inbox_dir=tmp_path / "inbox",
     )

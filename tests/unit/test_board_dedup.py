@@ -134,7 +134,7 @@ def test_board_dedup_ideas_posts_advisory_ask_and_never_auto_merges(
         return httpx.Response(404)
 
     env = {
-        "PRINCIPAL_GATEWAY_TOKEN": "gw-tok",
+        "MYPAI_GATEWAY_TOKEN": "gw-tok",
         "PRINCIPAL_GATEWAY_URL": "http://gateway.test",
         "LOCAL_ROUTER_BASE_URL": "http://router.test/v1",
         "MYPAI_PROMPTS_DIR": str(PROMPTS_ROOT),
@@ -236,7 +236,7 @@ def test_board_dedup_dry_run_and_low_confidence_rejection(
         return httpx.Response(404)
 
     env = {
-        "PRINCIPAL_GATEWAY_TOKEN": "gw-tok",
+        "MYPAI_GATEWAY_TOKEN": "gw-tok",
         "PRINCIPAL_GATEWAY_URL": "http://gateway.test",
         "LOCAL_ROUTER_BASE_URL": "http://router.test/v1",
         "MYPAI_PROMPTS_DIR": str(PROMPTS_ROOT),

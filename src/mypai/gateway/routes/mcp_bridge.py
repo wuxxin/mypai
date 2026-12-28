@@ -29,8 +29,15 @@ from mypai.gateway.mesh_client import (
     PeerError,
     normalize_peer_role,
 )
+from mypai.gateway.role_auth import (
+    ALL_MCP_TOOLS as ALL_UNIFIED_MCP_TOOLS,
+)
+from mypai.gateway.role_auth import (
+    compute_mcp_tool_surface,
+)
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
-from mypai.mcp.local_tools import (
+from mypai.mcp.peers.policy import SESSION_ADDR_RE, Role
+from mypai.media_client import (
     ALLOWED_AUDIO_FORMATS,
     ALLOWED_CONTENT_FORMATS,
     DEFAULT_DOCUMENT_MAX_CHARS,
@@ -41,82 +48,8 @@ from mypai.mcp.local_tools import (
     MAX_AUDIO_BYTES,
     LocalMediaClient,
 )
-from mypai.mcp.peers.policy import SESSION_ADDR_RE, Role
 
 log = logging.getLogger(__name__)
-
-# Canonical unified MCP tool groups (35 tools total)
-MINIMAL_PRINCIPAL_IO_TOOLS: tuple[str, ...] = (
-    "principal_inform",
-    "principal_ask_question",
-    "principal_gateway_health",
-)
-EXTENDED_PRINCIPAL_IO_TOOLS: tuple[str, ...] = (
-    "principal_request_approval",
-    "principal_list_approvals",
-    "principal_react",
-)
-MEDIA_TOOLS: tuple[str, ...] = (
-    "list_media_models",
-    "transcribe_audio",
-    "speak_text",
-    "embed_text",
-    "generate_image",
-    "extract_document",
-)
-BOARD_TOOLS: tuple[str, ...] = (
-    "board_list",
-    "board_get",
-    "board_create",
-    "board_update",
-    "board_action",
-    "board_merge",
-    "board_plan",
-)
-PEER_READ_SEND_TOOLS: tuple[str, ...] = (
-    "peers_policy",
-    "list_peers",
-    "read_inbox",
-    "send_peer",
-)
-PEER_MANAGE_TOOLS: tuple[str, ...] = (
-    "start_peer",
-    "abort_peer",
-    "stop_peer",
-)
-WORKFLOW_READ_EXEC_TOOLS: tuple[str, ...] = (
-    "dagu_read",
-    "dagu_watch",
-    "dagu_execute",
-)
-WORKFLOW_CHANGE_TOOLS: tuple[str, ...] = ("dagu_change",)
-DESKTOP_MEDIA_TOOLS: tuple[str, ...] = (
-    "desktop_play_sound",
-    "desktop_mpris",
-)
-PRIVILEGED_TOOLS: tuple[str, ...] = ("privileged_run",)
-SYSTEM_ADMIN_TOOLS: tuple[str, ...] = (
-    "gateway_system_upgrade",
-    "gateway_system_restart",
-)
-
-ALL_UNIFIED_MCP_TOOLS: tuple[str, ...] = tuple(
-    sorted(
-        {
-            *MINIMAL_PRINCIPAL_IO_TOOLS,
-            *EXTENDED_PRINCIPAL_IO_TOOLS,
-            *MEDIA_TOOLS,
-            *BOARD_TOOLS,
-            *PEER_READ_SEND_TOOLS,
-            *PEER_MANAGE_TOOLS,
-            *WORKFLOW_READ_EXEC_TOOLS,
-            *WORKFLOW_CHANGE_TOOLS,
-            *DESKTOP_MEDIA_TOOLS,
-            *PRIVILEGED_TOOLS,
-            *SYSTEM_ADMIN_TOOLS,
-        }
-    )
-)
 
 ALLOWED_MPRIS_ACTIONS: tuple[str, ...] = (
     "play_pause",
@@ -128,92 +61,6 @@ ALLOWED_MPRIS_ACTIONS: tuple[str, ...] = (
     "rescan",
 )
 MprisAction = Literal["play_pause", "play", "pause", "next", "previous", "status", "rescan"]
-
-
-def compute_mcp_tool_surface(
-    role: str | None,
-    *,
-    ephemeral: bool = False,
-) -> dict[str, Any]:
-    """Compute the exact server-side role-gated MCP tool surface for ``bin/mypai-mcp``.
-
-    Rules (fail-closed):
-    - Unknown/missing role falls back to ``"limited"``.
-    - ``limited`` OR ``ephemeral=True`` exposes minimal inform/ask/health + media only
-      (strips all workflow, board, peer, desktop, privileged, and system tools).
-    - ``peer`` adds approvals/react, Work Board, peer read/send, workflow read/watch/execute,
-      and ``privileged_run`` (strips peer start/abort/stop, ``dagu_change``, desktop sound/MPRIS,
-      and ``gateway_system_*``).
-    - ``coordinator`` adds peer start/abort/stop, ``dagu_change``, and desktop sound/MPRIS
-      (strips ``gateway_system_*``).
-    - ``admin`` exposes all 35 tools including ``gateway_system_{upgrade,restart}``.
-    """
-    effective_role: Role = normalize_peer_role(role)
-    is_ephemeral = bool(ephemeral)
-
-    principal_io: list[str] = list(MINIMAL_PRINCIPAL_IO_TOOLS)
-    media: list[str] = list(MEDIA_TOOLS)
-    board: list[str] = []
-    peers: list[str] = []
-    workflows: list[str] = []
-    desktop: list[str] = []
-    privileged: list[str] = []
-    system: list[str] = []
-
-    if not is_ephemeral and effective_role in ("peer", "coordinator", "admin"):
-        principal_io.extend(EXTENDED_PRINCIPAL_IO_TOOLS)
-        board.extend(BOARD_TOOLS)
-        peers.extend(PEER_READ_SEND_TOOLS)
-        workflows.extend(WORKFLOW_READ_EXEC_TOOLS)
-        privileged.extend(PRIVILEGED_TOOLS)
-
-    if not is_ephemeral and effective_role in ("coordinator", "admin"):
-        peers.extend(PEER_MANAGE_TOOLS)
-        workflows.extend(WORKFLOW_CHANGE_TOOLS)
-        desktop.extend(DESKTOP_MEDIA_TOOLS)
-
-    if not is_ephemeral and effective_role == "admin":
-        system.extend(SYSTEM_ADMIN_TOOLS)
-
-    tools = sorted(
-        {
-            *principal_io,
-            *board,
-            *peers,
-            *workflows,
-            *media,
-            *desktop,
-            *privileged,
-            *system,
-        }
-    )
-    allowed_set = set(tools)
-    denied_tools = [t for t in ALL_UNIFIED_MCP_TOOLS if t not in allowed_set]
-    groups = {
-        "principal_io": sorted(principal_io),
-        "board": sorted(board),
-        "peers": sorted(peers),
-        "workflows": sorted(workflows),
-        "media": sorted(media),
-        "desktop": sorted(desktop),
-        "privileged": sorted(privileged),
-        "system": sorted(system),
-    }
-    return {
-        "role": effective_role,
-        "effective_role": "limited" if is_ephemeral else effective_role,
-        "ephemeral": is_ephemeral,
-        "tools": tools,
-        "tool_count": len(tools),
-        "groups": groups,
-        "categories": groups,
-        "denied_tools": denied_tools,
-        "can_system_ops": not is_ephemeral and effective_role == "admin",
-        "can_manage_peers": not is_ephemeral and effective_role in ("coordinator", "admin"),
-        "can_mutate_workflows": not is_ephemeral and effective_role in ("coordinator", "admin"),
-        "can_privileged_run": not is_ephemeral
-        and effective_role in ("peer", "coordinator", "admin"),
-    }
 
 
 def _caller_role(request: Request) -> Role:
@@ -1130,17 +977,6 @@ def build_mcp_bridge_routes(
 __all__ = [
     "ALLOWED_MPRIS_ACTIONS",
     "ALL_UNIFIED_MCP_TOOLS",
-    "BOARD_TOOLS",
-    "DESKTOP_MEDIA_TOOLS",
-    "EXTENDED_PRINCIPAL_IO_TOOLS",
-    "MEDIA_TOOLS",
-    "MINIMAL_PRINCIPAL_IO_TOOLS",
-    "PEER_MANAGE_TOOLS",
-    "PEER_READ_SEND_TOOLS",
-    "PRIVILEGED_TOOLS",
-    "SYSTEM_ADMIN_TOOLS",
-    "WORKFLOW_CHANGE_TOOLS",
-    "WORKFLOW_READ_EXEC_TOOLS",
     "MprisAction",
     "build_mcp_bridge_routes",
     "compute_mcp_tool_surface",

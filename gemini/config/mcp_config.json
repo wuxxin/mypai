@@ -1,27 +1,8 @@
 {
   "mcpServers": {
-    "local-tools": {
-      "command": "local-tools-mcp",
+    "mypai": {
+      "command": "mypai-mcp",
       "args": []
-    },
-    "peers": {
-      "command": "peers-mcp",
-      "args": [
-        "--role=admin",
-        "--title=antigravity-bridge"
-      ]
-    },
-    "principal": {
-      "command": "principal-mcp",
-      "args": [
-        "--role=admin"
-      ]
-    },
-    "workflow": {
-      "command": "workflow-mcp",
-      "args": [
-        "--role=admin"
-      ]
     }
   }
 }

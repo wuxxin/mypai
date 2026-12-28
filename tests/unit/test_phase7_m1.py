@@ -30,7 +30,7 @@ from mypai.gateway.config import (
 )
 from mypai.gateway.decisions import DecisionEngine, DecisionRequest
 from mypai.gateway.presence import PrincipalPresenceState
-from mypai.mcp.principal import PrincipalGatewayClient
+from mypai.mcp.unified import UnifiedGatewayClient
 from mypai.rpc.process import (
     RPC_SHUTDOWN_DEADLINE_S,
     OmpRpcProcess,
@@ -502,7 +502,7 @@ async def test_principal_gateway_client_sends_session_attribution_explicit_and_e
         )
         return httpx.Response(200, json={"ok": True, "id": "R-1", "status": "approved"})
 
-    client = PrincipalGatewayClient(
+    client = UnifiedGatewayClient(
         base_url="http://127.0.0.1:22085",
         bearer_token="tok-123",
         transport=httpx.MockTransport(_handler),

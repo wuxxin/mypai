@@ -596,6 +596,24 @@ class SessionStallWatchdog:
     def stalled_targets(self) -> dict[str, str]:
         return dict(self._stalled_targets)
 
+    def attach_services(
+        self,
+        *,
+        informs: Any = None,
+        approvals: Any = None,
+        asks: Any = None,
+        event_bus: Any = None,
+    ) -> None:
+        """Attach gateway services constructed after initial watchdog instantiation."""
+        if informs is not None:
+            self._informs = informs
+        if approvals is not None:
+            self._approvals = approvals
+        if asks is not None:
+            self._asks = asks
+        if event_bus is not None:
+            self._event_bus = event_bus
+
     def _now(self, now: datetime | None) -> datetime:
         if now is None:
             return datetime.now(timezone.utc)

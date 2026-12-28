@@ -296,7 +296,8 @@ def _make_m2_app(
     dagu_transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[TestClient, _MemDb, _MemApprovals, _MemAsks, _MemChannel, UiEventBus, Any]:
     cfg = GatewayConfig(
-        bearer_token="agent-bearer-token",
+        token_admin="agent-bearer-token",
+        token_desktop_bridge="bridge-only-secret",
         ui_password=ui_password,
         dagu_auth_user="mypai",
         dagu_auth_password=dagu_password,
@@ -331,7 +332,6 @@ def _make_m2_app(
         event_bus=bus,
         dagu_proxy_transport=dagu_transport,
         probe_external_overview=False,
-        bridge_callback_token="bridge-only-secret",
     )
     return TestClient(app), db, approvals, asks, ch, bus, app
 
@@ -687,7 +687,7 @@ async def test_desktop_bridge_open_ui_mints_ticket_and_launches_browser() -> Non
 
     svc = DesktopBridgeService(
         gateway_url="http://127.0.0.1:22085",
-        callback_token="cb-secret-999",
+        desktop_bridge_token="cb-secret-999",
         dbus_backend=_DummyDbus(),
         http_client=httpx.AsyncClient(
             base_url="http://127.0.0.1:22085",

@@ -249,8 +249,10 @@ class ManagedAgentSession(BaseRpcSession):
         raw_auto_reset = (
             auto_reset_on_caller_switch
             if auto_reset_on_caller_switch is not None
-            else getattr(session_config, "auto_reset_on_caller_switch", None)
+            else getattr(session_config, "auto_reset_on_caller_change", None)
         )
+        if raw_auto_reset is None:
+            raw_auto_reset = getattr(session_config, "auto_reset_on_caller_switch", None)
         if raw_auto_reset is None:
             raw_auto_reset = session_config.name in ("lifeos-ops", "agy-ops") or (
                 session_config.name.endswith("-ops")
@@ -727,8 +729,15 @@ class NamedSessionManager:
         self._next_retry_at: dict[str, float] = {}
         self._backoff_seconds: dict[str, float] = {}
         self._shutdown_timeout_s: float = max(1.0, float(shutdown_timeout_seconds))
+        wcfg = config.watchdog
         self._watchdog: SessionStallWatchdog = watchdog or SessionStallWatchdog(
-            WatchdogConfig(default_turn_timeout_seconds=config.chat_turn_timeout_seconds),
+            WatchdogConfig(
+                default_turn_timeout_seconds=wcfg.default_turn_timeout_seconds
+                or config.chat_turn_timeout_seconds,
+                hard_abort_ceiling_seconds=wcfg.hard_abort_ceiling_seconds,
+                workflow_idle_stall_seconds=wcfg.workflow_idle_stall_seconds,
+                alert_cooldown_seconds=wcfg.alert_cooldown_seconds,
+            ),
             informs=informs,
             approvals=approvals,
             asks=asks,

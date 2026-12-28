@@ -200,7 +200,7 @@ class _StubTelemetryDb:
 
 
 def _make_app(db: Any, *, bus: UiEventBus | None = None) -> Any:
-    cfg = GatewayConfig(bearer_token="telemetry-secret")
+    cfg = GatewayConfig(token_admin="telemetry-secret")
     return create_http_app(
         config=cfg,
         db=db,

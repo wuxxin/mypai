@@ -530,7 +530,7 @@ class _MemInforms:
 
 
 def _build_ui_test_client() -> tuple[TestClient, _MemDb, _MemApprovals, _MemAsks, _MemInforms, str]:
-    cfg = GatewayConfig(bearer_token="tok-secret", ui_password="pw-secret")
+    cfg = GatewayConfig(token_admin="tok-secret", ui_password="pw-secret")
     db = _MemDb()
     approvals = _MemApprovals()
     asks = _MemAsks()

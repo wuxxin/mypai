@@ -71,7 +71,7 @@ async def _scan_host_processes_async() -> list[dict[str, Any]]:
         if len(parts) < 5:
             continue
         pid_s, rss_s, etime, comm, args = parts
-        if "systemd-run" in args or "peers-mcp" in args:
+        if "systemd-run" in args or "mypai-mcp" in args:
             continue
         if "pulse.ts" not in args or comm == "bash":
             continue

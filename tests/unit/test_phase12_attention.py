@@ -325,7 +325,8 @@ def test_urgency_channel_policy_matrix_complete() -> None:
 async def test_legacy_purge_http_signal_ui_and_presence() -> None:
     """Verify park/unpark and presence auto-flush are completely purged across HTTP, Signal, UI & presence."""
     cfg = GatewayConfig(
-        bearer_token="agent-tok",
+        token_admin="agent-tok",
+        token_desktop_bridge="bridge-tok",
         ui_password="ui-pw",
         signal_owner_uuid="owner-uuid-1",
     )
@@ -424,7 +425,8 @@ async def test_legacy_purge_http_signal_ui_and_presence() -> None:
 async def test_unified_attention_queue_ordering_and_auth() -> None:
     """GET /v1/attention and /ui/attention combine approvals, asks, board gates & optional informs in urgency order."""
     cfg = GatewayConfig(
-        bearer_token="agent-tok",
+        token_admin="agent-tok",
+        token_desktop_bridge="bridge-tok",
         ui_password="ui-pw",
         signal_owner_uuid="owner-uuid-1",
     )
@@ -521,7 +523,6 @@ async def test_unified_attention_queue_ordering_and_auth() -> None:
         presence=pres,
         board=cast(Any, board),
         probe_external_overview=False,
-        bridge_callback_token="bridge-tok",
     )
     client = TestClient(app)
     agent_hdr = {"Authorization": "Bearer agent-tok"}
@@ -614,7 +615,8 @@ def test_plan_preview_endpoint_allowed_roots_truncation_and_security(tmp_path: P
 
     try:
         cfg = GatewayConfig(
-            bearer_token="agent-tok",
+            token_admin="agent-tok",
+            token_desktop_bridge="bridge-tok",
             ui_password="ui-pw",
             board=BoardConfig(local_work_root=local_work, cloud_work_root=cloud_work),
         )
@@ -678,7 +680,6 @@ def test_plan_preview_endpoint_allowed_roots_truncation_and_security(tmp_path: P
             chat=StubChatController(),
             presence=PrincipalPresenceState(cfg.presence),
             probe_external_overview=False,
-            bridge_callback_token="bridge-tok",
         )
         client = TestClient(app)
         agent_hdr = {"Authorization": "Bearer agent-tok"}
@@ -728,7 +729,8 @@ async def test_mobile_presence_endpoint_call_hold_hook_and_tts_muting(tmp_path: 
         return httpx.Response(200, content=b"ID3-fake-mp3-audio")
 
     cfg = GatewayConfig(
-        bearer_token="agent-tok",
+        token_admin="agent-tok",
+        token_desktop_bridge="bridge-tok",
         attachments_dir=tmp_path / "att",
         inbox_dir=tmp_path / "inbox",
     )
@@ -754,7 +756,6 @@ async def test_mobile_presence_endpoint_call_hold_hook_and_tts_muting(tmp_path: 
         chat=StubChatController(),
         presence=pres,
         probe_external_overview=False,
-        bridge_callback_token="bridge-tok",
     )
     client = TestClient(app)
     agent_hdr = {"Authorization": "Bearer agent-tok"}

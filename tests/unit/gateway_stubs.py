@@ -77,7 +77,7 @@ class StubChatController:
     async def stop(self) -> None:
         return None
 
-    def note_outbound_reply(self, text: str, *, source: str = "principal-mcp") -> bool:
+    def note_outbound_reply(self, text: str, *, source: str = "mypai-mcp") -> bool:
         return False
 
     async def handle_turn(self, turn: ChatTurnInput) -> str | None:

@@ -3,7 +3,7 @@
 Collapses the legacy 4-server MCP spine (``principal``, ``peers``, ``workflow``,
 ``local-tools``) into one single stdio MCP server that:
 - Authenticates strictly to ``mypai-gateway`` using ``MYPAI_GATEWAY_TOKEN``
-  (never sends ``X-MyPAI-Peers-Role``, never accesses Dagu ``:22080`` directly,
+  (never sends client role headers, never accesses Dagu ``:22080`` directly,
   never opens ``daemon.sock`` directly, never talks to ``local-router`` directly).
 - Queries ``GET /v1/mcp/capabilities`` (passing ``ephemeral=1`` when ``AGY_EPHEMERAL=1``)
   and advertises ONLY the server-computed role-gated tool surface.
@@ -37,7 +37,7 @@ from mypai.defaults import (
 )
 from mypai.gateway.board_schemas import BoardStatus
 from mypai.gateway.routes.mcp_bridge import MprisAction
-from mypai.mcp.local_tools import (
+from mypai.media_client import (
     DEFAULT_DOCUMENT_MAX_CHARS,
     DEFAULT_LOCAL_EMBED_MODEL,
     DEFAULT_LOCAL_IMAGE_MODEL,
@@ -46,16 +46,88 @@ from mypai.mcp.local_tools import (
     AudioFormat,
     DocumentContentFormat,
 )
-from mypai.mcp.principal import (
-    BoardActionName,
-    SystemRestartTarget,
-    SystemUpgradeTarget,
-)
-from mypai.mcp.workflow import TOOL_CONTRACT_GUIDANCE, TOOL_EXAMPLES
 
 log = logging.getLogger(__name__)
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+BoardActionName = Literal[
+    "promote",
+    "approve_plan",
+    "request_changes",
+    "replan",
+    "ship",
+    "park",
+    "resume",
+    "privacy_scope",
+]
+
+SystemUpgradeTarget = Literal[
+    "mypai",
+    "signal",
+    "syncthing",
+    "local-inference",
+    "all",
+]
+
+SystemRestartTarget = Literal[
+    "mypai.target",
+    "mypai-io.target",
+    "mypai-core.target",
+    "mypai-workflows.target",
+    "mypai-gateway.service",
+    "mypai-pulse.service",
+    "mypai-dagu.service",
+    "mypai-dagu-local.service",
+    "mypai-dagu-cron.service",
+    "mypai-desktop-bridge.service",
+    "mypai-dbus-secrets-proxy.service",
+    "mypai-signal-cli.service",
+    "syncthing.service",
+    "local-inference.target",
+    "local-router.service",
+    "local-chat-strata.service",
+    "local-tiny.service",
+    "local-embedding.service",
+    "local-fim.service",
+    "local-stt.service",
+    "local-tts.service",
+    "local-rerank.service",
+    "local-image.service",
+]
+
+TOOL_CONTRACT_GUIDANCE: dict[str, str] = {
+    "dagu_read": (
+        "Allowed `query` keys per target: "
+        "`dags` (page, perPage 1-200, name, labels, active, sort, order); "
+        "`wiki` (page, perPage 1-200, flat, sort, order, prefix); "
+        "`runs` (name, dagRunId, status [repeatable], fromDate, toDate, limit, cursor, labels — "
+        'WARNING: target="runs" forbids top-level `name` and rejects `perPage` in `query`; '
+        'filter by DAG name via `query="name=<dag>&limit=<N>"`); '
+        "`run_logs` (tail 1-10000); "
+        "`step_log` (tail, head, offset, limit 1-10000, stream=stdout|stderr); "
+        "`foreach_items` (parent, status, page, perPage 1-500); "
+        "`nodes` (labels, inventory, name, page, perPage 1-200)."
+    ),
+    "dagu_change": (
+        'Canonical DAG YAML field is `spec` (string, required for `type="upsert_dag"`; '
+        "do not use `yaml`, `dagSpec`, or `inline_spec`). "
+        '`mode` defaults to `"preview"`; pass `mode="apply"` to write.'
+    ),
+    "dagu_execute": (
+        'Canonical inline YAML execution uses `targetType="inline_spec"` with `spec` (YAML string) '
+        'and required `name` for `action="start"` or `action="enqueue"` '
+        "(do not use `yaml`, `dagSpec`, or `inlineSpec`). "
+        'For stored DAGs use `targetType="dag"` with `name` (omit `spec`).'
+    ),
+}
+
+TOOL_EXAMPLES: dict[str, str] = {
+    "dagu_read": 'Example: {"target": "dags", "query": "perPage=20"} or {"target": "runs", "query": "name=morning-brief&limit=10"}',
+    "dagu_change": 'Example: {"type": "upsert_dag", "mode": "preview", "name": "daily-check", "spec": "steps:\\n  - name: ping\\n    command: echo ok"}',
+    "dagu_execute": 'Example: {"action": "start", "name": "morning-brief", "wait": false} or {"action": "enqueue", "targetType": "inline_spec", "name": "ad-hoc-check", "spec": "steps:\\n  - name: ping\\n    command: echo ok"}',
+    "dagu_watch": 'Example: {"target": "run", "name": "morning-brief", "dagRunId": "<run_id>", "waitTimeoutSeconds": 60}',
+}
 
 PrivilegedProfile = Literal["git-push", "gh-pr-merge", "web-task"]
 DaguReadTarget = Literal[
@@ -193,7 +265,7 @@ def _attach_session_payload(
 class UnifiedGatewayClient:
     """Async HTTP client strictly targeting ``mypai-gateway`` with role-bound ``MYPAI_GATEWAY_TOKEN``.
 
-    Never emits ``X-MyPAI-Peers-Role`` headers, never connects to ``daemon.sock``,
+    Never emits client role headers, never connects to ``daemon.sock``,
     never connects to Dagu ``:22080``, and never connects to ``local-router`` directly.
     """
 
@@ -1114,7 +1186,7 @@ class UnifiedGatewayClient:
             timeout=max(30.0, float(timeout_seconds) + 30.0),
         )
 
-    # Admin Host Ops (/v1/system/* — NO X-MyPAI-Peers-Role header; Gateway derives role from token)
+    # Admin Host Ops (/v1/system/* — Gateway derives role strictly from token)
     async def system_upgrade(
         self,
         *,

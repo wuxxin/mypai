@@ -17,18 +17,18 @@ ALWAYS query `GET http://127.0.0.1:22085/v1/chat/turns` first (`limit` 1–200, 
 
 ```bash
 # Fetch prior session turns
-curl -sS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+curl -sS -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
   "http://127.0.0.1:22085/v1/chat/turns?session_id=${PREV_SESSION_ID}&limit=50"
 
 # Keyword filter (specific session or omit session_id to search all sessions)
-curl -sS -G -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+curl -sS -G -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
   --data-urlencode "session_id=${PREV_SESSION_ID}" \
   --data-urlencode "q=invoice" \
   --data-urlencode "limit=50" \
   "http://127.0.0.1:22085/v1/chat/turns"
 
 # Paginate backwards using next_before_id from {turns, has_more, next_before_id}
-curl -sS -H "Authorization: Bearer ${PRINCIPAL_GATEWAY_TOKEN}" \
+curl -sS -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
   "http://127.0.0.1:22085/v1/chat/turns?before_id=${NEXT_BEFORE_ID}&limit=50"
 ```
 

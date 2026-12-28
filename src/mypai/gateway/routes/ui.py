@@ -1790,9 +1790,6 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             headers=NO_STORE_HEADERS,
         )
 
-    async def dagu_proxy_handler(request: Request) -> Response:
-        return await ctx.dagu_proxy.handle(request)
-
     def _board_service() -> tuple[Any, JSONResponse | None]:
         board = getattr(ctx, "board", None)
         if board is None:
@@ -2395,15 +2392,5 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             "/ui/board/cards/{card_id}/evidence/{pack_id}/diff.html",
             ui_board_evidence_diff_html,
             methods=["GET"],
-        ),
-        Route(
-            "/dagu",
-            dagu_proxy_handler,
-            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
-        ),
-        Route(
-            "/dagu/{path:path}",
-            dagu_proxy_handler,
-            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
         ),
     ]

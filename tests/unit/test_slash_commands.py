@@ -386,7 +386,8 @@ class _FakeSessionManager:
 def _build_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     cfg = GatewayConfig(
         signal_owner_uuid=OWNER,
-        bearer_token="tok-phase20",
+        token_admin="tok-phase20",
+        token_desktop_bridge="bridge-tok-phase20",
         ui_password="ui-password-phase20",
         ui=UiConfig(enabled=True, dist_dir=tmp_path / "web-dist"),
         board=BoardConfig(
@@ -440,7 +441,6 @@ def _build_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         board=board,
         event_bus=bus,
         probe_external_overview=False,
-        bridge_callback_token="bridge-tok-phase20",
     )
     client = TestClient(app)
     r_login = client.post(

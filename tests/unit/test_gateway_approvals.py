@@ -142,7 +142,7 @@ async def test_concurrent_double_tap_approval_race_fires_callback_once(
         callbacks.append(json.loads(req.content.decode()))
         return httpx.Response(200, json={"ok": True})
 
-    cfg = GatewayConfig(bearer_token="secret-tok")
+    cfg = GatewayConfig(token_admin="secret-tok")
     ch = _MockChannel()
     client = httpx.AsyncClient(transport=httpx.MockTransport(cb_handler))
     svc = ApprovalService(cfg, live_db, ch, http_client=client)
@@ -176,7 +176,7 @@ async def test_concurrent_double_tap_approval_race_fires_callback_once(
 @pytest.mark.live_db
 @pytest.mark.asyncio
 async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: GatewayDatabase) -> None:
-    cfg = GatewayConfig(bearer_token="secret-tok")
+    cfg = GatewayConfig(token_admin="secret-tok")
     ch = _MockChannel()
     svc = ApprovalService(cfg, live_db, ch)
     try:
@@ -224,7 +224,10 @@ async def test_wait_mode_unblocks_via_listen_and_reaper_expires(live_db: Gateway
 @pytest.mark.live_db
 @pytest.mark.asyncio
 async def test_http_api_auth_informs_and_approvals(live_db: GatewayDatabase) -> None:
-    cfg = GatewayConfig(bearer_token="super-secret-token")
+    cfg = GatewayConfig(
+        token_admin="super-secret-token",
+        token_desktop_bridge="desktop-bridge-cb-secret",
+    )
     ch = _MockChannel()
     svc = ApprovalService(cfg, live_db, ch)
     pres = PrincipalPresenceState(cfg.presence, db=live_db)
@@ -240,7 +243,6 @@ async def test_http_api_auth_informs_and_approvals(live_db: GatewayDatabase) -> 
         attachments=store,
         presence=pres,
         chat=chat,
-        bridge_callback_token="desktop-bridge-cb-secret",
     )
 
     headers = {"Authorization": "Bearer super-secret-token"}
@@ -337,7 +339,7 @@ async def test_http_api_auth_informs_and_approvals(live_db: GatewayDatabase) -> 
 
 
 def test_bearer_fail_closed_when_unconfigured() -> None:
-    cfg = GatewayConfig(bearer_token="")
+    cfg = GatewayConfig(token_admin="")
     ch = _MockChannel()
     chat = StubChatController()
     app = create_http_app(
@@ -354,7 +356,7 @@ def test_bearer_fail_closed_when_unconfigured() -> None:
 
 @pytest.mark.asyncio
 async def test_approval_in_place_signal_edit_on_ui_desktop_controller_and_expiry() -> None:
-    cfg = GatewayConfig(bearer_token="tok")
+    cfg = GatewayConfig(token_admin="tok")
     ch = _MockChannel()
     svc = ApprovalService(cfg, cast(Any, None), ch)
 

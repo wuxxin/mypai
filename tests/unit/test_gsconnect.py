@@ -545,7 +545,7 @@ async def test_desktop_bridge_get_devices_route(
 
     service = DesktopBridgeService(
         gateway_url="http://gateway",
-        callback_token="cb-tok",
+        desktop_bridge_token="cb-tok",
         dbus_backend=cast(Any, _FakeBridgeDbus()),
         attachments_dir=tmp_path / "att",
     )
@@ -636,7 +636,7 @@ async def test_gateway_devices_route_auth_and_proxy() -> None:
 
     bridge = _StubBridge(device_payload)
     routing = SimpleNamespace(desktop_bridge=bridge)
-    cfg = GatewayConfig(bearer_token="gw-secret")
+    cfg = GatewayConfig(token_admin="gw-secret")
     app = create_http_app(
         config=cfg,
         db=cast(Any, _StubDb()),
@@ -1077,7 +1077,7 @@ async def test_gsconnect_monitor_event_driven_signals_and_bridge_push(tmp_path: 
     mon2 = GSConnectMonitor()
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
-        callback_token="bridge-cb-tok",
+        desktop_bridge_token="bridge-cb-tok",
         dbus_backend=cast(Any, _FakeBridgeDbus()),
         gsconnect_monitor=mon2,
         http_client=gw_client,

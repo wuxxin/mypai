@@ -466,37 +466,23 @@ async def test_principal_chat_repl_streaming_headers_provenance_and_ctrl_c_abort
     assert "[aborted active turn]" in err.getvalue()
 
 
-def test_resolve_principal_chat_token_prefers_host_callback_token_then_falls_back(
-    tmp_path: Path,
-) -> None:
-    """Host principal-chat prefers host-only desktop-bridge callback.token over shared PRINCIPAL_GATEWAY_TOKEN."""
-    cb_dir = tmp_path / "mypai" / "desktop-bridge"
-    cb_dir.mkdir(parents=True)
-    cb_file = cb_dir / "callback.token"
-    cb_file.write_text("host-bridge-secret\n", encoding="utf-8")
-
+def test_resolve_principal_chat_token_prefers_desktop_bridge_role_token_then_falls_back() -> None:
+    """Host principal-chat prefers MYPAI_TOKEN_DESKTOP_BRIDGE over MYPAI_GATEWAY_TOKEN."""
     env_with_both = {
-        "XDG_RUNTIME_DIR": str(tmp_path),
-        "XDG_STATE_HOME": str(tmp_path / "state"),
-        "PRINCIPAL_GATEWAY_TOKEN": "shared-agent-token",
+        "MYPAI_TOKEN_DESKTOP_BRIDGE": "host-bridge-secret",
+        "MYPAI_GATEWAY_TOKEN": "role-agent-token",
     }
     assert pc_mod.resolve_principal_chat_token(None, env=env_with_both) == "host-bridge-secret"
 
-    # Explicit --token overrides callback.token (including explicit empty string)
+    # Explicit --token overrides env vars (including explicit empty string)
     assert pc_mod.resolve_principal_chat_token("explicit-tok", env=env_with_both) == "explicit-tok"
     assert pc_mod.resolve_principal_chat_token("", env=env_with_both) == ""
 
-    # Explicit MYPAI_BRIDGE_CALLBACK_TOKEN_PATH override works
-    alt_cb = tmp_path / "alt.token"
-    alt_cb.write_text("alt-bridge-secret\n", encoding="utf-8")
+    # When MYPAI_TOKEN_DESKTOP_BRIDGE is absent, falls back cleanly to MYPAI_GATEWAY_TOKEN
     assert (
         pc_mod.resolve_principal_chat_token(
             None,
-            env={**env_with_both, "MYPAI_BRIDGE_CALLBACK_TOKEN_PATH": str(alt_cb)},
+            env={"MYPAI_GATEWAY_TOKEN": "role-agent-token", "SANDBOX": "mypai"},
         )
-        == "alt-bridge-secret"
+        == "role-agent-token"
     )
-
-    # When callback.token is absent/unreadable, falls back cleanly to PRINCIPAL_GATEWAY_TOKEN
-    cb_file.unlink()
-    assert pc_mod.resolve_principal_chat_token(None, env=env_with_both) == "shared-agent-token"

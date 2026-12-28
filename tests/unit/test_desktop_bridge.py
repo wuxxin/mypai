@@ -793,7 +793,7 @@ async def test_desktop_bridge_inform_reactions_and_read_callbacks(tmp_path: Path
     client = _mock_gateway_client(recorded)
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
-        callback_token="cb-tok",
+        desktop_bridge_token="cb-tok",
         dbus_backend=dbus,
         http_client=client,
         attachments_dir=tmp_path / "attachments",
@@ -908,7 +908,7 @@ async def test_desktop_bridge_attachments_download_preview_open_and_prune(tmp_pa
     att_dir = tmp_path / "desktop-attachments"
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
-        callback_token="bridge-cb-secret",
+        desktop_bridge_token="bridge-cb-secret",
         dbus_backend=dbus,
         http_client=client,
         attachments_dir=att_dir,
@@ -1315,7 +1315,7 @@ async def test_desktop_bridge_startup_retry_and_client_get_presence(tmp_path: Pa
     )
     bridge = DesktopBridgeService(
         gateway_url="http://127.0.0.1:22085",
-        callback_token="cb-tok",
+        desktop_bridge_token="cb-tok",
         dbus_backend=dbus,
         http_client=http_client,
         attachments_dir=tmp_path / "att",
@@ -1455,7 +1455,7 @@ async def test_desktop_bridge_parameterized_mypai_proc_inference_host_and_attent
     gw_client = _mock_gateway_client(recorded)
     service = DesktopBridgeService(
         gateway_url="http://gateway",
-        callback_token="cb-secret",
+        desktop_bridge_token="cb-secret",
         dbus_backend=dbus,
         attention_launcher=lambda: attention_launches.append("opened"),
         http_client=gw_client,
@@ -1733,7 +1733,7 @@ async def test_desktop_bridge_phase18_security_no_socket_dictation_and_local_wir
 
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
-        callback_token="host-cb-tok",
+        desktop_bridge_token="host-cb-tok",
         dbus_backend=dbus,
         dictation=cast(Any, _StubDictation()),
         http_client=gw_client,
@@ -1798,7 +1798,6 @@ async def test_desktop_bridge_phase21_enriched_presence_and_route_surface(
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
         desktop_bridge_token="role-bridge-tok",
-        callback_token="legacy-cb-tok",
         dbus_backend=dbus,
         http_client=gw_client,
         attachments_dir=tmp_path / "att",

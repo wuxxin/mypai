@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 
 # Service hosts, ports, and URLs
@@ -265,40 +265,6 @@ def default_desktop_bridge_socket(*, env: Mapping[str, str] | None = None) -> Pa
     return Path(xdg) / "mypai" / "desktop-bridge" / "desktop-bridge.sock"
 
 
-def default_bridge_callback_token_paths(*, env: Mapping[str, str] | None = None) -> list[Path]:
-    """Return ordered candidate paths for the host-only 0600 desktop-bridge ``callback.token``."""
-    source = os.environ if env is None else env
-    paths: list[Path] = []
-    env_path = (source.get("MYPAI_BRIDGE_CALLBACK_TOKEN_PATH") or "").strip()
-    if env_path:
-        paths.append(expand_env_path(env_path, env=source))
-    paths.append(default_desktop_bridge_socket(env=source).parent / "callback.token")
-    paths.append(default_xdg_state_home(env=source) / "mypai" / "desktop-bridge" / "callback.token")
-    return paths
-
-
-def resolve_bridge_callback_token(
-    *,
-    env: Mapping[str, str] | None = None,
-    callback_token_paths: Sequence[Path] | None = None,
-) -> str:
-    """Return the host-only desktop-bridge ``callback.token`` if readable, else empty string."""
-    candidates = (
-        list(callback_token_paths)
-        if callback_token_paths is not None
-        else default_bridge_callback_token_paths(env=env)
-    )
-    for path in candidates:
-        try:
-            if path.is_file():
-                tok = path.read_text(encoding="utf-8").strip()
-                if tok:
-                    return tok
-        except OSError:
-            continue
-    return ""
-
-
 def default_omp_daemon_dir() -> Path:
     return Path.home() / ".omp" / "run" / "daemon"
 
@@ -335,13 +301,41 @@ def default_syncthing_inbox_dir() -> Path:
     return Path.home() / "device" / "inbox"
 
 
-DEFAULT_GATEWAY_TOKEN_KPXC_URI = "kpxc://mypai/mypai@principal-gateway.localhost"
+DEFAULT_GATEWAY_TOKEN_KPXC_URI = "kpxc://mypai/mypai@gateway-token-admin.localhost"
+DEFAULT_DESKTOP_BRIDGE_TOKEN_KPXC_URI = "kpxc://mypai/mypai@gateway-token-desktop-bridge.localhost"
 
 
 def resolve_gateway_token(*, env: Mapping[str, str] | None = None) -> str:
-    """Return PRINCIPAL_GATEWAY_TOKEN from env, or fetch via host `sandbox-ctl secret get` when outside a sandbox."""
+    """Return role-bound ``MYPAI_GATEWAY_TOKEN`` from env, or host admin token via ``sandbox-ctl`` outside a sandbox."""
     source = os.environ if env is None else env
-    env_tok = (source.get("PRINCIPAL_GATEWAY_TOKEN") or "").strip()
+    for key in ("MYPAI_GATEWAY_TOKEN", "MYPAI_TOKEN_DESKTOP_BRIDGE"):
+        env_tok = (source.get(key) or "").strip()
+        if env_tok:
+            return env_tok
+    if source.get("SANDBOX") or source.get("SANDBOX_NAME"):
+        return ""
+    sctl = shutil.which("sandbox-ctl")
+    if not sctl:
+        return ""
+    try:
+        proc = subprocess.run(
+            [sctl, "secret", "get", DEFAULT_GATEWAY_TOKEN_KPXC_URI],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_desktop_bridge_host_token(*, env: Mapping[str, str] | None = None) -> str:
+    """Return ``MYPAI_TOKEN_DESKTOP_BRIDGE`` (or host KeePassXC lookup outside a sandbox)."""
+    source = os.environ if env is None else env
+    env_tok = (source.get("MYPAI_TOKEN_DESKTOP_BRIDGE") or "").strip()
     if env_tok:
         return env_tok
     if source.get("SANDBOX") or source.get("SANDBOX_NAME"):
@@ -351,7 +345,7 @@ def resolve_gateway_token(*, env: Mapping[str, str] | None = None) -> str:
         return ""
     try:
         proc = subprocess.run(
-            [sctl, "secret", "get", DEFAULT_GATEWAY_TOKEN_KPXC_URI],
+            [sctl, "secret", "get", DEFAULT_DESKTOP_BRIDGE_TOKEN_KPXC_URI],
             capture_output=True,
             text=True,
             timeout=5.0,

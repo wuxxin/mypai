@@ -21,7 +21,7 @@ Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay
 - `skills/StateLog/Intents/EveningReview.md` — host-owned block-wise 12-question evening mood review ritual (questions/anchors in `USER/CUSTOMIZATIONS/SKILLS/Interview/MoodProtocol.md`).
 - `LIFEOS/TOOLS/ProjectPersona.ts` — host-owned local-only persona projection CLI extracting allowlisted non-PII voice/style headings from `$LIFEOS_DIR/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md` (stripping YAML frontmatter and excluding `Relationship`/TELOS/PII sections) into untracked `0600` `~/.omp/agent/PERSONA.local.md` (consumed strictly by `omp-call --local` non-`--lifeos` interactive runs; never `--cloud` or `--ephemeral`).
 - `LIFEOS/PULSE/lib/pulse-auth.ts` — kernel-isolated Pulse `:31337` authentication (`0600` 32-byte random hex token at `$LIFEOS_DIR/USER/MEMORY/STATE/pulse-auth.token` inside `~/agent-private/lifeos`, constant-time `timingSafeEqual` Bearer / `X-Pulse-Token` / HMAC-SHA256 `HttpOnly; SameSite=Strict` cookie login at `GET/POST /auth/login` + `/auth/logout`, non-PII `/healthz` exemption, `pulseAuthHeaders()` client helper).
-- `LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts` — Linux MyPAI Vigil adapter helpers querying Principal Gateway `GET :22085/v1/mypai` (`mypai.target` 15 units) and read-only `GET :22085/v1/workflows/dags?prefix=lifeos-` (Dagu schedules & latest runs) using `PRINCIPAL_GATEWAY_TOKEN`.
+- `LIFEOS/VIGIL/adapters/lib/MyPaiAdapters.ts` — Linux MyPAI Vigil adapter helpers querying Principal Gateway `GET :22085/v1/mypai` (`mypai.target` 15 units) and read-only `GET :22085/v1/workflows/dags?prefix=lifeos-` (Dagu schedules & latest runs) using `MYPAI_GATEWAY_TOKEN`.
 - `LIFEOS/PULSE/modules/lib/DaguWorkflows.ts` — read-only Pulse Workflows v2 projection for `lifeos-*` Dagu DAGs via Gateway `GET /v1/workflows/dags?prefix=lifeos-` (`inventory`, `summary`, `activity`, `live`, and HTTP `403` read-only write guard).
 - `LIFEOS/TOOLS/BioFeedback.ts` — WellTrack-compatible Body/Pain journal (`$LIFEOS_CWD/USER/STATE/body.jsonl` + derived `body-current.json`, `05:00` day boundary, `0–5` intensity scale with explicit `0 Pain-Free` distinct from no entry, all 43 canonical front/back `body_part` IDs, lossless `export-welltrack`) and on-demand A2UI `a2ui/0.8` `principal-ask` check-in CLI (`checkin`) that delegates Mind/Mood (`-3..+3`, no zero) strictly to `State.ts`.
 - `skills/BioFeedback/SKILL.md` — host-owned `(Bio)-Feedback` LifeOS skill documenting unified Mind/Mood + WellTrack Body/Pain capture, English UI labels, and A2UI check-in triggers.
@@ -67,9 +67,9 @@ Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay
 
 - `LIFEOS/TOOLS/SessionTree.ts` — rebased onto v10.0.311.1 (which absorbed Linux `ps` support upstream); retains only `PI_SESSION_ID` env-tag matching, `omp` harness matching in `selfChain`/`claudePidFor`, and `agent/sessions` transcript probing.
 - `LIFEOS/VIGIL/adapters/running.ts` — rebased onto v10.0.311.1 (`REPLAY`, `RexPane`, `TurnVerdict`); treats absent `STATE_DIR` as an empty read on hosts without an active SessionTree writer.
-- `LIFEOS/VIGIL/adapters/services.ts` — rebased onto v10.0.311.1; 3-line Linux hook-in delegating to `lib/MyPaiAdapters.ts` (`GET :22085/v1/mypai`) when `PRINCIPAL_GATEWAY_TOKEN` is set.
-- `LIFEOS/VIGIL/adapters/services_exit.ts` — rebased onto v10.0.311.1; 3-line Linux hook-in delegating to `lib/MyPaiAdapters.ts` (`GET :22085/v1/mypai`) when `PRINCIPAL_GATEWAY_TOKEN` is set.
-- `LIFEOS/VIGIL/adapters/workflows.ts` — rebased onto v10.0.311.1; 3-line hook-in merging `lib/MyPaiAdapters.ts` (`GET :22085/v1/workflows/dags?prefix=lifeos-`) into the Vigil workflow snapshot when `PRINCIPAL_GATEWAY_TOKEN` is set.
+- `LIFEOS/VIGIL/adapters/services.ts` — rebased onto v10.0.311.1; 3-line Linux hook-in delegating to `lib/MyPaiAdapters.ts` (`GET :22085/v1/mypai`) when `MYPAI_GATEWAY_TOKEN` is set.
+- `LIFEOS/VIGIL/adapters/services_exit.ts` — rebased onto v10.0.311.1; 3-line Linux hook-in delegating to `lib/MyPaiAdapters.ts` (`GET :22085/v1/mypai`) when `MYPAI_GATEWAY_TOKEN` is set.
+- `LIFEOS/VIGIL/adapters/workflows.ts` — rebased onto v10.0.311.1; 3-line hook-in merging `lib/MyPaiAdapters.ts` (`GET :22085/v1/workflows/dags?prefix=lifeos-`) into the Vigil workflow snapshot when `MYPAI_GATEWAY_TOKEN` is set.
 - *Retired VIGIL adapters on this Linux/omp install (unshadowed stock):* `achilles.ts`, `jobs.ts`, `overage.ts`, `socrates.ts`, `work.ts`, `workers.ts` have no active producers on this install and are kept stock rather than carrying comment-only shadow forks.
 
 ### Security, Evals, Diagnostics, TELOS, Rules & Installer (8 shadowed stock files)
@@ -115,7 +115,7 @@ Behavior suites live in `tests/`: `make bridge-test` runs all 9 hermetic overlay
 5. **Security Hardening (`SecretCanary.ts`, `EventLogger` redaction fixes, `MEMORY/STATVS/` gitignore `#2625`, `BashRewrite.hook.ts` fast-scan refusal):**
    - **Adopt:** `BashRewrite.hook.ts`'s `permissionDecision: "deny"` for slow recursive `grep`/`find` works natively via `OmpHooksBridge.ts`; `MEMORY/STATVS/` is now excluded in `DataHomeGitignore.ts` so gitleaks pre-commit stays green; `SecretCanary.ts` can be scheduled periodically to verify zero secret leakage across doors.
 6. **Defer / Skip (Not applicable to this single-host local Linux/omp setup):**
-   - `FLEET` / Skiff remote macOS VMs, `RELAY` iMessage/Linq worker, ElevenLabs cloud TTS (replaced by local `:21080` Kokoro via `local-speech.ts`), `Fal` hosted media skill (MyPAI prefers local `:21080` media via `local-tools-mcp`), and `SubagentRules.hook.ts` / `BashRewrite` `updatedInput` (accepted `omp` bridge gaps; covered by `omp` agent definitions and `LIFEOS_OMP_APPEND_SYSTEM.md`).
+   - `FLEET` / Skiff remote macOS VMs, `RELAY` iMessage/Linq worker, ElevenLabs cloud TTS (replaced by local `:21080` Kokoro via `local-speech.ts`), `Fal` hosted media skill (MyPAI prefers local `:21080` media via `mypai-mcp`), and `SubagentRules.hook.ts` / `BashRewrite` `updatedInput` (accepted `omp` bridge gaps; covered by `omp` agent definitions and `LIFEOS_OMP_APPEND_SYSTEM.md`).
 
 ---
 

@@ -31,10 +31,8 @@ from mypai.defaults import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     DEFAULT_ROUTER_BASE_URL,
-    default_desktop_bridge_socket,
     default_lifeos_cwd,
     default_lifeos_dir,
-    default_xdg_state_home,
     normalize_router_base_url,
     resolve_gateway_token,
 )
@@ -466,53 +464,25 @@ class _BackgroundAsyncLoop:
             thread.join(timeout=2.0)
 
 
-def _candidate_callback_token_paths() -> list[Path]:
-    paths: list[Path] = []
-    env_path = os.environ.get("MYPAI_BRIDGE_CALLBACK_TOKEN_PATH", "").strip()
-    if env_path:
-        paths.append(Path(env_path).expanduser())
-    paths.append(default_desktop_bridge_socket().parent / "callback.token")
-    paths.append(default_xdg_state_home() / "mypai" / "desktop-bridge" / "callback.token")
-    return paths
-
-
 def resolve_attention_token(
     explicit_token: str = "",
     *,
-    callback_token_paths: list[Path] | None = None,
     allow_kpxc_fallback: bool = True,
 ) -> str:
-    """Resolve Gateway auth token: explicit arg > host callback.token > env var > host kpxc.
-
-    Prefers the host-only ``0600`` desktop-bridge ``callback.token`` over
-    ``PRINCIPAL_GATEWAY_TOKEN`` because bridge-only routes (``/v1/approvals/{id}/resolve``,
-    ``/v1/asks/{id}/answer``, ``/v1/ui/tickets``) reject the general agent token
-    with HTTP 403.
-    """
+    """Resolve Gateway auth token: explicit arg > MYPAI_TOKEN_DESKTOP_BRIDGE > MYPAI_GATEWAY_TOKEN > host kpxc."""
     cleaned = explicit_token.strip()
     if cleaned:
         return cleaned
 
-    candidates = (
-        callback_token_paths
-        if callback_token_paths is not None
-        else _candidate_callback_token_paths()
-    )
-    for path in candidates:
-        try:
-            if path.is_file():
-                tok = path.read_text(encoding="utf-8").strip()
-                if tok:
-                    return tok
-        except OSError:
-            continue
-
-    env_tok = os.environ.get("PRINCIPAL_GATEWAY_TOKEN", "").strip()
-    if env_tok:
-        return env_tok
+    for key in ("MYPAI_TOKEN_DESKTOP_BRIDGE", "MYPAI_GATEWAY_TOKEN"):
+        env_tok = os.environ.get(key, "").strip()
+        if env_tok:
+            return env_tok
 
     if allow_kpxc_fallback:
-        return resolve_gateway_token()
+        from mypai.defaults import resolve_desktop_bridge_host_token
+
+        return resolve_desktop_bridge_host_token() or resolve_gateway_token()
     return ""
 
 
@@ -840,7 +810,7 @@ class AttentionController:
     def _capture_env(self) -> dict[str, str]:
         env = dict(os.environ)
         if self._token:
-            env["PRINCIPAL_GATEWAY_TOKEN"] = self._token
+            env["MYPAI_GATEWAY_TOKEN"] = self._token
         src_dir = str(Path(__file__).resolve().parent.parent.parent)
         existing_py = env.get("PYTHONPATH", "")
         if src_dir not in existing_py.split(os.pathsep):
@@ -1057,10 +1027,10 @@ class AttentionController:
         env["PRINCIPAL_GATEWAY_URL"] = self._gateway_url
         env.setdefault("LIFEOS_DIR", str(lifeos_dir))
         env.setdefault("LIFEOS_CWD", str(default_lifeos_cwd()))
-        if not env.get("PRINCIPAL_GATEWAY_TOKEN"):
+        if not env.get("MYPAI_GATEWAY_TOKEN"):
             tok = resolve_gateway_token()
             if tok:
-                env["PRINCIPAL_GATEWAY_TOKEN"] = tok
+                env["MYPAI_GATEWAY_TOKEN"] = tok
 
         try:
             subprocess.Popen(
