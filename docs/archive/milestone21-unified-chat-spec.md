@@ -187,27 +187,27 @@ Editable `.figcraft` and `.json` sources live in `scratch/phase21-wireframes/` (
 
 ### 5.1 Fullscreen 50/50 Split (Dark & Light)
 
-![Unified Chat Fullscreen 50/50 — Dark](images/phase21/01-unified-chat-fullscreen-dark.png)
+![Unified Chat Fullscreen 50/50 — Dark](../images/phase21/01-unified-chat-fullscreen-dark.png)
 
-![Unified Chat Fullscreen 50/50 — Light](images/phase21/02-unified-chat-fullscreen-light.png)
+![Unified Chat Fullscreen 50/50 — Light](../images/phase21/02-unified-chat-fullscreen-light.png)
 
 ### 5.2 Half-Screen Dual States (Tools/Thinking + Fused `/` Shelf vs `Alt+S` Actionable Rotation — Dark & Light)
 
-![Unified Chat Half-Screen Dual States — Dark](images/phase21/03-unified-chat-halfscreen-dark.png)
+![Unified Chat Half-Screen Dual States — Dark](../images/phase21/03-unified-chat-halfscreen-dark.png)
 
-![Unified Chat Half-Screen Dual States — Light](images/phase21/04-unified-chat-halfscreen-light.png)
+![Unified Chat Half-Screen Dual States — Light](../images/phase21/04-unified-chat-halfscreen-light.png)
 
 ### 5.3 GNOME 51 Full-Width Square-Corner Quake Dropdown & Top-Bar LED/Badge (Dark & Light)
 
-![GNOME 51 Quake Dropdown — Dark](images/phase21/05-gnome-quake-dropdown-dark.png)
+![GNOME 51 Quake Dropdown — Dark](../images/phase21/05-gnome-quake-dropdown-dark.png)
 
-![GNOME 51 Quake Dropdown — Light](images/phase21/06-gnome-quake-dropdown-light.png)
+![GNOME 51 Quake Dropdown — Light](../images/phase21/06-gnome-quake-dropdown-light.png)
 
 ### 5.4 Plan/Verify Diff & Proofs Overlay, Long Question Form, Decision History & Media Tray (Dark & Light)
 
-![Review Overlays, Decision History & Media Tray — Dark](images/phase21/07-overlays-and-history-dark.png)
+![Review Overlays, Decision History & Media Tray — Dark](../images/phase21/07-overlays-and-history-dark.png)
 
-![Review Overlays, Decision History & Media Tray — Light](images/phase21/08-overlays-and-history-light.png)
+![Review Overlays, Decision History & Media Tray — Light](../images/phase21/08-overlays-and-history-light.png)
 
 ---
 
@@ -258,19 +258,19 @@ Because Signal provides **neutral chat bubbles**, **at most one emoji reaction p
 
 ### 8.1 Signal Board 1 — `/update` Digest, `/approve` Stepper, `/askme` & Standalone `IN-` (Dark & Light)
 
-![Signal Board 1 Triage & Inbound Media — Dark](images/phase21/09-signal-triage-and-reviews-dark.png)
+![Signal Board 1 Triage & Inbound Media — Dark](../images/phase21/09-signal-triage-and-reviews-dark.png)
 
-![Signal Board 1 Triage & Inbound Media — Light](images/phase21/10-signal-triage-and-reviews-light.png)
+![Signal Board 1 Triage & Inbound Media — Light](../images/phase21/10-signal-triage-and-reviews-light.png)
 
 ### 8.2 Signal Board 2 — Starters (`>2h` Fallback), Actionable Reactions, Live Steer & Private Guide (Dark & Light)
 
-![Signal Board 2 Starters & Continuity — Dark](images/phase21/11-signal-starters-and-continuity-dark.png)
+![Signal Board 2 Starters & Continuity — Dark](../images/phase21/11-signal-starters-and-continuity-dark.png)
 
-![Signal Board 2 Starters & Continuity — Light](images/phase21/12-signal-starters-and-continuity-light.png)
+![Signal Board 2 Starters & Continuity — Light](../images/phase21/12-signal-starters-and-continuity-light.png)
 
 ### 8.3 Signal Board 3 — Honest Signal Rendering: Work Board Plan/Verify, Multi-Select + Notes & Voice Feedback (Dark & Light)
 
-![Signal Board 3 Board Approvals & Multi-Select — Dark](images/phase21/13-signal-board-and-selections-dark.png)
+![Signal Board 3 Board Approvals & Multi-Select — Dark](../images/phase21/13-signal-board-and-selections-dark.png)
 
-![Signal Board 3 Board Approvals & Multi-Select — Light](images/phase21/14-signal-board-and-selections-light.png)
+![Signal Board 3 Board Approvals & Multi-Select — Light](../images/phase21/14-signal-board-and-selections-light.png)
 

@@ -1,52 +1,69 @@
 # MyPAI Architecture
 
-Authoritative overview of **MyPAI** on bare-metal Arch Linux / Manjaro / CachyOS (x86_64, AMD RX 7900 XTX 24 GiB dGPU + Radeon iGPU, 117 GiB host RAM). Focused subsystem contracts live in [Gateway & Work Board](gateway-and-board.md), [MCP Spine & Execution Tiers](mcp-and-tiers.md), [Local Inference](inference.md), [Runtime & LifeOS](runtime-and-lifeos.md), and [Sandbox & Topology](sandbox-and-topology.md).
+Authoritative overview of **MyPAI** on bare-metal Arch Linux / Manjaro / CachyOS (x86_64, AMD RX 7900 XTX 24 GiB dGPU + Radeon iGPU, 117 GiB host RAM). Focused subsystem contracts live in [Gateway & Work Board](gateway-and-board.md), [Unified MCP & Execution Tiers](mcp-and-tiers.md), [Local Inference](inference.md), [Runtime & LifeOS](runtime-and-lifeos.md), and [Sandbox & Topology](sandbox-and-topology.md).
 
 ---
 
 ## 1. Whole-System Integration Flow
 
-The principal interacts through Signal, WebUI (`:22085/ui`), TTY (`principal-chat`), and GNOME Desktop. Every control path in `mypai-gateway` is deterministic (`0` LLM) until explicitly routed to a chat session or judge. Scheduled and multi-step work runs on Dagu; all private personal data stays on local inference.
+The Principal interacts through **Whole-WebUI 50/50 (`:22085/ui`)**, the **`<30 ms` GNOME 51 Quake Dropdown (`mypai-dropdown`)**, and the **Signal Companion (`:20888`)**. All agent control-plane traffic routes through **one role-gated `mypai` MCP (`bin/mypai-mcp`)** into **`mypai-gateway` (`:22085`)**, which owns the persistent `daemon.sock` peer mesh, single-origin UI-cookie proxies (`/pulse/*`, `/dagu/*`), Work Board, `DecisionEngine`, and 2-year weekly rollups.
 
 ```mermaid
-flowchart TD
-    P["Principal (Signal · WebUI · TTY · GNOME)"]
-    HB["Host Bridges (desktop-bridge · dbus-secrets-proxy)"]
-    GW["mypai-gateway (:22085)"]
-    PG[("PostgreSQL 18 (:5432)")]
-    INF["local-router (:21080) + GPU/iGPU/CPU Backends"]
-    LIFE["LifeOS + omp (Local Private Mount)"]
-    DAG["Dagu v2.31.1 (:22080, 7 queues, 23 DAGs)"]
-    CLD["Cloud Lane (agy / Antigravity, No Private Mount)"]
-
-    P <--> GW
-    P <--> HB
-    HB <--> GW
-    GW <--> PG
-    GW --> INF
-    GW <--> LIFE
-    GW <--> DAG
-    DAG --> LIFE
-    DAG --> CLD
-    LIFE --> INF
+flowchart LR
+    Agents["Harnesses & Workers<br/>(Role-Bound Token)"] --> MCP["bin/mypai-mcp<br/>(Single Role-Gated MCP)"]
+    P["Principal Surfaces<br/>(WebUI · Quake · Signal)"] <--> GW["mypai-gateway :22085"]
+    MCP --> GW
+    GW --> Dagu["Dagu v2.32.1 :22080<br/>(/dagu/* & 25 DAGs)"]
+    GW --> Pulse["Pulse :31337<br/>(/pulse/* cookie-only)"]
+    GW --> Router["local-router :21080<br/>(GPU/iGPU/CPU + xberg)"]
+    GW --> Mesh["omp daemon.sock<br/>(Gateway-Owned Mesh)"]
+    GW --> Bridge["mypai-desktop-bridge<br/>(MPRIS, Audio, Priv Exec)"]
 ```
 
 ---
 
 ## 2. Design Pillars
 
-1. **Lean control-plane RAM (`~170–220 MiB`).** Strata keeps the `qwen3.8-flash-next` MoE in RAM and page cache. No Docker, no JVM, no duplicate databases. Named chat sessions wake on demand (`0 MiB` `omp` RAM when idle).
-2. **Strict single-slot dGPU + iGPU/CPU offload.** `local-router` (`:21080`) fronts dGPU Strata (`:20080`, `concurrency=1`), while iGPU `Vulkan0` (`ROCR_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=""`) hosts `local-tiny` (`:20081`), `local-embedding` (`:20082`), and `local-fim` (`:20083`, `f16` KV), and CPU (`OMP_WAIT_POLICY=PASSIVE`) runs `sherpa-onnx` STT (`:20090`) and `kokoro-onnx` TTS (`:20095`). Lightweight LifeOS hooks (`PromptProcessing.hook.ts`, lightweight `MicroIntegrity.hook.ts`) route to `tiny` so they never stall dGPU chat turns.
-3. **Four deny-by-default sandboxes + two host helpers (`sandbox-ctl` v2).** `mypai.yml`, `signal.yml`, `syncthing.yml`, and `local-inference.yml` enforce `network: true` only, `xdg_runtime: false` on daemons, and `protect_proc: invisible`. Only `mypai-desktop-bridge` and `mypai-dbus-secrets-proxy` run unsandboxed on the host.
-4. **Deterministic gateway first.** Reactions, swipe-replies, unified slash commands (`src/mypai/gateway/slash_commands.py`), polls, attachments, and read-only PIM projections execute in Python + PostgreSQL without waking an LLM.
-5. **Four-server MCP spine, zero recursion.** `principal`, `peers`, `workflow`, and `local-tools` map 1:1 to control-plane services. Ephemeral workers expose only `local-tools`.
-6. **Dagu owns time and splits local vs. cloud.** All cron and multi-step workflows run across 7 queues and 23 DAGs on Dagu (`mypai-dagu` coordinator/cloud + `mypai-dagu-local` `tier=exec` + `mypai-dagu-cron` `tier=cron`). Least-privilege PIM credentials stay scoped strictly to `pim-sync-local.yaml`, never globally in `base.yaml`.
-7. **Kernel-enforced privacy firewall.** `~/agent-private/lifeos` (`USER`, `MEMORY`, `PIM`, `WORK`) is excluded from `general.mounts` and unmounted in cloud harnesses (`antigravity-gui`, `headless-agy`, `mypai-dagu`) and plain `omp`.
-8. **Single source of truth & dual-mode packaging.** Every config, prompt, pricing table (`config/pricing.yml`), manifest, and DAG has one canonical home in the repo. Dev-repo mode (`LAUNCHER_INSTALL_SOURCE`) installs derived copies under `~/.local/` and `~/.config/`; AUR `mypai-git` consumes `/usr/bin/*`, `/usr/lib/python*/site-packages/mypai/`, and `/usr/share/mypai/*` cleanly.
+1. **Lean, user-owned `systemd --user` stack (`~170–220 MiB` control plane).** No Docker, no JVM, no UID remapping friction — all project files stay normal user-owned files for effortless human + agent co-editing while mount namespaces strictly hide real `$HOME`, tokens, and KeePassXC secrets. Named chat sessions wake on demand (`0 MiB` `omp` RAM in `standby`).
+2. **Strict single-slot dGPU + iGPU/CPU offload.** `local-router` (`:21080`) fronts dGPU `Strata v0.2.44` (`:20080`, `concurrency=1`), while iGPU `Vulkan0` (`ROCR_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=""`) hosts `local-tiny` (`:20081`), `local-embedding` (`:20082`), and `local-fim` (`:20083`, `f16` KV), and CPU (`OMP_WAIT_POLICY=PASSIVE`) runs `sherpa-onnx` STT (`:20090`) and `kokoro-onnx` TTS (`:20095`). Lightweight LifeOS hooks (`PromptProcessing.hook.ts`, `MicroIntegrity.hook.ts`) route to `tiny` so they never stall dGPU chat turns.
+3. **Four deny-by-default sandboxes + three host helpers (`sandbox-ctl` v2).** `mypai.yml`, `signal.yml`, `syncthing.yml`, and `local-inference.yml` enforce `network: true` only, `xdg_runtime: false` on daemons, and `protect_proc: invisible`. Only `mypai-desktop-bridge`, `mypai-dropdown`, and `mypai-dbus-secrets-proxy` run unsandboxed on the host.
+4. **Deterministic gateway first & channel-unified UX.** Signal reactions, `✓✓` read receipts, `1,2,4 <note>` multi-select swipe-replies, Priority-0 `xxx` stop, 19 unified slash commands (`slash_commands.py`), and read-only PIM/Bio-Feedback projections execute in Python + PostgreSQL without waking an LLM.
+5. **Single role-gated `mypai` MCP + 6 cryptographically role-bound tokens.** `bin/mypai-mcp` calls `GET /v1/mcp/capabilities` using the sandbox's single `MYPAI_GATEWAY_TOKEN`; Gateway derives caller role strictly via constant-time SHA-256 lookup (zero spoofable role headers) and caps ephemeral workers (`AGY_EPHEMERAL=1` / `omp-call --ephemeral`) to 9 minimal tools.
+6. **Dagu `v2.32.1` owns time & strictly 2 persistent worker classes.** All cron and multi-step workflows run across 7 queues and 25 DAGs (`mypai-dagu` cloud coordinator vs. `mypai-dagu-local` / `mypai-dagu-cron` local private workers). Neither persistent worker class ever holds KeePassXC access or high-privilege secrets; privileged actions delegate dynamically to transient `mypai-priv-<uuid>.service` units.
+7. **Kernel-enforced privacy firewall.** `~/agent-private/lifeos` (`USER`, `MEMORY`, `PIM`, `WORK`) is excluded from `general.mounts` and kernel-unmounted in cloud harnesses (`antigravity-gui`, `headless-agy`, `mypai-dagu`) and plain `omp`. `session:agy-ops` remains explicitly disabled (`enabled: false`) inside `lifeos`-mounted `mypai-gateway` until hosted in a dedicated non-private sandbox.
+8. **Single source of truth & dual-mode packaging.** Every config, prompt, pricing table (`config/pricing.yml`), capability profile (`src/mypai/privileged_profiles.py`), manifest, and DAG has one canonical home in the repo. Dev-repo mode (`LAUNCHER_INSTALL_SOURCE`) installs derived copies under `~/.local/` and `~/.config/`; AUR `mypai-git` consumes `/usr/bin/*`, `/usr/lib/python*/site-packages/mypai/`, and `/usr/share/mypai/*` cleanly.
 
 ---
 
-## 3. Local-vs-Cloud Privacy Firewall
+## 3. Six Role-Bound Tokens & Secret Birth-to-Erasure Lifecycle
+
+Shared bearer tokens and spoofable role headers are permanently eliminated. Every caller carries only its single role-scoped `MYPAI_GATEWAY_TOKEN`; Gateway validates it via constant-time lookup against SHA-256 digests in `principal_role_tokens` (`src/mypai/gateway/role_auth.py`), and `sanitize_child_gateway_env()` strips `MYPAI_TOKEN_*` from spawned child processes:
+
+| Token Identity | Assigned To | `principal_verified` | Capabilities |
+| :--- | :--- | :---: | :--- |
+| `token:admin` | `antigravity-gui`, interactive `local-lifeos` / `omp` | `false` | Full 35-tool `mypai` MCP + `POST /v1/system/{upgrade,restart}` (always `HIGH-RISK` Principal-approved) |
+| `token:coordinator` | `session:principal-chat` | `false` | 33 tools: manage peers, workflows, board, devices, media/MPRIS, privileged-run requests; zero `/v1/system/*` |
+| `token:peer` | `session:lifeos-ops`, standard workers | `false` | 27 tools: inform/ask/approval, board, media, read-peers, non-admin DAG execute; cannot start/stop peers or request system ops |
+| `token:limited` | `AGY_EPHEMERAL=1`, `omp-call --ephemeral` | `false` | 9 tools: minimal inform/ask/health/media only; zero workflow or peer mutations |
+| `token:dagu-internal` | `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron` | `false` | `/internal/board/*` Proof-of-Dispatch callbacks and `POST /internal/privileged/run` |
+| `token:desktop-bridge` | Host `mypai-desktop-bridge` & `mypai-dropdown` ticket mint | **`true`** | Sole Bearer identity with `principal_verified=true`: mints single-use `/v1/ui/tickets`, resolves approvals/asks, posts desktop/mobile presence, executes approved host ops |
+
+### Two Secret Classes & Host-Brokered Privileged Ephemeral Workers
+
+- **At rest (sole disk copy):** Encrypted inside host KeePassXC (`.kdbx`). Zero secrets live in git, Dagu YAML, Postgres, or `~/.local/sandbox/*`.
+- **Class 1 — Routine Service Secrets:** Role-bound tokens, Gateway UI password, Dagu Basic Auth, and local-only `PIM_*_PASSWORD` resolve on boot into `0600` RAM-only `tmpfs` (`%t/sandbox-ctl/<unit>.env`), bind-mounted read-only into only the owning unit and erased on shutdown.
+- **Class 2 — High-Privilege / Ad-Hoc Secrets (`sandbox-ctl run --secret`):** Write-scoped `GH_TOKEN`, SSH signing/push keys, or external write credentials **never** live in `%t/sandbox-ctl/*.env`, Gateway RAM, or persistent Dagu workers:
+
+  1. Agent (`mypai` MCP `privileged_run`) or Dagu step (`token:dagu-internal`) calls `POST /{v1,internal}/privileged/run` naming a pre-declared capability profile from `src/mypai/privileged_profiles.py` (`git-push`, `gh-pr-merge`, `web-task`) plus arguments (never arbitrary `kpxc://` URIs).
+  2. Gateway validates policy, runs preflight, computes a canonical SHA-256 TOCTOU digest of `{profile, args, secret_keys}`, and raises a **`HIGH-RISK` (`cc_both` Desktop + Signal) Principal approval**.
+  3. On approval, Gateway sends proof + digest over `desktop-bridge.sock` to host `mypai-desktop-bridge`.
+  4. `mypai-desktop-bridge` verifies the digest and runs `sandbox-ctl run --secret KEY=kpxc://...`, passing secrets strictly in memory via valueless `systemd-run --user --setenv=KEY` (`ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`).
+  5. Transient unit `mypai-priv-<uuid>.service` executes the single command and returns secret-scrubbed output.
+  6. Upon exit, Linux destroys the transient cgroup, private `/tmp`, and environment memory pages immediately.
+
+---
+
+## 4. Local-vs-Cloud Privacy Firewall
 
 ```mermaid
 flowchart LR
@@ -55,7 +72,7 @@ flowchart LR
     SHRD["~/agent-shared · /data/download · ~/public"]
     CBOX["Cloud / Plain (antigravity · agy-call · dagu cloud · omp)"]
     GW["mypai-gateway (:22085)"]
-    PEER["peers-mcp (session:lifeos-ops privacy airlock)"]
+    MCP["mypai MCP (session:lifeos-ops airlock)"]
     RTR["local-router (:21080)"]
 
     PRIV -. "kernel mount" .-> LBOX
@@ -63,21 +80,21 @@ flowchart LR
     SHRD --> CBOX
     LBOX --> RTR
     LBOX <--> GW
-    CBOX -. "delegated query only" .-> PEER
-    PEER --> LBOX
+    CBOX -. "delegated query only" .-> MCP
+    MCP --> GW
 ```
 
 - **Kernel mount isolation (Real boundary):** `private: [lifeos]` mounts **only** in `profiles.local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, and `mypai-dagu-cron`. `omp-call --cloud --lifeos` fails immediately at argument parsing.
 - **Dagu coordinator vs. local workers (Real boundary):** `mypai-dagu` (`dagu start-all` + gRPC coordinator `127.0.0.1:50055`) has zero `lifeos` mount and nulls `LIFEOS_*` env vars while mounting `dbus-secrets.sock` for cloud `agy-call --workflow` steps. Local DAGs declare `worker_selector` (`lane: local, lifeos: "true"`) and dispatch over gRPC to `mypai-dagu-local` (`max-active-runs=1` GPU mutex) or `mypai-dagu-cron` (`max-active-runs=2`, `0`-LLM cron & `ship-serial`).
-- **Cloud ↔ local collaboration (Convention boundary):** Cloud agents collaborate with private LifeOS/PIM workflows strictly by messaging `session:lifeos-ops` via `peers-mcp`, which runs locally and returns sanitized answers without exposing raw private files.
+- **Cloud ↔ local collaboration (Convention + Real boundary):** Cloud agents collaborate with private LifeOS/PIM workflows strictly by messaging `session:lifeos-ops` via unified `mypai` MCP (`send_peer`), which runs locally with serialized single-caller isolation and auto-reset (`>32k` ctx or caller switch). Gateway enforces server-side fail-closed cloud privacy checks on `/v1/workflows/*` and runs `work_redact.py` on non-private Work Board writes.
 
 ---
 
-## 4. Sandbox & Control-Plane Layering
+## 5. Sandbox & Control-Plane Layering
 
 ```mermaid
 flowchart TD
-    HOST["Host Layer (KeePassXC · desktop-bridge · dbus-secrets-proxy)"]
+    HOST["Host Helpers (KeePassXC · desktop-bridge · dropdown · dbus-secrets)"]
     INFSB["local-inference.yml (local-inference.slice)"]
     SIGSB["signal.yml (signal-cli :20888)"]
     SYNSB["syncthing.yml (syncthing :8384)"]
@@ -94,42 +111,52 @@ flowchart TD
     LMOUNT <--> SYNSB
 ```
 
+### Multi-Trust-Zone Audio Matrix
+
+| Zone & Mode | Trigger / Input | Processing & Routing | Status |
+| :--- | :--- | :--- | :---: |
+| **1. Mobile Async (Signal)** | Signal voice note | CPU `sherpa-onnx` STT (`:20090`) → free-text chat, swipe-reply discussion & deny/revision notes | Live |
+| **2. Desktop Async (Paste)** | `Ctrl+Alt+Space` | PipeWire + MPRIS mute → `sherpa-onnx` STT → iGPU `tiny` cleanup → Wayland `Ctrl+V` paste | Live |
+| **3. Desktop Async (Voice Note)** | `Super+Shift+E` | PipeWire + MPRIS mute → `VoiceNoteRouter` (`board \| wish \| note \| chat`, auto-pops Quake on `chat`) | Live |
+| **4. Desktop Realtime Sync** | `Super+Shift+C` / `Alt+E` | Inline `ChatAudioDock` (`WS /ui/voice/realtime` ↔ `:21080/v1/realtime`, Silero VAD + barge-in) | Live (Full talk profiles in M22) |
+| **5. Mobile Flash / Passive Coach** | Watch/phone → Syncthing; `Listen & Coach` | 100% local `VoiceNoteRouter` & Indigo-LED passive coaching | Planned (Milestone 22) |
+
 For full manifest schemas, systemd unit splits, Dagu queue topology, and the Installed-Files SSOT map, see [Sandbox & Host Topology](sandbox-and-topology.md).
 
 ---
 
-## 5. Security Boundary Matrix
+## 6. Security Boundary Matrix
 
 Every boundary is classified as **Real** (kernel- or auth-enforced), **Convention** (policy/prompt), or **Irrelevant** (accepted low risk on `127.0.0.1`):
 
 | Boundary | Kind | Enforcement Mechanism |
 | :--- | :---: | :--- |
-| Host files outside `~/agent-shared`, `/data/download`, `~/public` | **Real** | `sandbox-ctl` bwrap/systemd mounts |
-| `~/agent-private/lifeos` vs. cloud harnesses & plain `omp` | **Real** | Excluded from `general.mounts`; mounted only in `local-lifeos`, `gateway`, `pulse`, `dagu-local`, `dagu-cron` |
-| `~/agent-private/lifeos` vs. Dagu cloud steps | **Real** | `mypai-dagu` has no `lifeos` mount and nulls `LIFEOS_*`; local workers have no `dbus-secrets-proxy` |
-| KeePassXC & write-secret exfiltration | **Real** | RAM-only `%t/sandbox-ctl/*.env`; `GH_TOKEN`/`HF_TOKEN` read-only; `org.freedesktop.Secret.*` filtered via `mypai-dbus-secrets-proxy`; PIM secrets scoped strictly to `pim-sync-local.yaml` |
-| Gateway auth tiers & cookie-only live views | **Real** | `127.0.0.1` bind; Bearer `PRINCIPAL_GATEWAY_TOKEN` on `/v1/*`; `0600` `callback.token` on 6 bridge callbacks (`403` to Bearer); UI cookie + `X-CSRF-Token` + Same-Origin on mutations (incl. `POST /ui/sessions/steer`); cookie-only `401`-on-Bearer on `/ui/sessions/live/*`, `/ui/telemetry/*`, `/ui/pim`, `/ui/biofeedback` |
-| Unified slash-command dispatch | **Real** | Zero `shell=True`; `/system upgrade|restart` stays `HIGH-RISK` approval-gated across every surface; `/steer` validates live steerable peers (`session:*` / `omp` `pid:*`) and audit-logs to `principal_gateway_events` |
-| Hook parentage & error redaction | **Real** | ASCII-sanitized `MYPAI_PARENT_CALL_ID` / `LIFEOS_HOOK_NAME` (`<= 128` chars); `claude-shim` scrubs leaked `MYPAI_CALLER_TYPE=interactive-gui`; `PostToolUseFailure` truncates & redacts secrets |
-| SSOT `config/pricing.yml` & `pricing-check.yaml` | **Real** | `yaml.safe_load`, bounded rates (`0 <= rate <= 1000`); monthly check never auto-overwrites `pricing.yml` — files a `non_private` Work Board `ideas` card on drift |
-| Interactive `agy` `Stop`-hook telemetry | **Real** | `bin/agy-telemetry-hook` reads strictly numeric `PLANNER_RESPONSE` counters from local `transcript.jsonl` (zero prompt/content text); skips `AGY_EPHEMERAL=1` |
-| Host `/system` preflight & upgrade | **Real** | `desktop-bridge.sock` mounted only in `mypai-gateway`; isolated `python3 -I` preflight; SHA-256 `preflight_digest` blocks TOCTOU; mandatory `HIGH-RISK` `cc_both` approval; `X-MyPAI-Peers-Role: admin` |
-| `xdg_runtime: false`, `dbus: false`, `protect_proc: invisible` | **Real** | Enforced across all 4 manifests and verified in CI by `tests/unit/test_sandbox_confinement.py` |
-| MCP recursion prevention | **Real** | `--only-mcp=local-tools` on `omp` workers; `AGY_EPHEMERAL=1` exits `1` in `peers`/`workflow`/`principal` MCPs |
-| Loopback service tokens in interactive agent env | **Irrelevant** | `127.0.0.1`-only tokens required by local MCP subprocesses |
-| Cloud agents editing DAG YAML (`dagu_change`) | **Convention** | Full `workflow-mcp` kept for supervised interactive Antigravity GUI; unattended cloud workers use `AGY_EPHEMERAL=1` |
-| Cloud ↔ local `lifeos` collaboration via `peers-mcp` | **Convention** | Cloud cannot mount private files; delegates sanitized queries to `session:lifeos-ops` |
+| Host files outside `~/agent-shared`, `/data/download`, `~/public` | **Real** | `sandbox-ctl` bwrap/systemd mount namespaces |
+| `~/agent-private/lifeos` vs. cloud harnesses & plain `omp` | **Real** | Excluded from `general.mounts`; mounted only in `local-lifeos`, `gateway`, `pulse`, `dagu-local`, `dagu-cron`; `session:agy-ops` disabled inside `mypai-gateway` |
+| `~/agent-private/lifeos` vs. Dagu cloud steps | **Real** | `mypai-dagu` has no `lifeos` mount and nulls `LIFEOS_*`; local workers have no `dbus-secrets-proxy`; `DAGU_AUTH_BASIC_*` stripped from agent sandboxes |
+| KeePassXC & Class 2 high-privilege secrets | **Real** | Class 1 in RAM-only `%t/sandbox-ctl/*.env`; Class 2 never on disk or persistent workers — injected via `sandbox-ctl run --secret` valueless `--setenv=KEY` into transient `mypai-priv-<uuid>.service` behind SHA-256 TOCTOU + `HIGH-RISK` approval |
+| 6 Role-Bound Gateway Tokens & cookie-only UI/proxies | **Real** | `127.0.0.1` bind; `RoleBearerAuthMiddleware` SHA-256 lookup (`token:{admin,coordinator,peer,limited,dagu-internal,desktop-bridge}`); `principal_verified=true` solely on `token:desktop-bridge`; UI cookie + `X-CSRF-Token` + Same-Origin on mutations; cookie-only `401`-on-Bearer on `/pulse/*`, `/dagu/*`, `/ui/sessions/live/*`, `/ui/telemetry/*`, `/ui/pim`, `/ui/biofeedback` |
+| Quake Dropdown WebView & GNOME Shell extension | **Real** | `mypai-dropdown` uses ephemeral `WebKit.NetworkSession` + single-use `/v1/ui/tickets` (zero Bearer in DOM, loopback-only nav & mic grant); `mypai-dropdown@mypai` receives strictly non-PII LED/count D-Bus state |
+| Unified slash commands & session steering | **Real** | Zero `shell=True`; `/system upgrade\|restart` stays `HIGH-RISK` approval-gated; `POST /ui/sessions/steer` & `/abort` enforce server-computed `steerable` targets and audit-log to `principal_gateway_events` |
+| Work Board write redaction & hook parentage | **Real** | `work_redact.py` strips PII/secrets/private paths on non-private/hybrid cards; ASCII-sanitized `MYPAI_PARENT_CALL_ID` (`<= 128` chars); `PostToolUseFailure` truncates & redacts secrets |
+| SSOT `config/pricing.yml` & `pricing-check.yaml` | **Real** | `yaml.safe_load`, bounded rates (`0 <= rate <= 1000`), SSRF-guarded HTTPS fetches; monthly check never auto-overwrites `pricing.yml` |
+| Interactive `agy` `agy-hook` telemetry | **Real** | `bin/agy-hook` reads strictly numeric `PLANNER_RESPONSE` counters from local `transcript.jsonl` (zero prompt text); skips `AGY_EPHEMERAL=1` |
+| `xdg_runtime: false`, `dbus: false`, `protect_proc: invisible` | **Real** | Enforced across all 4 manifests and verified in CI by `tests/unit/test_sandbox_confinement.py` (`mypai-gateway` keeps `audio: false` & `dbus: false` via `desktop-bridge.sock`) |
+| MCP role gating & recursion prevention | **Real** | Single `bin/mypai-mcp` derives surface strictly from Gateway `GET /v1/mcp/capabilities`; `--only-mcp=mypai` + `token:limited` / `AGY_EPHEMERAL=1` restricts ephemeral workers to 9 safe tools |
+| Loopback service tokens in interactive agent env | **Irrelevant** | Single role-scoped `MYPAI_GATEWAY_TOKEN` on `127.0.0.1` required by `bin/mypai-mcp` |
+| Cloud agents editing DAG YAML (`dagu_change`) | **Convention** | Server-side fail-closed cloud privacy guard blocks `lifeos=true` / private paths; unattended cloud workers run `token:limited` / `AGY_EPHEMERAL=1` |
+| Cloud ↔ local `lifeos` collaboration via `session:lifeos-ops` | **Convention** | Cloud cannot mount private files; delegates sanitized queries to `session:lifeos-ops` with caller-switch auto-reset |
 
 ---
 
-## 6. Component Map
+## 7. Component Map
 
 | Area | Component | Canonical Guide |
 | :--- | :--- | :--- |
-| Daily Use | WebUI, Signal, TTY `principal-chat`, hotkeys, dictation, PIM, `(Bio)-Feedback` | [User Guide](user-guide.md) |
-| Control Plane | `mypai-gateway` (`:22085`), `DecisionEngine`, `HitlBridge`, slash commands, steering, pricing, Work Board, API & SQL | [Gateway & Work Board](gateway-and-board.md) |
-| Agent Interfaces | `local-tools`, `peers`, `principal`, `workflow` MCPs, `PEERS_ROLE` ladder, Tier A/B/C CLIs | [MCP Spine & Execution Tiers](mcp-and-tiers.md) |
-| Local AI | `local-router` (`:21080`), Strata (`:20080`), iGPU (`:20081–:20083`), CPU voice (`:20090/:20095`) | [Local Inference](inference.md) |
-| Runtime | `omp`, `OmpHooksBridge.ts`, `PrincipalIoExtension.ts`, LifeOS overlay | [Runtime & LifeOS](runtime-and-lifeos.md) |
-| Isolation & Host | `sandbox-ctl` v2, 4 manifests, systemd layers, Dagu 7-queue / 23-DAG, ports, SSOT map | [Sandbox & Host Topology](sandbox-and-topology.md) |
-| Verification | Live E2E battery (`Phases 0 → 20`), `local-pim doctor`, runbooks | [Operations](operations.md) |
+| Daily Use | Whole-WebUI 50/50, GNOME 51 Quake Dropdown, Signal Companion, 9-key QWERTZ map, voice, PIM & Bio-Feedback | [User Guide](user-guide.md) |
+| Control Plane | `mypai-gateway` (`:22085`), `RoleBearerAuthMiddleware`, `/pulse/*` & `/dagu/*` proxies, Session Watchdog, `DecisionEngine`, `HitlBridge`, 2y Weekly Rollups, Work Board & SQL | [Gateway & Work Board](gateway-and-board.md) |
+| Agent Interfaces | Single role-gated `mypai` MCP (`bin/mypai-mcp`), 6 role-bound tokens, Tier A/B/C CLIs | [Unified MCP & Execution Tiers](mcp-and-tiers.md) |
+| Local AI | `local-router` (`:21080`), `Strata v0.2.44` (`:20080`), iGPU (`:20081–:20083`), CPU voice (`:20090/:20095`) | [Local Inference](inference.md) |
+| Runtime | `omp v19.8.15`, `OmpHooksBridge.ts`, `SkillCatalogExtension.ts`, `PrincipalIoExtension.ts`, `TranscriptSource` + direct `Inference.ts`, LifeOS overlay | [Runtime & LifeOS](runtime-and-lifeos.md) |
+| Isolation & Host | `sandbox-ctl` v2 (`run --secret`), 4 manifests, systemd layers, Dagu `v2.32.1` 7-queue / 25-DAG, ports, SSOT map | [Sandbox & Host Topology](sandbox-and-topology.md) |
+| Verification | Live E2E battery (`Milestones 0 → 21`), `local-pim doctor`, runbooks | [Operations](operations.md) |

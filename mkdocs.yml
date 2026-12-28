@@ -34,11 +34,11 @@ markdown_extensions:
 nav:
   - Overview: index.md
   - Daily Usage:
-      - User Guide: user-guide.md
+      - User Guide (WebUI, Quake & Signal): user-guide.md
   - System Architecture:
       - Architecture & Security: architecture.md
       - Gateway & Work Board: gateway-and-board.md
-      - MCP Spine & Execution Tiers: mcp-and-tiers.md
+      - Unified MCP & Execution Tiers: mcp-and-tiers.md
       - Local Inference Stack: inference.md
       - OMP Runtime & LifeOS: runtime-and-lifeos.md
       - Sandbox, Topology & Installed Files: sandbox-and-topology.md
@@ -46,30 +46,36 @@ nav:
       - Operations, PIM & E2E Testing: operations.md
       - Core Technologies & Pins: core-technologies.md
       - Naming & Contracts SSOT: naming-and-contracts.md
-      - Phase Design Playbook: phase-playbook.md
+      - Milestone Design Playbook: milestone-playbook.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
-      - Target Architecture & Phase 21/22: target-architecture.md
-      - "Phase 21 (Part 1): Unified Chat Spec": phase21-unified-chat-spec.md
-      - "Phase 21 (Part 2): Whole-WebUI 50/50 Spec": phase21-webui-spec.md
-      - "Phase 21 Change Log (Active)": phase21-changes.md
-  - NotebookLM Intro Pack:
-      - Pack Guide: notebooklm/README.md
-      - Video Overview Prompt: notebooklm/VIDEO_PROMPT.md
-      - "01 · Vision & Daily Experience": notebooklm/01-mypai-vision-and-daily-experience.md
-      - "02 · Architecture & Security": notebooklm/02-architecture-local-vs-cloud-and-security.md
-      - "03 · Inference, Workflows & Arc": notebooklm/03-local-inference-workflows-and-story-arc.md
+  - NotebookLM Packs:
+      - Intro Pack (Round 2):
+          - Pack Guide: notebooklm/README.md
+          - Video Overview Prompt: notebooklm/VIDEO_PROMPT.md
+          - "01 · Vision & Daily Experience": notebooklm/01-mypai-vision-and-daily-experience.md
+          - "02 · Architecture & Security": notebooklm/02-architecture-local-vs-cloud-and-security.md
+          - "03 · Inference, Workflows & Arc": notebooklm/03-local-inference-workflows-and-story-arc.md
+      - Milestone 21 Catch-Up Pack:
+          - Pack Guide: notebooklm/milestone21-catchup/README.md
+          - Video Overview Prompt: notebooklm/milestone21-catchup/VIDEO_PROMPT.md
+          - "01 · Architecture & Security Changes": notebooklm/milestone21-catchup/01-architecture-and-security-changes.md
+          - "02 · Dev-Infra & Bug Fixes": notebooklm/milestone21-catchup/02-dev-infra-and-bug-fixes.md
+          - "03 · User & UX Changes": notebooklm/milestone21-catchup/03-user-and-ux-changes.md
   - Archive:
-      - Phase 20 Design Spec: archive/phase20-design-spec.md
-      - Phase 19 Design Spec: archive/phase19-design-spec.md
-      - Phase 18 Design Spec: archive/phase18-design-spec.md
-      - Phase 17 Design Spec: archive/phase17-design-spec.md
-      - Phase 16 Design Spec: archive/phase16-design-spec.md
-      - Phase 15 Design Spec: archive/phase15-design-spec.md
-      - Phase 14 Design Spec: archive/phase14-design-spec.md
-      - Phase 13 Design Spec: archive/phase13-design-spec.md
-      - Phase 12 Design Spec: archive/phase12-design-spec.md
-      - Phase 11 Design Spec: archive/phase11-design-spec.md
-      - Phase 10 Design Spec: archive/phase10-design-spec.md
-      - Phase 9 Design Spec: archive/phase9-design-spec.md
-      - Phase 8 Design Spec: archive/phase8-design-spec.md
+      - "Milestone 21: Target Architecture": archive/milestone21-target-architecture.md
+      - "Milestone 21 (Part 1): Unified Chat & Signal": archive/milestone21-unified-chat-spec.md
+      - "Milestone 21 (Part 2): Whole-WebUI 50/50": archive/milestone21-webui-spec.md
+      - Milestone 20 Design Spec: archive/phase20-design-spec.md
+      - Milestone 19 Design Spec: archive/phase19-design-spec.md
+      - Milestone 18 Design Spec: archive/phase18-design-spec.md
+      - Milestone 17 Design Spec: archive/phase17-design-spec.md
+      - Milestone 16 Design Spec: archive/phase16-design-spec.md
+      - Milestone 15 Design Spec: archive/phase15-design-spec.md
+      - Milestone 14 Design Spec: archive/phase14-design-spec.md
+      - Milestone 13 Design Spec: archive/phase13-design-spec.md
+      - Milestone 12 Design Spec: archive/phase12-design-spec.md
+      - Milestone 11 Design Spec: archive/phase11-design-spec.md
+      - Milestone 10 Design Spec: archive/phase10-design-spec.md
+      - Milestone 9 Design Spec: archive/phase9-design-spec.md
+      - Milestone 8 Design Spec: archive/phase8-design-spec.md

@@ -1,10 +1,10 @@
 # Operations, Live E2E Battery & Troubleshooting
 
-Operational runbook and cumulative live E2E regression gate (**Phases 0 → 20**) proving MyPAI end-to-end from the Principal's perspective across **Signal**, **GNOME Desktop**, **`:22085/ui`**, **TTY `principal-chat`**, **`omp` / `lifeos`**, and **Antigravity (`agy`)**. Includes the **PIM Activation & `local-pim doctor` Guide** and common troubleshooting recipes.
+Operational runbook and cumulative live E2E regression gate (**Milestones 0 → 21**) proving MyPAI end-to-end from the Principal's perspective across **Whole-WebUI 50/50 (`:22085/ui`)**, **GNOME 51 Quake Dropdown (`mypai-dropdown`)**, **Signal Companion**, **`omp` / `lifeos`**, and **Antigravity (`agy`)**. Includes the **PIM Activation & `local-pim doctor` Guide** and common troubleshooting recipes.
 
 Offline gates run first (`make all && make docs`); this page covers live verification and day-to-day operations.
 
-> **Cumulative regression gate:** Always run the full battery (Parts 0 → 20), not just the area you changed. Ask the Principal to keep a `lifeos` terminal open (Part 3) and be available on Desktop + Signal for Parts 4–20.
+> **Cumulative regression gate:** Always run the full battery (Parts 0 → 21), not just the area you changed. Ask the Principal to keep a `lifeos` terminal open (Part 3) and be available on Desktop + Signal for Parts 4–21.
 
 ---
 
@@ -13,29 +13,29 @@ Offline gates run first (`make all && make docs`); this page covers live verific
 ```mermaid
 sequenceDiagram
     autonumber
-    actor P as Principal (Desktop + Signal + /ui + TTY)
-    participant AG as Antigravity GUI (agy)
-    participant MCP as MCP Spine (4 servers)
+    actor P as Principal (WebUI 50/50 · Quake · Signal)
+    participant AG as Antigravity GUI (token:admin)
+    participant MCP as Single mypai MCP (bin/mypai-mcp)
     participant GW as Gateway :22085
     participant LO as lifeos / principal-chat
-    participant DA as Dagu v2.31.1 :22080
+    participant DA as Dagu v2.32.1 :22080
 
-    AG->>MCP: Parts 1-2 - MCP schemas, dedup, mount isolation
-    AG->>LO: Part 3 - send_peer sync, async, delayed
-    AG->>GW: Part 4 - Inform/Ask/Approval + callback.token 403
-    GW-->>P: Desktop banner, SNI tray, Signal, Voice
-    P->>GW: Parts 5-20 - Unified / commands, /steer, PIM, Board
-    GW->>DA: 7 queues, 23 DAGs (incl. pricing-check, Stage DAGs)
-    DA-->>GW: DecisionEngine, HitlBridge, telemetry + pricing
+    AG->>MCP: Parts 1-2 - /v1/mcp/capabilities, role tokens, mount isolation
+    AG->>LO: Part 3 - GatewayMeshHub send_peer sync, async, delayed
+    AG->>GW: Part 4 - Inform/Ask/Approval + token:desktop-bridge 403
+    GW-->>P: Quake LED, Desktop banner, Signal receipts & reactions
+    P->>GW: Parts 5-21 - 50/50 UI, 19 / commands, Watchdog, Weekly Rollups
+    GW->>DA: 7 queues, 25 DAGs (incl. board-dedup-triage, hillclimb-local)
+    DA-->>GW: DecisionEngine, HitlBridge, telemetry + 2y weekly rollups
 ```
 
 ---
 
 ## Prerequisites
 
-1. **Stack up:** `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-fim.service`, `local-stt.service`, and `local-tts.service`; `:22085/ui` shows all daemon pills green.
-2. **KeePassXC unlocked:** `signal-ctl test` green.
-3. **Antigravity connected:** Started via `antigravity` wrapper (`mypai` sandbox), `mcp_config.json` servers connected (`local-tools`, `peers`, `principal`, `workflow`).
+1. **Stack up:** `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target mypai-desktop-bridge.service mypai-dropdown.service` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-fim.service`, `local-stt.service`, and `local-tts.service`; `Host & Presence` (`Alt+R`) shows all 5 daemon LEDs green.
+2. **GNOME 51 extension & KeePassXC:** `gnome-extensions info mypai-dropdown@mypai` is `ACTIVE`; KeePassXC unlocked and `signal-ctl test` green.
+3. **Antigravity connected:** Started via `antigravity` wrapper (`mypai` sandbox), single `mypai` MCP (`bin/mypai-mcp`) connected with `token:admin` (`35` tools).
 4. **Live peer & desktop:** A terminal `lifeos` (or `omp`) session open; phone with Signal; desktop unlocked.
 
 ---
@@ -45,123 +45,123 @@ sequenceDiagram
 | Check | Command | Expect |
 | :--- | :--- | :--- |
 | Full CI suite | `make all` | green (`format`, `lint`, `typecheck`, `ts-typecheck`, `web-check`, `web-test`, `test`, `bridge-test`) |
+| Isolated Postgres tests | `make test-pg` (`tools/test-pg.sh`) | green against `mypai_gateway_test` (`001`–`017`) |
 | Docs + Mermaid gate | `make docs` | `mkdocs build --strict` 0 warnings + `tests/test_docs_mermaid.py` green (all active Mermaid blocks `<= 9`) |
-| Sandbox & confinement | `pytest tests/unit/test_sandbox_ctl.py tests/unit/test_sandbox_confinement.py tests/unit/test_local_router.py` | green |
-| Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all **23** valid |
+| Sandbox & confinement | `pytest tests/unit/test_sandbox_ctl.py tests/unit/test_sandbox_confinement.py tests/unit/test_sandbox_manifests.py tests/unit/test_local_router.py` | green |
+| Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all **25** valid |
 | LifeOS overlay | `bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check` and `lifeos-overlay.ts --privacy-scan` | `issues=0`, `0 hits` |
 | Shell | `shellcheck bin/*` | clean |
 
 ---
 
-## Cumulative Live E2E Battery (Parts 1 → 20)
+## Cumulative Live E2E Battery (Parts 1 → 21)
 
-### Part 1: MCP Spine & `xberg` Extraction
+### Part 1: Single Role-Gated `mypai` MCP & `xberg` Extraction
 
-1. `local-tools:list_media_models` returns active logical/physical router models (6 tools total in `local-tools-mcp`).
-2. `local-tools:extract_document` extracts clean text/metadata from a local PDF/Office/HTML sample under `~/agent-shared/` with zero cloud calls; bad paths return clean non-HTTP `xberg` errors.
-3. `principal:principal_gateway_health` returns `ok: true`, `db: true`, `sse_connected: true` (`15` tools total, `Literal` enums on `board_list.status`, `board_action.action`, and `gateway_system_*.target`, `metadata`/`action_hash` exposed on `principal_ask_question` and `principal_request_approval`, `ToolError` on invalid `principal_inform`).
-4. `workflow:dagu_read {"target": "dags"}` lists all **23 canonical DAGs** (15 scheduled/on-demand/HITL incl. `morning-brief`, `evening-review`, `pricing-check`, `pim-sync-local`, `hitl-smoke`, and 8 Work Board stage DAGs). Confirm `dagu_read(target="runs")` rejects `name`/`perPage` cleanly per schema hint.
-5. `peers:peers_policy` shows `role="admin"` (`can_talk_to_lifeos: true`, `can_manage_gateway_sessions: true`, `can_signal_external: true`).
+1. `mypai:list_media_models` returns active logical/physical router models; `mypai:extract_document` extracts clean text/metadata from a local sample under `~/agent-shared/` with zero cloud calls.
+2. `mypai:principal_gateway_health` returns `ok: true`, `db: true`, `sse_connected: true`.
+3. `mypai:dagu_read {"target": "dags"}` lists all **25 canonical DAGs** (17 scheduled/on-demand/optimization/HITL incl. `board-dedup-triage`, `hillclimb-local`, `morning-brief`, `evening-review`, `pricing-check`, `pim-sync-local`, `hitl-smoke`, plus 8 Work Board stage DAGs). Confirm `dagu_read(target="runs")` rejects `name`/`perPage` cleanly.
+4. `mypai:peers_policy` reports `role="admin"` (`35` tools via `GET /v1/mcp/capabilities`).
 
-### Part 2: Mesh Visibility, Unified CLIs & Mount Isolation
+### Part 2: Gateway-Owned Mesh Visibility, Aligned CLIs & Mount Isolation
 
-1. `peers:list_peers` shows `antigravity-bridge`, terminal `lifeos`, and `session:principal-chat` / `session:lifeos-ops` (`idle`) with **zero duplicate `interactive-terminal` `pid:<N>` child row** for gateway-managed sessions.
-2. `omp-call --cloud --lifeos -p "test"` fails closed immediately; `omp-call --local --ephemeral`, `omp-call --local --lifeos --ephemeral`, and `agy-call --ephemeral` run cleanly with `MYPAI_PRINCIPAL_ROUTING=0`.
-3. `~/agent-private/lifeos` is **unmounted/absent** in `antigravity-gui`, `headless-agy`, and `mypai-dagu`, and **mounted/readable** in `local-lifeos`, `mypai-dagu-local`, and `mypai-dagu-cron`.
+1. `mypai:list_peers` shows Gateway-owned `daemon.sock` peers (`antigravity-bridge`, terminal `lifeos`, `session:principal-chat`, `session:lifeos-ops`) with **zero duplicate `interactive-terminal` `pid:<N>` child rows** for gateway-managed sessions.
+2. `omp-call --cloud --lifeos -p "test"` fails closed immediately; `omp-call --local --ephemeral`, `omp-call --local --lifeos --ephemeral`, and `agy-call --ephemeral` run cleanly capped to `token:limited` (`9` tools) with `MYPAI_PRINCIPAL_ROUTING=0`.
+3. `~/agent-private/lifeos` is **unmounted/absent** in `antigravity-gui`, `headless-agy`, and `mypai-dagu`, and **mounted/readable** in `local-lifeos`, `mypai-dagu-local`, and `mypai-dagu-cron`. Confirm `session:agy-ops` stays `enabled: false` inside `lifeos`-mounted `mypai-gateway`.
 
 ### Part 3: Antigravity ↔ Terminal `lifeos` Messaging
 
-Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), and 5 s delayed peer-initiated packet delivery — each reports `outcome: "woken"` or equivalent delivered state.
+Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), and 5 s delayed peer-initiated packet delivery — each reports `outcome: "woken"` or equivalent delivered state. Confirm `session:lifeos-ops` resets cleanly between unrelated callers or `>32k` ctx.
 
-### Part 4: Principal Informs, Approvals, Questions, TTS & `callback.token` Boundary
+### Part 4: Principal Informs, Approvals, Questions, TTS & `token:desktop-bridge` Boundary
 
 1. `principal_inform` renders Signal abstract above fold + `||spoiler||`, and clean GNOME two-state banner (Freedesktop symbolic icon, zero color-circle emojis, zero `Inference: <model>` labels).
 2. `principal_inform` with `voice_text` synthesizes DE/EN audio (`:21080/v1/audio/speech`, `kokoro-onnx`) and delivers a playable Signal audio note.
-3. Normal approval resolves once across Desktop, Signal `👍`/`👎`, swipe-reply `y`, `/ok <n>`, and `/no <n>`.
+3. Normal approval resolves once across WebUI/Quake, Desktop banner, Signal `👍`/`👎`, swipe-reply `y`, `/ok <n>`, and `/no <n>`.
 4. `risk=high` enforces `urgency="urgent"`, `cc_both`, rejects bare `y`, and is never auto-approved by `DecisionEngine`.
 5. `principal_ask_question` (single, `allow_multiple`, free-text) round-trips cleanly.
 6. `mode=async` delivers via `callback_url`; `/dnd` queues normal informs quietly without auto-flush on exit.
-7. **Auth boundary:** `PRINCIPAL_GATEWAY_TOKEN` returns **HTTP `403`** on bridge callback routes (`/v1/approvals/<id>/resolve`, `/v1/asks/<id>/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`), while `callback.token` succeeds there and returns `403` on normal `/v1/*` routes.
+7. **Token-role boundary:** `token:admin` / `token:coordinator` / `token:peer` return **HTTP `403`** on `token:desktop-bridge` callback routes (`/v1/approvals/<id>/resolve`, `/v1/asks/<id>/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`), while `token:desktop-bridge` succeeds there (`principal_verified=True`).
 
-### Part 5: Principal Chat, Multimodal & `/system upgrade`
+### Part 5: Unified Chat, Multimodal & `/system upgrade`
 
-1. Signal text turn shows silent read receipt, typing indicator, direct single-turn reply (no unneeded tool churn on `:21080/v1/usage`).
-2. Mid-turn message steers (`👀`); `/queue <msg>` queues follow-up; `/abort` cancels cleanly.
-3. Voice note (`🎵` + `:21080/v1/audio/transcriptions`), image + caption, and Syncthing `~/device/inbox` drop (4 s debounce) all succeed.
-4. `/status` responds deterministically (`0` LLM, ~1–2 s); `/run` lists the 7-queue DAGs.
-5. `/system upgrade mypai` (or `POST /v1/system/upgrade` with `X-MyPAI-Peers-Role: admin`) runs preflight, SHA-256 `preflight_digest`, `HIGH-RISK` approval, detached `mypai-sysop-*` upgrade, and completion inform.
-6. `/close` stores summary (`has_vec=true`) and returns session to `idle` (`0 MiB`); GTK4 `form_bridge.py` dialogs round-trip.
+1. Signal text turn shows `✓✓` read receipt, typing indicator (or single editable `⏳ Working…` on long turns), and direct single-turn reply.
+2. Mid-turn message steers (`👀`); `/queue <msg>` queues follow-up; Priority-0 `xxx` / `/stop` aborts immediately and purges pending queues.
+3. Voice note (`:21080/v1/audio/transcriptions`), image + caption, and Syncthing `~/device/inbox` drop (4 s debounce) all succeed.
+4. `/update` (and `/status`) responds deterministically (`0` LLM); `/run` lists the 7-queue DAGs.
+5. `/system upgrade mypai` (or `POST /v1/system/upgrade` with `token:admin`) runs preflight, SHA-256 `preflight_digest`, `HIGH-RISK` approval, detached `mypai-sysop-*` upgrade, and completion inform.
+6. `/close` stores summary (`has_vec=true`) and returns `session:principal-chat` to `standby` (`0 MiB`).
 
-### Part 6: Scheduled & On-Demand Dagu Workflows
+### Part 6: Scheduled & On-Demand Dagu `v2.32.1` Workflows
 
-1. Run `multimodal-ingest` via `workflow:dagu_execute` (`start`) and watch with `workflow:dagu_watch`; verify clickable `http://127.0.0.1:22080/dagu/...` link.
+1. Run `multimodal-ingest` via `mypai:dagu_execute` (`start`) and watch with `mypai:dagu_watch`; verify clickable `http://127.0.0.1:22085/dagu/...` link.
 2. Verify `cron-local` (`mypai-dagu-cron`) and `exec-local` (`mypai-dagu-local`) never starve behind GPU runs.
 
 ### Part 7: `DecisionEngine`, Routing & Safety Floor
 
-1. `policy-judge` (`tool_agent`, `read,grep,glob` only) returns strict JSON verdicts (`approve`, rule-backed `ask`, `escalate_human`, `escalate_high_risk`), persisting in `decision_audit`.
-2. `risk_level="high"` always bypasses `delegate` mode; `when_presence: [afk, dnd]` fails closed; judge timeout (`30 s`) escalates to Principal.
+1. `policy-judge` (`tool_agent`, `read,grep,glob` only, tightened schema) and `review-judge` (`max_tokens: 8192`, relaxed schema + retry) return strict JSON verdicts (`approve`, rule-backed `ask`, `escalate_human`, `escalate_high_risk`), persisting in `decision_audit`.
+2. `risk_level="high"` always bypasses `delegate` mode; `when_presence: [afk, dnd]` fails closed on `terminal_escalate` and non-high-risk `dagu_hitl`; judge timeout escalates to Principal.
 
 ### Part 8: Services & Suspend/Resume Resilience
 
-1. `systemctl --user restart mypai.target` brings all units `active` and reconnects Signal SSE (`Last-Event-ID`).
-2. After S3 suspend/resume, `*-secrets.service` (`RemainAfterExit=yes`) preserves RAM-only `%t/sandbox-ctl/*.env` and v2 backoff prevents start-limit failures; Strata VRAM reclaims cleanly via `strata-sleep-hook`.
+1. `systemctl --user restart mypai.target` brings all units `active` (zero `stop-sigterm` shutdown kills) and reconnects Signal SSE (`Last-Event-ID`).
+2. After S3 suspend/resume, `*-secrets.service` (`RemainAfterExit=yes`) preserves RAM-only `%t/sandbox-ctl/*.env` and Strata `v0.2.44` reclaims cleanly via `strata-sleep-hook` (`SIGUSR1` `CLEAR_CACHE`).
 
-### Parts 9–15: Dagu `2.31.1`, Confinement, Attention, Voice, SPA & Persona
+### Parts 9–20: Cumulative Infrastructure, Inference, LifeOS, Telemetry, Pricing & PIM
 
-- **Wrappers & `codex-shim`:** `llm-call --local|--cloud --json-schema`, `local-media`, `agy-call --probe` (`<15 s`), `principal-inform --from-dagu`, and `bun ~/.claude/LIFEOS/REVIEW/Review.ts weekly --dry-run` all succeed; retired binaries (`mypai-principal-gateway`, `workflow-{inform,approval}`, `llm-judge`, `principal-mood`, `agy-telemetry-hook`) are absent.
-- **4-manifest confinement & `local-inference`:** `sandbox-ctl render` confirms zero real-`$HOME` config/state mounts; `local-tiny`/`-embedding`/`-fim` keep `0 MiB` dGPU VRAM (`Vulkan0`); `local-stt` (`sherpa-stt-ctl`) and `local-tts` (`kokoro-onnx` DE `df_victoria` / EN `af_heart`, `OMP_WAIT_POLICY=PASSIVE`) run on CPU; `silero_vad.onnx` is active; `WS /ui/voice/realtime` rejects unauthenticated/cross-origin WS upgrades before accept; `bench_fim.py` and `bench_working_spec.py --mode live` stay within [Working Specification](sandbox-and-topology.md#working-specification-performance-envelope).
-- **Attention, GSConnect & capture:** `GET /v1/attention` sorts `(urgency_rank DESC, created_at ASC)`; `POST /v1/unpark` returns `404`; `mypai-attention` opens `<200 ms`; `mypai-capture` invokes portal picker; GSConnect active phone call writes `LIFEOS/RELAY/bridge/call-active` and suppresses `voice_text` TTS (connected-idle shows no false `IN CALL` pill).
-- **Persona & HTTP hooks:** `lifeos-overlay.ts --privacy-scan` returns `0 hits`; `PERSONA.local.md` is `0600` and excluded on `--cloud`/`--ephemeral`/`--workflow`/`--lifeos`; loopback Pulse HTTP hooks (`/hooks/{skill-guard,agent-guard}`) return `200`, reject non-loopback URLs, and increment `:31337/healthz` counters.
-- **AUR `mypai-git`:** `makepkg` + `namcap -i` clean, zero `/usr/bin/{omp,agy,claude,codex}` conflicts, monotonic `vercmp > 0`, isolated venv `make ci` green.
+- **Confinement & `local-inference`:** `sandbox-ctl render` confirms zero real-`$HOME` config/state mounts; `local-tiny`/`-embedding`/`-fim` keep `0 MiB` dGPU VRAM (`Vulkan0`); `local-stt` (`sherpa-onnx`) and `local-tts` (`kokoro-onnx` DE `df_victoria` / EN `af_heart`, `OMP_WAIT_POLICY=PASSIVE`) run on CPU; `silero_vad.onnx` active; `WS /ui/voice/realtime` enforces cookie + CSWSH `Origin` before accept; `bench_fim.py` and `bench_working_spec.py --mode live` stay within [Working Specification](sandbox-and-topology.md#working-specification-performance-envelope).
+- **Hooks, Persona & Overlay:** `PromptProcessing.hook.ts` and `MicroIntegrity.hook.ts` run on iGPU `tiny` (`<3 s`); `OmpHooksBridge.ts` captures real redacted `PostToolUseFailure` errors, appends native `grep`/`glob` hints, defaults `LIFEOS_FOLLOWUP_MODEL=off`, and honors `ctx.getApprovalMode()`; `lifeos-overlay.ts --privacy-scan` returns `0 hits`; `PERSONA.local.md` is `0600` and `--local`-only; Pulse HTTP hooks (`/hooks/{skill-guard,agent-guard}`) return `200`; `SkillCatalogExtension.ts` hides cold skills (`find_skills <2 ms`); `agy-hook` tracks `CL-<conversation_id>` with zero prompt reads.
+- **Work Board, `HitlBridge`, Telemetry & Pricing:** `hitl-smoke.yaml` push-back rewinds with `expectedIteration`; `board_merge` returns `409` on `private_required -> non_private`; `diff.html` returns `403` on escaping paths; `verify-local` runs `Review.ts proofs` cleanly; `build-cloud` uses idempotent `_ensure_build_worktree()` + heartbeats; `GET /ui/telemetry/summary?range=7d` returns `$0.00` local/`agy` `cost_usd`, read-time `api_equiv_usd`, `(unreported)` legacy models, and `pricing_meta` from SSOT `config/pricing.yml`; `pricing-check.yaml` runs read-only.
+- **PIM & Bio-Feedback:** `local-pim doctor --json` passes green (zero secret echo); `pim-sync-local` writes live `$LIFEOS_CWD/PIM/state/latest.json` with DAG-scoped secrets (`--skip-missing-secrets`); `GET /v1/pim/summary` exposes non-PII `degraded`/`error_sources`; `in_meeting_quiet_presence` filters cancelled/free events and clears stale meeting state; `GET /ui/pim` & `GET /ui/biofeedback` return `401` on Bearer; `/v1/mood*` returns `404`.
+- **AUR `mypai-git`:** `makepkg` + `namcap -i` clean, zero `/usr/bin/{omp,agy,codex}` conflicts, monotonic `vercmp > 0`, isolated venv `make ci` green.
 
-### Parts 16–19: `agy-hook`, Path A HITL, Redesign, Wish-Queue, `VoiceNoteRouter`, `(Bio)-Feedback` & `SkillCatalogExtension`
+---
 
-- **Auth & retired routes:** `GET /ui/sessions/live/rpc/lifeos-ops`, `GET /ui/telemetry/summary`, `GET /ui/telemetry/turns/{call_id}/requests`, `GET /ui/pim`, and `GET /ui/biofeedback` all return **`401`** on Bearer tokens and **`200`** on UI cookie (same-origin); `/v1/mood*` returns **`404`**.
-- **Path A Work Board & `HitlBridge`:** `hitl-smoke.yaml` push-back rewinds with `expectedIteration` and `DAG_PUSHBACK`; `board_merge` blocks `private_required -> non_private` (`409`); `diff.html` returns `403` on out-of-root/escaping paths; `artifact` listing/reads stay symlink-contained.
-- **WebUI surfaces & shortcuts:** `HeaderBar`, `#/attention` (grouped informs + collapsed Audit drawer), `#/sessions` (active + last 5 finished, `Flat | Call Tree`), `HostDrawer` (4 tabs), `System | Light | Dark` (no FOUC), SNI tray 4-mode radio sync, QWERTZ `Super+Shift+{A,S,W,D,X,Y}`, and `Ctrl+Alt+Space` dictation (MPRIS pause + PipeWire mute + restore).
-- **Phase 19 surfaces:** `FB-` wish-queue (`mypai-attention` Wish / `mypai-ui-reviewer`, zero private paths, `X-Frame-Options: DENY` intact); `POST /v1/voice-notes` rejects `audio_path` (`400`) and oversized multipart (`413`), routes high-confidence transcripts cleanly; `Super+Shift+Y` `(Bio)-Feedback` check-in (`#/bio`, `GET /v1/biofeedback/summary` non-PII); `morning-brief` (`08:30`) / `evening-review` (`21:30`) open in `session:principal-chat` (`daily-digest.yaml` absent); `agy-hook` flips `running` -> `done` (`CL-<conversation_id>`, zero prompt reads); `SkillCatalogExtension.ts` hides cold skills and `find_skills` runs `<2 ms`.
+### Part 21: Milestone 21 Permanent Acceptance Checks
 
-### Part 20: Phase 20 Permanent Acceptance Checks
+1. **Six Role-Bound Tokens & Single `mypai-mcp`:**
 
-1. **Execution Friction & Hook Routing:**
+    - Verify `GET /v1/mcp/capabilities` returns exact tool counts per token role (`admin`: `35`, `coordinator`: `33`, `peer`: `27`, `limited`/ephemeral: `9`).
+    - Verify cross-role rejection: `token:peer` and `token:coordinator` receive `403` on `/v1/system/{upgrade,restart}`; `token:admin` receives `403` on `token:desktop-bridge` callbacks (`/v1/ui/tickets`, `/v1/approvals/{id}/resolve`); arbitrary role headers have zero effect; `sanitize_child_gateway_env()` strips `MYPAI_TOKEN_*` from spawned child processes.
+    - Test new MCP tools `desktop_play_sound` and `desktop_mpris` (confirming `mypai-gateway` keeps `audio: false` and `dbus: false` via `desktop-bridge.sock`).
 
-    - Verify `PromptProcessing.hook.ts` and `MicroIntegrity.hook.ts` run on logical `tiny` (`LIFEOS_HOOK_MODEL="tiny"`, `LIFEOS_TOOLS_MODEL_EFFORT="off"`, `<3 s` latency) instead of contending with dGPU Strata (`:20080`).
-    - Trigger a failing tool call and confirm `OmpHooksBridge.ts` logs the **real redacted/truncated error message** in `tool-failures.jsonl` (not `"unknown error"`).
-    - Trigger a recursive `grep -r` / `find` denial and confirm the refusal message includes the native `grep(...)` / `glob(...)` replacement hint; confirm read-only agents (`policy-judge`, `scout`, `security-reviewer`, `writer`) do not attempt `bash`.
-    - Confirm `peers:list_peers` emits **zero duplicate `interactive-terminal` `pid:<N>`** entry alongside gateway-managed `session:lifeos-ops` / `session:principal-chat`.
+2. **Single-Origin Cookie-Only `/pulse/*` & `/dagu/*` Proxies:**
 
-2. **Repaired DAGs & `build-cloud` Resilience:**
+    - Confirm `GET /pulse/` and `GET /dagu/` return **`401`** on any Bearer token (`token:admin` included) and **`200`** with a valid Principal UI session cookie (`X-Pulse-Token` and Dagu Basic Auth injected server-side, Next.js `/pulse` assets & WS/SSE streaming cleanly).
+    - Confirm `DAGU_AUTH_BASIC_*` is absent inside `antigravity-gui`, `headless-agy`, and `local-lifeos` sandboxes; verify `POST /v1/workflows/change` rejects cloud specs referencing `lifeos=true` or private paths.
 
-    - Run `verify-local` and confirm `bun run "${REVIEW_TS}" proofs` exits `0` (zero `prove` exit-2 errors).
-    - Trigger `lifeos-security-hygiene` and confirm `local-router` `/v1/models` preflight passes and `SecretCanary.ts` finishes cleanly under `EVAL_CONCURRENCY=1` + `SECRET_CANARY_CASE_TIMEOUT_MS=180000`.
-    - Verify `build-cloud` retry reuses/cleans worktrees idempotently via `_ensure_build_worktree()` and logs heartbeats (`BUILD_HEARTBEAT_SECONDS=60`) without hitting the old 5-minute wall.
+3. **Host-Brokered Privileged Ephemeral Workers (`sandbox-ctl run --secret`):**
 
-3. **Call-Tree Attribution, `caller_type` Hygiene & SSOT Pricing:**
+    - Request a pre-declared profile (`git-push`, `gh-pr-merge`, or `web-task` from `src/mypai/privileged_profiles.py`) via `POST /v1/privileged/run` or `mypai:privileged_run`.
+    - Confirm unknown profiles or raw `kpxc://` URIs are rejected (`400`/`403`), valid requests require `HIGH-RISK` `cc_both` approval with SHA-256 TOCTOU digest verification, execution runs inside a transient `mypai-priv-<uuid>.service` unit (valueless `--setenv=KEY`, `ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`), output scrubs secret values, and zero transient files remain after exit.
 
-    - Run `claude -p --model haiku --tools none "Reply OK"` and `llm-call --local --role tiny "OK"`: verify **zero new leaks into `caller_type: "interactive-gui"`**; verify `hook:*` children appear nested under their parent `omp-rpc` `CL-*` turn in `#/sessions` Call Tree.
-    - Trigger a `workflow:{plan,build,verify}-cloud` stage via `agy-call --workflow` and confirm real resolved model name and token counts are recorded (via `stream-json` + `transcript.jsonl` `PLANNER_RESPONSE` backfill).
-    - Call `GET /ui/telemetry/summary?range=7d` (cookie-only, `401` on Bearer): verify `cost_usd` is `$0.00` for `local` lane and `agy` Abo plan, `api_equiv_usd` is populated globally and on every bucket, missing models render as `(unreported)` (excluded from `unmapped_models[]`), and `pricing_meta` (`updated_at`, `stale`, `stale_after_days`, `unmapped_models`) renders cleanly on the `#/sessions` **`Estimated API Price`** KPI card.
-    - Verify `local-router` `:21080/v1/models` reads rates exclusively from `~/.config/mypai/pricing.yml`, and run `pricing-check.yaml` (confirm read-only check never overwrites `pricing.yml`).
+4. **GNOME 51 Quake Dropdown (`mypai-dropdown` & `mypai-dropdown@mypai`) & 9-Key QWERTZ Map:**
 
-4. **Unified `/` Commands, Streaming TTY `principal-chat` & Steering:**
+    - Press `Super+Shift+Y` (and click top-bar `MP` icon): confirm `<30 ms` toggle, full-width square-corner geometry flush under the GNOME top bar, ephemeral WebKit cookie auth via `/v1/ui/tickets` (zero Bearer in DOM), loopback-only navigation (`xdg-open` for external links), and loopback-only microphone permission grant.
+    - Verify `mypai-dropdown@mypai` reflects non-PII LED priority (Indigo > Rose > Amber > Emerald > Dim) and numeric counts over `org.mypai.DesktopBridge`.
+    - Verify all 9 left-hand German QWERTZ global shortcuts (`Super+Shift+{Y,A,D,W,S,X,E,C}`, `Ctrl+Alt+Space`), including `Super+Shift+E` voice note auto-popping Quake when routed to `chat`.
 
-    - Verify `/help`, `/status`, `/mode`, `/ps`, `/board`, `/steer`, `/run`, and `/system` return identical deterministic results across **Signal**, **WebUI `#/chat`**, and **TTY `bin/principal-chat`**.
-    - In `#/chat`: confirm leading `/` opens the keyboard-navigable autocomplete popover (`GET /ui/chat/commands`), responses render inline (`0` LLM), and the **Fullscreen Focus Mode** toggle (`Ctrl+Shift+F` / `Esc`) hides outer chrome (`100dvh`).
-    - In TTY `bin/principal-chat`: confirm live SSE streaming deltas, channel provenance badges, `readline` `/` tab-completion (`GET /v1/chat/commands`), and graceful `Ctrl+C` (aborts turn without killing history).
-    - In `#/sessions`: send a live steer via the explicit **`"Steer…"`** popover (`POST /ui/sessions/steer`), verify `401` on Bearer, `403` on missing CSRF / cross-origin, `400`/`404` on non-steerable targets (`agy:*`, `pulse`), and `session_steer` audit row in `principal_events`. Confirm live trace modals remain strictly `read_only: true`.
+5. **Whole-WebUI 50/50 Consolidation, Formal Watchdog & 2-Year Weekly Rollups:**
 
-5. **Live PIM Activation, Degraded UX & Presence:**
+    - Open `:22085/ui`: confirm default route is `#/chat` (`#/attention` and `#/activity` redirect to `#/chat`), zero top header chrome (`BottomDock` only), and zero retired components (`HeaderBar`, `AttentionView`, `HostDrawer`, `SessionLiveModal`, `BoardCardDetailModal`).
+    - In `#/chat`: verify `/` autocomplete `Tab`/`Enter` selection (`FB-01a2aad5`), `0`-LLM `action_resolution`/`inform_ack` timeline fold-ins, auto-collapsing `Tools (4) | Thinking`, `Plan`/`Diff & Proofs`/`Form` overlays, and Friction toggle (`GET/POST /ui/chat/settings`).
+    - In `#/board`: verify 50/50 Pipeline Queue + 5-tab Inspector (`Alt+1..5`) + `⤢ Fullscreen` (`Alt+F`).
+    - In `#/pim` & `#/bio`: verify side-by-side 50/50 layout, zero-value/zero-filename hygiene, and `POST /{v1,ui}/biofeedback/checkin`.
+    - In `#/sessions`: verify formal lifecycle badges + Two-Stage Stall Watchdog, docked `SessionLivePane` with server-gated inline Steer & `POST /ui/sessions/abort`, and **`Weekly (2y)`** (`GET /ui/telemetry/weekly?weeks=104`, ISO `Mo–So`, Gateway + `local-router` side-by-side in `Alt+F`).
+    - Press `Alt+R` (`Host & Presence`): verify all 7 live Presence signals, inline MPRIS controls (`POST /ui/host/media`), 3-state theme switcher, and `/dagu/` + `/pulse/` links.
 
-    - Verify `local-pim doctor --json` passes green (zero secret echo) and `pim-sync-local` writes live `$LIFEOS_CWD/PIM/state/latest.json` using DAG-scoped secrets (`--skip-missing-secrets`).
-    - Confirm `GET /v1/pim/summary` exposes strictly non-PII `degraded` + `error_sources` flags; simulate a missing/error source and confirm `#/pim` shows **`Degraded`** badge + alert banner (never disguising broken IMAP/CalDAV as `0 unread` or empty agenda).
-    - Confirm `in_meeting_quiet_presence` activates on real events, clears automatically on calendar-degraded/stale snapshots (while surviving mail-only errors), formats `0m` reminders as `Starting now:`, and deduplicates midnight-rollover events.
-    - Trigger `morning-brief` and `evening-review` and confirm both run least-privilege `local-pim recap --no-refresh` with zero PIM secrets.
+6. **Core Signal Companion Upgrades & `ConversationStarter`:**
 
-6. **Work Board Ergonomics & Live Dogfooding Gate:**
+    - Read an unread Signal message and verify `✓✓` read receipt silently sets `read_at`, cancels unread-timeout escalation, and emits SSE `chat_read_receipt`.
+    - Exercise `/update`, 0-arg `/approve` stepper, `/askme`, `/wish`, `/bio`, and `/friction [on|off]`; test actionable reactions (`👍` + `✅` ack, `👎` 1-line note prompt, `🔍` plan/`diff.png`+`diff.html`, `⏸️`, `⏭️`, `❓`, `📌`, `👀`, `1️⃣`–`4️⃣`, `↩️`), deterministic `1,2,4 <note>` & `adjust:` swipe-replies, and Priority-0 `xxx` instant queue-purge stop.
+    - Trigger `morning-brief` or `evening-review` and verify `POST /v1/chat/starters` (`2h` surface continuity, desktop toast only without unsolicited Quake pop).
 
-    - In `#/board`: verify text/`WK-` search, sort selector, scope filter, whole-header click-to-collapse, inline `Promote` / `Approve Plan` / `Ship` / `Park` / `Resume` quick actions, and backlog `↑`/`↓` reorder (`POST /ui/board/reorder`).
-    - Execute `1–2` real small `non_private` `ideas` cards end-to-end (`intake -> plan -> build -> verify -> ship`), verifying clean merge and zero alert spam on retries.
+7. **LifeOS Reconciliation, `local-router` Resilience & Bug Sweep:**
+
+    - Verify `LIFEOS/TOOLS/lib/TranscriptSource.ts` reads native `omp` sessions first, `LIFEOS/TOOLS/Inference.ts` calls `:21080/v1/chat/completions` directly (zero `claude` CLI process), `SecretCanary.ts` & `AgentJob.ts` pass `make overlay-test`, and `work_redact.py` strips PII/secrets on non-private Work Board cards.
+    - Validate `board-dedup-triage.yaml` (non-destructive `AK-` merge proposal) and `hillclimb-local.yaml` (`exec-local`, `AP-` winning diff submission), plus `VERIFY_STOP_REASONS` in `verify-{local,cloud}.yaml`.
+    - Verify `local-router` `:21080`: `GET /v1/usage/weekly?weeks=12`, `GET /v1/usage/audit?exclude_service=fim&limit=200`, `httpx.TimeoutException` -> `504`, client disconnect -> `499`, saturated `fim` fast-shed -> `429`, Zed `"mode": "subtle"`, and `review-judge` `max_tokens: 8192`.
+    - Verify GSConnect call end clears `IN CALL` reliably (`python3 -m mypai.desktop.gsconnect --check`), and run `python3 tools/benchmarks/bench_pipeline_cost.py --dry-run`.
 
 ---
 
@@ -180,7 +180,7 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 2. **Populate provider settings & KeePassXC secrets:**
 
     - Edit the 4 files in `$LIFEOS_CWD/PIM/config/` with your IMAP/CalDAV/CardDAV endpoints.
-    - Store credentials in KeePassXC matching `mypai.yml` (`PIM_IMAP_PASSWORD`, `PIM_CALDAV_PASSWORD`, `PIM_CARDDAV_PASSWORD`). Note: in Dagu, PIM credentials are scoped **only** inside `workflows/dagu/dags/pim-sync-local.yaml` (`secrets:`), never in `base.yaml`.
+    - Store credentials in KeePassXC matching `mypai.yml` (`PIM_IMAP_PASSWORD`, `PIM_CALDAV_PASSWORD`, `PIM_CARDDAV_PASSWORD`). In Dagu, PIM credentials stay scoped **only** inside `workflows/dagu/dags/pim-sync-local.yaml` (`secrets:`), never in `base.yaml`.
 
 3. **Run `local-pim doctor` (zero secret echo):**
 
@@ -207,13 +207,15 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
 | Symptom | Check / Cause | Fix |
 | :--- | :--- | :--- |
-| **`#/pim` shows `Degraded` or `Calendar Error` / `Mail Error`** | Partial sync failure, expired KeePassXC secret, or invalid Himalaya/pimsync config. | Run `local-pim doctor --json` inside `local-lifeos` (or via `session:lifeos-ops`); check `pim-sync-local` logs in Dagu (`:22080/dagu`). |
+| **Quake Dropdown fails to open on `Super+Shift+Y`** | `mypai-dropdown.service` inactive or GNOME Shell 51 extension disabled. | Run `systemctl --user status mypai-dropdown.service` and `gnome-extensions enable mypai-dropdown@mypai`; verify `token:desktop-bridge` ticket mint in journal. |
+| **`/pulse/*` or `/dagu/*` returns `401`** | Bearer token sent instead of Principal UI session cookie. | Open `:22085/ui` in browser (or Quake Dropdown) and sign in via UI cookie; agents reach Dagu strictly through `bin/mypai-mcp` → `/v1/workflows/*`. |
+| **`mypai` MCP missing expected tools** | Sandbox carries a lower-role `MYPAI_GATEWAY_TOKEN` or `AGY_EPHEMERAL=1` is set. | Inspect `GET /v1/mcp/capabilities` with the active token; verify role token assignment in `mypai.yml`. |
+| **`#/pim` shows `Degraded` or `Calendar Error` / `Mail Error`** | Partial sync failure, expired KeePassXC secret, or invalid Himalaya/pimsync config. | Run `local-pim doctor --json` inside `local-lifeos` (or via `session:lifeos-ops`); check `pim-sync-local` logs in Dagu (`/dagu/`). |
 | **`PromptProcessing.hook.ts` slow (`>10 s`)** | Hook hitting dGPU `chat` (`concurrency=1`) instead of iGPU `tiny`. | Confirm `OmpHooksBridge.ts` sets `LIFEOS_HOOK_MODEL="tiny"` / `LIFEOS_TOOLS_MODEL_EFFORT="off"` and `local-tiny.service` (`:20081`) is active. |
-| **`tool-failures.jsonl` shows `"unknown error"`** | Stale deployed `OmpHooksBridge.ts` or missing error payload. | Redeploy via `gateway_system_upgrade(target="mypai")` and run `make bridge-test`. |
+| **Zed FIM returns `429` or `504`** | `local-fim` queue saturated or Zed set to `"eager"`. | Confirm `config/zed/settings.fim.json` uses `"mode": "subtle"` and `local-fim.service` (`:20083`, `f16` KV) is active; inspect `:21080/v1/usage/audit?service=fim`. |
 | **`lifeos-security-hygiene` fails in `secret_canary`** | Single-slot Strata unreachable or tail-case timeout. | Verify `:21080/v1/models` health; confirm `EVAL_CONCURRENCY=1`, `SECRET_CANARY_CASE_TIMEOUT_MS=180000`, `timeout_sec: 1800`. |
-| **`build-cloud` fails with `git worktree add` collision** | Stale partial worktree on retry. | Ensure updated `board_stage.py` (`_ensure_build_worktree()`) is deployed; inspect `git worktree list` and run `git worktree prune` if needed. |
-| **`POST /ui/sessions/steer` returns `401` or `403`** | Bearer token sent instead of UI cookie (`401`), or missing `X-CSRF-Token` / cross-origin (`403`). | Call from authenticated same-origin WebUI session with CSRF token (or use `/steer` on Signal / TTY / `POST /v1/chat/turns`). |
-| **`local-router` `:21080/v1/models` or `#/sessions` shows stale/unmapped pricing warning** | `config/pricing.yml` `updated_at` older than `stale_after_days` (`90d`), or new cloud model missing a rule. | Run `python3 -m mypai.pricing check --fetch --json`, review proposed diff, update `config/pricing.yml`, and upgrade via Gateway. |
+| **`POST /ui/sessions/steer` or `/abort` returns `401` or `403`** | Bearer token sent instead of UI cookie (`401`), or missing `X-CSRF-Token` / cross-origin (`403`). | Call from authenticated same-origin WebUI/Quake session with CSRF token (or use `/steer` on Signal / `#/chat`). |
+| **`local-router` or `#/sessions` shows stale/unmapped pricing warning** | `config/pricing.yml` `updated_at` older than `90d`, or new cloud model missing a rule. | Run `python3 -m mypai.pricing check --fetch --json`, review proposed diff, update `config/pricing.yml`, and upgrade via Gateway. |
 | **`*-secrets.service` fails after reboot** | KeePassXC locked past `secrets_wait_unlock` (`120s`). | Unlock KeePassXC, then run `sandbox-ctl secret-export mypai --all --refresh` (or restart failed unit). |
 | **Signal silent or disconnected** | `mypai-signal-cli` SSE drop or expired account link. | Run `signal-ctl status`, `signal-ctl test`, and `journalctl --user -u mypai-signal-cli -n 50`. |
 | **Pulse `:31337/healthz` returns `503`** | Observability static export missing after LifeOS upgrade. | Run `cd ~/.claude/LIFEOS/PULSE/Observability && bun install && bun run export`, then restart `mypai-pulse.service`. |
@@ -223,4 +225,4 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
 ## Recording Results
 
-Capture timings and anomalies in the commit/PR message, not in ad-hoc handoff files. Baseline reference timings: cold wake `~12.7 s` Turn 1, warm text turns `~3–5 s`, image turn `~17 s`, `/status` `~1.2 s`, lightweight `tiny` hooks `<3 s`. Flag regressions greater than `2x` and add a check to this page whenever a live bug is discovered.
+Capture timings and anomalies in the commit/PR message, not in ad-hoc handoff files. Baseline reference timings: cold wake `~12.7 s` Turn 1, warm text turns `~3–5 s`, image turn `~17 s`, `/update` `~1.2 s`, lightweight `tiny` hooks `<3 s`, Quake toggle `<30 ms`. Flag regressions greater than `2x` and add a check to this page whenever a live bug is discovered.
