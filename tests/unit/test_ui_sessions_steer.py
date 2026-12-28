@@ -66,9 +66,11 @@ class _StubApprovals:
 
 
 class _StubSession:
-    def __init__(self, name: str, *, enabled: bool = True) -> None:
+    def __init__(self, name: str, *, enabled: bool = True, stall_reason: str | None = None) -> None:
         self.name = name
         self._enabled = enabled
+        self._stall_reason = stall_reason
+        self.aborted_count = 0
 
     def status(self) -> dict[str, Any]:
         return {
@@ -76,14 +78,23 @@ class _StubSession:
             "kind": "agent",
             "enabled": self._enabled,
             "state": "active" if self._enabled else "disabled",
+            "lifecycle_state": (
+                "stalled" if self._stall_reason else ("idle" if self._enabled else "standby")
+            ),
+            "stall_reason": self._stall_reason,
             "busy": False,
         }
+
+    async def abort(self) -> bool:
+        self.aborted_count += 1
+        self._stall_reason = None
+        return True
 
     def live_trace_snapshot(self) -> dict[str, Any]:
         return {
             "session_name": self.name,
-            "status": "active",
-            "active_turn_id": "T-1",
+            "status": "active" if self._enabled else "disabled",
+            "active_turn_id": "T-1" if self._enabled else None,
             "started_at": "2026-12-25T00:00:00Z",
             "thinking_preview": "",
             "tools": [],
@@ -100,17 +111,33 @@ class _StubSessions:
             "disabled-one": _StubSession("disabled-one", enabled=False),
         }
         self.sent: list[dict[str, Any]] = []
+        self.aborted: list[str] = []
 
     def get(self, name: str) -> Any:
         return self._items.get(name)
 
+    def get_status(self, name: str) -> dict[str, Any] | None:
+        s = self._items.get(name)
+        return s.status() if s is not None else None
+
     def status(self) -> list[dict[str, Any]]:
         return [s.status() for s in self._items.values()]
+
+    def telemetry(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        del limit
+        return []
 
     def get_live_trace(self, name: str) -> dict[str, Any]:
         if name not in self._items:
             raise KeyError(name)
         return self._items[name].live_trace_snapshot()
+
+    async def abort_session(self, name: str) -> dict[str, Any]:
+        if name not in self._items:
+            raise KeyError(name)
+        self.aborted.append(name)
+        ok = await self._items[name].abort()
+        return {"name": name, "aborted": ok, "state": self._items[name].status()["state"]}
 
     async def send_session(
         self,
@@ -149,6 +176,26 @@ class _StubWorkflows:
         return {"content": ""}
 
 
+class _StubDesktopBridge:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def media_control(self, action: str, *, player: str | None = None) -> dict[str, Any]:
+        self.calls.append({"action": action, "player": player})
+        return {
+            "ok": True,
+            "status": "paused" if action == "play_pause" else "playing",
+            "player": player or "spotify",
+            "title": "Test Track",
+            "artist": "Test Artist",
+        }
+
+
+class _StubRouting:
+    def __init__(self, bridge: _StubDesktopBridge) -> None:
+        self.desktop_bridge = bridge
+
+
 def _make_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     cfg = GatewayConfig(
         bearer_token="bearer-secret",
@@ -158,6 +205,8 @@ def _make_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
     db = _StubDb()
     sessions = _StubSessions()
     presence = PrincipalPresenceState(cfg.presence)
+    bridge = _StubDesktopBridge()
+    routing = _StubRouting(bridge)
     bus = UiEventBus()
     mesh_pushes: list[dict[str, Any]] = []
     mesh_peers = [
@@ -186,6 +235,7 @@ def _make_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
         approvals=cast(Any, _StubApprovals()),
         sessions=cast(Any, sessions),
         presence=presence,
+        routing=cast(Any, routing),
         workflows=cast(Any, _StubWorkflows()),
         event_bus=bus,
         probe_external_overview=False,
@@ -206,6 +256,8 @@ def _make_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
         "csrf": csrf,
         "db": db,
         "sessions": sessions,
+        "presence": presence,
+        "bridge": bridge,
         "mesh_pushes": mesh_pushes,
     }
 
@@ -403,11 +455,27 @@ def test_ui_sessions_live_routes_remain_strictly_read_only(
     get_hdrs = {"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"}
     r_rpc = client.get("/ui/sessions/live/rpc/lifeos-ops", headers=get_hdrs)
     assert r_rpc.status_code == 200
-    assert r_rpc.json()["read_only"] is True
+    rpc_body = r_rpc.json()
+    assert rpc_body["read_only"] is True
+    assert rpc_body["steerable"] is True
+    assert rpc_body["steer_target"] == "session:lifeos-ops"
+    assert rpc_body["lifecycle_state"] == "idle"
+    assert rpc_body["stall_reason"] is None
+
+    r_dis = client.get("/ui/sessions/live/rpc/disabled-one", headers=get_hdrs)
+    assert r_dis.status_code == 200
+    assert r_dis.json()["steerable"] is False
+    assert r_dis.json()["steer_target"] is None
+    assert r_dis.json()["lifecycle_state"] == "standby"
 
     r_dagu = client.get("/ui/sessions/live/dagu/verify-local/run-1", headers=get_hdrs)
     assert r_dagu.status_code == 200
-    assert r_dagu.json()["read_only"] is True
+    dagu_body = r_dagu.json()
+    assert dagu_body["read_only"] is True
+    assert dagu_body["steerable"] is False
+    assert dagu_body["steer_target"] is None
+    assert dagu_body["lifecycle_state"] == "running"
+    assert dagu_body["stall_reason"] is None
 
     # Mutating HTTP methods strictly rejected with 405
     assert (
@@ -419,3 +487,115 @@ def test_ui_sessions_live_routes_remain_strictly_read_only(
         ).status_code
         == 405
     )
+
+
+def test_ui_sessions_abort_host_media_and_overview_enrichment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify POST /ui/sessions/abort, POST /ui/host/media, and enriched /ui/overview."""
+    fx = _make_client(tmp_path, monkeypatch)
+    client: TestClient = fx["client"]
+    ui_hdrs: dict[str, str] = fx["ui_hdrs"]
+    db: _StubDb = fx["db"]
+    bridge: _StubDesktopBridge = fx["bridge"]
+    presence: PrincipalPresenceState = fx["presence"]
+    anon = TestClient(fx["app"])
+
+    # 1. POST /ui/sessions/abort auth, CSRF, target allowlist, and audit log
+    assert anon.post("/ui/sessions/abort", json={"target": "session:lifeos-ops"}).status_code == 401
+    assert (
+        anon.post(
+            "/ui/sessions/abort",
+            json={"target": "session:lifeos-ops"},
+            headers={"Authorization": "Bearer bearer-secret"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/ui/sessions/abort",
+            json={"target": "session:lifeos-ops"},
+            headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post("/ui/sessions/abort", json={"target": "   "}, headers=ui_hdrs).status_code
+        == 422
+    )
+    for bad in ("agy:abc", "dagu:build/1", "pulse", "session:disabled-one", "pid:5150"):
+        assert (
+            client.post("/ui/sessions/abort", json={"target": bad}, headers=ui_hdrs).status_code
+            == 400
+        )
+    assert (
+        client.post(
+            "/ui/sessions/abort", json={"target": "session:missing"}, headers=ui_hdrs
+        ).status_code
+        == 404
+    )
+
+    r_abort = client.post(
+        "/ui/sessions/abort",
+        json={"target": "session:lifeos-ops"},
+        headers=ui_hdrs,
+    )
+    assert r_abort.status_code == 200
+    assert r_abort.json()["ok"] is True
+    assert r_abort.json()["aborted"] is True
+    assert r_abort.json()["target"] == "session:lifeos-ops"
+    assert fx["sessions"].aborted == ["lifeos-ops"]
+    abort_events = [ev for ev in db.events if ev["event_kind"] == "session_abort"]
+    assert len(abort_events) == 1
+    assert abort_events[0]["payload"]["target"] == "session:lifeos-ops"
+
+    # 2. POST /ui/host/media auth, CSRF, strict action validation, bridge proxy, and presence sync
+    assert anon.post("/ui/host/media", json={"action": "play_pause"}).status_code == 401
+    assert (
+        anon.post(
+            "/ui/host/media",
+            json={"action": "play_pause"},
+            headers={"Authorization": "Bearer bearer-secret"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/ui/host/media",
+            json={"action": "play_pause"},
+            headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post("/ui/host/media", json={"action": "rescan"}, headers=ui_hdrs).status_code == 422
+    )
+
+    for act in ("play_pause", "next", "previous"):
+        r_med = client.post("/ui/host/media", json={"action": act}, headers=ui_hdrs)
+        assert r_med.status_code == 200
+        assert r_med.json()["ok"] is True
+        assert r_med.json()["action"] == act
+    assert [c["action"] for c in bridge.calls] == ["play_pause", "next", "previous"]
+    assert presence.desktop_music.status == "playing"
+    assert presence.desktop_music.player == "spotify"
+
+    # 3. GET /ui/overview exposes enriched presence snapshot + server-computed agent steerability
+    r_ov = client.get("/ui/overview?include_host=0")
+    assert r_ov.status_code == 200
+    ov = r_ov.json()
+    pres_ov = ov["presence"]
+    assert pres_ov["last_interaction_surface"] == "webui"
+    assert pres_ov["last_interaction_at"] is not None
+    assert "active" in pres_ov["messenger_silent_hours"]
+    assert "next_change_at" in pres_ov["messenger_silent_hours"]
+    assert pres_ov["desktop_music"]["player"] == "spotify"
+    assert pres_ov["mic_recording"] == {"active": False, "mode": "idle"}
+
+    agents_by_id = {a["id"]: a for a in ov["agents"]}
+    assert agents_by_id["session:lifeos-ops"]["steerable"] is True
+    assert agents_by_id["session:lifeos-ops"]["steer_target"] == "session:lifeos-ops"
+    assert agents_by_id["session:lifeos-ops"]["lifecycle_state"] == "idle"
+    assert agents_by_id["session:disabled-one"]["steerable"] is False
+    assert agents_by_id["session:disabled-one"]["steer_target"] is None
+    assert agents_by_id["session:disabled-one"]["lifecycle_state"] == "standby"

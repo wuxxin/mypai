@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from mypai.gateway.config import AttentionPolicyConfig, PresenceConfig, RoutingMode
 from mypai.gateway.schemas import (
     AttentionUrgency,
@@ -29,6 +31,87 @@ log = logging.getLogger(__name__)
 InformTarget = Literal["desktop", "messenger", "cc_both", "attention_queue"]
 InteractiveTarget = Literal["desktop", "messenger", "cc_both", "attention_queue"]
 InteractionChannel = Literal["desktop", "messenger"]
+SurfaceChannel = Literal["webui", "gnome-webview", "signal"]
+MusicStatus = Literal["playing", "paused", "stopped"]
+MicRecordingMode = Literal["idle", "dictation", "voice_note", "live_voice", "passive_coach"]
+
+
+class SilentHoursStatus(BaseModel):
+    """Enriched silent-hours window payload locked in Phase 21 WebUI spec §6."""
+
+    enabled: bool = False
+    start: str = "23:00"
+    end: str = "07:30"
+    timezone: str = "Europe/Berlin"
+    active: bool = False
+    next_change_at: str | None = None
+
+
+class DesktopMusicState(BaseModel):
+    """MPRIS desktop media player state reported by mypai-desktop-bridge."""
+
+    status: MusicStatus = "stopped"
+    player: str = ""
+    title: str = ""
+    artist: str = ""
+
+
+class MicRecordingState(BaseModel):
+    """Host PipeWire/microphone recording indicator state."""
+
+    active: bool = False
+    mode: MicRecordingMode = "idle"
+
+
+class PresenceSnapshot(BaseModel):
+    """Typed Phase 21 Presence snapshot exposed by /v1/presence and /ui/overview."""
+
+    model_config = ConfigDict(extra="allow")
+
+    preferred_channel: InteractionChannel = "desktop"
+    last_interaction_channel: InteractionChannel = "desktop"
+    last_interaction_surface: SurfaceChannel | None = None
+    last_interaction_at: str | None = None
+    desktop_bridge_connected: bool = False
+    desktop_active: bool = False
+    desktop_available: bool = False
+    desktop_idle_ms: int = 0
+    desktop_locked: bool = False
+    desktop_dnd: bool = False
+    last_desktop_active_at: str | None = None
+    last_messenger_input_at: str | None = None
+    manual_dnd: bool = False
+    manual_dnd_until: str | None = None
+    burst_dnd: bool = False
+    burst_dnd_until: str | None = None
+    in_silent_hours: bool = False
+    messenger_silent: bool = False
+    messenger_silent_hours: SilentHoursStatus = Field(default_factory=SilentHoursStatus)
+    messenger_burst_dnd: dict[str, Any] = Field(default_factory=dict)
+    messenger_sticky_ttl_seconds: int | None = None
+    high_risk_bypass_silent_hours: bool = True
+    routing_mode: RoutingMode = "auto"
+    call_hold_suppress_desktop_normal: bool = True
+    in_meeting: bool = False
+    in_meeting_quiet_presence: bool = True
+    mobile_available: bool = False
+    mobile_connected_count: int = 0
+    lan_reachable: bool = False
+    device_id: str | None = None
+    device_name: str | None = None
+    battery_level: int | None = None
+    battery_charging: bool | None = None
+    phone_call_active: bool = False
+    call_state: CallState = "idle"
+    call_id: str | None = None
+    mobile_updated_at: str | None = None
+    desktop_music: DesktopMusicState = Field(default_factory=DesktopMusicState)
+    mic_recording: MicRecordingState = Field(default_factory=MicRecordingState)
+    inform_target: InformTarget = "attention_queue"
+    inform_reason: RoutingReason = "low_urgency_quiet"
+    interactive_target: InteractiveTarget = "attention_queue"
+    interactive_reason: RoutingReason = "dnd_deferred"
+
 
 # Snapshot fields that change only when a routing decision input or mobile telemetry flips.
 ROUTING_SIGNATURE_KEYS: tuple[str, ...] = (
@@ -66,11 +149,23 @@ def _parse_minutes(hhmm: str) -> int:
     return int(hours) * 60 + int(minutes)
 
 
+def normalize_surface_channel(surface: str | None) -> SurfaceChannel:
+    """Canonicalize surface names to ``webui | gnome-webview | signal``."""
+    clean = (surface or "").strip().lower()
+    if clean in ("gnome-webview", "dropdown", "quake"):
+        return "gnome-webview"
+    if clean in ("signal", "messenger"):
+        return "signal"
+    # Legacy 'ui', 'terminal', 'desktop', and default map to 'webui'
+    return "webui"
+
+
+def _surface_to_interaction_channel(surface: SurfaceChannel) -> InteractionChannel:
+    return "messenger" if surface == "signal" else "desktop"
+
+
 def _normalize_interaction_channel(channel: str) -> InteractionChannel:
-    clean = channel.strip().lower()
-    if clean in ("messenger", "signal"):
-        return "messenger"
-    return "desktop"
+    return _surface_to_interaction_channel(normalize_surface_channel(channel))
 
 
 class PrincipalPresenceState:
@@ -95,12 +190,15 @@ class PrincipalPresenceState:
         self.last_messenger_input_at: datetime | None = None
         self.last_desktop_active_at: datetime | None = None
         self.last_interaction_channel: InteractionChannel = "desktop"
+        self.last_interaction_surface: SurfaceChannel | None = None
         self.last_interaction_at: datetime | None = None
         self.desktop_bridge_connected: bool = False
         self.desktop_active: bool = False
         self.desktop_idle_ms: int = 0
         self.desktop_locked: bool = False
         self.desktop_dnd: bool = False
+        self.desktop_music: DesktopMusicState = DesktopMusicState()
+        self.mic_recording: MicRecordingState = MicRecordingState()
         self.routing_mode: RoutingMode = config.routing_mode
         self.manual_dnd: bool = self.routing_mode == "dnd"
         self.manual_dnd_until: datetime | None = None
@@ -187,6 +285,11 @@ class PrincipalPresenceState:
                 ch = saved_channel.get("channel")
                 if ch in ("desktop", "messenger"):
                     self.last_interaction_channel = ch
+                surf_raw = saved_channel.get("surface")
+                if isinstance(surf_raw, str) and surf_raw.strip():
+                    self.last_interaction_surface = normalize_surface_channel(surf_raw)
+                elif ch in ("desktop", "messenger"):
+                    self.last_interaction_surface = "signal" if ch == "messenger" else "webui"
                 at_raw = saved_channel.get("at")
                 if isinstance(at_raw, str) and at_raw.strip():
                     try:
@@ -315,6 +418,49 @@ class PrincipalPresenceState:
         # Overnight wrap (e.g. 23:00 -> 07:30)
         return cur_min >= start_min or cur_min < end_min
 
+    def silent_hours_status(self, now: datetime | None = None) -> SilentHoursStatus:
+        """Compute full silent-hours state including ``active`` and ISO-8601 UTC ``next_change_at``."""
+        sh = self._cfg.messenger_silent_hours
+        cur = self._now(now)
+        active = self.is_in_silent_hours(cur)
+        next_change_at: str | None = None
+
+        start_min = _parse_minutes(sh.start)
+        end_min = _parse_minutes(sh.end)
+        if sh.enabled and start_min != end_min:
+            tz = ZoneInfo(sh.timezone)
+            local_now = cur.astimezone(tz)
+            target_hhmm = sh.end if active else sh.start
+            target_h, target_m = (int(part) for part in target_hhmm.split(":"))
+            candidate = datetime(
+                local_now.year,
+                local_now.month,
+                local_now.day,
+                target_h,
+                target_m,
+                tzinfo=tz,
+            )
+            if candidate <= local_now:
+                next_day = local_now.date() + timedelta(days=1)
+                candidate = datetime(
+                    next_day.year,
+                    next_day.month,
+                    next_day.day,
+                    target_h,
+                    target_m,
+                    tzinfo=tz,
+                )
+            next_change_at = iso_utc(candidate)
+
+        return SilentHoursStatus(
+            enabled=sh.enabled,
+            start=sh.start,
+            end=sh.end,
+            timezone=sh.timezone,
+            active=active,
+            next_change_at=next_change_at,
+        )
+
     def is_messenger_silent(self, now: datetime | None = None) -> bool:
         cur = self._now(now)
         self._clear_expired_dnd(cur)
@@ -363,25 +509,87 @@ class PrincipalPresenceState:
 
     def record_interaction(
         self,
-        channel: str,
+        surface: str,
         *,
         now: datetime | None = None,
-    ) -> InteractionChannel:
-        """Record a real principal interaction (approval, ask, inform read/react, chat, UI)."""
+    ) -> SurfaceChannel:
+        """Record a real principal interaction (webui | gnome-webview | signal, mapping legacy names)."""
         cur = self._now(now)
-        norm = _normalize_interaction_channel(channel)
-        self.last_interaction_channel = norm
+        norm_surface = normalize_surface_channel(surface)
+        norm_channel = _surface_to_interaction_channel(norm_surface)
+        self.last_interaction_surface = norm_surface
+        self.last_interaction_channel = norm_channel
         self.last_interaction_at = cur
-        if norm == "messenger":
+        if norm_channel == "messenger":
             self.last_messenger_input_at = cur
         self._persist_state(
             STATE_KEY_LAST_INTERACTION,
-            {"channel": norm, "at": iso_utc(cur)},
+            {"channel": norm_channel, "surface": norm_surface, "at": iso_utc(cur)},
         )
-        return norm
+        return norm_surface
 
     def record_messenger_input(self, now: datetime | None = None) -> None:
-        self.record_interaction("messenger", now=now)
+        self.record_interaction("signal", now=now)
+
+    def update_desktop_music(
+        self,
+        music: DesktopMusicState | dict[str, Any] | None,
+    ) -> bool:
+        """Update MPRIS desktop music snapshot; returns True if changed."""
+        if music is None:
+            next_state = DesktopMusicState()
+        elif isinstance(music, DesktopMusicState):
+            next_state = music
+        else:
+            raw_status = str(music.get("status") or "stopped").strip().lower()
+            status: MusicStatus = (
+                "playing"
+                if raw_status == "playing"
+                else "paused"
+                if raw_status == "paused"
+                else "stopped"
+            )
+            next_state = DesktopMusicState(
+                status=status,
+                player=str(music.get("player") or "").strip(),
+                title=str(music.get("title") or "").strip(),
+                artist=str(music.get("artist") or "").strip(),
+            )
+        changed = next_state != self.desktop_music
+        self.desktop_music = next_state
+        return changed
+
+    def update_mic_recording(
+        self,
+        mic: MicRecordingState | dict[str, Any] | None,
+    ) -> bool:
+        """Update host microphone recording indicator state; returns True if changed."""
+        if mic is None:
+            next_state = MicRecordingState()
+        elif isinstance(mic, MicRecordingState):
+            next_state = mic
+        else:
+            raw_mode = str(mic.get("mode") or "idle").strip().lower()
+            mode: MicRecordingMode = (
+                "dictation"
+                if raw_mode == "dictation"
+                else "voice_note"
+                if raw_mode == "voice_note"
+                else "live_voice"
+                if raw_mode == "live_voice"
+                else "passive_coach"
+                if raw_mode == "passive_coach"
+                else "idle"
+            )
+            raw_active = bool(mic.get("active", mode != "idle"))
+            if not raw_active:
+                mode = "idle"
+            elif mode == "idle":
+                mode = "dictation"
+            next_state = MicRecordingState(active=raw_active, mode=mode)
+        changed = next_state != self.mic_recording
+        self.mic_recording = next_state
+        return changed
 
     def record_messenger_outbound(self, now: datetime | None = None) -> bool:
         """Record an outbound messenger send; engage burst DND if > x messages occur in y min.
@@ -495,6 +703,8 @@ class PrincipalPresenceState:
         locked: bool = False,
         dnd: bool = False,
         connected: bool = True,
+        desktop_music: DesktopMusicState | dict[str, Any] | None = None,
+        mic_recording: MicRecordingState | dict[str, Any] | None = None,
         now: datetime | None = None,
     ) -> bool:
         """Update desktop state from mypai-desktop-bridge. Returns True on AFK -> active flip."""
@@ -506,6 +716,10 @@ class PrincipalPresenceState:
         self.desktop_idle_ms = max(0, int(idle_ms))
         self.desktop_locked = bool(locked)
         self.desktop_dnd = bool(dnd)
+        if desktop_music is not None:
+            self.update_desktop_music(desktop_music)
+        if mic_recording is not None:
+            self.update_mic_recording(mic_recording)
 
         now_available = self.is_desktop_available(cur)
         if now_available:
@@ -765,60 +979,68 @@ class PrincipalPresenceState:
             "updated_at": iso_utc(self.mobile_updated_at),
         }
 
-    def snapshot(self, now: datetime | None = None) -> dict[str, Any]:
+    def typed_snapshot(self, now: datetime | None = None) -> PresenceSnapshot:
+        """Return typed Phase 21 ``PresenceSnapshot`` with all Host & Presence overview fields."""
         cur = self._now(now)
         self._clear_expired_dnd(cur)
+        silent_hours = self.silent_hours_status(cur)
         inform_target, inform_reason = self.resolve_inform_target(
             tier="info", urgency="normal", now=cur
         )
         interactive_target, interactive_reason = self.resolve_interactive_target_with_reason(
             urgency="normal", now=cur
         )
-        return {
-            "preferred_channel": self.preferred_channel(cur),
-            "last_interaction_channel": self.last_interaction_channel,
-            "last_interaction_at": iso_utc(self.last_interaction_at),
-            "desktop_bridge_connected": self.desktop_bridge_connected,
-            "desktop_active": self.desktop_active,
-            "desktop_available": self.is_desktop_available(cur),
-            "desktop_idle_ms": self.desktop_idle_ms,
-            "desktop_locked": self.desktop_locked,
-            "desktop_dnd": self.desktop_dnd,
-            "last_desktop_active_at": iso_utc(self.last_desktop_active_at),
-            "last_messenger_input_at": iso_utc(self.last_messenger_input_at),
-            "manual_dnd": self.manual_dnd,
-            "manual_dnd_until": iso_utc(self.manual_dnd_until),
-            "burst_dnd": self.burst_dnd,
-            "burst_dnd_until": iso_utc(self.burst_dnd_until),
-            "in_silent_hours": self.is_in_silent_hours(cur),
-            "messenger_silent": self.is_messenger_silent(cur),
-            "messenger_silent_hours": self._cfg.messenger_silent_hours.model_dump(),
-            "messenger_burst_dnd": {
+        return PresenceSnapshot(
+            preferred_channel=self.preferred_channel(cur),
+            last_interaction_channel=self.last_interaction_channel,
+            last_interaction_surface=self.last_interaction_surface,
+            last_interaction_at=iso_utc(self.last_interaction_at),
+            desktop_bridge_connected=self.desktop_bridge_connected,
+            desktop_active=self.desktop_active,
+            desktop_available=self.is_desktop_available(cur),
+            desktop_idle_ms=self.desktop_idle_ms,
+            desktop_locked=self.desktop_locked,
+            desktop_dnd=self.desktop_dnd,
+            last_desktop_active_at=iso_utc(self.last_desktop_active_at),
+            last_messenger_input_at=iso_utc(self.last_messenger_input_at),
+            manual_dnd=self.manual_dnd,
+            manual_dnd_until=iso_utc(self.manual_dnd_until),
+            burst_dnd=self.burst_dnd,
+            burst_dnd_until=iso_utc(self.burst_dnd_until),
+            in_silent_hours=silent_hours.active,
+            messenger_silent=self.is_messenger_silent(cur),
+            messenger_silent_hours=silent_hours,
+            messenger_burst_dnd={
                 **self._cfg.messenger_burst_dnd.model_dump(),
                 "active": self._cfg.messenger_burst_dnd.active,
             },
-            "messenger_sticky_ttl_seconds": self._cfg.messenger_sticky_ttl_seconds,
-            "high_risk_bypass_silent_hours": self._cfg.high_risk_bypass_silent_hours,
-            "routing_mode": self.routing_mode,
-            "call_hold_suppress_desktop_normal": self._cfg.call_hold_suppress_desktop_normal,
-            "in_meeting": self.in_meeting,
-            "in_meeting_quiet_presence": self._in_meeting_quiet_presence,
-            "mobile_available": self.mobile_available,
-            "mobile_connected_count": self.mobile_connected_count,
-            "lan_reachable": self.lan_reachable,
-            "device_id": self.mobile_device_id,
-            "device_name": self.device_name,
-            "battery_level": self.battery_level,
-            "battery_charging": self.battery_charging,
-            "phone_call_active": self.phone_call_active,
-            "call_state": self.call_state,
-            "call_id": self.call_id,
-            "mobile_updated_at": iso_utc(self.mobile_updated_at),
-            "inform_target": inform_target,
-            "inform_reason": inform_reason,
-            "interactive_target": interactive_target,
-            "interactive_reason": interactive_reason,
-        }
+            messenger_sticky_ttl_seconds=self._cfg.messenger_sticky_ttl_seconds,
+            high_risk_bypass_silent_hours=self._cfg.high_risk_bypass_silent_hours,
+            routing_mode=self.routing_mode,
+            call_hold_suppress_desktop_normal=self._cfg.call_hold_suppress_desktop_normal,
+            in_meeting=self.in_meeting,
+            in_meeting_quiet_presence=self._in_meeting_quiet_presence,
+            mobile_available=self.mobile_available,
+            mobile_connected_count=self.mobile_connected_count,
+            lan_reachable=self.lan_reachable,
+            device_id=self.mobile_device_id,
+            device_name=self.device_name,
+            battery_level=self.battery_level,
+            battery_charging=self.battery_charging,
+            phone_call_active=self.phone_call_active,
+            call_state=self.call_state,
+            call_id=self.call_id,
+            mobile_updated_at=iso_utc(self.mobile_updated_at),
+            desktop_music=self.desktop_music,
+            mic_recording=self.mic_recording,
+            inform_target=inform_target,
+            inform_reason=inform_reason,
+            interactive_target=interactive_target,
+            interactive_reason=interactive_reason,
+        )
+
+    def snapshot(self, now: datetime | None = None) -> dict[str, Any]:
+        return self.typed_snapshot(now).model_dump(mode="json")
 
     def routing_signature(self, now: datetime | None = None) -> dict[str, Any]:
         """Routing-relevant subset of `snapshot()`; stable across unchanged desktop/mobile reports."""

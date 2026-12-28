@@ -19,6 +19,11 @@ from mypai.gateway.config import (
     load_gateway_file,
     parse_idle_duration,
 )
+from mypai.gateway.rpc_session_base import (
+    build_agy_rpc_command,
+    is_agy_backend,
+    sanitize_agy_child_env,
+)
 from mypai.gateway.schemas import SessionTurnResponse
 from mypai.gateway.sessions import (
     NamedSessionManager,
@@ -827,3 +832,232 @@ def test_prompts_principal_chat_and_lifeos_ops_contract() -> None:
     assert "[peer:<caller>]" in ops_prompt
     assert ("policy-judge" in ops_prompt) or ("peer-controller" in ops_prompt)
     assert "local-pim" in ops_prompt
+
+
+@pytest.mark.asyncio
+async def test_lifeos_ops_auto_reset_caller_switch_and_max_context_tokens(
+    tmp_path: Path,
+) -> None:
+    """Ops sessions expose formal lifecycle fields and auto-reset on caller switch or >32k ctx."""
+    script = tmp_path / "ops_ctx_rpc.py"
+    script.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys
+
+print(json.dumps({"type": "ready", "protocolVersion": 1}), flush=True)
+pid = os.getpid()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    if req.get("type") == "prompt":
+        msg = req.get("message", "")
+        inp_tok = 35000 if "BIG_CTX" in msg else 1200
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": f"pid={pid}:{msg}"}],
+                "usage": {"input": inp_tok, "output": 500},
+            },
+        }), flush=True)
+        print(json.dumps({"type": "prompt_result", "id": req.get("id"), "status": "completed"}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+    cfg = GatewayConfig()
+    spec = NamedSessionConfig(
+        name="lifeos-ops",
+        kind="agent",
+        enabled=True,
+        start="on_demand",
+        unload_on_idle=1800,
+        cwd=tmp_path,
+    )
+    mgr = NamedSessionManager(
+        cfg,
+        None,
+        cast(Any, _FakeChannel()),
+        [spec],
+        cmd_overrides={"lifeos-ops": [sys.executable, "-u", str(script)]},
+    )
+    await mgr.start()
+    try:
+        # Before wake: formal lifecycle_state is 'standby', max_context_tokens defaults to 32000
+        st0 = mgr.get_status("lifeos-ops")
+        assert st0 is not None
+        assert st0["lifecycle_state"] == "standby"
+        assert st0["stall_reason"] is None
+        assert st0["context_tokens"] == 0
+        assert st0["max_context_tokens"] == 32000
+        assert st0["idle_standby_remaining_seconds"] is None
+        assert st0["steerable"] is True
+        assert st0["steer_target"] == "session:lifeos-ops"
+
+        # Turn 1 from caller-A -> stays warm (idle)
+        r1 = await mgr.send_session("lifeos-ops", message="hello", sender="caller-A")
+        assert r1["status"] == "completed"
+        st1 = mgr.get_status("lifeos-ops")
+        assert st1 is not None
+        assert st1["lifecycle_state"] == "idle"
+        assert st1["context_tokens"] == 1700
+        assert st1["idle_standby_remaining_seconds"] is not None
+        sid1 = st1["session_id"]
+
+        # Turn 2 from SAME caller-A -> reuses same warm session (zero reset)
+        r2 = await mgr.send_session("lifeos-ops", message="BIG_CTX", sender="caller-A")
+        assert r2["status"] == "completed"
+        st2 = mgr.get_status("lifeos-ops")
+        assert st2 is not None
+        assert st2["session_id"] == sid1
+        assert st2["context_tokens"] == 35500
+        assert st2["context_reset_count"] == 0
+
+        # Turn 3 from SAME caller-A after >32k ctx -> auto-resets before turn!
+        r3 = await mgr.send_session("lifeos-ops", message="after-big", sender="caller-A")
+        assert r3["status"] == "completed"
+        st3 = mgr.get_status("lifeos-ops")
+        assert st3 is not None
+        assert st3["session_id"] != sid1
+        assert st3["context_reset_count"] == 1
+        assert str(st3["last_reset_reason"]).startswith("max_context_tokens:")
+        assert st3["context_tokens"] == 1700
+        sid3 = st3["session_id"]
+
+        # Turn 4 from DIFFERENT caller-B -> auto-resets on caller switch!
+        r4 = await mgr.send_session("lifeos-ops", message="new-caller", sender="caller-B")
+        assert r4["status"] == "completed"
+        st4 = mgr.get_status("lifeos-ops")
+        assert st4 is not None
+        assert st4["session_id"] != sid3
+        assert st4["context_reset_count"] == 2
+        assert "caller_switch:" in str(st4["last_reset_reason"])
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_agy_ops_cloud_backend_privacy_guard_and_stream_json(tmp_path: Path) -> None:
+    """session:agy-ops runs headless-agy cloud backend, strips LIFEOS_* env, and rejects private cwd."""
+    agy_spec = NamedSessionConfig(
+        name="agy-ops",
+        kind="agent",
+        enabled=True,
+        start="on_demand",
+        unload_on_idle=1800,
+        bin="headless-agy",
+        cwd=tmp_path,
+    )
+    assert is_agy_backend(agy_spec) is True
+
+    cmd = build_agy_rpc_command(agy_spec, "conv-123")
+    assert "--input-format" in cmd and "stream-json" in cmd
+    assert "--output-format" in cmd
+    assert "--conversation" in cmd and "conv-123" in cmd
+    assert "--no-lifeos-prompt" not in cmd
+    assert "--peers-role" not in cmd
+
+    # Fail-closed privacy boundary: refuse agent-private cwd for cloud agy session
+    priv_spec = NamedSessionConfig(
+        name="agy-ops",
+        kind="agent",
+        bin="agy-call",
+        cwd=tmp_path / "agent-private" / "lifeos",
+    )
+    with pytest.raises(ValueError, match="private LifeOS cwd"):
+        build_agy_rpc_command(priv_spec, "conv-bad")
+
+    clean_env = sanitize_agy_child_env(
+        {"LIFEOS_CWD": "/home/u/agent-private/lifeos", "LIFEOS_FOO": "1", "PATH": "/usr/bin"},
+        session_name="agy-ops",
+    )
+    assert "LIFEOS_CWD" not in clean_env
+    assert "LIFEOS_FOO" not in clean_env
+    assert clean_env["MYPAI_CALLER_LLM"] == "cloud"
+    assert clean_env["MYPAI_AGY_PROFILE"] == "headless-agy"
+
+    # End-to-end mock agy stream-json process verifies assistant/result frames & cloud env
+    agy_mock = tmp_path / "mock_agy_stream.py"
+    agy_mock.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys
+
+print(json.dumps({"type": "ready"}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    if req.get("type") == "prompt":
+        has_lifeos = "LIFEOS_CWD" in os.environ
+        llm = os.environ.get("MYPAI_CALLER_LLM", "")
+        print(json.dumps({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": f"agy-ok:llm={llm}:lifeos={has_lifeos}"}],
+                "usage": {"input_tokens": 800, "output_tokens": 120},
+            },
+        }), flush=True)
+        print(json.dumps({"type": "result", "result": f"agy-ok:llm={llm}:lifeos={has_lifeos}"}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    agy_mock.chmod(0o755)
+
+    mgr = NamedSessionManager(
+        GatewayConfig(),
+        None,
+        cast(Any, _FakeChannel()),
+        [agy_spec],
+        cmd_overrides={"agy-ops": [sys.executable, "-u", str(agy_mock)]},
+    )
+    await mgr.start()
+    try:
+        res = await mgr.send_session("agy-ops", message="cloud check", sender="worker-1")
+        assert res["status"] == "completed"
+        assert res["text"] == "agy-ok:llm=cloud:lifeos=False"
+        st = mgr.get_status("agy-ops")
+        assert st is not None
+        assert st["backend"] == "headless-agy"
+        assert st["lane"] == "cloud"
+        assert st["context_tokens"] == 920
+        assert st["steerable"] is True
+        assert st["steer_target"] == "session:agy-ops"
+    finally:
+        await mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_named_session_manager_concurrent_fast_shutdown(tmp_path: Path) -> None:
+    """Bug #3 fix: stop() closes multiple sessions concurrently within tight shutdown budget."""
+    mock_script = _write_mock_agent_script(tmp_path)
+    cmd = [sys.executable, "-u", str(mock_script)]
+    specs = [
+        NamedSessionConfig(
+            name="principal-chat", kind="chat", start="always", unload_on_idle=None, cwd=tmp_path
+        ),
+        NamedSessionConfig(
+            name="lifeos-ops", kind="agent", start="always", unload_on_idle=None, cwd=tmp_path
+        ),
+    ]
+    mgr = NamedSessionManager(
+        GatewayConfig(),
+        None,
+        cast(Any, _FakeChannel()),
+        specs,
+        cmd_overrides={"principal-chat": cmd, "lifeos-ops": cmd},
+        shutdown_timeout_seconds=5.0,
+    )
+    await mgr.start()
+    st_chat_on = mgr.get_status("principal-chat")
+    st_ops_on = mgr.get_status("lifeos-ops")
+    assert st_chat_on is not None and st_chat_on["lifecycle_state"] == "idle"
+    assert st_ops_on is not None and st_ops_on["lifecycle_state"] == "idle"
+
+    await asyncio.wait_for(mgr.stop(), timeout=4.0)
+    st_chat_off = mgr.get_status("principal-chat")
+    st_ops_off = mgr.get_status("lifeos-ops")
+    assert st_chat_off is not None and st_chat_off["lifecycle_state"] == "standby"
+    assert st_ops_off is not None and st_ops_off["lifecycle_state"] == "standby"

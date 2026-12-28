@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -59,6 +60,13 @@ from mypai.gateway.ui_surface import (
     parse_ui_surface,
     validate_surface_submission,
 )
+from mypai.gateway.watchdog import (
+    SessionKindClass,
+    SessionLifecycleState,
+    classify_session_kind,
+    compute_steerability,
+    derive_lifecycle_state,
+)
 from mypai.http_clients import DaguClient
 
 log = logging.getLogger(__name__)
@@ -66,6 +74,35 @@ log = logging.getLogger(__name__)
 _LIVE_DAGU_IDENT_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
 _LIVE_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _MAX_DAGU_STEP_LOG_CHARS = 16_384
+
+
+class _UiSessionAbortRequest(BaseModel):
+    """CSRF + Same-Origin + UI-cookie gated abort payload for ``POST /ui/sessions/abort``."""
+
+    target: str = Field(min_length=1, max_length=128)
+
+    @field_validator("target")
+    @classmethod
+    def _clean_target(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("target must not be blank")
+        return cleaned
+
+
+class _UiHostMediaRequest(BaseModel):
+    """CSRF + Same-Origin + UI-cookie gated MPRIS control payload for ``POST /ui/host/media``."""
+
+    action: Literal["play_pause", "next", "previous"]
+    player: str | None = Field(default=None, max_length=128)
+
+    @field_validator("player")
+    @classmethod
+    def _clean_player(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
 
 
 async def _fetch_router_turn_requests(
@@ -411,13 +448,116 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             },
         )
 
+    def _enrich_overview_payload(data: dict[str, Any]) -> dict[str, Any]:
+        sess_by_id: dict[str, dict[str, Any]] = {}
+        raw_statuses = (
+            ctx.sessions.status()
+            if ctx.sessions is not None
+            else ([ctx.chat.status()] if ctx.chat is not None else [])
+        )
+        for st in raw_statuses:
+            if isinstance(st, dict) and st.get("name"):
+                sess_by_id[f"session:{st['name']}"] = st
+
+        raw_agents = data.get("agents")
+        if isinstance(raw_agents, list):
+            enriched_agents: list[Any] = []
+            for item in raw_agents:
+                if not isinstance(item, dict):
+                    enriched_agents.append(item)
+                    continue
+                agent = dict(item)
+                tid = str(agent.get("id") or "").strip()
+                sess_st = sess_by_id.get(tid)
+                sclass = classify_session_kind(
+                    tid,
+                    kind=str(agent.get("kind") or "") or None,
+                    owner=str(agent.get("owner") or "") or None,
+                    session_type=str(agent.get("type") or "") or None,
+                )
+                raw_state = str(
+                    (sess_st.get("state") if sess_st else None) or agent.get("status") or ""
+                )
+                enabled = (
+                    sess_st.get("enabled") is not False
+                    if sess_st is not None
+                    else raw_state.lower() != "disabled"
+                )
+                stall_reason = (
+                    sess_st.get("stall_reason")
+                    if sess_st is not None
+                    else agent.get("stall_reason")
+                )
+                if sess_st is not None and sess_st.get("lifecycle_state"):
+                    lc_str = str(sess_st["lifecycle_state"])
+                elif agent.get("lifecycle_state"):
+                    lc_str = str(agent["lifecycle_state"])
+                else:
+                    lc_str = derive_lifecycle_state(
+                        raw_state=raw_state,
+                        active=bool(
+                            sess_st.get("active")
+                            if sess_st is not None
+                            else (
+                                bool(agent.get("busy"))
+                                or raw_state.lower() in ("active", "running", "busy", "working")
+                            )
+                        ),
+                        busy=bool(
+                            sess_st.get("busy") if sess_st is not None else agent.get("busy")
+                        ),
+                        enabled=enabled,
+                        stalled=bool(stall_reason),
+                        session_class=sclass,
+                    ).value
+
+                steerable, steer_target = compute_steerability(
+                    target_id=tid,
+                    enabled=enabled,
+                    raw_state=raw_state,
+                    lifecycle_state=lc_str,
+                    session_type=str(agent.get("type") or "") or None,
+                    title=str(agent.get("title") or agent.get("session_title") or "") or None,
+                    harness=str(agent.get("harness") or "") or None,
+                )
+                agent["lifecycle_state"] = lc_str
+                agent["stall_reason"] = stall_reason
+                agent["steerable"] = steerable
+                agent["steer_target"] = steer_target
+                if sess_st is not None:
+                    agent["context_tokens"] = sess_st.get("context_tokens", 0)
+                    agent["max_context_tokens"] = sess_st.get("max_context_tokens")
+                    agent["idle_standby_remaining_seconds"] = sess_st.get(
+                        "idle_standby_remaining_seconds", sess_st.get("idle_remaining_s")
+                    )
+                enriched_agents.append(agent)
+            data["agents"] = enriched_agents
+
+        if ctx.presence is not None:
+            pres_snap = ctx.presence.snapshot()
+            data["presence"] = pres_snap
+            data["last_interaction_surface"] = pres_snap.get("last_interaction_surface")
+            data["last_interaction_at"] = pres_snap.get("last_interaction_at")
+        return data
+
     async def ui_overview(request: Request) -> Response:
         _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
         if err is not None:
             return err
         include_host_raw = request.query_params.get("include_host", "1").strip().lower()
         include_host = include_host_raw not in ("0", "false", "no")
-        return await ctx.overview_response(include_host=include_host)
+        resp = await ctx.overview_response(include_host=include_host)
+        if resp.status_code == 200 and resp.body:
+            try:
+                parsed = json.loads(bytes(resp.body))
+                if isinstance(parsed, dict):
+                    return JSONResponse(
+                        _enrich_overview_payload(parsed),
+                        headers=NO_STORE_HEADERS,
+                    )
+            except Exception:
+                pass
+        return resp
 
     async def ui_attention(request: Request) -> Response:
         _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
@@ -1147,6 +1287,10 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                     "dag_name": dag_name,
                     "run_id": run_id,
                     "status": "unreachable",
+                    "lifecycle_state": SessionLifecycleState.STALLED.value,
+                    "stall_reason": "dagu_unreachable",
+                    "steerable": False,
+                    "steer_target": None,
                     "started_at": None,
                     "finished_at": None,
                     "steps": [],
@@ -1223,11 +1367,20 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             or run_info.get("status")
             or "unknown"
         ).lower()
+        lc_dagu = derive_lifecycle_state(
+            raw_state=status_label,
+            busy=status_label == "running",
+            session_class=SessionKindClass.RPC_WORKFLOW,
+        )
         return JSONResponse(
             {
                 "dag_name": dag_name,
                 "run_id": run_id,
                 "status": status_label,
+                "lifecycle_state": lc_dagu.value,
+                "stall_reason": None,
+                "steerable": False,
+                "steer_target": None,
                 "started_at": run_info.get("startedAt") or run_info.get("started_at"),
                 "finished_at": run_info.get("finishedAt") or run_info.get("finished_at"),
                 "steps": steps,
@@ -1249,17 +1402,35 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             )
 
         snapshot: dict[str, Any] | None = None
+        sess_status: dict[str, Any] | None = None
         if ctx.sessions is not None and hasattr(ctx.sessions, "get_live_trace"):
             try:
                 snapshot = ctx.sessions.get_live_trace(session_name)
             except KeyError:
                 snapshot = None
+            if hasattr(ctx.sessions, "get_status"):
+                try:
+                    sess_status = ctx.sessions.get_status(session_name)
+                except Exception:
+                    sess_status = None
+            elif hasattr(ctx.sessions, "get"):
+                sess_obj = ctx.sessions.get(session_name)
+                if sess_obj is not None and hasattr(sess_obj, "status"):
+                    try:
+                        sess_status = sess_obj.status()
+                    except Exception:
+                        sess_status = None
         elif ctx.chat is not None and getattr(ctx.chat, "name", None) == session_name:
             live_fn = getattr(ctx.chat, "live_trace_snapshot", None)
             if callable(live_fn):
                 raw_snap = live_fn()
                 if isinstance(raw_snap, dict):
                     snapshot = raw_snap
+            if hasattr(ctx.chat, "status"):
+                try:
+                    sess_status = ctx.chat.status()
+                except Exception:
+                    sess_status = None
 
         if snapshot is None:
             return JSONResponse(
@@ -1267,7 +1438,58 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 status_code=404,
                 headers=NO_STORE_HEADERS,
             )
-        snapshot = {**snapshot, "read_only": True}
+
+        raw_state = str(
+            (sess_status.get("state") if isinstance(sess_status, dict) else None)
+            or snapshot.get("status")
+            or ""
+        )
+        enabled = (
+            sess_status.get("enabled") is not False
+            if isinstance(sess_status, dict)
+            else raw_state.lower() != "disabled"
+        )
+        stall_reason = (
+            sess_status.get("stall_reason")
+            if isinstance(sess_status, dict) and "stall_reason" in sess_status
+            else snapshot.get("stall_reason")
+        )
+        if isinstance(sess_status, dict) and sess_status.get("lifecycle_state"):
+            lc_str = str(sess_status["lifecycle_state"])
+        elif snapshot.get("lifecycle_state"):
+            lc_str = str(snapshot["lifecycle_state"])
+        else:
+            lc_str = derive_lifecycle_state(
+                raw_state=raw_state,
+                active=bool(
+                    sess_status.get("active")
+                    if isinstance(sess_status, dict) and "active" in sess_status
+                    else raw_state.lower() in ("active", "running", "busy", "working")
+                ),
+                busy=bool(
+                    sess_status.get("busy")
+                    if isinstance(sess_status, dict) and "busy" in sess_status
+                    else raw_state.lower() in ("running", "busy", "working")
+                ),
+                enabled=enabled,
+                stalled=bool(stall_reason),
+                session_class=SessionKindClass.NAMED_PERSISTENT,
+            ).value
+
+        steerable, steer_target = compute_steerability(
+            target_id=f"session:{session_name}",
+            enabled=enabled,
+            raw_state=raw_state,
+            lifecycle_state=lc_str,
+        )
+        snapshot = {
+            **snapshot,
+            "read_only": True,
+            "steerable": steerable,
+            "steer_target": steer_target,
+            "lifecycle_state": lc_str,
+            "stall_reason": stall_reason,
+        }
         return JSONResponse(snapshot, headers=NO_STORE_HEADERS)
 
     async def ui_session_steer(request: Request) -> Response:
@@ -1313,7 +1535,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 headers=NO_STORE_HEADERS,
             )
         if ctx.presence is not None:
-            ctx.presence.record_interaction("desktop")
+            ctx.presence.record_interaction("webui")
         return JSONResponse(
             {
                 "ok": True,
@@ -1321,6 +1543,250 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
                 "mode": outcome.mode,
                 "detail": outcome.detail,
             },
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_session_abort(request: Request) -> Response:
+        """Strictly cookie + X-CSRF-Token + Same-Origin gated session abort, audit-logged."""
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS
+            )
+        try:
+            req = _UiSessionAbortRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS
+            )
+
+        raw_target = req.target
+        lower_target = raw_target.lower()
+        if lower_target in ("agy", "pulse", "dagu") or lower_target.startswith(
+            ("agy:", "pulse:", "dagu:")
+        ):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "target": raw_target,
+                    "error": f"Target {raw_target!r} cannot be aborted via /ui/sessions/abort",
+                },
+                status_code=400,
+                headers=NO_STORE_HEADERS,
+            )
+        if not raw_target.startswith("session:"):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "target": raw_target,
+                    "error": "target must be a managed session (expected session:<name>)",
+                },
+                status_code=400,
+                headers=NO_STORE_HEADERS,
+            )
+
+        session_name = raw_target[len("session:") :].strip()
+        if not _LIVE_SESSION_NAME_RE.match(session_name):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "target": raw_target,
+                    "error": f"Invalid session target {raw_target!r}",
+                },
+                status_code=400,
+                headers=NO_STORE_HEADERS,
+            )
+        canonical = f"session:{session_name}"
+
+        aborted = False
+        state_after: str | None = None
+        lifecycle_after: str = SessionLifecycleState.ABORTED.value
+
+        if ctx.sessions is not None:
+            sess = ctx.sessions.get(session_name) if hasattr(ctx.sessions, "get") else None
+            if sess is None:
+                return JSONResponse(
+                    {"ok": False, "target": canonical, "error": f"Unknown session {canonical!r}"},
+                    status_code=404,
+                    headers=NO_STORE_HEADERS,
+                )
+            st_before = sess.status() if hasattr(sess, "status") else {}
+            if (
+                st_before.get("enabled") is False
+                or str(st_before.get("state") or "").lower() == "disabled"
+            ):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "target": canonical,
+                        "error": f"Session {canonical!r} is disabled",
+                    },
+                    status_code=400,
+                    headers=NO_STORE_HEADERS,
+                )
+            if hasattr(ctx.sessions, "abort_session"):
+                res = await ctx.sessions.abort_session(session_name)
+                aborted = bool(res.get("aborted")) if isinstance(res, dict) else bool(res)
+                state_after = (
+                    str(res.get("state")) if isinstance(res, dict) and res.get("state") else None
+                )
+            elif hasattr(sess, "abort"):
+                aborted = bool(await sess.abort())
+                st_after = sess.status() if hasattr(sess, "status") else {}
+                state_after = str(st_after.get("state")) if st_after.get("state") else None
+            st_final = sess.status() if hasattr(sess, "status") else {}
+            if st_final.get("lifecycle_state"):
+                lifecycle_after = str(st_final["lifecycle_state"])
+            if state_after is None and st_final.get("state"):
+                state_after = str(st_final["state"])
+        elif ctx.chat is not None and getattr(ctx.chat, "name", None) == session_name:
+            aborted = bool(await ctx.chat.abort())
+            st_final = ctx.chat.status() if hasattr(ctx.chat, "status") else {}
+            state_after = str(st_final.get("state")) if st_final.get("state") else None
+            if st_final.get("lifecycle_state"):
+                lifecycle_after = str(st_final["lifecycle_state"])
+        else:
+            return JSONResponse(
+                {"ok": False, "target": canonical, "error": f"Unknown session {canonical!r}"},
+                status_code=404,
+                headers=NO_STORE_HEADERS,
+            )
+
+        if ctx.db is not None and hasattr(ctx.db, "insert_gateway_event"):
+            try:
+                await ctx.db.insert_gateway_event(
+                    event_kind="session_abort",
+                    source="ui:abort",
+                    channel="webui",
+                    summary=f"[ui:abort] abort -> {canonical} (aborted={aborted})",
+                    payload={
+                        "target": canonical,
+                        "session": session_name,
+                        "aborted": aborted,
+                        "state": state_after,
+                        "lifecycle_state": lifecycle_after,
+                    },
+                    ttl_seconds=ctx.config.gateway_event_ttl_seconds,
+                )
+            except Exception:
+                log.debug("Could not audit-log session_abort event", exc_info=True)
+
+        if ctx.presence is not None:
+            ctx.presence.record_interaction("webui")
+        ctx.event_bus.publish(
+            "sessions",
+            {
+                "action": "abort",
+                "target": canonical,
+                "name": session_name,
+                "aborted": aborted,
+                "state": state_after,
+                "lifecycle_state": lifecycle_after,
+            },
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "target": canonical,
+                "session": session_name,
+                "aborted": aborted,
+                "state": state_after,
+                "lifecycle_state": lifecycle_after,
+            },
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_host_media(request: Request) -> Response:
+        """Strictly cookie + X-CSRF-Token + Same-Origin gated MPRIS media control proxy."""
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS
+            )
+        try:
+            req = _UiHostMediaRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS
+            )
+
+        bridge = getattr(ctx, "desktop_bridge", None)
+        if bridge is None and ctx.routing is not None:
+            bridge = getattr(ctx.routing, "desktop_bridge", None)
+        media_fn = getattr(bridge, "media_control", None) if bridge is not None else None
+        if not callable(media_fn):
+            return JSONResponse(
+                {"ok": False, "error": "Desktop bridge media_control RPC not available"},
+                status_code=503,
+                headers=NO_STORE_HEADERS,
+            )
+
+        try:
+            sig = inspect.signature(media_fn)
+            accepts_player = "player" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_player = False
+
+        try:
+            if accepts_player:
+                raw_res = await media_fn(req.action, player=req.player)
+            else:
+                raw_res = await media_fn(req.action)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "action": req.action, "error": f"Desktop bridge error: {exc}"},
+                status_code=502,
+                headers=NO_STORE_HEADERS,
+            )
+
+        rc = 200
+        data: dict[str, Any]
+        if isinstance(raw_res, tuple) and len(raw_res) == 2:
+            rc = int(raw_res[0])
+            data = raw_res[1] if isinstance(raw_res[1], dict) else {}
+        elif isinstance(raw_res, dict):
+            data = dict(raw_res)
+            if data.get("ok") is False:
+                rc = 502
+        else:
+            data = {"ok": False, "error": "Invalid media_control response"}
+            rc = 502
+
+        if rc >= 400 or data.get("ok") is False:
+            status_code = rc if 400 <= rc < 600 else 502
+            return JSONResponse(
+                {"ok": False, "action": req.action, **data},
+                status_code=status_code,
+                headers=NO_STORE_HEADERS,
+            )
+
+        if ctx.presence is not None:
+            music_payload = data.get("desktop_music")
+            if isinstance(music_payload, dict):
+                if ctx.presence.update_desktop_music(music_payload):
+                    ctx.event_bus.publish("presence", ctx.presence.snapshot())
+            elif data.get("status") in ("playing", "paused", "stopped"):
+                if ctx.presence.update_desktop_music(data):
+                    ctx.event_bus.publish("presence", ctx.presence.snapshot())
+            ctx.presence.record_interaction("webui")
+
+        await ctx.log_ui_mutation(
+            "host_media",
+            f"MPRIS {req.action}" + (f" ({req.player})" if req.player else ""),
+            {"action": req.action, "player": req.player},
+        )
+        return JSONResponse(
+            {"ok": True, "action": req.action, **data},
             headers=NO_STORE_HEADERS,
         )
 
@@ -1877,6 +2343,16 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route(
             "/ui/sessions/steer",
             ui_session_steer,
+            methods=["POST"],
+        ),
+        Route(
+            "/ui/sessions/abort",
+            ui_session_abort,
+            methods=["POST"],
+        ),
+        Route(
+            "/ui/host/media",
+            ui_host_media,
             methods=["POST"],
         ),
         Route("/ui/board/cards", ui_board_list_cards, methods=["GET"]),
