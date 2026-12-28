@@ -32,6 +32,7 @@ def test_zed_fim_settings_valid_and_matches_router() -> None:
     assert ZED_FIM_PATH.is_file()
     data = json.loads(ZED_FIM_PATH.read_text(encoding="utf-8"))
     ep = data["edit_predictions"]
+    assert ep["mode"] == "subtle"
     assert ep["provider"] == "open_ai_compatible_api"
     oai = ep["open_ai_compatible_api"]
     assert oai["api_url"] == "http://127.0.0.1:21080/v1/completions"

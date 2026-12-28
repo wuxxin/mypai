@@ -1,6 +1,6 @@
 {
   "edit_predictions": {
-    "mode": "eager",
+    "mode": "subtle",
     "provider": "open_ai_compatible_api",
     "open_ai_compatible_api": {
       "api_url": "http://127.0.0.1:21080/v1/completions",

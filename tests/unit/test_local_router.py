@@ -586,3 +586,96 @@ def test_merge_discovered_models_keeps_inventory_strictly_canonical(
     assert "chat" in router_mod.available_services
     assert "fim" in router_mod.available_services
     assert "tts" in router_mod.available_services
+
+
+def test_usage_requests_and_audit_support_service_filters_and_higher_limit_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live Bug #2: service/exclude_service filters & 1000-row cap keep FIM noise from hiding non-FIM errors."""
+    monkeypatch.setenv("LOCAL_ROUTER_CONFIG", str(CANONICAL_ROUTER_YML))
+    monkeypatch.setattr(router_mod, "LROUT_MOCK_BACKENDS", True)
+
+    # Seed 220 noisy FIM errors (exceeding the old 200-row cap) plus 2 critical non-FIM errors
+    for i in range(220):
+        router_mod.add_usage_record(
+            agent="zed",
+            service="fim",
+            model="qwen2.5-coder-fim",
+            uncached_input=50,
+            cached_input=0,
+            cached_write=0,
+            output=0,
+            is_streaming=False,
+            status_code=504,
+            duration=30.0,
+            call_id=f"CL-fim-{i:03d}",
+            endpoint="/v1/completions",
+            error="HTTP 504 (gateway_timeout)",
+        )
+    router_mod.add_usage_record(
+        agent="oh-my-pi",
+        service="chat",
+        model="qwen3.8-flash-next",
+        uncached_input=500,
+        cached_input=100,
+        cached_write=0,
+        output=0,
+        is_streaming=True,
+        status_code=502,
+        duration=1.0,
+        call_id="CL-chat-err",
+        endpoint="/v1/chat/completions",
+        error="HTTP 502 (backend_unreachable)",
+    )
+    router_mod.add_usage_record(
+        agent="mypai",
+        service="tiny",
+        model="nanbeige4.3-3b",
+        uncached_input=100,
+        cached_input=0,
+        cached_write=0,
+        output=0,
+        is_streaming=False,
+        status_code=500,
+        duration=0.4,
+        call_id="CL-tiny-err",
+        endpoint="/v1/chat/completions",
+        error="HTTP 500 (backend_error)",
+    )
+
+    with TestClient(router_mod.app) as client:
+        # 1. Higher cap allows >200 rows (up to 1000)
+        r_all_reqs = client.get("/v1/usage/requests", params={"limit": 500})
+        assert r_all_reqs.status_code == 200
+        assert len(r_all_reqs.json()["requests"]) == 222
+
+        # 2. exclude_service=fim surfaces ONLY chat & tiny on both /requests and /audit
+        r_non_fim_reqs = client.get(
+            "/v1/usage/requests", params={"exclude_service": "fim", "limit": 50}
+        )
+        assert r_non_fim_reqs.status_code == 200
+        assert {r["service"] for r in r_non_fim_reqs.json()["requests"]} == {"chat", "tiny"}
+
+        r_only_chat = client.get("/v1/usage/requests", params={"service": "chat", "limit": 50})
+        assert r_only_chat.status_code == 200
+        assert [r["call_id"] for r in r_only_chat.json()["requests"]] == ["CL-chat-err"]
+
+        r_audit_non_fim = client.get(
+            "/v1/usage/audit", params={"exclude_service": "fim", "limit": 50}
+        )
+        assert r_audit_non_fim.status_code == 200
+        audit_nf = r_audit_non_fim.json()
+        assert audit_nf["total_calls"] == 2
+        assert audit_nf["total_errors"] == 2
+        assert audit_nf["errors_by_status"] == {"502": 1, "500": 1}
+        assert {e["service"] for e in audit_nf["recent_errors"]} == {"chat", "tiny"}
+
+        # 3. High limit on /v1/usage/audit returns all 222 errors without truncating at 200
+        r_audit_all = client.get("/v1/usage/audit", params={"limit": 1000})
+        assert r_audit_all.status_code == 200
+        assert len(r_audit_all.json()["recent_errors"]) == 222
+
+        # 4. service=chat,tiny filters audit cleanly
+        r_audit_svc = client.get("/v1/usage/audit", params={"service": "chat,tiny", "limit": 50})
+        assert r_audit_svc.status_code == 200
+        assert r_audit_svc.json()["total_errors"] == 2

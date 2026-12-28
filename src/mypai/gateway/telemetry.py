@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,6 +16,13 @@ from mypai.gateway.schemas import (
     TelemetrySummaryRange,
     TelemetrySummaryResponse,
     TelemetryUsageBucket,
+)
+from mypai.iso_week import (
+    ROLLUP_TIMEZONE_NAME,
+    WEEKLY_ROLLUP_RETENTION_WEEKS,
+    iso_week_for_date,
+    iso_week_for_datetime,
+    weekly_retention_cutoff_date,
 )
 from mypai.pricing import (
     DEFAULT_STALE_AFTER_DAYS,
@@ -47,6 +54,8 @@ _HOOK_SUFFIX_RE = re.compile(r"(?:\.hook)?\.(?:ts|tsx|js|mjs|cjs|sh|py)$", re.IG
 
 DEFAULT_TURN_TELEMETRY_RETENTION_DAYS: int = 30
 DEFAULT_STALE_RUNNING_TELEMETRY_SECONDS: int = 900
+DEFAULT_WEEKLY_ROLLUP_WEEKS: int = 12
+MAX_WEEKLY_ROLLUP_WEEKS: int = WEEKLY_ROLLUP_RETENTION_WEEKS
 TELEMETRY_SUMMARY_RANGES: dict[TelemetrySummaryRange, timedelta] = {
     "24h": timedelta(hours=24),
     "7d": timedelta(days=7),
@@ -856,6 +865,612 @@ WHERE expires_at > now()
 GROUP BY 1, 2, 3, 4, 5
 """
 
+_WEEKLY_RAW_TURNS_SQL = """
+SELECT
+    started_at,
+    lane,
+    harness_call,
+    runner,
+    caller_type,
+    model,
+    resolved_model,
+    source,
+    status,
+    input_tokens,
+    cached_input_tokens,
+    output_tokens,
+    cost_usd,
+    duration_ms,
+    error_summary,
+    metadata
+FROM principal_turn_telemetry
+WHERE started_at >= $1::timestamptz
+"""
+
+_WEEKLY_ACTIVITY_APPROVALS_SQL = """
+SELECT created_at, resolved_at
+FROM principal_approvals
+WHERE created_at >= $1::timestamptz
+   OR (resolved_at IS NOT NULL AND resolved_at >= $1::timestamptz)
+"""
+
+_WEEKLY_ACTIVITY_ASKS_SQL = """
+SELECT created_at, resolved_at
+FROM principal_asks
+WHERE created_at >= $1::timestamptz
+   OR (resolved_at IS NOT NULL AND resolved_at >= $1::timestamptz)
+"""
+
+_WEEKLY_ACTIVITY_INFORMS_SQL = """
+SELECT created_at
+FROM principal_informs
+WHERE created_at >= $1::timestamptz
+"""
+
+_WEEKLY_ACTIVITY_BOARD_SQL = """
+SELECT created_at, updated_at, status
+FROM board_cards
+WHERE created_at >= $1::timestamptz
+   OR (status = 'done' AND updated_at >= $1::timestamptz)
+"""
+
+_WEEKLY_ACTIVITY_CHAT_TURNS_SQL = """
+SELECT created_at, source_channel
+FROM principal_chat_turns
+WHERE created_at >= $1::timestamptz
+"""
+
+_WEEKLY_ACTIVITY_SIGNAL_IN_SQL = """
+SELECT received_at
+FROM principal_inbound_dedup
+WHERE channel IN ('signal', 'messenger')
+  AND received_at >= $1::timestamptz
+"""
+
+_WEEKLY_ACTIVITY_SIGNAL_OUT_SQL = """
+SELECT created_at
+FROM principal_outbound_dedup
+WHERE channel IN ('signal', 'messenger')
+  AND created_at >= $1::timestamptz
+"""
+
+
+def _coerce_datetime_utc(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _ensure_utc(value)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+            return _ensure_utc(parsed)
+        except ValueError:
+            try:
+                parsed_date = date.fromisoformat(text[:10])
+                return datetime(
+                    parsed_date.year, parsed_date.month, parsed_date.day, tzinfo=timezone.utc
+                )
+            except ValueError:
+                return None
+    return None
+
+
+def _coerce_iso_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _is_timeout_turn(row: Mapping[str, Any]) -> bool:
+    status = str(row.get("status") or "").strip().lower()
+    if status == "timeout":
+        return True
+    err_text = str(row.get("error_summary") or "").strip().lower()
+    if any(tok in err_text for tok in ("timeout", "timed out", "504", "stalled")):
+        return True
+    meta = row.get("metadata")
+    if isinstance(meta, str):
+        try:
+            parsed = json.loads(meta)
+            meta = parsed if isinstance(parsed, Mapping) else None
+        except Exception:
+            meta = None
+    if isinstance(meta, Mapping):
+        if bool(meta.get("timeout")):
+            return True
+        reason = str(meta.get("reason") or meta.get("stop_reason") or "").strip().lower()
+        if "timeout" in reason or "stall" in reason:
+            return True
+    return False
+
+
+def _normalize_rollup_lane(raw: Any) -> Literal["local", "cloud", "unknown"]:
+    cleaned = (_clean_optional_str(raw) or "").lower()
+    if cleaned == "local":
+        return "local"
+    if cleaned == "cloud":
+        return "cloud"
+    return "unknown"
+
+
+def _normalize_rollup_chat_surface(raw: Any) -> Literal["webui", "gnome-webview", "signal"]:
+    cleaned = (_clean_optional_str(raw) or "").lower()
+    if cleaned in ("gnome-webview", "gnome_webview", "dropdown"):
+        return "gnome-webview"
+    if cleaned in ("signal", "messenger"):
+        return "signal"
+    return "webui"
+
+
+def _compute_cache_hit_pct(input_tokens: int, cached_input_tokens: int) -> float:
+    if input_tokens <= 0:
+        return 0.0
+    bounded_cached = min(max(0, cached_input_tokens), input_tokens)
+    return round((float(bounded_cached) / float(input_tokens)) * 100.0, 2)
+
+
+def _harness_label_for_key(key: str) -> str:
+    low = key.strip().lower()
+    if low == "agy":
+        return "Antigravity (agy)"
+    if low == "lifeos":
+        return "LifeOS (omp)"
+    if low == "omp":
+        return "Oh-My-Pi (omp)"
+    return key
+
+
+def build_weekly_telemetry_rollup_rows(
+    turns: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+    retention_weeks: int = WEEKLY_ROLLUP_RETENTION_WEEKS,
+    pricing_config: PricingConfig | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate raw turn telemetry rows into ISO-week (Mo-So, Europe/Berlin) rollup upsert payloads."""
+    cfg = pricing_config if pricing_config is not None else load_pricing()
+    cutoff = weekly_retention_cutoff_date(now, retention_weeks=retention_weeks)
+
+    buckets: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    for row in turns:
+        started = _coerce_datetime_utc(row.get("started_at") or row.get("finished_at"))
+        if started is None:
+            continue
+        win = iso_week_for_datetime(started)
+        if win.week_start < cutoff:
+            continue
+
+        lane = _normalize_rollup_lane(row.get("lane"))
+        h_key, _h_label = _normalize_harness(
+            row.get("harness_call") or row.get("harness"),
+            row.get("runner"),
+            row.get("caller_type"),
+        )
+        harness = "unknown" if h_key == UNREPORTED_MODEL_LABEL else h_key
+
+        raw_model = _clean_optional_str(row.get("resolved_model")) or _clean_optional_str(
+            row.get("model")
+        )
+        model_name = normalize_telemetry_model(raw_model)
+
+        raw_meta = row.get("metadata")
+        row_meta: Mapping[str, Any] | None = None
+        if isinstance(raw_meta, Mapping):
+            row_meta = raw_meta
+        elif isinstance(raw_meta, str):
+            try:
+                parsed_meta = json.loads(raw_meta)
+                if isinstance(parsed_meta, Mapping):
+                    row_meta = parsed_meta
+            except Exception:
+                row_meta = None
+        agent_name = normalize_telemetry_agent(
+            row.get("source") or row.get("agent"),
+            caller_type=row.get("caller_type"),
+            runner=row.get("runner"),
+            metadata=row_meta,
+        )
+        if agent_name == UNREPORTED_MODEL_LABEL:
+            agent_name = "unknown"
+
+        in_tok = _nonneg_int(row.get("input_tokens"))
+        cached_tok = _nonneg_int(row.get("cached_input_tokens"))
+        out_tok = _nonneg_int(row.get("output_tokens"))
+        cost = _nonneg_float(row.get("cost_usd"))
+        if lane == "local" or harness == "agy":
+            cost = 0.0
+
+        if model_name == UNREPORTED_MODEL_LABEL:
+            api_equiv = 0.0
+        else:
+            valuation = price_tokens(
+                lane=lane if lane in ("local", "cloud") else None,
+                model=model_name,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                output_tokens=out_tok,
+                config=cfg,
+            )
+            api_equiv = valuation.api_equiv_usd
+
+        dur_ms = _nonneg_int(row.get("duration_ms"))
+        st = str(row.get("status") or "").strip().lower()
+        done_inc = 1 if st in ("done", "completed") else 0
+        cancelled_inc = 1 if st in ("cancelled", "canceled") else 0
+        timeout_inc = 1 if (st == "timeout" or (st == "error" and _is_timeout_turn(row))) else 0
+        error_inc = 1 if (st == "error" and timeout_inc == 0) else 0
+
+        key = (win.iso_week, lane, harness, model_name, agent_name)
+        acc: dict[str, Any] | None = buckets.get(key)
+        if acc is None:
+            new_acc: dict[str, Any] = {
+                "iso_week": win.iso_week,
+                "week_start": win.week_start,
+                "week_end": win.week_end,
+                "timezone_name": ROLLUP_TIMEZONE_NAME,
+                "lane": lane,
+                "harness": harness,
+                "model": model_name,
+                "agent": agent_name,
+                "turns": 0,
+                "done_turns": 0,
+                "error_turns": 0,
+                "timeout_turns": 0,
+                "cancelled_turns": 0,
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "api_equiv_usd": 0.0,
+                "total_duration_ms": 0,
+            }
+            buckets[key] = new_acc
+            acc = new_acc
+
+        acc["turns"] += 1
+        acc["done_turns"] += done_inc
+        acc["error_turns"] += error_inc
+        acc["timeout_turns"] += timeout_inc
+        acc["cancelled_turns"] += cancelled_inc
+        acc["input_tokens"] += in_tok
+        acc["cached_input_tokens"] += cached_tok
+        acc["output_tokens"] += out_tok
+        acc["cost_usd"] += cost
+        acc["api_equiv_usd"] += api_equiv
+        acc["total_duration_ms"] += dur_ms
+
+    rows_out = list(buckets.values())
+    for item in rows_out:
+        item["cost_usd"] = round(float(item["cost_usd"]), 6)
+        item["api_equiv_usd"] = round(float(item["api_equiv_usd"]), 6)
+    rows_out.sort(key=lambda r: (r["week_start"], r["lane"], r["harness"], r["model"], r["agent"]))
+    return rows_out
+
+
+def build_weekly_activity_rollup_rows(
+    *,
+    approvals: Sequence[Mapping[str, Any]] = (),
+    asks: Sequence[Mapping[str, Any]] = (),
+    informs: Sequence[Mapping[str, Any]] = (),
+    board_cards: Sequence[Mapping[str, Any]] = (),
+    chat_turns: Sequence[Mapping[str, Any]] = (),
+    signal_in: Sequence[Mapping[str, Any]] = (),
+    signal_out: Sequence[Mapping[str, Any]] = (),
+    now: datetime | None = None,
+    retention_weeks: int = WEEKLY_ROLLUP_RETENTION_WEEKS,
+) -> list[dict[str, Any]]:
+    """Aggregate gateway operational events into ISO-week (Mo-So, Europe/Berlin) activity rows."""
+    cutoff = weekly_retention_cutoff_date(now, retention_weeks=retention_weeks)
+    by_week: dict[str, dict[str, Any]] = {}
+
+    def _bucket_for_ts(ts_val: Any) -> dict[str, Any] | None:
+        dt_val = _coerce_datetime_utc(ts_val)
+        if dt_val is None:
+            return None
+        win = iso_week_for_datetime(dt_val)
+        if win.week_start < cutoff:
+            return None
+        acc = by_week.get(win.iso_week)
+        if acc is None:
+            acc = {
+                "iso_week": win.iso_week,
+                "week_start": win.week_start,
+                "week_end": win.week_end,
+                "timezone_name": ROLLUP_TIMEZONE_NAME,
+                "approvals_created": 0,
+                "approvals_resolved": 0,
+                "asks_created": 0,
+                "asks_resolved": 0,
+                "informs_created": 0,
+                "board_cards_created": 0,
+                "board_cards_shipped": 0,
+                "chat_turns_webui": 0,
+                "chat_turns_gnome_webview": 0,
+                "chat_turns_signal": 0,
+                "signal_messages_in": 0,
+                "signal_messages_out": 0,
+            }
+            by_week[win.iso_week] = acc
+        return acc
+
+    for item in approvals:
+        b_created = _bucket_for_ts(item.get("created_at"))
+        if b_created is not None:
+            b_created["approvals_created"] += 1
+        b_resolved = _bucket_for_ts(item.get("resolved_at"))
+        if b_resolved is not None:
+            b_resolved["approvals_resolved"] += 1
+
+    for item in asks:
+        b_created = _bucket_for_ts(item.get("created_at"))
+        if b_created is not None:
+            b_created["asks_created"] += 1
+        b_resolved = _bucket_for_ts(item.get("resolved_at"))
+        if b_resolved is not None:
+            b_resolved["asks_resolved"] += 1
+
+    for item in informs:
+        b_created = _bucket_for_ts(item.get("created_at"))
+        if b_created is not None:
+            b_created["informs_created"] += 1
+
+    for item in board_cards:
+        b_created = _bucket_for_ts(item.get("created_at"))
+        if b_created is not None:
+            b_created["board_cards_created"] += 1
+        status = str(item.get("status") or "").strip().lower()
+        if status == "done":
+            b_shipped = _bucket_for_ts(item.get("updated_at") or item.get("created_at"))
+            if b_shipped is not None:
+                b_shipped["board_cards_shipped"] += 1
+
+    for item in chat_turns:
+        b_turn = _bucket_for_ts(item.get("created_at"))
+        if b_turn is None:
+            continue
+        surface = _normalize_rollup_chat_surface(item.get("source_channel") or item.get("channel"))
+        if surface == "gnome-webview":
+            b_turn["chat_turns_gnome_webview"] += 1
+        elif surface == "signal":
+            b_turn["chat_turns_signal"] += 1
+        else:
+            b_turn["chat_turns_webui"] += 1
+
+    for item in signal_in:
+        b_in = _bucket_for_ts(item.get("received_at") or item.get("created_at"))
+        if b_in is not None:
+            b_in["signal_messages_in"] += 1
+
+    for item in signal_out:
+        b_out = _bucket_for_ts(item.get("created_at"))
+        if b_out is not None:
+            b_out["signal_messages_out"] += 1
+
+    rows_out = list(by_week.values())
+    rows_out.sort(key=lambda r: r["week_start"])
+    return rows_out
+
+
+def _new_weekly_breakdown_acc(key: str, label: str) -> dict[str, Any]:
+    return {
+        "key": key,
+        "label": label,
+        "lane": None,
+        "turns": 0,
+        "done_turns": 0,
+        "error_turns": 0,
+        "timeout_turns": 0,
+        "cancelled_turns": 0,
+        "input_tokens": 0,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "cost_usd": 0.0,
+        "api_equiv_usd": 0.0,
+        "total_duration_ms": 0,
+    }
+
+
+def _add_weekly_row_to_acc(acc: dict[str, Any], row: Mapping[str, Any]) -> None:
+    acc["lane"] = _merge_lane(acc["lane"], row.get("lane"))
+    acc["turns"] += _nonneg_int(row.get("turns"))
+    acc["done_turns"] += _nonneg_int(row.get("done_turns"))
+    acc["error_turns"] += _nonneg_int(row.get("error_turns"))
+    acc["timeout_turns"] += _nonneg_int(row.get("timeout_turns"))
+    acc["cancelled_turns"] += _nonneg_int(row.get("cancelled_turns"))
+    acc["input_tokens"] += _nonneg_int(row.get("input_tokens"))
+    acc["cached_input_tokens"] += _nonneg_int(row.get("cached_input_tokens"))
+    acc["output_tokens"] += _nonneg_int(row.get("output_tokens"))
+    acc["cost_usd"] += _nonneg_float(row.get("cost_usd"))
+    acc["api_equiv_usd"] += _nonneg_float(row.get("api_equiv_usd"))
+    acc["total_duration_ms"] += _nonneg_int(row.get("total_duration_ms"))
+
+
+def _finalize_weekly_breakdown_acc(
+    acc: dict[str, Any], *, include_identity: bool = True
+) -> dict[str, Any]:
+    turns = int(acc["turns"])
+    in_tok = int(acc["input_tokens"])
+    cached_tok = int(acc["cached_input_tokens"])
+    out_tok = int(acc["output_tokens"])
+    total_dur = int(acc["total_duration_ms"])
+    avg_dur = round(float(total_dur) / float(turns), 2) if turns > 0 and total_dur > 0 else None
+    payload: dict[str, Any] = {
+        "turns": turns,
+        "done_turns": int(acc["done_turns"]),
+        "error_turns": int(acc["error_turns"]),
+        "timeout_turns": int(acc["timeout_turns"]),
+        "cancelled_turns": int(acc["cancelled_turns"]),
+        "input_tokens": in_tok,
+        "cached_input_tokens": cached_tok,
+        "output_tokens": out_tok,
+        "total_tokens": in_tok + out_tok,
+        "cache_hit_pct": _compute_cache_hit_pct(in_tok, cached_tok),
+        "cost_usd": round(float(acc["cost_usd"]), 6),
+        "api_equiv_usd": round(float(acc["api_equiv_usd"]), 6),
+        "total_duration_ms": total_dur,
+        "avg_duration_ms": avg_dur,
+    }
+    if include_identity:
+        return {
+            "key": str(acc["key"]),
+            "label": str(acc["label"]),
+            "lane": acc["lane"],
+            **payload,
+        }
+    return payload
+
+
+def _empty_weekly_activity() -> dict[str, int]:
+    return {
+        "approvals_created": 0,
+        "approvals_resolved": 0,
+        "asks_created": 0,
+        "asks_resolved": 0,
+        "informs_created": 0,
+        "board_cards_created": 0,
+        "board_cards_shipped": 0,
+        "chat_turns_webui": 0,
+        "chat_turns_gnome_webview": 0,
+        "chat_turns_signal": 0,
+        "signal_messages_in": 0,
+        "signal_messages_out": 0,
+    }
+
+
+def aggregate_weekly_gateway_buckets(
+    telemetry_rows: Sequence[Mapping[str, Any]],
+    activity_rows: Sequence[Mapping[str, Any]],
+    *,
+    weeks: int = DEFAULT_WEEKLY_ROLLUP_WEEKS,
+) -> list[dict[str, Any]]:
+    """Combine persisted weekly telemetry & activity rollup rows into structured ISO-week buckets."""
+    clamped = max(1, min(int(weeks), MAX_WEEKLY_ROLLUP_WEEKS))
+
+    week_meta: dict[str, tuple[date, date, str]] = {}
+    telemetry_by_week: dict[str, list[Mapping[str, Any]]] = {}
+    activity_by_week: dict[str, dict[str, int]] = {}
+
+    def _register_week(row: Mapping[str, Any]) -> str | None:
+        wk = _clean_optional_str(row.get("iso_week"))
+        if not wk:
+            return None
+        ws = _coerce_iso_date(row.get("week_start"))
+        we = _coerce_iso_date(row.get("week_end"))
+        if ws is None:
+            return None
+        if we is None:
+            win = iso_week_for_date(ws)
+            ws, we = win.week_start, win.week_end
+        tz_name = _clean_optional_str(row.get("timezone")) or ROLLUP_TIMEZONE_NAME
+        week_meta.setdefault(wk, (ws, we, tz_name))
+        return wk
+
+    for row in telemetry_rows:
+        wk = _register_week(row)
+        if wk is None:
+            continue
+        telemetry_by_week.setdefault(wk, []).append(row)
+
+    for row in activity_rows:
+        wk = _register_week(row)
+        if wk is None:
+            continue
+        act = _empty_weekly_activity()
+        for field_name in act:
+            act[field_name] = _nonneg_int(row.get(field_name))
+        activity_by_week[wk] = act
+
+    # Keep the latest `clamped` ISO weeks, returned chronologically (oldest -> newest)
+    ordered_weeks = sorted(week_meta.items(), key=lambda kv: (kv[1][0], kv[0]))
+    if len(ordered_weeks) > clamped:
+        ordered_weeks = ordered_weeks[-clamped:]
+
+    def _sort_breakdown(item: dict[str, Any]) -> tuple[int, int, str]:
+        return (-int(item["total_tokens"]), -int(item["turns"]), str(item["key"]))
+
+    result: list[dict[str, Any]] = []
+    for wk, (ws, we, tz_name) in ordered_weeks:
+        rows_for_wk = telemetry_by_week.get(wk, [])
+        totals_acc = _new_weekly_breakdown_acc("totals", "Totals")
+        lanes_acc: dict[str, dict[str, Any]] = {}
+        harnesses_acc: dict[str, dict[str, Any]] = {}
+        models_acc: dict[str, dict[str, Any]] = {}
+        agents_acc: dict[str, dict[str, Any]] = {}
+
+        for r in rows_for_wk:
+            _add_weekly_row_to_acc(totals_acc, r)
+
+            lane_key = _normalize_rollup_lane(r.get("lane"))
+            l_acc = lanes_acc.setdefault(lane_key, _new_weekly_breakdown_acc(lane_key, lane_key))
+            _add_weekly_row_to_acc(l_acc, r)
+
+            h_key = _clean_optional_str(r.get("harness")) or "unknown"
+            h_acc = harnesses_acc.setdefault(
+                h_key, _new_weekly_breakdown_acc(h_key, _harness_label_for_key(h_key))
+            )
+            _add_weekly_row_to_acc(h_acc, r)
+
+            m_key = _clean_optional_str(r.get("model")) or UNREPORTED_MODEL_LABEL
+            m_acc = models_acc.setdefault(m_key, _new_weekly_breakdown_acc(m_key, m_key))
+            _add_weekly_row_to_acc(m_acc, r)
+
+            a_key = _clean_optional_str(r.get("agent")) or "unknown"
+            a_acc = agents_acc.setdefault(a_key, _new_weekly_breakdown_acc(a_key, a_key))
+            _add_weekly_row_to_acc(a_acc, r)
+
+        result.append(
+            {
+                "iso_week": wk,
+                "week_start": ws.isoformat(),
+                "week_end": we.isoformat(),
+                "timezone": tz_name,
+                "totals": _finalize_weekly_breakdown_acc(totals_acc, include_identity=False),
+                "by_lane": sorted(
+                    (_finalize_weekly_breakdown_acc(a) for a in lanes_acc.values()),
+                    key=_sort_breakdown,
+                ),
+                "by_harness": sorted(
+                    (_finalize_weekly_breakdown_acc(a) for a in harnesses_acc.values()),
+                    key=_sort_breakdown,
+                ),
+                "by_model": sorted(
+                    (_finalize_weekly_breakdown_acc(a) for a in models_acc.values()),
+                    key=_sort_breakdown,
+                ),
+                "by_agent": sorted(
+                    (_finalize_weekly_breakdown_acc(a) for a in agents_acc.values()),
+                    key=_sort_breakdown,
+                ),
+                "activity": activity_by_week.get(wk, _empty_weekly_activity()),
+            }
+        )
+
+    return result
+
 
 class TurnTelemetryService:
     """Service wrapper over ``principal_turn_telemetry`` DB queries and SSE publishing."""
@@ -1030,3 +1645,163 @@ class TurnTelemetryService:
             except Exception:
                 log.debug("Failed to publish telemetry stale-reap SSE event", exc_info=True)
         return reaped
+
+    async def refresh_weekly_rollups(
+        self,
+        *,
+        now: datetime | None = None,
+        retention_weeks: int = WEEKLY_ROLLUP_RETENTION_WEEKS,
+        pricing_config: PricingConfig | None = None,
+    ) -> dict[str, int]:
+        """Recompute ISO-week (Mo-So, Europe/Berlin) telemetry & activity rollups and prune >104w."""
+        counts = {
+            "telemetry_upserted": 0,
+            "telemetry_pruned": 0,
+            "activity_upserted": 0,
+            "activity_pruned": 0,
+        }
+        if self._db is None:
+            return counts
+
+        cur = _ensure_utc(now) or datetime.now(timezone.utc)
+        cutoff = weekly_retention_cutoff_date(cur, retention_weeks=retention_weeks)
+        cutoff_dt = datetime(cutoff.year, cutoff.month, cutoff.day, tzinfo=timezone.utc)
+        # Only overwrite weeks fully inside the raw turn-telemetry retention window unless absent
+        # from persisted rollups, so 30d raw TTL pruning never shrinks older boundary weeks.
+        full_raw_week_floor = (cur - timedelta(days=max(1, self._retention_days - 1))).date()
+        eff_pricing = pricing_config if pricing_config is not None else self._pricing_config
+
+        pool = getattr(self._db, "pool", None)
+        fetch_fn = getattr(pool, "fetch", None)
+
+        # 1. Weekly telemetry rollups
+        if hasattr(self._db, "upsert_weekly_telemetry_rollup"):
+            raw_turns: list[dict[str, Any]] = []
+            if callable(fetch_fn):
+                try:
+                    sql_rows = await fetch_fn(_WEEKLY_RAW_TURNS_SQL, cutoff_dt)
+                    raw_turns = [dict(r) for r in sql_rows]
+                except Exception:
+                    log.debug("Weekly raw turns SQL fetch skipped", exc_info=True)
+            elif hasattr(self._db, "list_turn_telemetry"):
+                try:
+                    listed = await self._db.list_turn_telemetry(limit=500, since=cutoff_dt)
+                    raw_turns = [dict(r) for r in listed]
+                except Exception:
+                    log.debug("Weekly raw turns fallback fetch skipped", exc_info=True)
+
+            existing_by_key: dict[tuple[str, str, str, str, str], int] = {}
+            if hasattr(self._db, "list_weekly_telemetry_rollups"):
+                try:
+                    for er in await self._db.list_weekly_telemetry_rollups(weeks=retention_weeks):
+                        ek = (
+                            str(er.get("iso_week") or ""),
+                            str(er.get("lane") or "unknown"),
+                            str(er.get("harness") or "unknown"),
+                            str(er.get("model") or UNREPORTED_MODEL_LABEL),
+                            str(er.get("agent") or "unknown"),
+                        )
+                        existing_by_key[ek] = _nonneg_int(er.get("turns"))
+                except Exception:
+                    log.debug("Could not pre-read existing weekly telemetry rollups", exc_info=True)
+
+            rollup_rows = build_weekly_telemetry_rollup_rows(
+                raw_turns,
+                now=cur,
+                retention_weeks=retention_weeks,
+                pricing_config=eff_pricing,
+            )
+            for item in rollup_rows:
+                ek = (
+                    item["iso_week"],
+                    item["lane"],
+                    item["harness"],
+                    item["model"],
+                    item["agent"],
+                )
+                if (
+                    item["week_start"] < full_raw_week_floor
+                    and existing_by_key.get(ek, 0) > item["turns"]
+                ):
+                    continue
+                await self._db.upsert_weekly_telemetry_rollup(**item)
+                counts["telemetry_upserted"] += 1
+
+        if hasattr(self._db, "prune_weekly_telemetry_rollups"):
+            counts["telemetry_pruned"] = int(
+                await self._db.prune_weekly_telemetry_rollups(cutoff_week_start=cutoff) or 0
+            )
+
+        # 2. Weekly operational activity rollups (when PG pool is available)
+        if hasattr(self._db, "upsert_weekly_activity_rollup") and callable(fetch_fn):
+
+            async def _safe_fetch(sql: str) -> list[dict[str, Any]]:
+                try:
+                    rows = await fetch_fn(sql, cutoff_dt)
+                    return [dict(r) for r in rows]
+                except Exception:
+                    log.debug("Weekly activity source query skipped", exc_info=True)
+                    return []
+
+            approvals_rows = await _safe_fetch(_WEEKLY_ACTIVITY_APPROVALS_SQL)
+            asks_rows = await _safe_fetch(_WEEKLY_ACTIVITY_ASKS_SQL)
+            informs_rows = await _safe_fetch(_WEEKLY_ACTIVITY_INFORMS_SQL)
+            board_rows = await _safe_fetch(_WEEKLY_ACTIVITY_BOARD_SQL)
+            chat_rows = await _safe_fetch(_WEEKLY_ACTIVITY_CHAT_TURNS_SQL)
+            sig_in_rows = await _safe_fetch(_WEEKLY_ACTIVITY_SIGNAL_IN_SQL)
+            sig_out_rows = await _safe_fetch(_WEEKLY_ACTIVITY_SIGNAL_OUT_SQL)
+
+            activity_rows = build_weekly_activity_rollup_rows(
+                approvals=approvals_rows,
+                asks=asks_rows,
+                informs=informs_rows,
+                board_cards=board_rows,
+                chat_turns=chat_rows,
+                signal_in=sig_in_rows,
+                signal_out=sig_out_rows,
+                now=cur,
+                retention_weeks=retention_weeks,
+            )
+            for item in activity_rows:
+                await self._db.upsert_weekly_activity_rollup(**item)
+                counts["activity_upserted"] += 1
+
+        if hasattr(self._db, "prune_weekly_activity_rollups"):
+            counts["activity_pruned"] = int(
+                await self._db.prune_weekly_activity_rollups(cutoff_week_start=cutoff) or 0
+            )
+
+        return counts
+
+    async def get_weekly_rollups(
+        self,
+        *,
+        weeks: int = DEFAULT_WEEKLY_ROLLUP_WEEKS,
+        refresh: bool = True,
+        now: datetime | None = None,
+        pricing_config: PricingConfig | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return up to 104 ISO-week (Mo-So, Europe/Berlin) Gateway telemetry & activity buckets."""
+        clamped = max(1, min(int(weeks), MAX_WEEKLY_ROLLUP_WEEKS))
+        if self._db is None:
+            return []
+
+        if refresh:
+            try:
+                await self.refresh_weekly_rollups(
+                    now=now,
+                    retention_weeks=WEEKLY_ROLLUP_RETENTION_WEEKS,
+                    pricing_config=pricing_config,
+                )
+            except Exception:
+                log.debug("Weekly rollup refresh skipped during read", exc_info=True)
+
+        telemetry_rows: list[Mapping[str, Any]] = []
+        if hasattr(self._db, "list_weekly_telemetry_rollups"):
+            telemetry_rows = list(await self._db.list_weekly_telemetry_rollups(weeks=clamped))
+
+        activity_rows: list[Mapping[str, Any]] = []
+        if hasattr(self._db, "list_weekly_activity_rollups"):
+            activity_rows = list(await self._db.list_weekly_activity_rollups(weeks=clamped))
+
+        return aggregate_weekly_gateway_buckets(telemetry_rows, activity_rows, weeks=clamped)
