@@ -36,9 +36,40 @@ Record **only** system-facing deltas needed later to update canonical documentat
 
 ---
 
-## Wave 1 (Core Control Plane, Role-Bound Auth & Security)
+## Wave 1 (Core Control Plane, Role-Bound Auth, Sessions & Weekly Rollups)
 
-*(Coordinator appends merged Wave 1 doc-relevant deltas here.)*
+- **Six Role-Bound Gateway Tokens & Auth Cutover (`src/mypai/gateway/role_auth.py`, `mypai.yml`):**
+
+    - Permanently deleted shared `PRINCIPAL_GATEWAY_TOKEN`, host `callback.token`, and Gateway trust in the spoofable `X-MyPAI-Peers-Role` header.
+    - Replaced `BearerAuthMiddleware` with `RoleBearerAuthMiddleware` + `RoleTokenRegistry` seeded from `MYPAI_TOKEN_{ADMIN,COORDINATOR,PEER,LIMITED,DAGU_INTERNAL,DESKTOP_BRIDGE}` on `mypai-gateway` (SHA-256 digests synced to `principal_role_tokens`; sole `principal_verified=True` Bearer identity is `token:desktop-bridge`).
+    - Every sandbox, service, CLI, extension, and DAG now carries only its single role-scoped `MYPAI_GATEWAY_TOKEN`; `sanitize_child_gateway_env()` strips `MYPAI_TOKEN_*` from spawned child processes.
+
+- **Single Role-Gated `mypai` MCP (`bin/mypai-mcp`) & Gateway-Owned Control Plane:**
+
+    - Collapsed the 4-server MCP spine (`principal`, `peers`, `workflow`, `local-tools`) into one role-gated `mypai` MCP server (`bin/mypai-mcp` / `src/mypai/mcp/unified.py`) across `omp/agent/mcp.json` and `gemini/config/mcp_config.json`, deleting `bin/{principal,peers,workflow,local-tools}-mcp` and superseded server modules.
+    - Gateway serves `GET /v1/mcp/capabilities` (single SSOT `compute_mcp_tool_surface(role, ephemeral)` in `role_auth.py`: 35 tools `admin`, 33 `coordinator`, 27 `peer`, 9 `limited`/ephemeral), owns the persistent `daemon.sock` peer mesh (`GatewayMeshHub` + `/v1/peers/*`), and exposes `/v1/media/{models,stt,tts,embedding,image,extract-document,desktop-sound,mpris}` (keeping `mypai-gateway` `audio: false` and `dbus: false` via `desktop-bridge.sock`).
+    - Added 3 new MCP tools: `desktop_play_sound`, `desktop_mpris`, and `privileged_run`.
+
+- **Single-Origin Proxies (`/pulse/*`, `/dagu/*`) & Gateway-Fronted Workflows:**
+
+    - Added UI-cookie-only `/pulse/*` HTTP + WS + SSE reverse proxy (`src/mypai/gateway/pulse_proxy.py`, `401` on Bearer, server-side `X-Pulse-Token`, forced `Host: 127.0.0.1:31337`, stripped forwarding headers, `120s` idle timeout, Next.js `basePath: "/pulse"` rewriting).
+    - Hardened `/dagu/*` as UI-cookie-only Principal backhatch, removed `DAGU_AUTH_BASIC_*` from all agent sandboxes, and added `POST /v1/workflows/{read,change,execute,watch}` enforcing token role and fail-closed cloud privacy-boundary checks server-side.
+
+- **Host-Brokered Privileged Ephemeral Workers (`bin/sandbox-ctl`, `src/mypai/desktop/{bridge,system_ops}.py`):**
+
+    - Added `sandbox-ctl run --secret KEY=kpxc://...` launching transient `mypai-priv-<uuid>.service` units via valueless `systemd-run --user --setenv=KEY` (`ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, output secret scrubbing).
+    - Added pre-declared capability profiles (`git-push`, `gh-pr-merge`, `web-task`), canonical SHA-256 TOCTOU digests, `POST /{v1,internal}/privileged/run` (`HIGH-RISK` `cc_both` approval), and `desktop-bridge.sock` endpoints (`/v1/privileged/run`, `/v1/media/{control,status,sound}`, `/v1/led-state`).
+
+- **Formal Session Lifecycle, Two-Stage Stall Watchdog, `session:agy-ops` & Enriched Presence:**
+
+    - Added `SessionLifecycleState` (`standby|idle|waiting|running|stalled|aborted|finished`) and `SessionStallWatchdog` (`src/mypai/gateway/watchdog.py`) with zero-LLM Stage 1 probes, Stage 2 `[Live View] [Steer] [Abort]` `IN-` escalation alerts, unified per-session turn/hard timeouts, and fast graceful shutdown under `TimeoutStopSec`.
+    - Added `session:agy-ops` (`headless-agy`, cloud non-private cwd) in `config/gateway.yml`, serialized caller isolation + auto-reset (`>32k` ctx or caller switch) on ops sessions, server-computed `steerable`/`steer_target` on live session payloads, `POST /ui/sessions/abort`, and `POST /ui/host/media`.
+    - Extended `PresenceSnapshot` with canonical `last_interaction_surface` (`webui|gnome-webview|signal`), `messenger_silent_hours.{active,next_change_at}`, `desktop_music`, and `mic_recording`.
+
+- **2-Year ISO-Week (`Mo–So`) Weekly Rollups & `local-router` Timeout/FIM Fixes:**
+
+    - Added cookie-only `GET /ui/telemetry/weekly?weeks=1..104` on `mypai-gateway` (hourly rollup refresh, combining Gateway rollups with fail-soft `local-router` proxy) and `GET /v1/usage/weekly?weeks=1..104` on `local-router`.
+    - Fixed Live Bug #2 in `src/mypai/inference/router.py` & `config/zed/settings.fim.json`: `httpx.TimeoutException` → `504`, client disconnect → `499` with immediate slot release, saturated `fim` queue fast-shed (`429`), `service`/`exclude_service` filters + `1000` limit cap on `/v1/usage/{requests,audit}`, and Zed FIM `"subtle"` mode.
 
 ---
 
