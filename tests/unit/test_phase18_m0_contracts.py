@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from mypai.gateway import card_renderer, ids
+from mypai import ids
+from mypai.gateway import card_renderer
 from mypai.gateway.config import GatewayConfig, load_gateway_file
 from mypai.gateway.schemas import DesktopDismissedRequest, RoutingModeUpdateRequest
 from mypai.gateway.telemetry import TurnTelemetryUpsertRequest, serialize_turn_telemetry

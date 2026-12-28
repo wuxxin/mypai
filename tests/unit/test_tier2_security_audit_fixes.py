@@ -776,8 +776,8 @@ async def test_p1_1_unverified_principal_sender_cannot_bypass_mid_turn_steer_iso
     sess = ManagedAgentSession(GatewayConfig(), spec)
     sent_rpc: list[dict[str, Any]] = []
 
-    async def _fake_send_rpc(frame: dict[str, Any]) -> None:
-        sent_rpc.append(frame)
+    async def _fake_send_rpc(payload: dict[str, Any]) -> None:
+        sent_rpc.append(payload)
 
     class _RunningProc:
         returncode = None
