@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
+    from mypai.gateway.board import BoardService
+    from mypai.gateway.events import UiEventBus
     from mypai.gateway.presence import PrincipalPresenceState
     from mypai.gateway.routing import PrincipalRoutingEngine
     from mypai.gateway.sessions import NamedSessionManager
@@ -17,24 +21,123 @@ if TYPE_CHECKING:
 from mypai.gateway.approvals import ApprovalService, format_approval_outcome
 from mypai.gateway.asks import AskService
 from mypai.gateway.backends import ChatController, ChatTurnInput, WorkflowTrigger
+from mypai.gateway.board_schemas import (
+    BoardCardCreateRequest,
+    BoardParkRequest,
+    BoardRequestChangesRequest,
+)
 from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment, InboundEvent
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.ids import short_handle
 from mypai.gateway.informs import InformService
 from mypai.gateway.media import MediaPipeline, StagedAttachment
-from mypai.gateway.slash_commands import handle_slash_command
+from mypai.gateway.slash_commands import (
+    format_approval_stepper_card,
+    format_ask_stepper_card,
+    handle_slash_command,
+)
+from mypai.rpc.process import iso_utc
 
 log = logging.getLogger(__name__)
 
 APPROVE_EMOJIS = frozenset({"👍", "👍🏻", "👍🏼", "👍🏽", "👍🏾", "👍🏿", "✅"})
 DENY_EMOJIS = frozenset({"👎", "👎🏻", "👎🏼", "👎🏽", "👎🏾", "👎🏿", "❌"})
+INSPECT_EMOJIS = frozenset({"🔍", "🔎"})
+PARK_EMOJIS = frozenset({"⏸️", "⏸"})
+SKIP_EMOJIS = frozenset({"⏭️", "⏭"})
+ELABORATE_EMOJIS = frozenset({"❓", "❔"})
+PIN_EMOJIS = frozenset({"📌", "📍"})
+EYES_EMOJIS = frozenset({"👀"})
+UNDO_EMOJIS = frozenset({"↩️", "↩"})
+
+SINGLE_SELECT_EMOJIS: dict[str, int] = {
+    "1️⃣": 0,
+    "1⃣": 0,
+    "2️⃣": 1,
+    "2⃣": 1,
+    "3️⃣": 2,
+    "3⃣": 2,
+    "4️⃣": 3,
+    "4⃣": 3,
+}
+
+EMERGENCY_STOP_REPLY = "ok, stopped, cleared pending sends too, waiting for you."
+DENY_NOTE_PROMPT = "✏️ Note for Deny/Revision? Reply with text or voice, or react ⏭️ to skip"
+_EDIT_WINDOW_SECONDS = 120.0
+_DENY_NOTE_TTL_SECONDS = 300.0
 
 _APPROVE_WORDS = frozenset({"y", "yes", "ja", "ok", "approve"})
 _DENY_WORDS = frozenset({"n", "no", "nein", "deny"})
 _BARE_APPROVE_WORDS = frozenset({"y", "yes", "ja"})
 _BARE_DENY_WORDS = frozenset({"n", "no", "nein"})
 _QUOTE_DECISION_RE = re.compile(r"^\s*([A-Za-z]+)(?:\s+(.*))?$", re.DOTALL)
+_REVISION_REPLY_RE = re.compile(
+    r"^\s*(adjust|extend|replan)\s*:\s*(.+)$", re.IGNORECASE | re.DOTALL
+)
+_SELECTION_LEAD_RE = re.compile(
+    r"^\s*([1-9]\d*(?:\s*(?:,|\s)\s*[1-9]\d*)*)(?:(?:\s+|,\s*|\s*[-:]\s*)(.*))?$",
+    re.DOTALL,
+)
+
+
+def parse_selection_reply(
+    text: str,
+    options: list[str],
+    *,
+    allow_multiple: bool = True,
+) -> tuple[list[int], list[str], str | None] | None:
+    """Deterministic 0-LLM parser for leading option numbers + optional free-text note.
+
+    Examples:
+    - ``"1,2,4 keep backhatch strictly loopback-only"`` -> ``([0, 1, 3], [...], "keep ...")``
+    - ``"2 3 also check mobile"`` -> ``([1, 2], [...], "also check mobile")``
+    - ``"1"`` -> ``([0], [options[0]], None)``
+    """
+    cleaned = text.strip()
+    if not cleaned or not options:
+        return None
+    match = _SELECTION_LEAD_RE.match(cleaned)
+    if not match:
+        return None
+    raw_nums = match.group(1)
+    raw_note = (match.group(2) or "").strip() or None
+    num_tokens = [tok for tok in re.split(r"[\s,]+", raw_nums.strip()) if tok]
+    if not num_tokens:
+        return None
+    indexes: list[int] = []
+    seen: set[int] = set()
+    for tok in num_tokens:
+        if not tok.isdigit():
+            return None
+        val = int(tok)
+        if val < 1 or val > len(options):
+            return None
+        idx = val - 1
+        if idx not in seen:
+            seen.add(idx)
+            indexes.append(idx)
+    if not indexes:
+        return None
+    if not allow_multiple and len(indexes) > 1:
+        return None
+    selected = [options[i] for i in indexes]
+    return indexes, selected, raw_note
+
+
+def parse_revision_reply(text: str) -> tuple[Literal["adjust", "extend", "replan"], str] | None:
+    """Parse direct swipe-reply revision syntax: ``adjust|extend|replan: <feedback>``."""
+    match = _REVISION_REPLY_RE.match(text.strip())
+    if not match:
+        return None
+    raw_kind = match.group(1).lower()
+    feedback = match.group(2).strip()
+    if not feedback:
+        return None
+    kind: Literal["adjust", "extend", "replan"] = (
+        "extend" if raw_kind == "extend" else "replan" if raw_kind == "replan" else "adjust"
+    )
+    return kind, feedback
 
 
 def _parse_quote_decision(text: str) -> tuple[str | None, str | None]:
@@ -78,6 +181,8 @@ class InboundRouter:
         presence: PrincipalPresenceState | None = None,
         routing: PrincipalRoutingEngine | None = None,
         voice_notes: VoiceNoteRouter | None = None,
+        board: BoardService | Any | None = None,
+        event_bus: UiEventBus | Any | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -92,6 +197,8 @@ class InboundRouter:
         self._presence = presence
         self._routing = routing
         self._voice_notes = voice_notes
+        self._board = board
+        self._event_bus = event_bus
 
         # 5s attachment-only grace state
         self._grace_task: asyncio.Task[None] | None = None
@@ -107,6 +214,103 @@ class InboundRouter:
         self._coalesce_envelope_ts: int | None = None
         self._coalesce_channel: str = "messenger"
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+        # Phase 21 Signal Companion state: steppers, 👎 deny-note prompt, ↩️ 2m edit window, ✓✓ read tracking
+        self._pending_deny_note: dict[str, Any] | None = None
+        self._active_stepper: dict[str, Any] | None = None
+        self._recent_selection_confirmations: dict[int, dict[str, Any]] = {}
+        self._pending_edit_ask_id: str | None = None
+        self._read_receipt_times: dict[int, str] = {}
+
+    def set_active_stepper(
+        self,
+        stepper_kind: str,
+        *,
+        queue: list[dict[str, Any]],
+        current_ts: int | None = None,
+    ) -> None:
+        """Register an active Signal triage stepper (``/approve`` or ``/askme``)."""
+        if not queue:
+            self._active_stepper = None
+            return
+        self._active_stepper = {
+            "kind": stepper_kind,
+            "queue": list(queue),
+            "index": 0,
+            "current_ts": current_ts,
+        }
+
+    async def _advance_stepper(self, *, match_target_id: str | None = None) -> bool:
+        """Advance the active Signal stepper to the next waiting card, if any."""
+        st = self._active_stepper
+        if st is None:
+            return False
+        queue: list[dict[str, Any]] = st.get("queue") or []
+        idx = int(st.get("index") or 0)
+        if match_target_id is not None and idx < len(queue):
+            cur_id = str(queue[idx].get("target_id") or "")
+            if cur_id and cur_id != match_target_id:
+                return False
+        next_idx = idx + 1
+        if next_idx >= len(queue):
+            self._active_stepper = None
+            return False
+        st["index"] = next_idx
+        item = queue[next_idx]
+        if st["kind"] == "askme":
+            text = format_ask_stepper_card(item["ask"], index=next_idx, total=len(queue))
+        else:
+            text = format_approval_stepper_card(
+                item, index=next_idx, total=len(queue), dagu_base_url=self._cfg.dagu_base_url
+            )
+        send_res = await self._channel.send_message(text, text_mode="styled")
+        st["current_ts"] = send_res.sent_ts
+        if (
+            send_res.sent_ts is not None
+            and self._db is not None
+            and hasattr(self._db, "save_message_ref")
+        ):
+            try:
+                await self._db.save_message_ref(
+                    channel="messenger",
+                    external_id=str(send_res.sent_ts),
+                    target_kind=str(item.get("target_kind") or "approval"),
+                    target_id=str(item.get("target_id") or ""),
+                    is_primary=False,
+                )
+            except Exception:
+                log.debug("Could not save stepper next-card ref", exc_info=True)
+        return True
+
+    async def _handle_emergency_stop(self) -> None:
+        """Priority-0 ``xxx`` / ``/stop`` instant stop: abort chat, cancel timers, purge queue."""
+        for task in (self._grace_task, self._coalesce_task, self._coalesce_cap_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._grace_task = None
+        self._coalesce_task = None
+        self._coalesce_cap_task = None
+        self._grace_attachments.clear()
+        self._coalesce_texts.clear()
+        self._coalesce_attachments.clear()
+        self._coalesce_inform_id = None
+        self._coalesce_approval_ctx = None
+        self._coalesce_envelope_ts = None
+        self._pending_deny_note = None
+        self._pending_edit_ask_id = None
+
+        if self._chat is not None:
+            try:
+                await self._chat.abort()
+            except Exception:
+                log.debug("Emergency stop chat.abort() failed", exc_info=True)
+
+        purge_fn = getattr(self._channel, "purge_queue", None)
+        if callable(purge_fn):
+            purge_fn(reason="emergency_stop")
+
+        await self._channel.send_message(EMERGENCY_STOP_REPLY)
+        await self._log_system_event("Principal triggered Priority-0 emergency stop (xxx)")
 
     async def _log_system_event(self, content: str) -> None:
         """Persist a gateway-handled operational event so principal-chat never loses context."""
@@ -180,7 +384,7 @@ class InboundRouter:
             and is_messenger
             and event.event_kind in ("message", "reaction", "poll_vote", "attachment")
         ):
-            self._presence.record_interaction("messenger")
+            self._presence.record_interaction("signal")
 
         if (
             is_messenger
@@ -192,6 +396,15 @@ class InboundRouter:
                 self._channel.send_read_receipt(event.envelope_ts),
                 name=f"read-receipt-{event.envelope_ts}",
             )
+
+        # Priority 0b: Instant emergency stop (`xxx` / `/stop`) — aborts chat, cancels timers, purges queue
+        if (
+            event.event_kind == "message"
+            and not event.attachments
+            and event.text.strip().lower() in ("xxx", "/stop")
+        ):
+            await self._handle_emergency_stop()
+            return
 
         # Priority 1: Emoji reaction on pending inform, approval, or ask (0 ms)
         if event.event_kind == "reaction":
@@ -262,10 +475,111 @@ class InboundRouter:
         if not text:
             return
 
-        # Priority 2: Swipe-reply (quote) on pending approval sent_ts (0 ms)
+        # Priority 1d: Pending 👎 deny/revision note capture (accepts text or transcribed voice reply)
+        if self._pending_deny_note is not None and not text.startswith("/"):
+            pdn = self._pending_deny_note
+            if (time.monotonic() - float(pdn.get("created_mono") or 0.0)) > _DENY_NOTE_TTL_SECONDS:
+                self._pending_deny_note = None
+            else:
+                matches_quote = event.quote_target_ts in (
+                    None,
+                    pdn.get("prompt_ts"),
+                    pdn.get("card_ts"),
+                )
+                if matches_quote:
+                    self._pending_deny_note = None
+                    await self._complete_pending_deny_note(
+                        pdn, note=text, envelope_ts=event.envelope_ts
+                    )
+                    return
+
+        # Priority 1e: Pending ↩️ 2-minute selection edit reply
+        if (
+            self._pending_edit_ask_id is not None
+            and not text.startswith("/")
+            and self._asks is not None
+        ):
+            edit_ask_id = self._pending_edit_ask_id
+            self._pending_edit_ask_id = None
+            ask_row = (
+                await self._asks.get_ask(edit_ask_id) if hasattr(self._asks, "get_ask") else None
+            )
+            if ask_row is not None:
+                opts = list(ask_row.get("options") or [])
+                parsed_sel = parse_selection_reply(
+                    text, opts, allow_multiple=bool(ask_row.get("allow_multiple", True))
+                )
+                if parsed_sel is not None:
+                    idxs, selected, sel_note = parsed_sel
+                    await self._log_system_event(
+                        f"Principal edited selection on {short_handle(edit_ask_id)} -> {selected}"
+                    )
+                    await self._send_selection_confirmation(
+                        ask_id=edit_ask_id,
+                        indexes=idxs,
+                        selected=selected,
+                        note=sel_note,
+                        card_ts=event.quote_target_ts,
+                        reply_ts=event.envelope_ts,
+                    )
+                    return
+
+        # Priority 2: Swipe-reply (quote) on pending approval, board card, or ask (0 ms)
         if event.quote_target_ts is not None:
+            # 2a. Check pending ask (deterministic 0-LLM `1,2,4 <optional note>` grammar)
+            if self._asks is not None:
+                pending_ask = await self._lookup_pending_ask_by_ts(event.quote_target_ts)
+                if pending_ask is not None:
+                    handled_ask = await self._handle_ask_swipe_reply(
+                        pending_ask,
+                        text=text,
+                        card_ts=event.quote_target_ts,
+                        envelope_ts=event.envelope_ts,
+                    )
+                    if handled_ask:
+                        return
+
+            # 2b. Check board card or board-gate inform (direct `adjust|extend|replan: ...` 1-step revision)
+            rev_parsed = parse_revision_reply(text)
+            if rev_parsed is not None:
+                board_card_id = await self._lookup_board_card_id_by_ts(event.quote_target_ts)
+                if board_card_id is not None and self._board is not None:
+                    rev_kind, rev_feedback = rev_parsed
+                    card = await self._board.request_changes(
+                        board_card_id,
+                        BoardRequestChangesRequest(kind=rev_kind, feedback=rev_feedback),
+                        actor="signal:reply",
+                    )
+                    await self._channel.send_reaction("✅", event.envelope_ts)
+                    await self._channel.send_message(
+                        f"🔁 **Changes requested** · `{card['short_id']}` (`{rev_kind}`) — {rev_feedback[:160]}",
+                        text_mode="styled",
+                    )
+                    await self._advance_stepper(match_target_id=board_card_id)
+                    return
+
+            # 2c. Pending AP- approval swipe-reply (decision word or `adjust|extend|replan: ...`)
             pending_ap = await self._approvals.get_pending_by_sent_ts(event.quote_target_ts)
             if pending_ap is not None:
+                if rev_parsed is not None:
+                    rev_kind, rev_feedback = rev_parsed
+                    resolved = await self._approvals.resolve_approval(
+                        pending_ap["id"],
+                        decision="denied",
+                        resolved_by="messenger:reply",
+                        note=f"{rev_kind}: {rev_feedback}",
+                    )
+                    if resolved is not None:
+                        await self._channel.send_reaction("✅", event.envelope_ts)
+                        outcome_msg = format_approval_outcome(
+                            resolved, "denied", dagu_base_url=self._cfg.dagu_base_url
+                        )
+                        await self._channel.send_message(outcome_msg, text_mode="styled")
+                        await self._log_system_event(
+                            f"Principal swipe-replied {rev_kind} on {short_handle(str(resolved['id']))}: {rev_feedback}"
+                        )
+                        await self._advance_stepper(match_target_id=str(resolved["id"]))
+                    return
                 decision, note = _parse_quote_decision(text)
                 if decision is not None:
                     resolved = await self._approvals.resolve_approval(
@@ -275,6 +589,7 @@ class InboundRouter:
                         note=note,
                     )
                     if resolved is not None:
+                        await self._channel.send_reaction("✅", event.envelope_ts)
                         outcome_msg = format_approval_outcome(
                             resolved, decision, dagu_base_url=self._cfg.dagu_base_url
                         )
@@ -284,6 +599,7 @@ class InboundRouter:
                             f"Principal swipe-replied {decision} on {short_handle(str(resolved['id']))} "
                             f"({resolved['title']}){note_part}"
                         )
+                        await self._advance_stepper(match_target_id=str(resolved["id"]))
                     return
                 # Question on a pending approval -> keep pending, route to chat with context
                 await self._route_chat_text(
@@ -334,26 +650,349 @@ class InboundRouter:
         )
 
     async def _handle_read_receipt(self, event: InboundEvent) -> None:
-        """Sync inbound Signal read receipts to principal_informs and close GNOME banners."""
-        if not event.read_timestamps or self._informs is None:
+        """Sync inbound Signal ✓✓ read receipts: track read_at, cancel unread-timeout escalations & close GNOME."""
+        if not event.read_timestamps:
             return
+        now_iso = iso_utc(datetime.now(timezone.utc)) or ""
         for ts in event.read_timestamps:
+            self._read_receipt_times[ts] = now_iso
             inform_id: str | None = None
             ref = await self._lookup_messenger_ref(ts)
-            if ref is not None and ref.get("target_kind") == "inform":
-                inform_id = str(ref["target_id"])
-            else:
+            if ref is not None:
+                ref_kind = str(ref.get("target_kind") or "")
+                ref_id = str(ref.get("target_id") or "")
+                if ref_kind == "inform" and ref_id:
+                    inform_id = ref_id
+                elif ref_kind == "chat_turn" and ref_id and self._event_bus is not None:
+                    try:
+                        self._event_bus.publish(
+                            "chat",
+                            {
+                                "type": "chat_read_receipt",
+                                "turn_id": int(ref_id) if ref_id.isdigit() else ref_id,
+                                "sent_ts": ts,
+                                "read_at": now_iso,
+                                "source_channel": "signal",
+                            },
+                        )
+                    except Exception:
+                        pass
+            if inform_id is None and self._informs is not None:
                 for chan in ("messenger", "signal"):
                     inf = await self._informs.get_inform_by_message_ref(chan, str(ts))
                     if inf is not None:
                         inform_id = str(inf["id"])
                         break
-            if inform_id is not None:
+            if inform_id is not None and self._informs is not None:
                 await self._informs.mark_read(
                     inform_id,
-                    read_channel="messenger",
+                    read_channel="signal",
                     actor="signal:read_receipt",
+                    silent=True,
                 )
+
+    async def _lookup_pending_ask_by_ts(self, sent_ts: int) -> dict[str, Any] | None:
+        if self._asks is None:
+            return None
+        if hasattr(self._asks, "get_pending_by_sent_ts"):
+            ask = await self._asks.get_pending_by_sent_ts(sent_ts)
+            if ask is not None:
+                return ask
+        ref = await self._lookup_messenger_ref(sent_ts)
+        if ref is not None and ref.get("target_kind") == "ask" and hasattr(self._asks, "get_ask"):
+            ask = await self._asks.get_ask(str(ref["target_id"]))
+            if ask is not None and ask.get("status") == "pending":
+                return ask
+        return None
+
+    async def _lookup_board_card_id_by_ts(self, sent_ts: int) -> str | None:
+        ref = await self._lookup_messenger_ref(sent_ts)
+        if ref is not None:
+            kind = str(ref.get("target_kind") or "")
+            tid = str(ref.get("target_id") or "")
+            if kind == "board_card" and tid:
+                return tid
+            if kind == "inform" and tid and self._informs is not None:
+                inf = await self._informs.get_inform(tid)
+                if isinstance(inf, dict):
+                    meta = inf.get("metadata")
+                    if isinstance(meta, dict) and meta.get("board_card_id"):
+                        return str(meta["board_card_id"])
+        if self._informs is not None:
+            for chan in ("messenger", "signal"):
+                inf = await self._informs.get_inform_by_message_ref(chan, str(sent_ts))
+                if isinstance(inf, dict):
+                    meta = inf.get("metadata")
+                    if isinstance(meta, dict) and meta.get("board_card_id"):
+                        return str(meta["board_card_id"])
+        return None
+
+    async def _send_selection_confirmation(
+        self,
+        *,
+        ask_id: str,
+        indexes: list[int],
+        selected: list[str],
+        note: str | None,
+        card_ts: int | None,
+        reply_ts: int | None,
+    ) -> None:
+        badge = short_handle(ask_id)
+        num_str = ", ".join(str(i + 1) for i in indexes)
+        sel_str = ", ".join(selected)
+        note_bit = f" · note: {note}" if note else ""
+        msg = f"✅ **{badge}** → {num_str} ({sel_str}){note_bit}\n*React ↩️ within 2m to edit*"
+        if reply_ts is not None:
+            await self._channel.send_reaction("✅", reply_ts)
+        elif card_ts is not None:
+            await self._channel.send_reaction("✅", card_ts)
+        res = await self._channel.send_message(msg, text_mode="styled")
+        if res.sent_ts is not None:
+            self._recent_selection_confirmations[res.sent_ts] = {
+                "ask_id": ask_id,
+                "card_ts": card_ts,
+                "expires_mono": time.monotonic() + _EDIT_WINDOW_SECONDS,
+                "selected": list(selected),
+                "note": note,
+            }
+
+    async def _handle_ask_swipe_reply(
+        self,
+        ask: dict[str, Any],
+        *,
+        text: str,
+        card_ts: int,
+        envelope_ts: int,
+    ) -> bool:
+        assert self._asks is not None
+        ask_id = str(ask["id"])
+        options: list[str] = list(ask.get("options") or [])
+        allow_multiple = bool(ask.get("allow_multiple"))
+        if options:
+            parsed = parse_selection_reply(text, options, allow_multiple=allow_multiple)
+            if parsed is None:
+                return False
+            indexes, selected, note = parsed
+            ans_text = ", ".join(selected) + (f" — {note}" if note else "")
+            resolved = await self._asks.answer_ask(
+                ask_id,
+                selected_options=selected,
+                answer=ans_text,
+                resolved_by="signal:reply",
+            )
+            if resolved is not None:
+                await self._send_selection_confirmation(
+                    ask_id=ask_id,
+                    indexes=indexes,
+                    selected=selected,
+                    note=note,
+                    card_ts=card_ts,
+                    reply_ts=envelope_ts,
+                )
+                await self._log_system_event(
+                    f"Principal answered ask {short_handle(ask_id)} via swipe-reply -> {ans_text}"
+                )
+                await self._advance_stepper(match_target_id=ask_id)
+            return True
+
+        # Free-text ask swipe-reply
+        resolved = await self._asks.answer_ask(
+            ask_id,
+            answer=text,
+            resolved_by="signal:reply",
+        )
+        if resolved is not None:
+            await self._channel.send_reaction("✅", envelope_ts)
+            await self._log_system_event(
+                f"Principal answered free-text ask {short_handle(ask_id)} via swipe-reply"
+            )
+            await self._advance_stepper(match_target_id=ask_id)
+            return True
+        return False
+
+    async def _start_deny_note_prompt(
+        self,
+        *,
+        target_kind: str,
+        target_id: str,
+        card_ts: int,
+        gate: str | None = None,
+    ) -> None:
+        res = await self._channel.send_message(DENY_NOTE_PROMPT, text_mode="styled")
+        self._pending_deny_note = {
+            "target_kind": target_kind,
+            "target_id": target_id,
+            "card_ts": card_ts,
+            "prompt_ts": res.sent_ts,
+            "gate": gate,
+            "created_mono": time.monotonic(),
+        }
+
+    async def _complete_pending_deny_note(
+        self,
+        pdn: dict[str, Any],
+        *,
+        note: str | None,
+        envelope_ts: int | None = None,
+    ) -> None:
+        kind = str(pdn.get("target_kind") or "")
+        tid = str(pdn.get("target_id") or "")
+        card_ts = pdn.get("card_ts")
+        ack_ts = envelope_ts or card_ts
+
+        if kind == "approval":
+            resolved = await self._approvals.resolve_approval(
+                tid,
+                decision="denied",
+                resolved_by="messenger:reaction",
+                note=note,
+            )
+            if resolved is not None:
+                if ack_ts is not None:
+                    await self._channel.send_reaction("✅", int(ack_ts))
+                note_part = f" ({note})" if note else ""
+                await self._log_system_event(f"Principal denied {short_handle(tid)}{note_part}")
+                await self._advance_stepper(match_target_id=tid)
+            return
+
+        if kind == "board_card" and self._board is not None:
+            if note and note.strip():
+                rev = parse_revision_reply(note)
+                rev_kind: Literal["adjust", "extend", "replan"] = rev[0] if rev else "adjust"
+                rev_fb = rev[1] if rev else note.strip()
+                card = await self._board.request_changes(
+                    tid,
+                    BoardRequestChangesRequest(kind=rev_kind, feedback=rev_fb),
+                    actor="signal:reaction",
+                )
+                if ack_ts is not None:
+                    await self._channel.send_reaction("✅", int(ack_ts))
+                await self._log_system_event(
+                    f"Principal requested changes ({rev_kind}) on {card['short_id']}: {rev_fb[:140]}"
+                )
+            else:
+                card = await self._board.park_card(
+                    tid,
+                    BoardParkRequest(reason="paused-in-review", note="Skipped deny note on Signal"),
+                    actor="signal:reaction",
+                )
+                if ack_ts is not None:
+                    await self._channel.send_reaction("✅", int(ack_ts))
+                await self._log_system_event(
+                    f"Principal parked {card['short_id']} (paused-in-review)"
+                )
+            await self._advance_stepper(match_target_id=tid)
+
+    async def _attach_inspect_artifacts(
+        self,
+        *,
+        target_kind: str,
+        target_id: str,
+    ) -> bool:
+        """Handle ``🔍`` reaction: attach full plan and/or ``diff.png`` + ``diff.html``."""
+        attach_paths: list[str] = []
+        caption_lines: list[str] = []
+
+        if target_kind == "approval":
+            ap = (
+                await self._approvals.get_approval(target_id)
+                if hasattr(self._approvals, "get_approval")
+                else None
+            )
+            if ap is None:
+                return False
+            caption_lines.append(f"🔍 **{short_handle(target_id)}** · {ap.get('title', '')}")
+            plan_path = str(ap.get("plan_file_path") or "").strip()
+            if plan_path and Path(plan_path).expanduser().is_file():
+                attach_paths.append(str(Path(plan_path).expanduser()))
+            elif ap.get("summary"):
+                caption_lines.append(str(ap["summary"])[:1800])
+            await self._channel.send_message(
+                "\n\n".join(caption_lines),
+                attachments=attach_paths or None,
+                text_mode="styled",
+            )
+            return True
+
+        if target_kind == "board_card" and self._board is not None:
+            card = await self._board.get_card(target_id)
+            if card is None:
+                return False
+            caption_lines.append(f"🔍 **{card['short_id']}** · {card.get('title', '')}")
+            try:
+                plan_info = await self._board.get_card_plan(target_id)
+                p_path = str(plan_info.get("plan_path") or "").strip()
+                if p_path and Path(p_path).is_file():
+                    attach_paths.append(p_path)
+                if plan_info.get("plan_summary"):
+                    caption_lines.append(str(plan_info["plan_summary"])[:1000])
+            except Exception:
+                pass
+            try:
+                artifacts = await self._board.list_card_artifacts(target_id)
+                raw_scope = str(card.get("privacy_scope") or "private_required")
+                scope: Literal["non_private", "private_required"] = (
+                    "non_private" if raw_scope == "non_private" else "private_required"
+                )
+                work_root = self._board.resolve_work_root(scope, str(card["id"])).resolve()
+                for art in artifacts:
+                    rel_name = str(art.get("name") or "").strip()
+                    base_name = Path(rel_name).name
+                    if base_name not in ("diff.png", "diff.html"):
+                        continue
+                    raw_path = str(art.get("path") or art.get("file_path") or "").strip()
+                    cand = Path(raw_path) if raw_path else (work_root / rel_name)
+                    try:
+                        resolved_cand = cand.resolve()
+                        if resolved_cand.is_relative_to(work_root) and resolved_cand.is_file():
+                            fpath = str(resolved_cand)
+                            if fpath not in attach_paths:
+                                attach_paths.append(fpath)
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+            await self._channel.send_message(
+                "\n\n".join(caption_lines),
+                attachments=attach_paths or None,
+                text_mode="styled",
+            )
+            return True
+
+        return False
+
+    async def _fetch_referenced_text(
+        self,
+        *,
+        target_kind: str,
+        target_id: str,
+    ) -> tuple[str, str]:
+        """Return ``(title, body)`` for a referenced ``chat_turn``, ``inform``, ``approval``, or ``board_card``."""
+        if (
+            target_kind == "chat_turn"
+            and self._db is not None
+            and hasattr(self._db, "get_chat_turn")
+        ):
+            row = await self._db.get_chat_turn(int(target_id)) if target_id.isdigit() else None
+            if row is not None:
+                content = str(row.get("content") or "").strip()
+                first_line = content.splitlines()[0].strip()[:100] if content else "Chat note"
+                return first_line, content
+        if target_kind == "inform" and self._informs is not None:
+            inf = await self._informs.get_inform(target_id)
+            if inf is not None:
+                title = str(inf.get("title") or inf.get("source") or "Notice").strip()
+                body = str(inf.get("body") or title).strip()
+                return title, body
+        if target_kind == "approval" and hasattr(self._approvals, "get_approval"):
+            ap = await self._approvals.get_approval(target_id)
+            if ap is not None:
+                return str(ap.get("title") or target_id), str(ap.get("summary") or "")
+        if target_kind == "board_card" and self._board is not None:
+            card = await self._board.get_card(target_id)
+            if card is not None:
+                return str(card.get("title") or target_id), str(card.get("description") or "")
+        return "", ""
 
     async def _handle_reaction(self, event: InboundEvent) -> None:
         if event.reaction_is_remove or event.reaction_target_ts is None:
@@ -363,18 +1002,190 @@ class InboundRouter:
             return
 
         target_ts = event.reaction_target_ts
+
+        # 0a. ⏭️ Skip pending deny note or skip active stepper item
+        if emoji in SKIP_EMOJIS:
+            if self._pending_deny_note is not None:
+                pdn = self._pending_deny_note
+                if target_ts in (pdn.get("prompt_ts"), pdn.get("card_ts")):
+                    self._pending_deny_note = None
+                    await self._complete_pending_deny_note(pdn, note=None, envelope_ts=target_ts)
+                    return
+            if self._active_stepper is not None:
+                advanced = await self._advance_stepper()
+                if not advanced:
+                    await self._channel.send_message(
+                        "✅ **Stepper complete** · no more items.", text_mode="styled"
+                    )
+                return
+
+        # 0b. ↩️ Edit selection within 2-minute window
+        if emoji in UNDO_EMOJIS and target_ts in self._recent_selection_confirmations:
+            rec = self._recent_selection_confirmations[target_ts]
+            if time.monotonic() <= float(rec.get("expires_mono") or 0.0):
+                ask_id = str(rec["ask_id"])
+                self._pending_edit_ask_id = ask_id
+                await self._channel.send_message(
+                    f"↩️ **Editing `{short_handle(ask_id)}`** — reply with updated option numbers "
+                    "(e.g. `1,3 <optional note>`).",
+                    text_mode="styled",
+                )
+                return
+            self._recent_selection_confirmations.pop(target_ts, None)
+
         decision: str | None = None
         if emoji in APPROVE_EMOJIS:
             decision = "approved"
         elif emoji in DENY_EMOJIS:
             decision = "denied"
 
-        # 1. Exact disambiguation via principal_message_refs FIRST across informs, approvals, asks
+        # 1. Exact disambiguation via principal_message_refs FIRST across informs, approvals, asks, board_card, chat_turn
         ref = await self._lookup_messenger_ref(target_ts)
         if ref is not None:
             kind = str(ref.get("target_kind") or "")
             target_id = str(ref.get("target_id") or "")
+
+            # Universal 📌 save to Work Board ideas
+            if emoji in PIN_EMOJIS and self._board is not None and target_id:
+                title, body = await self._fetch_referenced_text(
+                    target_kind=kind, target_id=target_id
+                )
+                if body:
+                    card = await self._board.create_card(
+                        BoardCardCreateRequest(
+                            title=(title or body[:100])[:160],
+                            description=body,
+                            source="principal",
+                            privacy_scope="private_required",
+                            status="ideas",
+                            metadata={
+                                "ref_kind": kind,
+                                "ref_id": target_id,
+                                "origin": "signal:pin",
+                                "tags": ["pinned", f"ref:{kind}"],
+                            },
+                        ),
+                        actor="signal:pin",
+                    )
+                    await self._channel.send_reaction("✅", target_ts)
+                    await self._log_system_event(
+                        f"Principal pinned {kind} {target_id} -> Work Board idea {card['short_id']}"
+                    )
+                    return
+
+            # Universal ❓ elaborate in principal-chat
+            if emoji in ELABORATE_EMOJIS and target_id:
+                title, body = await self._fetch_referenced_text(
+                    target_kind=kind, target_id=target_id
+                )
+                if body:
+                    await self._route_chat_text(
+                        event.channel,
+                        f"Please elaborate concisely on this item ({title}):\n\n{body[:1200]}",
+                        envelope_ts=event.envelope_ts,
+                    )
+                    return
+
+            # Handle chat_turn reactions (👍 approve attached draft/proposal)
+            if kind == "chat_turn" and target_id:
+                if emoji in APPROVE_EMOJIS:
+                    title, body = await self._fetch_referenced_text(
+                        target_kind="chat_turn", target_id=target_id
+                    )
+                    await self._channel.send_reaction("✅", target_ts)
+                    if body:
+                        await self._route_chat_text(
+                            event.channel,
+                            f"Approved (👍) — please proceed with the proposal/draft from your previous message ({title}):\n\n{body[:1000]}",
+                            envelope_ts=event.envelope_ts,
+                        )
+                    return
+                return
+
+            # Handle board_card reactions directly (from /approve stepper)
+            if kind == "board_card" and self._board is not None and target_id:
+                if emoji in INSPECT_EMOJIS:
+                    await self._attach_inspect_artifacts(
+                        target_kind="board_card", target_id=target_id
+                    )
+                    return
+                if emoji in PARK_EMOJIS:
+                    card = await self._board.park_card(
+                        target_id,
+                        BoardParkRequest(reason="paused-in-review"),
+                        actor="signal:reaction",
+                    )
+                    await self._channel.send_reaction("✅", target_ts)
+                    await self._log_system_event(f"Principal parked {card['short_id']} via ⏸️")
+                    await self._advance_stepper(match_target_id=target_id)
+                    return
+                if emoji in APPROVE_EMOJIS:
+                    card_row = await self._board.get_card(target_id)
+                    if card_row is not None:
+                        if (
+                            card_row.get("needs_plan_approval")
+                            or card_row.get("status") == "planned"
+                        ):
+                            await self._board.approve_plan(target_id, actor="signal:reaction")
+                        elif card_row.get("status") == "review":
+                            await self._board.ship_card(target_id, actor="signal:reaction")
+                        await self._channel.send_reaction("✅", target_ts)
+                        await self._advance_stepper(match_target_id=target_id)
+                    return
+                if emoji in DENY_EMOJIS:
+                    await self._start_deny_note_prompt(
+                        target_kind="board_card", target_id=target_id, card_ts=target_ts
+                    )
+                    return
+                return
+
+            # Handle inform reactions (including 👀 silent mark-read and board-gate 🔍/⏸️/👎)
             if kind == "inform" and self._informs is not None and target_id:
+                if emoji in EYES_EMOJIS:
+                    await self._informs.mark_read(
+                        target_id,
+                        read_channel="signal",
+                        actor="signal:eyes",
+                        silent=True,
+                    )
+                    await self._channel.send_reaction("✅", target_ts)
+                    return
+                inf_row = await self._informs.get_inform(target_id)
+                inf_meta = inf_row.get("metadata") if isinstance(inf_row, dict) else None
+                board_card_id = (
+                    str(inf_meta.get("board_card_id") or "").strip()
+                    if isinstance(inf_meta, dict)
+                    else ""
+                )
+                board_gate = (
+                    str(inf_meta.get("board_gate") or "").strip()
+                    if isinstance(inf_meta, dict)
+                    else ""
+                )
+                if board_card_id and self._board is not None:
+                    if emoji in INSPECT_EMOJIS:
+                        await self._attach_inspect_artifacts(
+                            target_kind="board_card", target_id=board_card_id
+                        )
+                        return
+                    if emoji in PARK_EMOJIS:
+                        card = await self._board.park_card(
+                            board_card_id,
+                            BoardParkRequest(reason="paused-in-review"),
+                            actor="signal:reaction",
+                        )
+                        await self._channel.send_reaction("✅", target_ts)
+                        await self._log_system_event(f"Principal parked {card['short_id']} via ⏸️")
+                        return
+                    if emoji in DENY_EMOJIS and board_gate in ("plan_approval", "review_ship"):
+                        await self._start_deny_note_prompt(
+                            target_kind="board_card",
+                            target_id=board_card_id,
+                            card_ts=target_ts,
+                            gate=board_gate,
+                        )
+                        return
+
                 await self._informs.react(
                     target_id,
                     emoji=emoji,
@@ -385,24 +1196,62 @@ class InboundRouter:
                     f"Principal reacted {emoji} on inform {short_handle(target_id)}"
                 )
                 return
-            if kind == "approval" and decision is not None and target_id:
-                resolved = await self._approvals.resolve_approval(
-                    target_id,
-                    decision=decision,
-                    resolved_by="messenger:reaction",
-                )
-                if resolved is not None:
-                    outcome_msg = format_approval_outcome(
-                        resolved, decision, dagu_base_url=self._cfg.dagu_base_url
+
+            # Handle approval reactions
+            if kind == "approval" and target_id:
+                if emoji in INSPECT_EMOJIS:
+                    await self._attach_inspect_artifacts(
+                        target_kind="approval", target_id=target_id
                     )
-                    await self._channel.send_message(outcome_msg, text_mode="styled")
-                    await self._log_system_event(
-                        f"Principal reacted {emoji} -> {decision} on {short_handle(str(resolved['id']))} "
-                        f"({resolved['title']})"
+                    return
+                if decision == "approved":
+                    resolved = await self._approvals.resolve_approval(
+                        target_id,
+                        decision="approved",
+                        resolved_by="messenger:reaction",
                     )
+                    if resolved is not None:
+                        await self._channel.send_reaction("✅", target_ts)
+                        await self._log_system_event(
+                            f"Principal reacted {emoji} -> approved on {short_handle(str(resolved['id']))} "
+                            f"({resolved['title']})"
+                        )
+                        await self._advance_stepper(match_target_id=str(resolved["id"]))
+                    return
+                if decision == "denied":
+                    await self._start_deny_note_prompt(
+                        target_kind="approval", target_id=target_id, card_ts=target_ts
+                    )
+                    return
                 return
-            if kind == "ask" and decision is not None and self._asks is not None:
-                if hasattr(self._asks, "finalize_ask_by_sent_ts"):
+
+            # Handle ask reactions (1️⃣–4️⃣ single-select & 👍/👎 finalize/cancel)
+            if kind == "ask" and self._asks is not None and target_id:
+                if emoji in SINGLE_SELECT_EMOJIS:
+                    ask_row = (
+                        await self._asks.get_ask(target_id)
+                        if hasattr(self._asks, "get_ask")
+                        else None
+                    )
+                    if ask_row is not None and ask_row.get("status") == "pending":
+                        opt_idx = SINGLE_SELECT_EMOJIS[emoji]
+                        opts = list(ask_row.get("options") or [])
+                        if 0 <= opt_idx < len(opts):
+                            picked = opts[opt_idx]
+                            answered = await self._asks.answer_ask(
+                                target_id,
+                                selected_options=[picked],
+                                answer=picked,
+                                resolved_by="signal:reaction",
+                            )
+                            if answered is not None:
+                                await self._channel.send_reaction("✅", target_ts)
+                                await self._log_system_event(
+                                    f"Principal selected {emoji} ({picked}) on ask {short_handle(target_id)}"
+                                )
+                                await self._advance_stepper(match_target_id=target_id)
+                    return
+                if decision is not None and hasattr(self._asks, "finalize_ask_by_sent_ts"):
                     action = "finalize" if decision == "approved" else "cancel"
                     finalized = await self._asks.finalize_ask_by_sent_ts(
                         target_ts,
@@ -410,11 +1259,13 @@ class InboundRouter:
                         resolved_by="messenger:reaction",
                     )
                     if finalized is not None:
+                        await self._channel.send_reaction("✅", target_ts)
                         await self._handle_ask_resolved_ux(
                             finalized,
                             channel=event.channel,
                             envelope_ts=event.envelope_ts,
                         )
+                        await self._advance_stepper(match_target_id=target_id)
                 return
 
         # 2. Inform reaction fallback when informs holds its own ref store (e.g. unit test doubles)
@@ -422,35 +1273,65 @@ class InboundRouter:
             for chan in ("messenger", "signal"):
                 inform = await self._informs.get_inform_by_message_ref(chan, str(target_ts))
                 if inform is not None:
+                    inf_id = str(inform["id"])
+                    if emoji in EYES_EMOJIS:
+                        await self._informs.mark_read(
+                            inf_id, read_channel="signal", actor="signal:eyes", silent=True
+                        )
+                        await self._channel.send_reaction("✅", target_ts)
+                        return
                     await self._informs.react(
-                        str(inform["id"]),
+                        inf_id,
                         emoji=emoji,
                         channel="messenger",
                         original_ts=target_ts,
                     )
                     await self._log_system_event(
-                        f"Principal reacted {emoji} on inform {short_handle(str(inform['id']))}"
+                        f"Principal reacted {emoji} on inform {short_handle(inf_id)}"
                     )
                     return
 
         # 3. Legacy sent_ts lookup fallback for approvals & asks (when db is None in unit tests)
+        if emoji in SINGLE_SELECT_EMOJIS and self._asks is not None:
+            pending_ask = await self._lookup_pending_ask_by_ts(target_ts)
+            if pending_ask is not None:
+                opt_idx = SINGLE_SELECT_EMOJIS[emoji]
+                opts = list(pending_ask.get("options") or [])
+                if 0 <= opt_idx < len(opts):
+                    picked = opts[opt_idx]
+                    answered = await self._asks.answer_ask(
+                        str(pending_ask["id"]),
+                        selected_options=[picked],
+                        answer=picked,
+                        resolved_by="signal:reaction",
+                    )
+                    if answered is not None:
+                        await self._channel.send_reaction("✅", target_ts)
+                        await self._advance_stepper(match_target_id=str(pending_ask["id"]))
+                return
+
         if decision is not None:
             pending_ap = await self._approvals.get_pending_by_sent_ts(target_ts)
             if pending_ap is not None:
+                if decision == "denied":
+                    await self._start_deny_note_prompt(
+                        target_kind="approval",
+                        target_id=str(pending_ap["id"]),
+                        card_ts=target_ts,
+                    )
+                    return
                 resolved = await self._approvals.resolve_approval(
                     pending_ap["id"],
-                    decision=decision,
+                    decision="approved",
                     resolved_by="messenger:reaction",
                 )
                 if resolved is not None:
-                    outcome_msg = format_approval_outcome(
-                        resolved, decision, dagu_base_url=self._cfg.dagu_base_url
-                    )
-                    await self._channel.send_message(outcome_msg, text_mode="styled")
+                    await self._channel.send_reaction("✅", target_ts)
                     await self._log_system_event(
-                        f"Principal reacted {emoji} -> {decision} on {short_handle(str(resolved['id']))} "
+                        f"Principal reacted {emoji} -> approved on {short_handle(str(resolved['id']))} "
                         f"({resolved['title']})"
                     )
+                    await self._advance_stepper(match_target_id=str(resolved["id"]))
                 return
 
             if self._asks is not None and hasattr(self._asks, "finalize_ask_by_sent_ts"):
@@ -461,11 +1342,13 @@ class InboundRouter:
                     resolved_by="messenger:reaction",
                 )
                 if finalized is not None:
+                    await self._channel.send_reaction("✅", target_ts)
                     await self._handle_ask_resolved_ux(
                         finalized,
                         channel=event.channel,
                         envelope_ts=event.envelope_ts,
                     )
+                    await self._advance_stepper(match_target_id=str(finalized["id"]))
 
     async def _handle_ask_resolved_ux(
         self,
@@ -829,8 +1712,22 @@ class InboundRouter:
             await self._channel.send_reaction("👀", react_ts)
         try:
             reply = await self._chat.handle_turn(turn)
+            pop_progress = getattr(self._chat, "pop_signal_progress_ts", None)
+            prog_ts = pop_progress() if callable(pop_progress) else None
             if reply:
-                send_res = await self._channel.send_message(reply, text_mode="styled")
+                use_edit = prog_ts is not None and len(reply) <= self._cfg.outbound_chunk_chars
+                if prog_ts is not None and not use_edit:
+                    rm_fn = getattr(self._channel, "remote_delete", None)
+                    if callable(rm_fn):
+                        try:
+                            await rm_fn(prog_ts)
+                        except Exception:
+                            pass
+                send_res = await self._channel.send_message(
+                    reply,
+                    edit_timestamp=prog_ts if use_edit else None,
+                    text_mode="styled",
+                )
                 turn_id = getattr(self._chat, "last_assistant_turn_id", None)
                 if (
                     send_res.sent_ts is not None
@@ -852,6 +1749,13 @@ class InboundRouter:
                             turn_id,
                             exc_info=True,
                         )
+            elif prog_ts is not None:
+                rm_fn = getattr(self._channel, "remote_delete", None)
+                if callable(rm_fn):
+                    try:
+                        await rm_fn(prog_ts)
+                    except Exception:
+                        pass
         except asyncio.CancelledError:
             raise
         except Exception as exc:

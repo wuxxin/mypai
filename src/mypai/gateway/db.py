@@ -422,6 +422,43 @@ class GatewayDatabase(BoardDatabaseMixin):
             embedding,
         )
 
+    async def get_chat_turn(self, turn_id: int) -> dict[str, Any] | None:
+        """Fetch a single persisted chat turn by primary key."""
+        row = await self.pool.fetchrow(
+            """
+            SELECT id, session_id, source_channel, role, content, attachments, kind, ref_entity_id, created_at
+            FROM principal_chat_turns
+            WHERE id = $1
+            """,
+            int(turn_id),
+        )
+        return dict(row) if row is not None else None
+
+    async def fetch_recent_timeline_resolutions(
+        self,
+        *,
+        after_id: int = 0,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Fetch recent 0-LLM action_resolution / inform_ack turns in ascending order."""
+        rows = await self.pool.fetch(
+            """
+            SELECT id, session_id, source_channel, role, content, attachments, kind, ref_entity_id, created_at
+            FROM (
+                SELECT id, session_id, source_channel, role, content, attachments, kind, ref_entity_id, created_at
+                FROM principal_chat_turns
+                WHERE id > $1
+                  AND kind IN ('action_resolution', 'inform_ack')
+                ORDER BY id DESC
+                LIMIT $2
+            ) sub
+            ORDER BY id ASC
+            """,
+            int(after_id),
+            max(1, min(int(limit), 50)),
+        )
+        return [dict(r) for r in rows]
+
     async def list_chat_turns(
         self,
         *,

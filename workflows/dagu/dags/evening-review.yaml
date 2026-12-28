@@ -32,7 +32,7 @@ steps:
   - name: open_evening_conversation
     depends:
       - gather_day_context
-    description: "Post assembled Evening Review context and prompt SSOT to session:principal-chat (POST /v1/chat/turns)"
+    description: "Post assembled Evening Review starter bundle via ConversationStarter (POST /v1/chat/starters)"
     timeout_sec: 180
     run: |
       set -euo pipefail
@@ -46,18 +46,18 @@ steps:
       if os.environ.get("EVENING_CONTEXT", "").strip():
           parts.append(os.environ["EVENING_CONTEXT"].strip())
       payload = json.dumps({
-          "text": "\n\n".join(parts),
-          "source_channel": "ui",
+          "topic": "evening-review",
+          "precomputed_context": "\n\n".join(parts),
+          "preferred_if_unsure": "signal",
+          "inactivity_threshold_seconds": 7200,
+          "urgency": "normal",
           "source": "workflow:evening-review",
-          "mode": "prompt",
       }).encode("utf-8")
       headers = {
           "Content-Type": "application/json",
           "Authorization": "Bearer " + os.environ.get("MYPAI_GATEWAY_TOKEN", ""),
-          "X-MyPAI-Caller-Source": "workflow:evening-review",
-          "X-MyPAI-Caller-Type": "workflow",
       }
-      req = urllib.request.Request(os.environ["GATEWAY_URL"].rstrip("/") + "/v1/chat/turns", data=payload, headers=headers, method="POST")
+      req = urllib.request.Request(os.environ["GATEWAY_URL"].rstrip("/") + "/v1/chat/starters", data=payload, headers=headers, method="POST")
       with urllib.request.urlopen(req, timeout=150) as resp:
           print(resp.read().decode("utf-8", errors="replace"))
       '

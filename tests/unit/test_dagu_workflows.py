@@ -212,7 +212,7 @@ def test_pim_dags_use_consolidated_clis_without_long_inline_python() -> None:
     assert "State.ts" in morning_text
     assert "BioFeedback.ts" in morning_text
     assert "board-stage list-ideas" in morning_text
-    assert "/v1/chat/turns" in morning_text
+    assert "/v1/chat/starters" in morning_text
     assert "workflow:morning-brief" in morning_text
     assert "--lane" not in morning_text
 
@@ -225,7 +225,7 @@ def test_pim_dags_use_consolidated_clis_without_long_inline_python() -> None:
     assert "State.ts" in evening_text
     assert "BioFeedback.ts" in evening_text
     assert "/v1/board/summary" in evening_text
-    assert "/v1/chat/turns" in evening_text
+    assert "/v1/chat/starters" in evening_text
     assert "workflow:evening-review" in evening_text
     assert "--lane" not in evening_text
 

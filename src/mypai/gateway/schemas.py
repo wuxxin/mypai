@@ -271,8 +271,9 @@ class InformCreateRequest(BaseModel):
 
 
 class InformReadRequest(BaseModel):
-    read_channel: ReadChannel = "ui"
+    read_channel: ReadChannel = "webui"
     actor: str | None = None
+    silent: bool = False
 
 
 class InformReactRequest(BaseModel):
@@ -623,6 +624,40 @@ class ChatTurnCreateRequest(BaseModel):
         if not self.text.strip() and not self.attachment_ids and not self.inform_id:
             raise ValueError("Chat turn requires text, attachment_ids, or inform_id")
         return self
+
+
+class ChatStarterCreateRequest(BaseModel):
+    """First-class proactive ConversationStarter payload for ``POST /v1/chat/starters``."""
+
+    topic: str = Field(min_length=1, max_length=160)
+    precomputed_context: dict[str, Any] | str | None = None
+    opening_message: str | None = Field(default=None, max_length=16000)
+    preferred_if_unsure: ChatSourceChannel | None = None
+    inactivity_threshold_seconds: int = Field(default=7200, ge=60, le=7 * 86400)
+    urgency: AttentionUrgency = "normal"
+    source: str = Field(default="workflow", min_length=1, max_length=160)
+
+    @field_validator("preferred_if_unsure", mode="before")
+    @classmethod
+    def _normalize_preferred_surface(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        clean = str(v).strip().lower()
+        if not clean:
+            return None
+        if clean in ("gnome-webview", "dropdown", "quake"):
+            return "gnome-webview"
+        if clean in ("webui", "ui", "desktop"):
+            return "webui"
+        if clean in ("signal", "messenger"):
+            return "signal"
+        return clean
+
+
+class ChatSettingsUpdateRequest(BaseModel):
+    """Runtime chat settings update payload for ``POST /ui/chat/settings``."""
+
+    friction_capture_enabled: bool
 
 
 class RoleTokenRecord(BaseModel):

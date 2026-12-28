@@ -13,12 +13,14 @@ import httpx
 from mypai.defaults import DEFAULT_DAGU_BASE_URL
 from mypai.gateway.backends import WorkflowTrigger
 from mypai.gateway.channels.base import ChannelAdapter
+from mypai.gateway.chat_memory import append_timeline_fold
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.delivery import (
     deliver_callback_with_retry,
     format_resolved_via,
     publish_event_safe,
+    surface_from_resolved_by,
 )
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.ids import new_approval_id, short_handle, short_suffix
@@ -523,6 +525,25 @@ class ApprovalService:
             self._event_bus,
             "approvals",
             {"request_id": approval_id, "status": resolved.get("status")},
+        )
+        badge = short_handle(approval_id)
+        icon = "✓" if decision == "approved" else "✗"
+        note_bit = f" · {note.strip()}" if note and note.strip() else ""
+        fold_line = f"{icon} {decision.upper()} {badge} · {resolved.get('title', '')}{note_bit}"
+        await append_timeline_fold(
+            self._db,
+            self._event_bus,
+            kind="action_resolution",
+            content=fold_line,
+            source_channel=surface_from_resolved_by(resolved_by),
+            ref_entity_id=approval_id,
+            meta={
+                "entity_kind": "approval",
+                "decision": decision,
+                "resolved_by": resolved_by,
+                "title": resolved.get("title", ""),
+                "note": note,
+            },
         )
 
         if self._on_resolved is not None:

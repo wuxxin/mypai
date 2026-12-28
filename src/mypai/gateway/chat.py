@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from dataclasses import dataclass, field
@@ -18,15 +19,19 @@ from mypai.gateway.channels.base import ChannelAdapter
 from mypai.gateway.chat_forms import ChatRpcFormBridge
 from mypai.gateway.chat_memory import (
     MAX_INLINE_IMAGE_BYTES,
+    STATE_KEY_FRICTION_CAPTURE,
     ChatChannelName,
     _summary_prompt,
+    append_timeline_fold,
     attachments_to_json,
     build_inform_handoff_prefix,
+    build_passive_gateway_context,
     build_restart_gateway_context,
     embed_text,
     embed_turn,
     encode_rpc_images,
-    fetch_unseen_gateway_activity,
+    extract_referenced_inform_ids,
+    fetch_unread_informs_list,
     format_attachments_note,
     load_prompt_asset,
     normalize_source_channel,
@@ -58,6 +63,8 @@ from mypai.gateway.rpc_session_base import (
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
+    from mypai.gateway.board import BoardService
+    from mypai.gateway.desktop_client import DesktopBridgeClient
     from mypai.gateway.events import UiEventBus
     from mypai.gateway.informs import InformService
     from mypai.gateway.presence import PrincipalPresenceState
@@ -67,6 +74,68 @@ log = logging.getLogger(__name__)
 
 # Re-exported helper aliases for tests and sibling modules
 _parse_summary_json = parse_summary_json
+
+
+def resolve_starter_surface(
+    presence: PrincipalPresenceState | None,
+    *,
+    preferred_if_unsure: ChatChannelName | None = None,
+    inactivity_threshold_seconds: int = 7200,
+    urgency: str = "normal",
+    now: datetime | None = None,
+) -> tuple[ChatChannelName, str, bool]:
+    """Resolve ``(surface, reason, notify_allowed)`` for a ``ConversationStarter``.
+
+    Routing contract (Phase 21 §1.5):
+    - If Principal activity was ``<= inactivity_threshold_seconds`` ago and a concrete
+      ``last_interaction_surface`` is known, route to that last active surface.
+    - Otherwise (inactive ``> threshold`` or uncertain presence), route to
+      ``preferred_if_unsure`` when specified; else derive from presence preference.
+    - Respect DND / silent hours unless ``urgency == "urgent"`` (always persists turn + SSE).
+    """
+    cur = now or datetime.now(timezone.utc)
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=timezone.utc)
+
+    surface: ChatChannelName = "webui"
+    reason = "default"
+    if presence is not None:
+        last_at = getattr(presence, "last_interaction_at", None)
+        last_surface = getattr(presence, "last_interaction_surface", None)
+        inactivity_s: float | None = None
+        if isinstance(last_at, datetime):
+            ref_dt = last_at if last_at.tzinfo is not None else last_at.replace(tzinfo=timezone.utc)
+            inactivity_s = max(0.0, (cur - ref_dt).total_seconds())
+
+        if (
+            inactivity_s is not None
+            and inactivity_s <= float(inactivity_threshold_seconds)
+            and last_surface in ("webui", "gnome-webview", "signal")
+        ):
+            surface = last_surface
+            reason = "active_surface"
+        elif preferred_if_unsure is not None:
+            surface = preferred_if_unsure
+            reason = "preferred_if_unsure"
+        else:
+            pref_ch = presence.preferred_channel(cur)
+            surface = "signal" if pref_ch == "messenger" else "webui"
+            reason = "presence_fallback"
+
+        is_urgent = str(urgency or "normal").strip().lower() == "urgent"
+        if surface == "signal":
+            silent = bool(presence.is_messenger_silent(cur))
+            notify_allowed = (not silent) or is_urgent
+        else:
+            dnd_active = bool(
+                getattr(presence, "manual_dnd", False) or getattr(presence, "desktop_dnd", False)
+            )
+            notify_allowed = (not dnd_active) or is_urgent
+        return surface, reason, notify_allowed
+
+    if preferred_if_unsure is not None:
+        return preferred_if_unsure, "preferred_if_unsure", True
+    return "webui", "default", True
 
 
 __all__ = [
@@ -84,6 +153,7 @@ __all__ = [
     "format_tool_args_preview",
     "format_tool_output_preview",
     "redact_trace_preview",
+    "resolve_starter_surface",
 ]
 
 
@@ -142,6 +212,8 @@ class PrincipalChatController(BaseRpcSession):
         self._informs: InformService | None = informs
         self._presence: PrincipalPresenceState | None = presence
         self._routing: PrincipalRoutingEngine | None = None
+        self._board: BoardService | None = None
+        self._desktop_bridge: DesktopBridgeClient | None = None
 
         self._forms = ChatRpcFormBridge(
             config=config,
@@ -152,6 +224,7 @@ class PrincipalChatController(BaseRpcSession):
         )
 
         self._last_seen_event_id: int = 0
+        self._last_seen_resolution_turn_id: int = 0
         self._last_inbound_envelope_ts: int | None = None
         self._last_assistant_turn_id: int | None = None
         self._previous_session_id: str | None = None
@@ -160,6 +233,11 @@ class PrincipalChatController(BaseRpcSession):
         self._typing_task: asyncio.Task[None] | None = None
         self._typing_active: bool = False
         self._typing_sent: bool = False
+        self._progress_task: asyncio.Task[None] | None = None
+        self._signal_progress_ts: int | None = None
+        self._signal_progress_delay_seconds: float = 5.0
+        self._signal_progress_last_edit_mono: float = 0.0
+        self._signal_progress_tool: str = ""
 
         self._turn_assistant_text: str = ""
         self._turn_thinking_chars: int = 0
@@ -210,6 +288,57 @@ class PrincipalChatController(BaseRpcSession):
     def set_presence(self, presence: PrincipalPresenceState | None) -> None:
         self._presence = presence
 
+    def set_board(self, board: BoardService | None) -> None:
+        self._board = board
+
+    def set_desktop_bridge(self, desktop_bridge: DesktopBridgeClient | None) -> None:
+        self._desktop_bridge = desktop_bridge
+
+    def is_friction_capture_enabled(self) -> bool:
+        return bool(self._cfg.chat.friction_capture_enabled)
+
+    async def set_friction_capture_enabled(self, enabled: bool) -> bool:
+        val = bool(enabled)
+        self._cfg.chat.friction_capture_enabled = val
+        if self._db is not None and hasattr(self._db, "set_state"):
+            try:
+                await self._db.set_state(STATE_KEY_FRICTION_CAPTURE, val)
+            except Exception:
+                log.debug("Could not persist friction_capture_enabled state", exc_info=True)
+        self._publish_chat({"type": "chat_settings", "friction_capture_enabled": val})
+        return val
+
+    def pop_signal_progress_ts(self) -> int | None:
+        """Consume the active editable ``⏳ Working`` progress message timestamp (if any)."""
+        ts = self._signal_progress_ts
+        self._signal_progress_ts = None
+        return ts
+
+    async def _mark_inform_read_safe(
+        self,
+        inform_id: str,
+        *,
+        read_channel: ChatChannelName,
+        actor: str,
+        record_presence: bool = True,
+        silent: bool = True,
+    ) -> None:
+        """Invoke ``self._informs.mark_read`` while staying compatible with minimal test doubles."""
+        if self._informs is None or not hasattr(self._informs, "mark_read"):
+            return
+        fn = self._informs.mark_read
+        kwargs: dict[str, Any] = {"read_channel": read_channel, "actor": actor}
+        try:
+            params = inspect.signature(fn).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_varkw or "record_presence" in params:
+                kwargs["record_presence"] = record_presence
+            if has_varkw or "silent" in params:
+                kwargs["silent"] = silent
+        except (TypeError, ValueError):
+            pass
+        await fn(inform_id, **kwargs)
+
     def _effective_presence(self) -> PrincipalPresenceState | None:
         if self._presence is not None:
             return self._presence
@@ -221,9 +350,7 @@ class PrincipalChatController(BaseRpcSession):
         pres = self._effective_presence()
         if pres is None:
             return
-        pres.record_interaction(
-            "desktop" if source_channel in ("webui", "gnome-webview") else "messenger"
-        )
+        pres.record_interaction(source_channel)
 
     def _publish_chat(self, payload: dict[str, Any]) -> None:
         if self._event_bus is None:
@@ -236,10 +363,13 @@ class PrincipalChatController(BaseRpcSession):
             log.debug("Failed to publish chat SSE event", exc_info=True)
 
     def _cancel_typing_keepalive(self) -> None:
-        """Stop periodic typing refreshes after a reply has already been sent."""
+        """Stop periodic typing refreshes and pending progress banner after a reply has been sent."""
         if self._typing_task is not None and not self._typing_task.done():
             self._typing_task.cancel()
         self._typing_task = None
+        if self._progress_task is not None and not self._progress_task.done():
+            self._progress_task.cancel()
+        self._progress_task = None
 
     def note_outbound_reply(self, text: str, *, source: str = "mypai-mcp") -> bool:
         """Record that THIS chat session delivered a reply via principal_inform / principal_ask_question."""
@@ -255,8 +385,19 @@ class PrincipalChatController(BaseRpcSession):
         return False
 
     async def start(self) -> None:
-        """Startup hook: recover any orphaned unsummarized sessions and prune expired events."""
+        """Startup hook: hydrate settings, recover orphaned unsummarized sessions, prune expired events."""
         if self._db is not None:
+            if hasattr(self._db, "get_state"):
+                try:
+                    saved_friction = await self._db.get_state(STATE_KEY_FRICTION_CAPTURE)
+                    if isinstance(saved_friction, bool):
+                        self._cfg.chat.friction_capture_enabled = saved_friction
+                    elif isinstance(saved_friction, dict) and isinstance(
+                        saved_friction.get("enabled"), bool
+                    ):
+                        self._cfg.chat.friction_capture_enabled = saved_friction["enabled"]
+                except Exception:
+                    log.debug("Could not restore friction_capture_enabled state", exc_info=True)
             try:
                 self._last_seen_event_id = await self._db.latest_gateway_event_id()
             except Exception:
@@ -466,6 +607,9 @@ class PrincipalChatController(BaseRpcSession):
                         "args_preview": args_preview,
                     }
                 )
+                if self._active_source_channel == "signal":
+                    self._signal_progress_tool = tool_name
+                    self._maybe_update_signal_progress(tool_name)
             return
 
         if ftype == "tool_execution_update":
@@ -568,10 +712,36 @@ class PrincipalChatController(BaseRpcSession):
                     }
                 )
 
+    def _maybe_update_signal_progress(self, tool_name: str) -> None:
+        """Throttle in-place edits of the single ``⏳ Working`` progress message on Signal."""
+        ts = self._signal_progress_ts
+        if ts is None or self._turn_notified:
+            return
+        now_m = time.monotonic()
+        if (now_m - self._signal_progress_last_edit_mono) < 2.0:
+            return
+        self._signal_progress_last_edit_mono = now_m
+        short_tool = tool_name.split("__")[-1][:40]
+
+        async def _edit() -> None:
+            try:
+                await self._channel.send_message(
+                    f"⏳ Working… (`{short_tool}`)",
+                    edit_timestamp=ts,
+                    text_mode="styled",
+                )
+            except Exception:
+                log.debug("Signal progress edit failed (non-fatal)", exc_info=True)
+
+        self._spawn_bg(_edit())
+
     async def _start_typing_loop(self) -> None:
         await self._stop_typing_loop()
         self._typing_active = True
         self._typing_sent = False
+        self._signal_progress_ts = None
+        self._signal_progress_tool = ""
+        self._signal_progress_last_edit_mono = 0.0
         initial_delay = max(0.0, float(self._cfg.chat_typing_delay_seconds))
 
         async def _loop() -> None:
@@ -585,19 +755,59 @@ class PrincipalChatController(BaseRpcSession):
                     pass
                 await asyncio.sleep(max(1.0, self._cfg.chat_typing_interval_seconds))
 
-        self._typing_task = asyncio.create_task(_loop(), name=f"{self._spec.name}-typing")
+        async def _progress_timer() -> None:
+            delay = max(0.05, float(self._signal_progress_delay_seconds))
+            await asyncio.sleep(delay)
+            if (
+                not self._typing_active
+                or self._turn_notified
+                or self._signal_progress_ts is not None
+            ):
+                return
+            tool_note = (
+                f" (`{self._signal_progress_tool.split('__')[-1][:40]}`)"
+                if self._signal_progress_tool
+                else ""
+            )
+            try:
+                res = await self._channel.send_message(
+                    f"⏳ Working…{tool_note}",
+                    text_mode="styled",
+                    no_urgent=True,
+                )
+                if res.sent_ts is not None and self._typing_active:
+                    self._signal_progress_ts = res.sent_ts
+                    self._signal_progress_last_edit_mono = time.monotonic()
+            except Exception:
+                log.debug("Signal progress banner send failed (non-fatal)", exc_info=True)
 
-    async def _stop_typing_loop(self) -> None:
+        self._typing_task = asyncio.create_task(_loop(), name=f"{self._spec.name}-typing")
+        self._progress_task = asyncio.create_task(
+            _progress_timer(), name=f"{self._spec.name}-signal-progress"
+        )
+
+    async def _stop_typing_loop(self, *, clear_progress_banner: bool = False) -> None:
         was_sent = self._typing_sent
         self._typing_active = False
         self._typing_sent = False
-        if self._typing_task is not None:
-            self._typing_task.cancel()
-            try:
-                await self._typing_task
-            except asyncio.CancelledError:
-                pass
-            self._typing_task = None
+        for attr in ("_typing_task", "_progress_task"):
+            task = getattr(self, attr)
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                setattr(self, attr, None)
+        if clear_progress_banner and self._signal_progress_ts is not None:
+            prog_ts = self._signal_progress_ts
+            self._signal_progress_ts = None
+            rm_fn = getattr(self._channel, "remote_delete", None)
+            if callable(rm_fn):
+                try:
+                    await rm_fn(prog_ts)
+                except Exception:
+                    pass
         if was_sent:
             try:
                 await self._channel.send_typing(active=False)
@@ -671,6 +881,7 @@ class PrincipalChatController(BaseRpcSession):
 
                 # Build STRICTLY EPHEMERAL prompt prefix blocks (NEVER persisted or summarized).
                 prefix_blocks: list[str] = []
+                unread_informs: list[dict[str, Any]] = []
                 if just_woke:
                     gw_ctx, self._last_seen_event_id = await build_restart_gateway_context(
                         config=self._cfg,
@@ -685,12 +896,52 @@ class PrincipalChatController(BaseRpcSession):
                     )
                     if gw_ctx:
                         prefix_blocks.append(gw_ctx)
+                    unread_informs = await fetch_unread_informs_list(self._informs, self._db)
                 else:
-                    gw_activity, self._last_seen_event_id = await fetch_unseen_gateway_activity(
-                        self._db, self._last_seen_event_id
+                    (
+                        gw_passive,
+                        self._last_seen_event_id,
+                        self._last_seen_resolution_turn_id,
+                        unread_informs,
+                    ) = await build_passive_gateway_context(
+                        db=self._db,
+                        informs=self._informs,
+                        last_seen_event_id=self._last_seen_event_id,
+                        last_seen_resolution_turn_id=self._last_seen_resolution_turn_id,
                     )
-                    if gw_activity:
-                        prefix_blocks.append(gw_activity)
+                    if gw_passive:
+                        prefix_blocks.append(gw_passive)
+
+                # Auto-mark any unread IN-* explicitly referenced by handle/ID in the Principal's turn
+                # and inject its full <inform-handoff> so principal-chat can answer immediately.
+                auto_marked_informs: set[str] = set()
+                if turn.inform_id:
+                    auto_marked_informs.add(turn.inform_id)
+                if unread_informs and turn.text.strip():
+                    ref_ids = extract_referenced_inform_ids(turn.text, unread_informs)
+                    unread_by_id = {str(inf.get("id") or ""): inf for inf in unread_informs}
+                    for ref_inf_id in ref_ids:
+                        if ref_inf_id in auto_marked_informs:
+                            continue
+                        auto_marked_informs.add(ref_inf_id)
+                        ref_inf = unread_by_id.get(ref_inf_id)
+                        if ref_inf is not None:
+                            prefix_blocks.append(build_inform_handoff_prefix(ref_inf))
+                        if self._informs is not None:
+                            try:
+                                await self._mark_inform_read_safe(
+                                    ref_inf_id,
+                                    read_channel=source_channel,
+                                    actor="chat:auto_ref",
+                                    record_presence=False,
+                                    silent=True,
+                                )
+                            except Exception:
+                                log.debug(
+                                    "Could not auto-mark referenced inform %s read",
+                                    ref_inf_id,
+                                    exc_info=True,
+                                )
 
                 # inform-to-chat handoff: load full inform + seed, inject prefix, mark read
                 if turn.inform_id and self._informs is not None:
@@ -699,10 +950,11 @@ class PrincipalChatController(BaseRpcSession):
                         if inform is not None:
                             prefix_blocks.append(build_inform_handoff_prefix(inform))
                             try:
-                                await self._informs.mark_read(
+                                await self._mark_inform_read_safe(
                                     turn.inform_id,
                                     read_channel=source_channel,
                                     actor=source_channel,
+                                    silent=True,
                                 )
                             except Exception:
                                 log.debug(
@@ -930,6 +1182,26 @@ class PrincipalChatController(BaseRpcSession):
                 done_reply = (
                     "" if (answered_inline and not self._turn_notified_texts) else visible_reply
                 )
+                # Also auto-mark any unread IN-* referenced in the assistant's answer
+                if done_reply and unread_informs and self._informs is not None:
+                    for ref_inf_id in extract_referenced_inform_ids(done_reply, unread_informs):
+                        if ref_inf_id in auto_marked_informs:
+                            continue
+                        auto_marked_informs.add(ref_inf_id)
+                        try:
+                            await self._mark_inform_read_safe(
+                                ref_inf_id,
+                                read_channel=source_channel,
+                                actor="chat:auto_ref",
+                                record_presence=False,
+                                silent=True,
+                            )
+                        except Exception:
+                            log.debug(
+                                "Could not auto-mark assistant-referenced inform %s read",
+                                ref_inf_id,
+                                exc_info=True,
+                            )
                 self._publish_chat(
                     {
                         "type": "chat_turn_done",
@@ -957,7 +1229,7 @@ class PrincipalChatController(BaseRpcSession):
                 if self._turn_done is None or self._turn_done.done() or not self.is_active:
                     self._rpc.busy = False
                 self._publish_session_state(reason="turn_end")
-                await self._stop_typing_loop()
+                await self._stop_typing_loop(clear_progress_banner=self._turn_aborted)
                 if self.is_active and not self._rpc.busy:
                     self._rpc.reset_idle_timer()
 
@@ -1035,8 +1307,23 @@ class PrincipalChatController(BaseRpcSession):
             signal_text = (
                 res.reply if res.error is not None else format_markdown_for_signal(res.reply)
             )
+            prog_ts = self.pop_signal_progress_ts()
             try:
-                send_res = await self._channel.send_message(signal_text, text_mode="styled")
+                use_edit = (
+                    prog_ts is not None and len(signal_text) <= self._cfg.outbound_chunk_chars
+                )
+                if prog_ts is not None and not use_edit:
+                    rm_fn = getattr(self._channel, "remote_delete", None)
+                    if callable(rm_fn):
+                        try:
+                            await rm_fn(prog_ts)
+                        except Exception:
+                            pass
+                send_res = await self._channel.send_message(
+                    signal_text,
+                    edit_timestamp=prog_ts if use_edit else None,
+                    text_mode="styled",
+                )
                 if (
                     send_res.sent_ts is not None
                     and res.assistant_turn_id is not None
@@ -1064,6 +1351,182 @@ class PrincipalChatController(BaseRpcSession):
         if res.error is not None:
             payload["error"] = res.error
         return payload
+
+    async def execute_conversation_starter(
+        self,
+        *,
+        topic: str,
+        precomputed_context: dict[str, Any] | str | None = None,
+        opening_message: str | None = None,
+        preferred_if_unsure: ChatChannelName | None = None,
+        inactivity_threshold_seconds: int = 7200,
+        urgency: str = "normal",
+        source: str = "workflow",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Execute a first-class ``ConversationStarter`` (``POST /v1/chat/starters``).
+
+        - Always persists a ``kind="starter"`` turn into ``principal_chat_turns`` and broadcasts SSE.
+        - Routes using ``inactivity_threshold_seconds`` (default 2h) + ``preferred_if_unsure``,
+          respecting DND/silent hours unless ``urgency == "urgent"``.
+        - On desktop, sends a GNOME toast notification only (never unsolicited dropdown auto-pop).
+        """
+        import json as _json
+
+        pres = self._effective_presence()
+        surface, routing_reason, notify_allowed = resolve_starter_surface(
+            pres,
+            preferred_if_unsure=preferred_if_unsure,
+            inactivity_threshold_seconds=inactivity_threshold_seconds,
+            urgency=urgency,
+            now=now,
+        )
+
+        ctx_text = ""
+        if isinstance(precomputed_context, str):
+            ctx_text = precomputed_context.strip()
+        elif isinstance(precomputed_context, dict) and precomputed_context:
+            ctx_text = _json.dumps(precomputed_context, ensure_ascii=False, indent=2)
+
+        final_message = (opening_message or "").strip()
+        session_id = "gateway"
+        synthesized = False
+
+        if not final_message:
+            # Synthesize opening message via session:principal-chat without persisting a fake principal turn
+            prompt_parts = [
+                f"[ConversationStarter: {topic}]",
+                "Open this proactive check-in warmly and concisely for the Principal based on the pre-computed context below.",
+            ]
+            if ctx_text:
+                prompt_parts.append(f"## Pre-Computed Context\n{ctx_text}")
+            starter_prompt = "\n\n".join(prompt_parts)
+            async with self._lock:
+                self._active_source_channel = surface
+                self._rpc.cancel_idle_timer()
+                try:
+                    just_woke = await self._rpc.ensure_awake()
+                    assert self._rpc.session_id is not None
+                    session_id = self._rpc.session_id
+                    if just_woke:
+                        self._publish_session_state(reason="wake")
+                    result = await self._dispatch_prompt_and_wait(starter_prompt)
+                    status = str(result.get("status") or "completed")
+                    raw_text = str(result.get("text") or "").strip()
+                    if status == "error" and not raw_text:
+                        raise RuntimeError(str(result.get("error") or "Starter synthesis failed"))
+                    final_message = raw_text or f"**{topic}** — ready whenever you are."
+                    synthesized = True
+                    self._rpc.turn_count += 1
+                    self._rpc.touch_activity()
+                finally:
+                    if self._turn_done is None or self._turn_done.done() or not self.is_active:
+                        self._rpc.busy = False
+                    self._publish_session_state(reason="turn_end")
+                    if self.is_active and not self._rpc.busy:
+                        self._rpc.reset_idle_timer()
+
+        ref_entity_id = f"starter:{topic}"
+        turn_id = await append_timeline_fold(
+            self._db,
+            self._event_bus,
+            kind="starter",
+            content=final_message,
+            source_channel=surface,
+            ref_entity_id=ref_entity_id,
+            role="assistant",
+            session_id=session_id,
+            meta={
+                "topic": topic,
+                "source": source,
+                "urgency": urgency,
+                "routing_reason": routing_reason,
+                "synthesized": synthesized,
+            },
+        )
+        if turn_id is not None:
+            self._last_assistant_turn_id = turn_id
+            self._spawn_bg(embed_turn(self._cfg, self._db, self._client, turn_id, final_message))
+
+        if self._db is not None and hasattr(self._db, "insert_gateway_event"):
+            try:
+                await self._db.insert_gateway_event(
+                    event_kind="conversation_starter",
+                    source=source,
+                    channel=surface,
+                    summary=f"[starter:{topic}] ({surface}/{routing_reason}) {final_message[:220]}",
+                    payload={
+                        "topic": topic,
+                        "turn_id": turn_id,
+                        "surface": surface,
+                        "routing_reason": routing_reason,
+                        "notify_allowed": notify_allowed,
+                        "has_precomputed_context": bool(ctx_text),
+                    },
+                    ttl_seconds=self._cfg.gateway_event_ttl_seconds,
+                )
+            except Exception:
+                log.debug("Could not log conversation_starter gateway event", exc_info=True)
+
+        delivered_signal = False
+        delivered_desktop_toast = False
+        if notify_allowed:
+            if surface == "signal":
+                try:
+                    send_res = await self._channel.send_message(
+                        format_markdown_for_signal(final_message),
+                        text_mode="styled",
+                        no_urgent=(urgency == "low"),
+                    )
+                    delivered_signal = send_res.sent_ts is not None or send_res.chunks > 0
+                    if (
+                        send_res.sent_ts is not None
+                        and turn_id is not None
+                        and self._db is not None
+                        and hasattr(self._db, "save_message_ref")
+                    ):
+                        await self._db.save_message_ref(
+                            channel="messenger",
+                            external_id=str(send_res.sent_ts),
+                            target_kind="chat_turn",
+                            target_id=str(turn_id),
+                            is_primary=True,
+                        )
+                except Exception:
+                    log.warning("Failed to deliver starter %s over Signal", topic, exc_info=True)
+            else:
+                desktop = self._desktop_bridge or (
+                    getattr(self._routing, "desktop_bridge", None)
+                    if self._routing is not None
+                    else None
+                )
+                if desktop is not None and hasattr(desktop, "send_notification"):
+                    try:
+                        # Desktop toast + top-bar LED/badge only — NEVER unsolicited dropdown auto-pop
+                        nid = await desktop.send_notification(
+                            title=f"MyPAI · {topic}",
+                            body=final_message[:280],
+                            critical=(urgency == "urgent"),
+                            request_id=ref_entity_id,
+                            kind="inform",
+                        )
+                        delivered_desktop_toast = nid is not None
+                    except Exception:
+                        log.debug("Desktop toast for starter %s skipped", topic, exc_info=True)
+
+        return {
+            "ok": True,
+            "turn_id": turn_id,
+            "kind": "starter",
+            "topic": topic,
+            "opening_message": final_message,
+            "source_channel": surface,
+            "routing_reason": routing_reason,
+            "notify_allowed": notify_allowed,
+            "delivered_signal": delivered_signal,
+            "delivered_desktop_toast": delivered_desktop_toast,
+            "synthesized": synthesized,
+        }
 
     async def _dispatch_prompt_and_wait(
         self,
@@ -1268,6 +1731,7 @@ class PrincipalChatController(BaseRpcSession):
                             turn_count=turn_count,
                             started_at=started_at,
                             ended_at=ended_at,
+                            board=self._board,
                         )
                     except Exception as exc:
                         log.warning("Clean DB-transcript summary failed for %s: %s", sid, exc)

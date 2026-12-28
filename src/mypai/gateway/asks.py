@@ -8,9 +8,14 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.gateway.channels.base import ChannelAdapter
+from mypai.gateway.chat_memory import append_timeline_fold
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.delivery import format_resolved_via, publish_event_safe
+from mypai.gateway.delivery import (
+    format_resolved_via,
+    publish_event_safe,
+    surface_from_resolved_by,
+)
 from mypai.gateway.ids import new_ask_id, short_handle
 from mypai.gateway.schemas import AttentionUrgency, TargetChannel, resolve_ask_urgency
 from mypai.rpc.process import iso_utc
@@ -82,6 +87,39 @@ class AskService:
     def set_on_resolved(self, callback: Any) -> None:
         """Register an optional async callback(ask_dict) invoked when an ask is answered or closed."""
         self._on_resolved = callback
+
+    async def _fold_ask_resolution(self, ask: dict[str, Any]) -> None:
+        """Append a 0-LLM action_resolution row into principal_chat_turns & broadcast SSE."""
+        ask_id = str(ask.get("id") or "")
+        status = str(ask.get("status") or "").strip().lower()
+        if not ask_id or status not in ("answered", "cancelled"):
+            return
+        badge = short_handle(ask_id)
+        question = str(ask.get("question") or "").strip()[:140]
+        resolved_by = str(ask.get("resolved_by") or "")
+        if status == "answered":
+            ans = str(ask.get("answer") or "").strip()
+            sel = ask.get("selected_options") or []
+            ans_str = ans or ", ".join(str(x) for x in sel) or "(answered)"
+            line = f"✓ ANSWERED {badge} · {question} → {ans_str}"
+        else:
+            line = f"✗ CANCELLED {badge} · {question}"
+        await append_timeline_fold(
+            self._db,
+            self._event_bus,
+            kind="action_resolution",
+            content=line,
+            source_channel=surface_from_resolved_by(resolved_by),
+            ref_entity_id=ask_id,
+            meta={
+                "entity_kind": "ask",
+                "status": status,
+                "resolved_by": resolved_by,
+                "question": question,
+                "selected_options": list(ask.get("selected_options") or []),
+                "answer": ask.get("answer"),
+            },
+        )
 
     async def _cleanup_ask_message(self, sent_ts: int) -> None:
         """Clean up a resolved Signal poll bubble via remote_delete (default) or terminate."""
@@ -393,6 +431,7 @@ class AskService:
         if not allow_multiple:
             await self._cleanup_ask_message(poll_target_ts)
             await self._notify_waiters(ask_id)
+            await self._fold_ask_resolution(result)
             if self._on_resolved is not None:
                 await self._on_resolved(result)
         return result
@@ -438,6 +477,7 @@ class AskService:
         result = _row_to_dict(updated)
         await self._cleanup_ask_message(poll_target_ts)
         await self._notify_waiters(ask_id)
+        await self._fold_ask_resolution(result)
         if self._on_resolved is not None:
             await self._on_resolved(result)
         return result
@@ -483,6 +523,7 @@ class AskService:
             "asks",
             {"request_id": ask_id, "status": result.get("status")},
         )
+        await self._fold_ask_resolution(result)
         if self._on_resolved is not None:
             await self._on_resolved(result)
         return result
@@ -520,6 +561,8 @@ class AskService:
             "asks",
             {"request_id": ask_id, "status": result.get("status")},
         )
+        if status == "cancelled":
+            await self._fold_ask_resolution(result)
         if self._on_resolved is not None:
             await self._on_resolved(result)
         return result

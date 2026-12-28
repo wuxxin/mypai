@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 import re
@@ -15,18 +16,21 @@ from mypai.defaults import DEFAULT_HTTP_TIMEOUT_SECONDS
 from mypai.gateway.attachments import is_inline_safe_mime
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.ids import short_handle
+from mypai.gateway.ids import PREFIX_INFORM, resolve_handle, short_handle
 from mypai.gateway.media import StagedAttachment
 from mypai.http_clients import strip_code_fence
 from mypai.prompts import load_prompt_asset
 from mypai.rpc.process import iso_utc
 
 if TYPE_CHECKING:
+    from mypai.gateway.board import BoardService
+    from mypai.gateway.events import UiEventBus
     from mypai.gateway.informs import InformService
 
 log = logging.getLogger(__name__)
 
 MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for base64 RPC frames
+STATE_KEY_FRICTION_CAPTURE = "chat_friction_capture_enabled"
 
 ChatChannelName = Literal["webui", "gnome-webview", "signal"]
 ChatTurnKind = Literal[
@@ -47,6 +51,18 @@ _INFORM_HANDOFF_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_INFORM_REF_RE = re.compile(r"\bIN-[0-9a-fA-F-]{4,36}\b", re.IGNORECASE)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+_FRICTION_DISTILL_SYSTEM_PROMPT = (
+    "Internal maintenance: Extract concrete engineering/workflow FRICTION (redundant tool calls, "
+    "retries, bad parameters, missing schema/doc examples) and ISSUES (unrelated errors spotted "
+    "mid-task) from the transcript. Ignore normal chat or completed tasks with zero friction. "
+    "Respond ONLY with valid JSON: "
+    '{"items": [{"kind": "friction"|"issue", "title": "<concise <=90 chars>", '
+    '"description": "<actionable problem + suggested fix>", "evidence": "<short quote/signal>"}]}. '
+    'Return {"items": []} if nothing worth filing occurred.'
+)
 
 
 def normalize_source_channel(raw: str | None) -> ChatChannelName:
@@ -318,7 +334,7 @@ async def embed_turn(
 
 
 async def persist_chat_turn(
-    db: GatewayDatabase | None,
+    db: GatewayDatabase | Any | None,
     *,
     session_id: str,
     source_channel: str,
@@ -329,7 +345,7 @@ async def persist_chat_turn(
     ref_entity_id: str | None = None,
 ) -> int | None:
     """Persist one clean principal/assistant chat turn (strictly forbids <gateway-context>)."""
-    if db is None:
+    if db is None or not hasattr(db, "insert_chat_turn"):
         return None
     clean_content = strip_ephemeral_context(content)
     norm_src = normalize_source_channel(source_channel)
@@ -340,10 +356,260 @@ async def persist_chat_turn(
         "content": clean_content,
         "attachments": attachments,
     }
-    if kind != "chat" or ref_entity_id is not None:
+    insert_fn = db.insert_chat_turn
+    supports_kind = False
+    try:
+        sig = inspect.signature(insert_fn)
+        params = sig.parameters
+        supports_kind = "kind" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_kind = True
+    if supports_kind and (kind != "chat" or ref_entity_id is not None):
         kwargs["kind"] = kind
         kwargs["ref_entity_id"] = ref_entity_id
-    return await db.insert_chat_turn(**kwargs)
+    return await insert_fn(**kwargs)
+
+
+async def append_timeline_fold(
+    db: GatewayDatabase | Any | None,
+    event_bus: UiEventBus | Any | None,
+    *,
+    kind: Literal["action_resolution", "inform_ack", "media_inbound", "starter"],
+    content: str,
+    source_channel: str = "webui",
+    ref_entity_id: str | None = None,
+    role: Literal["principal", "assistant"] = "assistant",
+    session_id: str = "gateway",
+    attachments: list[dict[str, Any]] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> int | None:
+    """Atomically persist a 0-LLM timeline fold row and broadcast an SSE ``chat`` delta."""
+    norm_src = normalize_source_channel(source_channel)
+    clean = strip_ephemeral_context(content)
+    if not clean:
+        return None
+    turn_id: int | None = None
+    if db is not None and hasattr(db, "insert_chat_turn"):
+        try:
+            turn_id = await persist_chat_turn(
+                db,
+                session_id=session_id,
+                source_channel=norm_src,
+                role=role,
+                content=clean,
+                attachments=attachments or [],
+                kind=kind,
+                ref_entity_id=ref_entity_id,
+            )
+        except Exception:
+            log.debug(
+                "Failed to persist timeline fold (%s, %s)", kind, ref_entity_id, exc_info=True
+            )
+
+    if event_bus is not None and hasattr(event_bus, "publish"):
+        try:
+            payload: dict[str, Any] = {
+                "type": "chat_turn_done",
+                "turn_id": turn_id,
+                "session_id": session_id,
+                "source_channel": norm_src,
+                "role": role,
+                "kind": kind,
+                "ref_entity_id": ref_entity_id,
+                "reply": clean,
+                "text": clean,
+                "attachments": list(attachments or []),
+                "ts": iso_utc(datetime.now(timezone.utc)),
+            }
+            if meta:
+                payload["meta"] = dict(meta)
+            event_bus.publish("chat", payload)
+        except Exception:
+            log.debug("Failed to publish timeline fold SSE event", exc_info=True)
+    return turn_id
+
+
+def extract_referenced_inform_ids(
+    text: str,
+    unread_informs: list[dict[str, Any]],
+) -> list[str]:
+    """Return full unread ``IN-*`` IDs explicitly referenced by handle or ID in *text*."""
+    if not text or not unread_informs:
+        return []
+    tokens = _INFORM_REF_RE.findall(text)
+    if not tokens:
+        return []
+    candidates = [str(inf["id"]) for inf in unread_informs if inf.get("id")]
+    if not candidates:
+        return []
+    matched: list[str] = []
+    seen: set[str] = set()
+    for raw_tok in tokens:
+        resolved_id, _ = resolve_handle(raw_tok, candidates, prefix=PREFIX_INFORM)
+        if resolved_id and resolved_id not in seen:
+            seen.add(resolved_id)
+            matched.append(resolved_id)
+    return matched
+
+
+def _normalize_dedup_key(title: str) -> str:
+    return _NON_ALNUM_RE.sub(" ", title.lower()).strip()
+
+
+def _titles_overlap(a: str, b: str) -> bool:
+    na = _normalize_dedup_key(a)
+    nb = _normalize_dedup_key(b)
+    if not na or not nb:
+        return False
+    if na == nb or na in nb or nb in na:
+        return True
+    ta = {tok for tok in na.split() if len(tok) > 2}
+    tb = {tok for tok in nb.split() if len(tok) > 2}
+    if not ta or not tb:
+        return False
+    overlap = len(ta & tb) / max(1, min(len(ta), len(tb)))
+    return overlap >= 0.75
+
+
+def parse_friction_json(raw: str) -> list[dict[str, str]]:
+    """Parse structured Friction & Issue JSON items cleanly (fail-closed to empty list)."""
+    cleaned = strip_code_fence(_THINK_BLOCK_RE.sub("", raw or "")).strip()
+    if not cleaned:
+        return []
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return []
+    raw_items = parsed.get("items") if isinstance(parsed, dict) else parsed
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, str]] = []
+    for entry in raw_items[:8]:
+        if not isinstance(entry, dict):
+            continue
+        kind = str(entry.get("kind") or "friction").strip().lower()
+        if kind not in ("friction", "issue"):
+            kind = "friction"
+        title = " ".join(str(entry.get("title") or "").split()).strip()[:120]
+        desc = str(entry.get("description") or "").strip()
+        evidence = str(entry.get("evidence") or "").strip()
+        if not title:
+            continue
+        out.append(
+            {
+                "kind": kind,
+                "title": title,
+                "description": desc or title,
+                "evidence": evidence,
+            }
+        )
+    return out
+
+
+async def distill_session_friction_and_issues(
+    config: GatewayConfig,
+    client: httpx.AsyncClient,
+    transcript: str,
+    *,
+    board: BoardService | Any | None,
+    session_id: str,
+) -> list[dict[str, Any]]:
+    """Run structured Friction & Issue distillation when enabled and file deduplicated Work Board ideas.
+
+    Strictly files into Work Board ``status="ideas"`` (NEVER auto-promotes to ``backlog``).
+    """
+    if not getattr(config.chat, "friction_capture_enabled", False):
+        return []
+    if board is None or not hasattr(board, "create_card"):
+        return []
+    clean_transcript = strip_ephemeral_context(transcript)
+    if not clean_transcript:
+        return []
+
+    url = f"{config.router_base_url.rstrip('/')}/chat/completions"
+    model = resolve_summary_model(config)
+    try:
+        resp = await client.post(
+            url,
+            json={
+                "model": model,
+                "temperature": 0.1,
+                "reasoning_effort": "none",
+                "reasoning_budget": 0,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [
+                    {"role": "system", "content": _FRICTION_DISTILL_SYSTEM_PROMPT},
+                    {"role": "user", "content": clean_transcript[:12000]},
+                ],
+            },
+            headers={"X-Client-Id": "mypai"},
+            timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        choices = payload.get("choices")
+        raw_content = ""
+        if isinstance(choices, list) and choices:
+            msg = choices[0].get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                raw_content = msg["content"].strip()
+    except Exception as exc:
+        log.debug("Friction distillation router call skipped (%s)", exc)
+        return []
+
+    items = parse_friction_json(raw_content)
+    if not items:
+        return []
+
+    existing_titles: list[str] = []
+    if hasattr(board, "list_cards"):
+        try:
+            existing_cards = await board.list_cards(limit=200)
+            for card in existing_cards:
+                if str(card.get("status") or "") not in ("done", "archived"):
+                    t = str(card.get("title") or "").strip()
+                    if t:
+                        existing_titles.append(t)
+        except Exception:
+            log.debug("Could not fetch existing board cards for friction dedup", exc_info=True)
+
+    from mypai.gateway.board_schemas import BoardCardCreateRequest
+
+    filed: list[dict[str, Any]] = []
+    for item in items:
+        prefix = "[Friction]" if item["kind"] == "friction" else "[Issue]"
+        candidate_title = (
+            item["title"] if item["title"].startswith("[") else f"{prefix} {item['title']}"
+        )
+        if any(_titles_overlap(candidate_title, prev) for prev in existing_titles):
+            continue
+        desc_parts = [item["description"]]
+        if item["evidence"]:
+            desc_parts.append(f"Evidence: {item['evidence']}")
+        desc_parts.append(f"Source session: {session_id}")
+        try:
+            card = await board.create_card(
+                BoardCardCreateRequest(
+                    title=candidate_title[:160],
+                    description="\n\n".join(desc_parts),
+                    source="lifeos",
+                    privacy_scope="private_required",
+                    status="ideas",
+                    metadata={
+                        "friction_kind": item["kind"],
+                        "session_id": session_id,
+                        "tags": ["friction-capture", item["kind"]],
+                    },
+                ),
+                actor="friction-capture",
+            )
+            filed.append(card)
+            existing_titles.append(candidate_title)
+        except Exception:
+            log.debug("Could not file friction card %r", candidate_title, exc_info=True)
+    return filed
 
 
 def resolve_summary_model(config: GatewayConfig) -> str:
@@ -410,6 +676,7 @@ async def summarize_session_from_db(
     turn_count: int,
     started_at: datetime,
     ended_at: datetime,
+    board: BoardService | Any | None = None,
 ) -> bool:
     """Summarize a session from clean persisted principal_chat_turns only (zero <gateway-context>)."""
     if db is None:
@@ -434,6 +701,17 @@ async def summarize_session_from_db(
         ended_at=ended_at,
         embedding=vec,
     )
+    if getattr(config.chat, "friction_capture_enabled", False) and board is not None:
+        try:
+            await distill_session_friction_and_issues(
+                config,
+                client,
+                transcript,
+                board=board,
+                session_id=session_id,
+            )
+        except Exception as exc:
+            log.warning("Friction distillation failed for %s: %s", session_id, exc)
     return True
 
 
@@ -485,6 +763,105 @@ async def reconcile_orphaned_sessions(
         except Exception as exc:
             log.warning("Orphan recovery failed for %s: %s", sid, exc)
     return recovered
+
+
+async def fetch_unread_informs_list(
+    informs: InformService | Any | None,
+    db: GatewayDatabase | None,
+    *,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Fetch currently unread non-suppressed ``IN-`` notices for passive ``<gateway-context>``."""
+    if informs is not None and hasattr(informs, "list_informs"):
+        try:
+            raw = await informs.list_informs(unread_only=True, limit=max(limit, 30))
+            return [it for it in raw if it.get("delivery_status") != "suppressed"][:limit]
+        except Exception:
+            log.debug("Could not list unread informs via InformService", exc_info=True)
+    if db is not None and hasattr(db, "pool"):
+        try:
+            rows = await db.pool.fetch(
+                """
+                SELECT id, source, tier, title, body, delivery_status, read_at, created_at
+                FROM principal_informs
+                WHERE read_at IS NULL AND delivery_status <> 'suppressed'
+                ORDER BY created_at DESC
+                LIMIT $1
+                """,
+                limit,
+            )
+            return [dict(r) for r in rows]
+        except Exception:
+            log.debug("Could not query unread informs from DB", exc_info=True)
+    return []
+
+
+def format_unread_informs_section(unread_informs: list[dict[str, Any]]) -> str:
+    """Format unread ``IN-`` handles and titles concisely for passive ``<gateway-context>``."""
+    if not unread_informs:
+        return ""
+    lines = ["[Unread notices (IN-*) — mention handle to answer; auto-marked read if referenced]"]
+    for inf in unread_informs[:15]:
+        inf_id = str(inf.get("id") or "")
+        badge = short_handle(inf_id) if inf_id else "IN-?"
+        title = str(inf.get("title") or "").strip()
+        body_snip = " ".join(str(inf.get("body") or "").split())[:140]
+        headline = f"{title} — {body_snip}" if title and body_snip else (title or body_snip)
+        src = str(inf.get("source") or "api").strip()
+        lines.append(f"- {badge} ({src}): {headline}")
+    return "\n".join(lines)
+
+
+async def build_passive_gateway_context(
+    *,
+    db: GatewayDatabase | None,
+    informs: InformService | Any | None,
+    last_seen_event_id: int,
+    last_seen_resolution_turn_id: int = 0,
+) -> tuple[str, int, int, list[dict[str, Any]]]:
+    """Build ephemeral warm-turn ``<gateway-context>`` with recent resolved outcomes & unread ``IN-`` notices.
+
+    Returns ``(context_xml_block, new_event_watermark, new_resolution_watermark, unread_informs)``.
+    """
+    sections: list[str] = []
+    gw_activity, new_event_wm = await fetch_unseen_gateway_activity(db, last_seen_event_id)
+    if gw_activity:
+        sections.append(gw_activity)
+
+    new_res_wm = last_seen_resolution_turn_id
+    if db is not None and hasattr(db, "fetch_recent_timeline_resolutions"):
+        try:
+            resolutions = await db.fetch_recent_timeline_resolutions(
+                after_id=last_seen_resolution_turn_id,
+                limit=10,
+            )
+        except Exception:
+            resolutions = []
+        if resolutions:
+            new_res_wm = max(new_res_wm, max(int(r.get("id") or 0) for r in resolutions))
+            lines = ["[Recent resolved actions & acknowledged notices]"]
+            for row in resolutions:
+                ts_lbl = _compact_ts(row.get("created_at"))
+                ts_bit = f" {ts_lbl}" if ts_lbl else ""
+                ch = row.get("source_channel") or "webui"
+                content = strip_ephemeral_context(str(row.get("content") or ""))[:240]
+                lines.append(f"- [{ch}{ts_bit}] {content}")
+            sections.append("\n".join(lines))
+
+    unread_informs = await fetch_unread_informs_list(informs, db)
+    unread_sec = format_unread_informs_section(unread_informs)
+    if unread_sec:
+        sections.append(unread_sec)
+
+    if not sections:
+        return "", new_event_wm, new_res_wm, unread_informs
+    body = "\n\n".join(sections)
+    return (
+        f"<gateway-context>\n{body}\n</gateway-context>",
+        new_event_wm,
+        new_res_wm,
+        unread_informs,
+    )
 
 
 async def fetch_unseen_gateway_activity(

@@ -15,11 +15,22 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from mypai.gateway.chat import PrincipalChatController
-from mypai.gateway.chat_memory import normalize_source_channel, persist_chat_turn
+from mypai.gateway.chat import PrincipalChatController, resolve_starter_surface
+from mypai.gateway.chat_memory import (
+    STATE_KEY_FRICTION_CAPTURE,
+    append_timeline_fold,
+    normalize_source_channel,
+    persist_chat_turn,
+)
 from mypai.gateway.context import GatewayContext
+from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
-from mypai.gateway.schemas import ChatSourceChannel, ChatTurnCreateRequest
+from mypai.gateway.schemas import (
+    ChatSettingsUpdateRequest,
+    ChatSourceChannel,
+    ChatStarterCreateRequest,
+    ChatTurnCreateRequest,
+)
 from mypai.gateway.slash_commands import (
     SlashCommandEnv,
     execute_slash_command,
@@ -38,6 +49,9 @@ def _serialize_turn_row(row: dict[str, Any]) -> dict[str, Any]:
         out["created_at"] = iso_utc(created)
     if not isinstance(out.get("attachments"), list):
         out["attachments"] = []
+    if not out.get("kind"):
+        out["kind"] = "chat"
+    out.setdefault("ref_entity_id", None)
     return out
 
 
@@ -166,6 +180,25 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
 
+        # Priority-0 emergency stop on webui/API (`xxx`)
+        if principal_verified and body.text.strip().lower() == "xxx":
+            if ctx.chat is not None:
+                await ctx.chat.abort()
+            purge_fn = getattr(ctx.channel, "purge_queue", None)
+            if callable(purge_fn):
+                purge_fn()
+            stop_reply = "ok, stopped, cleared pending sends too, waiting for you."
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "kind": "slash_command",
+                    "reply": stop_reply,
+                    "source_channel": normalize_source_channel(body.source_channel),
+                    "aborted": True,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
         # Deterministic 0-LLM execution for known leading `/` commands
         if (
             body.mode == "prompt"
@@ -231,8 +264,8 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
                 if slash_res.deferred_to_chat:
                     body = body.model_copy(update={"text": slash_res.deferred_text or ""})
                 else:
-                    if ctx.presence is not None and surface in ("ui", "tty"):
-                        ctx.presence.record_interaction("desktop")
+                    if ctx.presence is not None:
+                        ctx.presence.record_interaction(norm_src)
                     clean_cmd_text = body.text.strip()
                     principal_turn_id: int | None = None
                     assistant_turn_id: int | None = None
@@ -486,13 +519,217 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
             headers={"Cache-Control": "no-store"},
         )
 
+    async def v1_create_starter(request: Request) -> Response:
+        try:
+            raw_body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=422)
+        if not isinstance(raw_body, dict):
+            return JSONResponse({"error": "Request body must be a JSON object"}, status_code=422)
+        try:
+            body = ChatStarterCreateRequest.model_validate(raw_body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+
+        if ctx.chat is not None and hasattr(ctx.chat, "execute_conversation_starter"):
+            try:
+                res = await getattr(ctx.chat, "execute_conversation_starter")(
+                    topic=body.topic,
+                    precomputed_context=body.precomputed_context,
+                    opening_message=body.opening_message,
+                    preferred_if_unsure=body.preferred_if_unsure,
+                    inactivity_threshold_seconds=body.inactivity_threshold_seconds,
+                    urgency=body.urgency,
+                    source=body.source,
+                )
+                return JSONResponse(res, headers={"Cache-Control": "no-store"})
+            except (RuntimeError, TimeoutError) as exc:
+                return JSONResponse({"error": str(exc)}, status_code=502)
+
+        # Fallback when primary chat controller is absent/stubbed and opening_message is provided
+        opening = (body.opening_message or "").strip()
+        if not opening:
+            if ctx.chat is None:
+                return JSONResponse(
+                    {
+                        "error": "Primary chat session is not configured and opening_message is empty"
+                    },
+                    status_code=503,
+                )
+            from mypai.gateway.backends import ChatTurnInput
+
+            ctx_snippet = (
+                body.precomputed_context
+                if isinstance(body.precomputed_context, str)
+                else json.dumps(body.precomputed_context, ensure_ascii=False)
+                if body.precomputed_context
+                else ""
+            )
+            prompt = f"[ConversationStarter: {body.topic}]\n\n{ctx_snippet}".strip()
+            opening = (
+                await ctx.chat.handle_turn(ChatTurnInput(text=prompt, source_channel="webui"))
+                or f"**{body.topic}**"
+            )
+
+        surface, routing_reason, notify_allowed = resolve_starter_surface(
+            ctx.presence,
+            preferred_if_unsure=body.preferred_if_unsure,
+            inactivity_threshold_seconds=body.inactivity_threshold_seconds,
+            urgency=body.urgency,
+        )
+        ref_id = f"starter:{body.topic}"
+        turn_id = await append_timeline_fold(
+            ctx.db,
+            ctx.event_bus,
+            kind="starter",
+            content=opening,
+            source_channel=surface,
+            ref_entity_id=ref_id,
+            role="assistant",
+            session_id="gateway",
+            meta={
+                "topic": body.topic,
+                "source": body.source,
+                "urgency": body.urgency,
+                "routing_reason": routing_reason,
+            },
+        )
+        delivered_signal = False
+        delivered_desktop_toast = False
+        if notify_allowed:
+            if surface == "signal":
+                try:
+                    send_res = await ctx.channel.send_message(
+                        format_markdown_for_signal(opening),
+                        text_mode="styled",
+                        no_urgent=(body.urgency == "low"),
+                    )
+                    delivered_signal = send_res.sent_ts is not None or send_res.chunks > 0
+                    if (
+                        send_res.sent_ts is not None
+                        and turn_id is not None
+                        and ctx.db is not None
+                        and hasattr(ctx.db, "save_message_ref")
+                    ):
+                        await ctx.db.save_message_ref(
+                            channel="messenger",
+                            external_id=str(send_res.sent_ts),
+                            target_kind="chat_turn",
+                            target_id=str(turn_id),
+                            is_primary=True,
+                        )
+                except Exception:
+                    log.warning(
+                        "Failed to deliver starter %s over Signal", body.topic, exc_info=True
+                    )
+            else:
+                desktop = ctx.desktop_bridge or (
+                    getattr(ctx.routing, "desktop_bridge", None)
+                    if ctx.routing is not None
+                    else None
+                )
+                if desktop is not None and hasattr(desktop, "send_notification"):
+                    try:
+                        nid = await desktop.send_notification(
+                            title=f"MyPAI · {body.topic}",
+                            body=opening[:280],
+                            critical=(body.urgency == "urgent"),
+                            request_id=ref_id,
+                            kind="inform",
+                        )
+                        delivered_desktop_toast = nid is not None
+                    except Exception:
+                        pass
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "turn_id": turn_id,
+                "kind": "starter",
+                "topic": body.topic,
+                "opening_message": opening,
+                "source_channel": surface,
+                "routing_reason": routing_reason,
+                "notify_allowed": notify_allowed,
+                "delivered_signal": delivered_signal,
+                "delivered_desktop_toast": delivered_desktop_toast,
+                "synthesized": not bool(body.opening_message),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def ui_get_chat_settings(request: Request) -> Response:
+        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
+        if err is not None:
+            return err
+        return JSONResponse(
+            {
+                "ok": True,
+                "friction_capture_enabled": bool(ctx.config.chat.friction_capture_enabled),
+                "restart_context_hours": int(ctx.config.chat.restart_context_hours),
+                "summary_model": str(ctx.config.chat.summary_model),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def ui_update_chat_settings(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        try:
+            raw_body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=422)
+        if not isinstance(raw_body, dict):
+            return JSONResponse({"error": "Request body must be a JSON object"}, status_code=422)
+        try:
+            body = ChatSettingsUpdateRequest.model_validate(raw_body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+
+        enabled = bool(body.friction_capture_enabled)
+        ctx.config.chat.friction_capture_enabled = enabled
+        if ctx.chat is not None and hasattr(ctx.chat, "set_friction_capture_enabled"):
+            await getattr(ctx.chat, "set_friction_capture_enabled")(enabled)
+        else:
+            if ctx.db is not None and hasattr(ctx.db, "set_state"):
+                try:
+                    await ctx.db.set_state(STATE_KEY_FRICTION_CAPTURE, enabled)
+                except Exception:
+                    log.debug("Could not persist friction_capture_enabled state", exc_info=True)
+            ctx.event_bus.publish(
+                "chat",
+                {
+                    "type": "chat_settings",
+                    "friction_capture_enabled": enabled,
+                    "ts": iso_utc(datetime.now(timezone.utc)),
+                },
+            )
+        await ctx.log_ui_mutation(
+            "chat_settings",
+            f"friction_capture_enabled={enabled}",
+            {"friction_capture_enabled": enabled},
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "friction_capture_enabled": enabled,
+                "restart_context_hours": int(ctx.config.chat.restart_context_hours),
+                "summary_model": str(ctx.config.chat.summary_model),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     return [
         Route("/v1/chat/commands", v1_list_commands, methods=["GET"]),
         Route("/v1/chat/turns", v1_list_turns, methods=["GET"]),
         Route("/v1/chat/turns", v1_create_turn, methods=["POST"]),
+        Route("/v1/chat/starters", v1_create_starter, methods=["POST"]),
         Route("/v1/chat/stream", v1_chat_stream, methods=["GET"]),
         Route("/ui/chat/commands", ui_list_commands, methods=["GET"]),
         Route("/ui/chat/turns", ui_list_turns, methods=["GET"]),
         Route("/ui/chat/turns", ui_create_turn, methods=["POST"]),
+        Route("/ui/chat/settings", ui_get_chat_settings, methods=["GET"]),
+        Route("/ui/chat/settings", ui_update_chat_settings, methods=["POST"]),
         Route("/ui/chat/attachments", ui_upload_attachment, methods=["POST"]),
     ]
