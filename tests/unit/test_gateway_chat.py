@@ -651,13 +651,13 @@ async def test_postgres_hybrid_rrf_recall_ledger_and_orphan_recovery(
     # Orphan crash-recovery reconciliation via mock local-router
     await live_db.insert_chat_turn(
         session_id="test:p4-orphan",
-        source_channel="messenger",
+        source_channel="signal",
         role="principal",
         content="Let's plan the Phase 4 rollout",
     )
     await live_db.insert_chat_turn(
         session_id="test:p4-orphan",
-        source_channel="messenger",
+        source_channel="signal",
         role="assistant",
         content="Sounds good, starting with LifeOSChatController.",
     )
@@ -1013,6 +1013,8 @@ class _InMemoryChatDb:
         content: str,
         attachments: list[dict[str, Any]] | None = None,
         embedding: list[float] | None = None,
+        kind: str = "chat",
+        ref_entity_id: str | None = None,
     ) -> int:
         self._turn_seq += 1
         row = {
@@ -1022,6 +1024,8 @@ class _InMemoryChatDb:
             "role": role,
             "content": content,
             "attachments": list(attachments or []),
+            "kind": kind,
+            "ref_entity_id": ref_entity_id,
             "created_at": datetime.now(timezone.utc),
         }
         self.turns.append(row)
@@ -1353,27 +1357,29 @@ async def test_multi_surface_routing_sse_events_and_inform_handoff(tmp_path: Pat
                 inform_id=inform_id,
             )
             assert res_ui["ok"] is True
-            assert res_ui["source_channel"] == "ui"
+            assert res_ui["source_channel"] == "webui"
             assert res_ui["reply"] == "Hello world!"
             assert ch.sent == []
             assert presence.last_interaction_channel == "desktop"
-            assert (inform_id, "ui") in informs.marked_read
+            assert (inform_id, "webui") in informs.marked_read
 
-            # 2. Terminal turn -> NEVER sends to Signal
+            # 2. Quake dropdown / legacy terminal turn -> NEVER sends to Signal
             res_term = await ctrl.submit_surface_turn(
-                text="Check status from terminal",
-                source_channel="terminal",
+                text="Check status from dropdown",
+                source_channel="gnome-webview",
             )
             assert res_term["ok"] is True
+            assert res_term["source_channel"] == "gnome-webview"
             assert ch.sent == []
             assert presence.last_interaction_channel == "desktop"
 
-            # 3. Messenger turn -> DOES send reply over Signal AND publishes SSE
+            # 3. Signal (legacy messenger) turn -> DOES send reply over Signal AND publishes SSE
             res_msg = await ctrl.submit_surface_turn(
                 text="Reply on Signal please",
                 source_channel="messenger",
             )
             assert res_msg["ok"] is True
+            assert res_msg["source_channel"] == "signal"
             assert len(ch.sent) == 1
             assert "Hello world!" in ch.sent[0][0]
             assert presence.last_interaction_channel == "messenger"
@@ -1403,12 +1409,12 @@ async def test_multi_surface_routing_sse_events_and_inform_handoff(tmp_path: Pat
         # Verify source_channel tags on persisted DB turns & clean content (no <inform-handoff>)
         channels = [(t["role"], t["source_channel"]) for t in db.turns]
         assert channels == [
-            ("principal", "ui"),
-            ("assistant", "ui"),
-            ("principal", "terminal"),
-            ("assistant", "terminal"),
-            ("principal", "messenger"),
-            ("assistant", "messenger"),
+            ("principal", "webui"),
+            ("assistant", "webui"),
+            ("principal", "gnome-webview"),
+            ("assistant", "gnome-webview"),
+            ("principal", "signal"),
+            ("assistant", "signal"),
         ]
         assert all("<inform-handoff" not in t["content"] for t in db.turns)
 
@@ -1502,7 +1508,7 @@ async def test_chat_http_and_ui_routes_pagination_upload_and_sse_stream(tmp_path
             p_body = r_post.json()
             assert p_body["ok"] is True
             assert p_body["reply"] == "Hello world!"
-            assert p_body["source_channel"] == "terminal"
+            assert p_body["source_channel"] == "webui"
             assert p_body["turn_id"] == 1
             assert p_body["assistant_turn_id"] == 2
             assert ch.sent == []
@@ -1563,7 +1569,7 @@ async def test_chat_http_and_ui_routes_pagination_upload_and_sse_stream(tmp_path
                 assert att_obj["owner_kind"] == "upload"
                 assert att_obj["source_channel"] == "ui"
 
-                # POST /ui/chat/turns forces source_channel="ui" even if caller tries "messenger"
+                # POST /ui/chat/turns forces source_channel="webui" even if caller tries "messenger"
                 r_ui_turn = await ui_client.post(
                     "/ui/chat/turns",
                     headers=csrf_headers,
@@ -1574,7 +1580,7 @@ async def test_chat_http_and_ui_routes_pagination_upload_and_sse_stream(tmp_path
                     },
                 )
                 assert r_ui_turn.status_code == 200
-                assert r_ui_turn.json()["source_channel"] == "ui"
+                assert r_ui_turn.json()["source_channel"] == "webui"
                 assert ch.sent == []
 
             # 5. GET /v1/chat/stream filters to "chat" events only (direct ASGI stream check)

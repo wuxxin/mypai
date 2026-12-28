@@ -44,6 +44,7 @@ nav:
       - Sandbox, Topology & Installed Files: sandbox-and-topology.md
   - Operations & Governance:
       - Operations, PIM & E2E Testing: operations.md
+      - Core Technologies & Pins: core-technologies.md
       - Naming & Contracts SSOT: naming-and-contracts.md
       - Phase Design Playbook: phase-playbook.md
       - History & Decisions: history.md
@@ -51,6 +52,7 @@ nav:
       - Target Architecture & Phase 21/22: target-architecture.md
       - "Phase 21 (Part 1): Unified Chat Spec": phase21-unified-chat-spec.md
       - "Phase 21 (Part 2): Whole-WebUI 50/50 Spec": phase21-webui-spec.md
+      - "Phase 21 Change Log (Active)": phase21-changes.md
   - NotebookLM Intro Pack:
       - Pack Guide: notebooklm/README.md
       - Video Overview Prompt: notebooklm/VIDEO_PROMPT.md

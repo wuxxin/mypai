@@ -168,8 +168,10 @@ def test_inform_and_unified_schemas_validation() -> None:
 
     with pytest.raises(ValidationError):
         ChatTurnCreateRequest(text="  ")
-    turn = ChatTurnCreateRequest(text="hi", source_channel="terminal")
-    assert turn.source_channel == "terminal"
+    turn = ChatTurnCreateRequest(text="hi", source_channel="terminal")  # type: ignore[arg-type]
+    assert turn.source_channel == "webui"
+    turn_drop = ChatTurnCreateRequest(text="hi", source_channel="gnome-webview")
+    assert turn_drop.source_channel == "gnome-webview"
 
     for valid_mode in ("auto", "desktop", "mobile", "dnd"):
         rm = RoutingModeUpdateRequest.model_validate({"mode": valid_mode})

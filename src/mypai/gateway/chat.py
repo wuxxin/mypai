@@ -167,7 +167,7 @@ class PrincipalChatController(BaseRpcSession):
         self._tool_names_by_id: dict[str, str] = {}
         self._turn_notified: bool = False
         self._turn_notified_texts: list[str] = []
-        self._active_source_channel: ChatChannelName = "messenger"
+        self._active_source_channel: ChatChannelName = "signal"
         self._is_maintenance_turn: bool = False
         self._active_tracked_turn_id: str | None = None
 
@@ -221,7 +221,9 @@ class PrincipalChatController(BaseRpcSession):
         pres = self._effective_presence()
         if pres is None:
             return
-        pres.record_interaction("desktop" if source_channel in ("ui", "terminal") else "messenger")
+        pres.record_interaction(
+            "desktop" if source_channel in ("webui", "gnome-webview") else "messenger"
+        )
 
     def _publish_chat(self, payload: dict[str, Any]) -> None:
         if self._event_bus is None:
@@ -342,9 +344,9 @@ class PrincipalChatController(BaseRpcSession):
         if mode in ("steer", "follow_up") and self.is_active and self.is_busy:
             rec = self._turns.create(self.name, mode=mode, sender=clean_sender)
             ok = (
-                await self.steer(wire_msg, source_channel="terminal")
+                await self.steer(wire_msg, source_channel="webui")
                 if mode == "steer"
-                else await self.follow_up(wire_msg, source_channel="terminal")
+                else await self.follow_up(wire_msg, source_channel="webui")
             )
             if ok:
                 self._linked_turn_ids.append(rec.turn_id)
@@ -353,7 +355,7 @@ class PrincipalChatController(BaseRpcSession):
         else:
             rec = self._turns.create(self.name, mode=mode, sender=clean_sender)
 
-        turn = ChatTurnInput(text=message, source_channel="terminal")
+        turn = ChatTurnInput(text=message, source_channel="webui")
         return await self._await_tracked_send(
             rec,
             lambda: self._run_tracked_send_turn(rec, turn, clean_sender),
@@ -657,7 +659,7 @@ class PrincipalChatController(BaseRpcSession):
             if turn.envelope_ts is not None:
                 self._last_inbound_envelope_ts = turn.envelope_ts
             self._rpc.cancel_idle_timer()
-            if source_channel == "messenger" and clean_sender is None:
+            if source_channel == "signal" and clean_sender is None:
                 await self._start_typing_loop()
 
             try:
@@ -753,7 +755,7 @@ class PrincipalChatController(BaseRpcSession):
                         embed_turn(self._cfg, self._db, self._client, principal_turn_id, user_body)
                     )
                     if (
-                        source_channel == "messenger"
+                        source_channel == "signal"
                         and turn.envelope_ts is not None
                         and self._db is not None
                         and hasattr(self._db, "save_message_ref")
@@ -972,7 +974,7 @@ class PrincipalChatController(BaseRpcSession):
             return res.reply
         if res.suppressed or not res.reply:
             return None
-        if res.source_channel == "messenger":
+        if res.source_channel == "signal":
             return format_markdown_for_signal(res.reply)
         return res.reply
 
@@ -980,7 +982,7 @@ class PrincipalChatController(BaseRpcSession):
         self,
         *,
         text: str = "",
-        source_channel: ChatChannelName = "ui",
+        source_channel: str = "webui",
         attachment_ids: list[str] | None = None,
         inform_id: str | None = None,
         mode: Literal["prompt", "steer", "follow_up"] = "prompt",
@@ -988,9 +990,9 @@ class PrincipalChatController(BaseRpcSession):
         """Multi-surface HTTP entrypoint (``POST /v1/chat/turns`` and ``POST /ui/chat/turns``).
 
         Cross-surface reply routing:
-        - Always live-syncs to WebUI (``/ui``) and ``bin/principal-chat`` via ``event_bus`` ``"chat"``.
-        - Sends reply over Signal ONLY when ``source_channel == "messenger"``.
-          ``ui`` and ``terminal`` turns NEVER buzz Signal.
+        - Always live-syncs to WebUI (``/ui``) and Quake dropdown via ``event_bus`` ``"chat"``.
+        - Sends reply over Signal ONLY when ``source_channel == "signal"``.
+          ``webui`` and ``gnome-webview`` turns NEVER buzz Signal.
         """
         norm_src = normalize_source_channel(source_channel)
         staged, att_records = await self._resolve_surface_attachments(
@@ -1028,8 +1030,8 @@ class PrincipalChatController(BaseRpcSession):
         )
         res = await self._execute_turn(turn, attachment_records=att_records)
 
-        # Cross-surface reply routing: ONLY messenger turns send back over Signal!
-        if norm_src == "messenger" and res.reply and not res.suppressed and not res.aborted:
+        # Cross-surface reply routing: ONLY signal turns send back over Signal!
+        if norm_src == "signal" and res.reply and not res.suppressed and not res.aborted:
             signal_text = (
                 res.reply if res.error is not None else format_markdown_for_signal(res.reply)
             )
@@ -1135,7 +1137,7 @@ class PrincipalChatController(BaseRpcSession):
         text: str,
         attachments: list[StagedAttachment] | None = None,
         *,
-        source_channel: ChatChannelName = "messenger",
+        source_channel: str = "signal",
     ) -> bool:
         """Send an immediate mid-turn RPC steer (default when principal writes while busy)."""
         if not self.is_active or not self._rpc.busy:
@@ -1184,7 +1186,7 @@ class PrincipalChatController(BaseRpcSession):
         text: str,
         attachments: list[StagedAttachment] | None = None,
         *,
-        source_channel: ChatChannelName = "messenger",
+        source_channel: str = "signal",
     ) -> bool:
         """Queue an explicit RPC follow_up (/queue) to run after the current turn completes."""
         if not self.is_active or not self._rpc.busy:

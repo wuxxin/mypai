@@ -133,6 +133,7 @@ make docs          # Mermaid <= 9-block CI gate + strict MkDocs build (--strict,
 - **[docs/runtime-and-lifeos.md](docs/runtime-and-lifeos.md)** — `omp` runtime, extensions (`OmpHooksBridge.ts`, `PrincipalIoExtension.ts`), hook call-tree parentage, LifeOS overlay & upgrade runbook.
 - **[docs/sandbox-and-topology.md](docs/sandbox-and-topology.md)** — `sandbox-ctl` v2 engine, 4 manifests, systemd 3-layer split, Dagu 7-queue / 23-DAG workflows, host ports, upgrade flow & [Installed-Files SSOT Map](docs/sandbox-and-topology.md#installed-files-single-source-of-truth-map).
 - **[docs/operations.md](docs/operations.md)** — Live E2E cumulative regression battery (`Phases 0 → 20`), PIM activation/doctor guide, and troubleshooting runbook.
+- **[docs/core-technologies.md](docs/core-technologies.md)** — Master index of pinned core technology versions, ABI/major-version holds, and current/next unlocked capabilities (linking to canonical status subfiles).
 - **[docs/naming-and-contracts.md](docs/naming-and-contracts.md)** — Authoritative SSOT contract table (units, binaries, MCP roster, HTTP parity, logical model aliases, env vars).
 - **[docs/phase-playbook.md](docs/phase-playbook.md)** — Reusable `/grill-me` → `M0` → `/swarm` phase lifecycle.
 - **[docs/history.md](docs/history.md)** / **[docs/todo.md](docs/todo.md)** — Build record & post-Phase 20 backlog.

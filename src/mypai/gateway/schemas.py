@@ -15,9 +15,43 @@ CallerType = Literal[
 ]
 LlmOrigin = Literal["cloud", "local"]
 TargetChannel = Literal["auto", "messenger", "desktop"]
-SourceChannel = Literal["messenger", "ui", "terminal", "api", "syncthing"]
-ChatSourceChannel = Literal["messenger", "ui", "terminal"]
-ReadChannel = Literal["desktop", "messenger", "ui", "terminal"]
+SourceChannel = Literal[
+    "messenger", "ui", "terminal", "webui", "gnome-webview", "signal", "api", "syncthing"
+]
+ChatSourceChannel = Literal["webui", "gnome-webview", "signal"]
+ChatTurnKind = Literal[
+    "chat",
+    "slash_command",
+    "starter",
+    "action_resolution",
+    "inform_ack",
+    "media_inbound",
+]
+ReadChannel = Literal["desktop", "messenger", "ui", "terminal", "webui", "gnome-webview", "signal"]
+GatewayTokenRole = Literal[
+    "admin",
+    "coordinator",
+    "peer",
+    "limited",
+    "dagu-internal",
+    "desktop-bridge",
+]
+GatewayRoleTokenId = Literal[
+    "token:admin",
+    "token:coordinator",
+    "token:peer",
+    "token:limited",
+    "token:dagu-internal",
+    "token:desktop-bridge",
+]
+ROLE_TOKEN_IDS: tuple[GatewayRoleTokenId, ...] = (
+    "token:admin",
+    "token:coordinator",
+    "token:peer",
+    "token:limited",
+    "token:dagu-internal",
+    "token:desktop-bridge",
+)
 InformTier = Literal["work_complete", "alert", "info"]
 AttentionUrgency = Literal["low", "normal", "urgent"]
 CallState = Literal["idle", "ringing", "talking"]
@@ -568,15 +602,94 @@ class DesktopDismissedRequest(BaseModel):
 class ChatTurnCreateRequest(BaseModel):
     text: str = ""
     attachment_ids: list[str] = Field(default_factory=list)
-    source_channel: ChatSourceChannel = "ui"
+    source_channel: ChatSourceChannel = "webui"
     inform_id: str | None = None
     mode: Literal["prompt", "steer", "follow_up"] = "prompt"
+
+    @field_validator("source_channel", mode="before")
+    @classmethod
+    def _normalize_chat_source_channel(cls, v: Any) -> str:
+        clean = str(v or "").strip().lower()
+        if clean == "gnome-webview":
+            return "gnome-webview"
+        if clean in ("webui", "ui", "terminal", ""):
+            return "webui"
+        if clean in ("signal", "messenger"):
+            return "signal"
+        return clean
 
     @model_validator(mode="after")
     def _require_input(self) -> ChatTurnCreateRequest:
         if not self.text.strip() and not self.attachment_ids and not self.inform_id:
             raise ValueError("Chat turn requires text, attachment_ids, or inform_id")
         return self
+
+
+class RoleTokenRecord(BaseModel):
+    """Metadata for one of the 6 cryptographically role-bound Gateway tokens (never holds plaintext)."""
+
+    token_id: GatewayRoleTokenId
+    role: GatewayTokenRole
+    token_sha256: str = Field(min_length=64, max_length=64)
+    principal_verified: bool = False
+    capabilities: list[str] = Field(default_factory=list)
+    assigned_to: str = ""
+
+    @model_validator(mode="after")
+    def _enforce_role_token_invariants(self) -> RoleTokenRecord:
+        if self.token_id != f"token:{self.role}":
+            raise ValueError(f"token_id {self.token_id!r} does not match role {self.role!r}")
+        expected_verified = self.token_id == "token:desktop-bridge"
+        if self.principal_verified != expected_verified:
+            raise ValueError(
+                "principal_verified must be True strictly for token:desktop-bridge and False otherwise"
+            )
+        return self
+
+
+class WeeklyTelemetryRollupRow(BaseModel):
+    """One 2-year ISO-week (Mo-So, Europe/Berlin) Gateway turn/token rollup row."""
+
+    iso_week: str = Field(pattern=r"^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$")
+    week_start: str
+    week_end: str
+    timezone: str = "Europe/Berlin"
+    lane: Literal["local", "cloud", "unknown"] = "unknown"
+    harness: str = "unknown"
+    model: str = "(unreported)"
+    agent: str = "unknown"
+    turns: int = Field(default=0, ge=0)
+    done_turns: int = Field(default=0, ge=0)
+    error_turns: int = Field(default=0, ge=0)
+    timeout_turns: int = Field(default=0, ge=0)
+    cancelled_turns: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    cached_input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+    api_equiv_usd: float = Field(default=0.0, ge=0.0)
+    total_duration_ms: int = Field(default=0, ge=0)
+
+
+class WeeklyActivityRollupRow(BaseModel):
+    """One 2-year ISO-week (Mo-So, Europe/Berlin) Gateway operational activity rollup row."""
+
+    iso_week: str = Field(pattern=r"^[0-9]{4}-W(0[1-9]|[1-4][0-9]|5[0-3])$")
+    week_start: str
+    week_end: str
+    timezone: str = "Europe/Berlin"
+    approvals_created: int = Field(default=0, ge=0)
+    approvals_resolved: int = Field(default=0, ge=0)
+    asks_created: int = Field(default=0, ge=0)
+    asks_resolved: int = Field(default=0, ge=0)
+    informs_created: int = Field(default=0, ge=0)
+    board_cards_created: int = Field(default=0, ge=0)
+    board_cards_shipped: int = Field(default=0, ge=0)
+    chat_turns_webui: int = Field(default=0, ge=0)
+    chat_turns_gnome_webview: int = Field(default=0, ge=0)
+    chat_turns_signal: int = Field(default=0, ge=0)
+    signal_messages_in: int = Field(default=0, ge=0)
+    signal_messages_out: int = Field(default=0, ge=0)
 
 
 VoiceNoteRoute = Literal["board", "wish", "note", "chat"]

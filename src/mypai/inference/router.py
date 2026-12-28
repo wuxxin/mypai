@@ -69,6 +69,13 @@ from mypai.inference.voice_realtime import (
     RealtimeVoiceConfig,
     handle_realtime_websocket,
 )
+from mypai.iso_week import (
+    ROLLUP_TIMEZONE_NAME,
+    WEEKLY_ROLLUP_RETENTION_WEEKS,
+    iso_week_for_date,
+    iso_week_for_datetime,
+    weekly_retention_cutoff_date,
+)
 from mypai.pricing import PricingConfig, load_pricing, router_pricing_dict
 
 # Global client for connection pooling
@@ -1622,6 +1629,424 @@ def _migrate_request_events_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_weekly_aggregates_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently create and migrate the 2-year (104-week) ISO-week ``weekly_aggregates`` table."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS weekly_aggregates (
+            iso_week TEXT NOT NULL,
+            week_start TEXT NOT NULL,
+            week_end TEXT NOT NULL,
+            timezone TEXT NOT NULL DEFAULT 'Europe/Berlin',
+            agent TEXT NOT NULL,
+            service TEXT NOT NULL,
+            model TEXT NOT NULL,
+            calls INTEGER NOT NULL DEFAULT 0,
+            streaming_calls INTEGER NOT NULL DEFAULT 0,
+            calls_post INTEGER NOT NULL DEFAULT 0,
+            uncached_input INTEGER NOT NULL DEFAULT 0,
+            cached_input INTEGER NOT NULL DEFAULT 0,
+            cached_write INTEGER NOT NULL DEFAULT 0,
+            output INTEGER NOT NULL DEFAULT 0,
+            duration_post REAL NOT NULL DEFAULT 0.0,
+            duration_streaming REAL NOT NULL DEFAULT 0.0,
+            median_tok_s REAL,
+            p95_tok_s REAL,
+            median_duration_s REAL,
+            p95_duration_s REAL,
+            errors_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (iso_week, agent, service, model)
+        );
+        """
+    )
+    existing_cols = {
+        str(row[1]).lower()
+        for row in conn.execute("PRAGMA table_info(weekly_aggregates)").fetchall()
+    }
+    for col_name, col_def in (
+        ("week_start", "TEXT NOT NULL DEFAULT ''"),
+        ("week_end", "TEXT NOT NULL DEFAULT ''"),
+        ("timezone", "TEXT NOT NULL DEFAULT 'Europe/Berlin'"),
+        ("streaming_calls", "INTEGER NOT NULL DEFAULT 0"),
+        ("calls_post", "INTEGER NOT NULL DEFAULT 0"),
+        ("uncached_input", "INTEGER NOT NULL DEFAULT 0"),
+        ("cached_input", "INTEGER NOT NULL DEFAULT 0"),
+        ("cached_write", "INTEGER NOT NULL DEFAULT 0"),
+        ("output", "INTEGER NOT NULL DEFAULT 0"),
+        ("duration_post", "REAL NOT NULL DEFAULT 0.0"),
+        ("duration_streaming", "REAL NOT NULL DEFAULT 0.0"),
+        ("median_tok_s", "REAL"),
+        ("p95_tok_s", "REAL"),
+        ("median_duration_s", "REAL"),
+        ("p95_duration_s", "REAL"),
+        ("errors_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("updated_at", "REAL NOT NULL DEFAULT 0.0"),
+    ):
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE weekly_aggregates ADD COLUMN {col_name} {col_def};")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_weekly_aggregates_week_start "
+        "ON weekly_aggregates (week_start DESC);"
+    )
+
+
+def _compute_percentile(sorted_vals: list[float], pct: float) -> float | None:
+    """Compute a deterministic percentile (0..100) via linear interpolation on sorted floats."""
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 4)
+    pos = (max(0.0, min(100.0, pct)) / 100.0) * (len(sorted_vals) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - lo
+    val = sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+    return round(val, 4)
+
+
+def _merge_error_counts_json(existing_json: str | None, status_code: int) -> str:
+    """Increment the HTTP status code bucket in a JSON error-count map when status_code >= 400."""
+    try:
+        parsed = json.loads(existing_json) if existing_json else {}
+        counts = (
+            {str(k): int(v) for k, v in parsed.items() if int(v) > 0}
+            if isinstance(parsed, dict)
+            else {}
+        )
+    except Exception:
+        counts = {}
+    if status_code >= 400:
+        key = str(int(status_code))
+        counts[key] = counts.get(key, 0) + 1
+    return json.dumps(counts, sort_keys=True)
+
+
+def rollup_weekly_aggregates(
+    conn: sqlite3.Connection | None = None,
+    *,
+    iso_week: str | None = None,
+    now: datetime.datetime | None = None,
+    retention_weeks: int = WEEKLY_ROLLUP_RETENTION_WEEKS,
+) -> dict[str, int]:
+    """Recompute 2-year (104-week) ISO-week ``weekly_aggregates`` from SQLite history and prune old weeks.
+
+    Aggregates exact counts, tokens, HTTP error status maps, and median/p95 ``tok/s`` & duration
+    from ``request_events`` (grouped by ``Europe/Berlin`` Monday-Sunday ISO week). Any older weeks
+    present only in ``daily_aggregates`` (after raw ``request_events`` pruning) are backfilled with
+    token/call/error totals so 2-year history stays lossless.
+    """
+    own_conn = conn is None
+    db_conn = get_db_connection() if own_conn else conn
+    assert db_conn is not None
+    now_ts = now.timestamp() if now is not None else time.time()
+    cutoff_start = weekly_retention_cutoff_date(now, retention_weeks=retention_weeks).isoformat()
+
+    def _run(c: sqlite3.Connection) -> dict[str, int]:
+        _migrate_weekly_aggregates_schema(c)
+
+        class _WeeklyBucket:
+            __slots__ = (
+                "week_start",
+                "week_end",
+                "calls",
+                "streaming_calls",
+                "calls_post",
+                "uncached_input",
+                "cached_input",
+                "cached_write",
+                "output",
+                "duration_post",
+                "duration_streaming",
+                "tok_s_vals",
+                "duration_vals",
+                "errors",
+            )
+
+            def __init__(self, week_start: str, week_end: str) -> None:
+                self.week_start = week_start
+                self.week_end = week_end
+                self.calls = 0
+                self.streaming_calls = 0
+                self.calls_post = 0
+                self.uncached_input = 0
+                self.cached_input = 0
+                self.cached_write = 0
+                self.output = 0
+                self.duration_post = 0.0
+                self.duration_streaming = 0.0
+                self.tok_s_vals: list[float] = []
+                self.duration_vals: list[float] = []
+                self.errors: dict[str, int] = {}
+
+        buckets: dict[tuple[str, str, str, str], _WeeklyBucket] = {}
+        weeks_from_events: set[str] = set()
+
+        for row in c.execute(
+            """
+            SELECT timestamp, date, agent, service, model,
+                   uncached_input, cached_input, cached_write, output,
+                   is_streaming, status_code, duration
+            FROM request_events
+            """
+        ).fetchall():
+            ts_val, day_str, agent, service, model = row[0], row[1], row[2], row[3], row[4]
+            if ts_val is not None:
+                win = iso_week_for_datetime(float(ts_val))
+            elif day_str:
+                try:
+                    win = iso_week_for_date(datetime.date.fromisoformat(str(day_str)))
+                except ValueError:
+                    continue
+            else:
+                continue
+            if win.week_start.isoformat() < cutoff_start:
+                continue
+            if iso_week is not None and win.iso_week != iso_week:
+                continue
+
+            weeks_from_events.add(win.iso_week)
+            key = (
+                win.iso_week,
+                str(agent or "unknown"),
+                str(service or "unknown"),
+                str(model or "unknown"),
+            )
+            acc = buckets.get(key)
+            if acc is None:
+                acc = _WeeklyBucket(win.week_start.isoformat(), win.week_end.isoformat())
+                buckets[key] = acc
+
+            u_in = int(row[5] or 0)
+            c_in = int(row[6] or 0)
+            c_wr = int(row[7] or 0)
+            out_tok = int(row[8] or 0)
+            is_str = bool(row[9])
+            status = int(row[10] or 200)
+            dur = float(row[11] or 0.0)
+
+            acc.calls += 1
+            if is_str:
+                acc.streaming_calls += 1
+                acc.duration_streaming += dur
+            else:
+                acc.calls_post += 1
+                acc.duration_post += dur
+            acc.uncached_input += u_in
+            acc.cached_input += c_in
+            acc.cached_write += c_wr
+            acc.output += out_tok
+            if dur > 0.0:
+                acc.duration_vals.append(dur)
+                if out_tok > 0:
+                    acc.tok_s_vals.append(out_tok / dur)
+            if status >= 400:
+                code_k = str(status)
+                acc.errors[code_k] = acc.errors.get(code_k, 0) + 1
+
+        # Backfill older weeks present in daily_aggregates but absent from raw request_events.
+        for row in c.execute(
+            """
+            SELECT date, agent, service, model,
+                   calls, streaming_calls, calls_post,
+                   uncached_input, cached_input, cached_write, output,
+                   duration_post, duration_streaming,
+                   errors_streaming_json, errors_post_json
+            FROM daily_aggregates
+            """
+        ).fetchall():
+            day_str = str(row[0] or "")
+            try:
+                win = iso_week_for_date(datetime.date.fromisoformat(day_str))
+            except ValueError:
+                continue
+            if win.week_start.isoformat() < cutoff_start:
+                continue
+            if iso_week is not None and win.iso_week != iso_week:
+                continue
+            if win.iso_week in weeks_from_events:
+                continue
+
+            key = (
+                win.iso_week,
+                str(row[1] or "unknown"),
+                str(row[2] or "unknown"),
+                str(row[3] or "unknown"),
+            )
+            acc = buckets.get(key)
+            if acc is None:
+                acc = _WeeklyBucket(win.week_start.isoformat(), win.week_end.isoformat())
+                buckets[key] = acc
+
+            acc.calls += int(row[4] or 0)
+            acc.streaming_calls += int(row[5] or 0)
+            acc.calls_post += int(row[6] or 0)
+            acc.uncached_input += int(row[7] or 0)
+            acc.cached_input += int(row[8] or 0)
+            acc.cached_write += int(row[9] or 0)
+            acc.output += int(row[10] or 0)
+            acc.duration_post += float(row[11] or 0.0)
+            acc.duration_streaming += float(row[12] or 0.0)
+            for raw_err_json in (row[13], row[14]):
+                try:
+                    parsed_err = json.loads(raw_err_json) if raw_err_json else {}
+                except Exception:
+                    parsed_err = {}
+                if isinstance(parsed_err, dict):
+                    for k, v in parsed_err.items():
+                        iv = int(v or 0)
+                        if iv > 0:
+                            acc.errors[str(k)] = acc.errors.get(str(k), 0) + iv
+
+        upserted = 0
+        for (wk, agent, service, model), acc in buckets.items():
+            tok_s_sorted = sorted(acc.tok_s_vals)
+            dur_sorted = sorted(acc.duration_vals)
+            c.execute(
+                """
+                INSERT INTO weekly_aggregates (
+                    iso_week, week_start, week_end, timezone,
+                    agent, service, model,
+                    calls, streaming_calls, calls_post,
+                    uncached_input, cached_input, cached_write, output,
+                    duration_post, duration_streaming,
+                    median_tok_s, p95_tok_s, median_duration_s, p95_duration_s,
+                    errors_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(iso_week, agent, service, model) DO UPDATE SET
+                    week_start = excluded.week_start,
+                    week_end = excluded.week_end,
+                    timezone = excluded.timezone,
+                    calls = excluded.calls,
+                    streaming_calls = excluded.streaming_calls,
+                    calls_post = excluded.calls_post,
+                    uncached_input = excluded.uncached_input,
+                    cached_input = excluded.cached_input,
+                    cached_write = excluded.cached_write,
+                    output = excluded.output,
+                    duration_post = excluded.duration_post,
+                    duration_streaming = excluded.duration_streaming,
+                    median_tok_s = excluded.median_tok_s,
+                    p95_tok_s = excluded.p95_tok_s,
+                    median_duration_s = excluded.median_duration_s,
+                    p95_duration_s = excluded.p95_duration_s,
+                    errors_json = excluded.errors_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    wk,
+                    acc.week_start,
+                    acc.week_end,
+                    ROLLUP_TIMEZONE_NAME,
+                    agent,
+                    service,
+                    model,
+                    acc.calls,
+                    acc.streaming_calls,
+                    acc.calls_post,
+                    acc.uncached_input,
+                    acc.cached_input,
+                    acc.cached_write,
+                    acc.output,
+                    acc.duration_post,
+                    acc.duration_streaming,
+                    _compute_percentile(tok_s_sorted, 50.0),
+                    _compute_percentile(tok_s_sorted, 95.0),
+                    _compute_percentile(dur_sorted, 50.0),
+                    _compute_percentile(dur_sorted, 95.0),
+                    json.dumps(acc.errors, sort_keys=True),
+                    now_ts,
+                ),
+            )
+            upserted += 1
+
+        pruned = c.execute(
+            "DELETE FROM weekly_aggregates WHERE week_start < ?;",
+            (cutoff_start,),
+        ).rowcount
+        c.commit()
+        return {"upserted": upserted, "pruned": max(0, int(pruned or 0))}
+
+    if own_conn:
+        with _db_lock:
+            return _run(db_conn)
+    return _run(db_conn)
+
+
+def query_weekly_aggregates(
+    weeks: int = WEEKLY_ROLLUP_RETENTION_WEEKS,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Query up to 104 ISO-week (Mo-So, Europe/Berlin) weekly rollup rows ordered chronologically."""
+    clamped = max(1, min(int(weeks), WEEKLY_ROLLUP_RETENTION_WEEKS))
+    own_conn = conn is None
+    db_conn = get_db_connection() if own_conn else conn
+    assert db_conn is not None
+
+    def _run(c: sqlite3.Connection) -> list[dict[str, Any]]:
+        _migrate_weekly_aggregates_schema(c)
+        rows = c.execute(
+            """
+            WITH recent_weeks AS (
+                SELECT DISTINCT iso_week, week_start
+                FROM weekly_aggregates
+                ORDER BY week_start DESC
+                LIMIT ?
+            )
+            SELECT w.iso_week, w.week_start, w.week_end, w.timezone,
+                   w.agent, w.service, w.model,
+                   w.calls, w.streaming_calls, w.calls_post,
+                   w.uncached_input, w.cached_input, w.cached_write, w.output,
+                   w.duration_post, w.duration_streaming,
+                   w.median_tok_s, w.p95_tok_s, w.median_duration_s, w.p95_duration_s,
+                   w.errors_json, w.updated_at
+            FROM weekly_aggregates w
+            JOIN recent_weeks r ON r.iso_week = w.iso_week
+            ORDER BY w.week_start ASC, w.service ASC, w.model ASC, w.agent ASC;
+            """,
+            (clamped,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                errors = json.loads(r[20]) if r[20] else {}
+            except Exception:
+                errors = {}
+            out.append(
+                {
+                    "iso_week": r[0],
+                    "week_start": r[1],
+                    "week_end": r[2],
+                    "timezone": r[3],
+                    "agent": r[4],
+                    "service": r[5],
+                    "model": r[6],
+                    "calls": int(r[7] or 0),
+                    "streaming_calls": int(r[8] or 0),
+                    "calls_post": int(r[9] or 0),
+                    "uncached_input": int(r[10] or 0),
+                    "cached_input": int(r[11] or 0),
+                    "cached_write": int(r[12] or 0),
+                    "output": int(r[13] or 0),
+                    "duration_post": float(r[14] or 0.0),
+                    "duration_streaming": float(r[15] or 0.0),
+                    "median_tok_s": r[16],
+                    "p95_tok_s": r[17],
+                    "median_duration_s": r[18],
+                    "p95_duration_s": r[19],
+                    "errors": errors if isinstance(errors, dict) else {},
+                    "updated_at": float(r[21] or 0.0),
+                }
+            )
+        return out
+
+    if own_conn:
+        with _db_lock:
+            return _run(db_conn)
+    return _run(db_conn)
+
+
 def get_db_connection() -> sqlite3.Connection:
     global _db_conn
     with _db_lock:
@@ -1677,6 +2102,7 @@ def get_db_connection() -> sqlite3.Connection:
                     PRIMARY KEY (date, agent, service, model)
                 );
             """)
+            _migrate_weekly_aggregates_schema(conn)
             conn.commit()
             _db_conn = conn
         return _db_conn
@@ -1870,6 +2296,68 @@ def add_usage_record(
                     err_post_json,
                 ),
             )
+            wk = iso_week_for_datetime(timestamp)
+            existing_wk = conn.execute(
+                """
+                SELECT errors_json FROM weekly_aggregates
+                WHERE iso_week = ? AND agent = ? AND service = ? AND model = ?;
+                """,
+                (wk.iso_week, agent, service, model),
+            ).fetchone()
+            wk_errors_json = _merge_error_counts_json(
+                str(existing_wk[0]) if existing_wk is not None else None,
+                status_code,
+            )
+            conn.execute(
+                """
+                INSERT INTO weekly_aggregates (
+                    iso_week, week_start, week_end, timezone,
+                    agent, service, model,
+                    calls, streaming_calls, calls_post,
+                    uncached_input, cached_input, cached_write, output,
+                    duration_post, duration_streaming,
+                    errors_json, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    1, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?,
+                    ?, ?
+                )
+                ON CONFLICT(iso_week, agent, service, model) DO UPDATE SET
+                    calls = calls + 1,
+                    streaming_calls = streaming_calls + excluded.streaming_calls,
+                    calls_post = calls_post + excluded.calls_post,
+                    uncached_input = uncached_input + excluded.uncached_input,
+                    cached_input = cached_input + excluded.cached_input,
+                    cached_write = cached_write + excluded.cached_write,
+                    output = output + excluded.output,
+                    duration_post = duration_post + excluded.duration_post,
+                    duration_streaming = duration_streaming + excluded.duration_streaming,
+                    errors_json = excluded.errors_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    wk.iso_week,
+                    wk.week_start.isoformat(),
+                    wk.week_end.isoformat(),
+                    ROLLUP_TIMEZONE_NAME,
+                    agent,
+                    service,
+                    model,
+                    1 if is_streaming else 0,
+                    0 if is_streaming else 1,
+                    uncached_input,
+                    cached_input,
+                    cached_write,
+                    output,
+                    0.0 if is_streaming else duration,
+                    duration if is_streaming else 0.0,
+                    wk_errors_json,
+                    timestamp,
+                ),
+            )
             conn.commit()
             _db_dirty = True
         except Exception as exc:
@@ -1958,6 +2446,7 @@ def check_and_save_usage(force=False):
     conn = get_db_connection()
     with _db_lock:
         try:
+            rollup_weekly_aggregates(conn, iso_week=iso_week_for_datetime().iso_week)
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
             _db_dirty = False

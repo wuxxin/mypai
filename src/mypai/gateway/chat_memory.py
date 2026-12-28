@@ -28,7 +28,15 @@ log = logging.getLogger(__name__)
 
 MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for base64 RPC frames
 
-ChatChannelName = Literal["messenger", "ui", "terminal"]
+ChatChannelName = Literal["webui", "gnome-webview", "signal"]
+ChatTurnKind = Literal[
+    "chat",
+    "slash_command",
+    "starter",
+    "action_resolution",
+    "inform_ack",
+    "media_inbound",
+]
 
 _GATEWAY_CONTEXT_RE = re.compile(
     r"<gateway-context>.*?</gateway-context>\s*",
@@ -42,13 +50,15 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE
 
 
 def normalize_source_channel(raw: str | None) -> ChatChannelName:
-    """Normalize inbound/surface channel names to the DB CHECK allowlist (messenger|ui|terminal)."""
+    """Normalize surface channel names to the DB CHECK allowlist (webui|gnome-webview|signal)."""
     clean = (raw or "").strip().lower()
-    if clean == "ui":
-        return "ui"
-    if clean == "terminal":
-        return "terminal"
-    return "messenger"
+    if clean == "gnome-webview":
+        return "gnome-webview"
+    if clean in ("webui", "ui", "terminal"):
+        return "webui"
+    if clean in ("signal", "messenger"):
+        return "signal"
+    return "signal"
 
 
 def strip_ephemeral_context(text: str) -> str:
@@ -315,19 +325,25 @@ async def persist_chat_turn(
     role: Literal["principal", "assistant"],
     content: str,
     attachments: list[dict[str, Any]] | None = None,
+    kind: ChatTurnKind = "chat",
+    ref_entity_id: str | None = None,
 ) -> int | None:
     """Persist one clean principal/assistant chat turn (strictly forbids <gateway-context>)."""
     if db is None:
         return None
     clean_content = strip_ephemeral_context(content)
     norm_src = normalize_source_channel(source_channel)
-    return await db.insert_chat_turn(
-        session_id=session_id,
-        source_channel=norm_src,
-        role=role,
-        content=clean_content,
-        attachments=attachments,
-    )
+    kwargs: dict[str, Any] = {
+        "session_id": session_id,
+        "source_channel": norm_src,
+        "role": role,
+        "content": clean_content,
+        "attachments": attachments,
+    }
+    if kind != "chat" or ref_entity_id is not None:
+        kwargs["kind"] = kind
+        kwargs["ref_entity_id"] = ref_entity_id
+    return await db.insert_chat_turn(**kwargs)
 
 
 def resolve_summary_model(config: GatewayConfig) -> str:
@@ -588,7 +604,7 @@ async def build_restart_gateway_context(
         if old_turns:
             lines = ["[Recalled relevant earlier turns]"]
             for t in old_turns:
-                ch = t.get("source_channel") or "messenger"
+                ch = t.get("source_channel") or "signal"
                 ts_str = _compact_ts(t.get("created_at"))
                 ts_bit = f" {ts_str}" if ts_str else ""
                 content = strip_ephemeral_context(str(t.get("content") or ""))[:400]
@@ -672,7 +688,7 @@ async def build_restart_gateway_context(
             if pair:
                 lines = ["[Last turn pair]"]
                 for t in pair:
-                    ch = t.get("source_channel") or "messenger"
+                    ch = t.get("source_channel") or "signal"
                     ts_lbl = _compact_ts(t.get("created_at"))
                     ts_bit = f" {ts_lbl}" if ts_lbl else ""
                     content = strip_ephemeral_context(str(t.get("content") or ""))[:600]

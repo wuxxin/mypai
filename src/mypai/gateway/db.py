@@ -394,12 +394,14 @@ class GatewayDatabase(BoardDatabaseMixin):
         content: str,
         attachments: list[dict[str, Any]] | None = None,
         embedding: list[float] | None = None,
+        kind: str = "chat",
+        ref_entity_id: str | None = None,
     ) -> int:
         row_id = await self.pool.fetchval(
             """
             INSERT INTO principal_chat_turns
-                (session_id, source_channel, role, content, attachments, embedding)
-            VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+                (session_id, source_channel, role, content, attachments, embedding, kind, ref_entity_id)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
             RETURNING id
             """,
             session_id,
@@ -408,6 +410,8 @@ class GatewayDatabase(BoardDatabaseMixin):
             content,
             attachments or [],
             embedding,
+            kind,
+            ref_entity_id,
         )
         return int(row_id)
 
@@ -426,7 +430,7 @@ class GatewayDatabase(BoardDatabaseMixin):
         session_id: str | None = None,
         query: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Cursor-paginated interleaved chat timeline across messenger/ui/terminal."""
+        """Cursor-paginated interleaved chat timeline across webui/gnome-webview/signal."""
         clauses: list[str] = ["role <> 'system'"]
         params: list[Any] = []
         if before_id is not None:
@@ -444,9 +448,9 @@ class GatewayDatabase(BoardDatabaseMixin):
         where = " AND ".join(clauses)
         rows = await self.pool.fetch(
             f"""
-            SELECT id, session_id, source_channel, role, content, attachments, created_at
+            SELECT id, session_id, source_channel, role, content, attachments, kind, ref_entity_id, created_at
             FROM (
-                SELECT id, session_id, source_channel, role, content, attachments, created_at
+                SELECT id, session_id, source_channel, role, content, attachments, kind, ref_entity_id, created_at
                 FROM principal_chat_turns
                 WHERE {where}
                 ORDER BY id DESC
@@ -574,9 +578,9 @@ class GatewayDatabase(BoardDatabaseMixin):
     ) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, session_id, source_channel, role, content, attachments, created_at
+            SELECT id, session_id, source_channel, role, content, attachments, kind, ref_entity_id, created_at
             FROM (
-                SELECT id, session_id, source_channel, role, content, attachments, created_at
+                SELECT id, session_id, source_channel, role, content, attachments, kind, ref_entity_id, created_at
                 FROM principal_chat_turns
                 WHERE role <> 'system'
                 ORDER BY id DESC
@@ -749,7 +753,7 @@ class GatewayDatabase(BoardDatabaseMixin):
                     FROM vec
                     FULL OUTER JOIN fts ON vec.id = fts.id
                 )
-                SELECT t.id, t.session_id, t.source_channel, t.role, t.content, t.created_at, fused.rrf_score
+                SELECT t.id, t.session_id, t.source_channel, t.role, t.content, t.kind, t.ref_entity_id, t.created_at, fused.rrf_score
                 FROM fused
                 JOIN principal_chat_turns t ON t.id = fused.id
                 ORDER BY fused.rrf_score DESC, t.created_at DESC
@@ -766,7 +770,7 @@ class GatewayDatabase(BoardDatabaseMixin):
         if query_embedding is not None:
             rows = await self.pool.fetch(
                 """
-                SELECT id, session_id, source_channel, role, content, created_at,
+                SELECT id, session_id, source_channel, role, content, kind, ref_entity_id, created_at,
                        1.0 - (embedding <=> $1) AS rrf_score
                 FROM principal_chat_turns
                 WHERE embedding IS NOT NULL AND role <> 'system' AND session_id <> $3
@@ -782,7 +786,7 @@ class GatewayDatabase(BoardDatabaseMixin):
         if use_pgroonga and query_text:
             rows = await self.pool.fetch(
                 """
-                SELECT id, session_id, source_channel, role, content, created_at,
+                SELECT id, session_id, source_channel, role, content, kind, ref_entity_id, created_at,
                        pgroonga_score(tableoid, ctid) AS rrf_score
                 FROM principal_chat_turns
                 WHERE content &@~ pgroonga_query_escape($1) AND role <> 'system' AND session_id <> $3
@@ -854,7 +858,7 @@ class GatewayDatabase(BoardDatabaseMixin):
     async def fetch_session_turns(self, session_id: str) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, session_id, source_channel, role, content, attachments, created_at
+            SELECT id, session_id, source_channel, role, content, attachments, kind, ref_entity_id, created_at
             FROM principal_chat_turns
             WHERE session_id = $1
             ORDER BY id ASC
@@ -1296,3 +1300,307 @@ class GatewayDatabase(BoardDatabaseMixin):
             error_hash,
         )
         return False, 0
+
+    async def upsert_role_token(
+        self,
+        *,
+        token_id: str,
+        role: str,
+        token_sha256: str,
+        principal_verified: bool,
+        capabilities: list[str] | None = None,
+        assigned_to: str = "",
+    ) -> dict[str, Any]:
+        """Register or rotate one of the 6 role-bound Gateway tokens (stores SHA-256 hash only)."""
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO principal_role_tokens
+                (token_id, role, token_sha256, principal_verified, capabilities, assigned_to, rotated_at, revoked_at)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, now(), NULL)
+            ON CONFLICT (token_id) DO UPDATE
+                SET role = EXCLUDED.role,
+                    token_sha256 = EXCLUDED.token_sha256,
+                    principal_verified = EXCLUDED.principal_verified,
+                    capabilities = EXCLUDED.capabilities,
+                    assigned_to = EXCLUDED.assigned_to,
+                    rotated_at = now(),
+                    revoked_at = NULL
+            RETURNING token_id, role, token_sha256, principal_verified, capabilities, assigned_to,
+                      created_at, rotated_at, last_used_at, revoked_at
+            """,
+            token_id,
+            role,
+            token_sha256,
+            principal_verified,
+            capabilities or [],
+            assigned_to,
+        )
+        assert row is not None
+        return dict(row)
+
+    async def lookup_role_token_by_hash(self, token_sha256: str) -> dict[str, Any] | None:
+        """Look up an active (non-revoked) role-bound token record by its SHA-256 hex digest."""
+        row = await self.pool.fetchrow(
+            """
+            SELECT token_id, role, token_sha256, principal_verified, capabilities, assigned_to,
+                   created_at, rotated_at, last_used_at, revoked_at
+            FROM principal_role_tokens
+            WHERE token_sha256 = $1 AND revoked_at IS NULL
+            """,
+            token_sha256,
+        )
+        return dict(row) if row is not None else None
+
+    async def touch_role_token_used(self, token_id: str) -> None:
+        await self.pool.execute(
+            "UPDATE principal_role_tokens SET last_used_at = now() WHERE token_id = $1",
+            token_id,
+        )
+
+    async def revoke_role_token(self, token_id: str) -> bool:
+        row = await self.pool.fetchrow(
+            """
+            UPDATE principal_role_tokens
+            SET revoked_at = now()
+            WHERE token_id = $1 AND revoked_at IS NULL
+            RETURNING token_id
+            """,
+            token_id,
+        )
+        return row is not None
+
+    async def list_role_tokens(self, *, include_revoked: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_revoked else "WHERE revoked_at IS NULL"
+        rows = await self.pool.fetch(
+            f"""
+            SELECT token_id, role, principal_verified, capabilities, assigned_to,
+                   created_at, rotated_at, last_used_at, revoked_at
+            FROM principal_role_tokens
+            {where}
+            ORDER BY token_id ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def upsert_weekly_telemetry_rollup(
+        self,
+        *,
+        iso_week: str,
+        week_start: Any,
+        week_end: Any,
+        lane: str = "unknown",
+        harness: str = "unknown",
+        model: str = "(unreported)",
+        agent: str = "unknown",
+        turns: int = 0,
+        done_turns: int = 0,
+        error_turns: int = 0,
+        timeout_turns: int = 0,
+        cancelled_turns: int = 0,
+        input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost_usd: float = 0.0,
+        api_equiv_usd: float = 0.0,
+        total_duration_ms: int = 0,
+        timezone_name: str = "Europe/Berlin",
+    ) -> None:
+        """Upsert one ISO-week (Mo-So, Europe/Berlin) telemetry rollup bucket."""
+        await self.pool.execute(
+            """
+            INSERT INTO principal_weekly_telemetry_rollups (
+                iso_week, week_start, week_end, timezone,
+                lane, harness, model, agent,
+                turns, done_turns, error_turns, timeout_turns, cancelled_turns,
+                input_tokens, cached_input_tokens, output_tokens,
+                cost_usd, api_equiv_usd, total_duration_ms, updated_at
+            ) VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7, $8,
+                $9, $10, $11, $12, $13,
+                $14, $15, $16,
+                $17, $18, $19, now()
+            )
+            ON CONFLICT (iso_week, lane, harness, model, agent) DO UPDATE
+                SET week_start = EXCLUDED.week_start,
+                    week_end = EXCLUDED.week_end,
+                    timezone = EXCLUDED.timezone,
+                    turns = EXCLUDED.turns,
+                    done_turns = EXCLUDED.done_turns,
+                    error_turns = EXCLUDED.error_turns,
+                    timeout_turns = EXCLUDED.timeout_turns,
+                    cancelled_turns = EXCLUDED.cancelled_turns,
+                    input_tokens = EXCLUDED.input_tokens,
+                    cached_input_tokens = EXCLUDED.cached_input_tokens,
+                    output_tokens = EXCLUDED.output_tokens,
+                    cost_usd = EXCLUDED.cost_usd,
+                    api_equiv_usd = EXCLUDED.api_equiv_usd,
+                    total_duration_ms = EXCLUDED.total_duration_ms,
+                    updated_at = now()
+            """,
+            iso_week,
+            week_start,
+            week_end,
+            timezone_name,
+            lane,
+            harness,
+            model,
+            agent,
+            turns,
+            done_turns,
+            error_turns,
+            timeout_turns,
+            cancelled_turns,
+            input_tokens,
+            cached_input_tokens,
+            output_tokens,
+            cost_usd,
+            api_equiv_usd,
+            total_duration_ms,
+        )
+
+    async def list_weekly_telemetry_rollups(self, *, weeks: int = 104) -> list[dict[str, Any]]:
+        clamped = max(1, min(int(weeks), 104))
+        rows = await self.pool.fetch(
+            """
+            WITH recent_weeks AS (
+                SELECT DISTINCT iso_week, week_start
+                FROM principal_weekly_telemetry_rollups
+                ORDER BY week_start DESC
+                LIMIT $1
+            )
+            SELECT r.iso_week, r.week_start, r.week_end, r.timezone,
+                   r.lane, r.harness, r.model, r.agent,
+                   r.turns, r.done_turns, r.error_turns, r.timeout_turns, r.cancelled_turns,
+                   r.input_tokens, r.cached_input_tokens, r.output_tokens,
+                   r.cost_usd, r.api_equiv_usd, r.total_duration_ms, r.updated_at
+            FROM principal_weekly_telemetry_rollups r
+            JOIN recent_weeks w ON w.iso_week = r.iso_week
+            ORDER BY r.week_start ASC, r.lane ASC, r.harness ASC, r.model ASC, r.agent ASC
+            """,
+            clamped,
+        )
+        return [dict(r) for r in rows]
+
+    async def prune_weekly_telemetry_rollups(self, *, cutoff_week_start: Any) -> int:
+        rows = await self.pool.fetch(
+            """
+            DELETE FROM principal_weekly_telemetry_rollups
+            WHERE week_start < $1
+            RETURNING iso_week
+            """,
+            cutoff_week_start,
+        )
+        return len(rows)
+
+    async def upsert_weekly_activity_rollup(
+        self,
+        *,
+        iso_week: str,
+        week_start: Any,
+        week_end: Any,
+        approvals_created: int = 0,
+        approvals_resolved: int = 0,
+        asks_created: int = 0,
+        asks_resolved: int = 0,
+        informs_created: int = 0,
+        board_cards_created: int = 0,
+        board_cards_shipped: int = 0,
+        chat_turns_webui: int = 0,
+        chat_turns_gnome_webview: int = 0,
+        chat_turns_signal: int = 0,
+        signal_messages_in: int = 0,
+        signal_messages_out: int = 0,
+        timezone_name: str = "Europe/Berlin",
+    ) -> None:
+        """Upsert one ISO-week (Mo-So, Europe/Berlin) operational activity rollup row."""
+        await self.pool.execute(
+            """
+            INSERT INTO principal_weekly_activity_rollups (
+                iso_week, week_start, week_end, timezone,
+                approvals_created, approvals_resolved,
+                asks_created, asks_resolved, informs_created,
+                board_cards_created, board_cards_shipped,
+                chat_turns_webui, chat_turns_gnome_webview, chat_turns_signal,
+                signal_messages_in, signal_messages_out, updated_at
+            ) VALUES (
+                $1, $2, $3, $4,
+                $5, $6,
+                $7, $8, $9,
+                $10, $11,
+                $12, $13, $14,
+                $15, $16, now()
+            )
+            ON CONFLICT (iso_week) DO UPDATE
+                SET week_start = EXCLUDED.week_start,
+                    week_end = EXCLUDED.week_end,
+                    timezone = EXCLUDED.timezone,
+                    approvals_created = EXCLUDED.approvals_created,
+                    approvals_resolved = EXCLUDED.approvals_resolved,
+                    asks_created = EXCLUDED.asks_created,
+                    asks_resolved = EXCLUDED.asks_resolved,
+                    informs_created = EXCLUDED.informs_created,
+                    board_cards_created = EXCLUDED.board_cards_created,
+                    board_cards_shipped = EXCLUDED.board_cards_shipped,
+                    chat_turns_webui = EXCLUDED.chat_turns_webui,
+                    chat_turns_gnome_webview = EXCLUDED.chat_turns_gnome_webview,
+                    chat_turns_signal = EXCLUDED.chat_turns_signal,
+                    signal_messages_in = EXCLUDED.signal_messages_in,
+                    signal_messages_out = EXCLUDED.signal_messages_out,
+                    updated_at = now()
+            """,
+            iso_week,
+            week_start,
+            week_end,
+            timezone_name,
+            approvals_created,
+            approvals_resolved,
+            asks_created,
+            asks_resolved,
+            informs_created,
+            board_cards_created,
+            board_cards_shipped,
+            chat_turns_webui,
+            chat_turns_gnome_webview,
+            chat_turns_signal,
+            signal_messages_in,
+            signal_messages_out,
+        )
+
+    async def list_weekly_activity_rollups(self, *, weeks: int = 104) -> list[dict[str, Any]]:
+        clamped = max(1, min(int(weeks), 104))
+        rows = await self.pool.fetch(
+            """
+            SELECT iso_week, week_start, week_end, timezone,
+                   approvals_created, approvals_resolved,
+                   asks_created, asks_resolved, informs_created,
+                   board_cards_created, board_cards_shipped,
+                   chat_turns_webui, chat_turns_gnome_webview, chat_turns_signal,
+                   signal_messages_in, signal_messages_out, updated_at
+            FROM (
+                SELECT iso_week, week_start, week_end, timezone,
+                       approvals_created, approvals_resolved,
+                       asks_created, asks_resolved, informs_created,
+                       board_cards_created, board_cards_shipped,
+                       chat_turns_webui, chat_turns_gnome_webview, chat_turns_signal,
+                       signal_messages_in, signal_messages_out, updated_at
+                FROM principal_weekly_activity_rollups
+                ORDER BY week_start DESC
+                LIMIT $1
+            ) sub
+            ORDER BY week_start ASC
+            """,
+            clamped,
+        )
+        return [dict(r) for r in rows]
+
+    async def prune_weekly_activity_rollups(self, *, cutoff_week_start: Any) -> int:
+        rows = await self.pool.fetch(
+            """
+            DELETE FROM principal_weekly_activity_rollups
+            WHERE week_start < $1
+            RETURNING iso_week
+            """,
+            cutoff_week_start,
+        )
+        return len(rows)

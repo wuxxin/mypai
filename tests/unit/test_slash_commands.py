@@ -98,6 +98,8 @@ class _FakeDb(InMemoryBoardDb):
         content: str,
         attachments: list[dict[str, Any]] | None = None,
         embedding: list[float] | None = None,
+        kind: str = "chat",
+        ref_entity_id: str | None = None,
     ) -> int:
         del embedding
         self._turn_seq += 1
@@ -109,6 +111,8 @@ class _FakeDb(InMemoryBoardDb):
                 "role": role,
                 "content": content,
                 "attachments": list(attachments or []),
+                "kind": kind,
+                "ref_entity_id": ref_entity_id,
                 "created_at": datetime.now(timezone.utc),
             }
         )

@@ -296,6 +296,7 @@ lsp:
   projectConfig: false     # ignore repo-supplied LSP definitions; use ~/.omp/agent/lsp.json only (omp >=19.4.3)
   localBinaries: false     # resolve LSP servers from PATH only; ignore repo-local .venv/node_modules bins (omp >=19.4.3)
 steeringMode: all
+steeringTarget: steer      # explicit steer default (omp >=19.8.15); avoids concurrent /btw aside LLM calls on single-slot Strata
 followUpMode: all
 error:
   notify: "on"

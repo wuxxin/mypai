@@ -87,7 +87,7 @@ def _make_controller(
         lifeos_cmd_override=cmd_override,
     )
     ctrl._rpc.session_id = "sess-trace-1"
-    ctrl._active_source_channel = "ui"
+    ctrl._active_source_channel = "webui"
     return ctrl
 
 
@@ -270,7 +270,7 @@ def test_thinking_delta_chunking_turn_cap_redaction_and_maintenance_suppression(
     assert "my_secret_jwt_token_12345" not in combined
     assert "Bearer [REDACTED]" in combined
     assert all(e.data["session_id"] == "sess-trace-1" for e in thinking_ev)
-    assert all(e.data["source_channel"] == "ui" for e in thinking_ev)
+    assert all(e.data["source_channel"] == "webui" for e in thinking_ev)
 
     # 2. Per-turn accumulator caps strictly at MAX_THINKING_TURN_CHARS (16_384)
     events.clear()

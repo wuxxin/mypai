@@ -1271,7 +1271,7 @@ class InformService:
                     "type": "session",
                     "error": "Session manager not configured",
                 }
-            if source_channel == "messenger":
+            if source_channel in ("messenger", "signal"):
                 orig_ts = (
                     original_ts
                     if original_ts is not None
