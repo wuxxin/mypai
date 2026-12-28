@@ -94,8 +94,9 @@ def test_dropdown_sandbox_guard_and_role_token_resolution(
 
 def test_dropdown_geometry_clamping_and_routes() -> None:
     assert clamp_height_ratio(0.10) == 0.40
-    assert clamp_height_ratio(1.50) == 0.95
+    assert clamp_height_ratio(1.50) == 1.0
     assert clamp_height_ratio(0.75) == 0.75
+    assert clamp_height_ratio(1.0) == 1.0
 
     geom = compute_dropdown_geometry(1920, 0, 2560, 1440, panel_height=32, height_ratio=0.75)
     assert geom.x == 1920
@@ -556,7 +557,7 @@ def test_run_dropdown_daemon_ephemeral_webkit_and_gtk_hooks_offline(
     assert win.decorated is False
     assert "mypai-dropdown-window" in win.css_classes
     assert win.visible is False
-    assert win.default_size == (1920, int(round((1080 - 32) * 0.75)))
+    assert win.default_size == (1920, int(round((1080 - 32) * 1.0)))
     assert wv.settings.media_stream is True
 
     # Show -> visible & dispatches focus JS; close-request hides instead of destroying

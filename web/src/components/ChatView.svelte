@@ -308,7 +308,7 @@
   function channelLabel(ch: string): string {
     const norm = String(ch || 'webui').toLowerCase();
     if (norm === 'messenger' || norm === 'signal') return 'Signal';
-    if (norm === 'gnome-webview') return 'Quake';
+    if (norm === 'gnome-webview') return 'Console';
     if (norm === 'slash') return 'Slash';
     return 'WebUI';
   }

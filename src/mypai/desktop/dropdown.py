@@ -52,9 +52,9 @@ DROPDOWN_DBUS_PATH = "/org/mypai/Dropdown"
 DROPDOWN_DBUS_INTERFACE = "org.mypai.Dropdown"
 
 DEFAULT_DROPDOWN_NEXT = "/ui#/chat?surface=dropdown"
-DEFAULT_DROPDOWN_HEIGHT_RATIO = 0.75
+DEFAULT_DROPDOWN_HEIGHT_RATIO = 1.0
 MIN_DROPDOWN_HEIGHT_RATIO = 0.40
-MAX_DROPDOWN_HEIGHT_RATIO = 0.95
+MAX_DROPDOWN_HEIGHT_RATIO = 1.0
 DEFAULT_PANEL_HEIGHT_PX = 32
 DEFAULT_REMINT_COOLDOWN_SECONDS = 3.0
 DEFAULT_MAX_CONSECUTIVE_REMINTS = 3
@@ -226,7 +226,7 @@ def resolve_dropdown_token(
 
 
 def clamp_height_ratio(value: float) -> float:
-    """Clamp configurable Quake height ratio to safe bounds (40%..95%)."""
+    """Clamp configurable Quake height ratio to safe bounds (40%..100%)."""
     return max(MIN_DROPDOWN_HEIGHT_RATIO, min(MAX_DROPDOWN_HEIGHT_RATIO, float(value)))
 
 
@@ -765,6 +765,8 @@ def run_dropdown_daemon(
                 height_ratio=controller.height_ratio,
             )
             self._window.set_default_size(geom.width, geom.height)
+            if controller.height_ratio >= 0.999 and hasattr(self._window, "maximize"):
+                self._window.maximize()
 
         def _cancel_preload_retry(self) -> None:
             if self._preload_retry_source_id:
@@ -1007,7 +1009,7 @@ def run_dropdown_daemon(
             webview.connect("permission-request", self._on_permission_request)
 
             window = Gtk.ApplicationWindow(application=self)
-            window.set_title("MyPAI Unified Chat")
+            window.set_title("MyPAI Console")
             window.set_decorated(False)
             window.add_css_class("mypai-dropdown-window")
             window.set_child(webview)
@@ -1081,7 +1083,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--height-ratio",
         type=float,
         default=default_ratio,
-        help=f"Monitor height fraction 0.40..0.95 (default: {DEFAULT_DROPDOWN_HEIGHT_RATIO})",
+        help=f"Monitor height fraction 0.40..1.00 (default: {DEFAULT_DROPDOWN_HEIGHT_RATIO})",
     )
     parser.add_argument(
         "--start-visible",

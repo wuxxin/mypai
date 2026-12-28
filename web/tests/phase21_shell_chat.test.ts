@@ -370,7 +370,7 @@ describe('Phase 21 HostPanel 7 presence signals, MPRIS controls & zero VRAM dupl
     expect(body).toContain('Host &amp; Presence');
     expect(body).toContain('data-host-tab="presence"');
     // Domain 1: Routing + Last Chat Interaction + Silent Hours
-    expect(body).toContain('Quake WebView');
+    expect(body).toContain('Console');
     expect(body).toContain('23:00–07:30');
     expect(body).toContain('High-risk bypass: ON');
     // Domain 2: Desktop DND & Session + Mobile & Call

@@ -19,9 +19,9 @@ const BRIDGE_BUS_NAME = 'org.mypai.DesktopBridge';
 const BRIDGE_OBJECT_PATH = '/org/mypai/DesktopBridge';
 const BRIDGE_INTERFACE = 'org.mypai.DesktopBridge';
 
-const DEFAULT_HEIGHT_RATIO = 0.75;
+const DEFAULT_HEIGHT_RATIO = 1.0;
 const MIN_HEIGHT_RATIO = 0.40;
-const MAX_HEIGHT_RATIO = 0.95;
+const MAX_HEIGHT_RATIO = 1.0;
 
 const LED_COLORS = ['indigo', 'rose', 'amber', 'emerald', 'slate', 'neutral'];
 const ROUTING_MODES = [

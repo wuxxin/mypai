@@ -108,9 +108,9 @@ def test_gnome_extension_pure_geometry_and_badge_helpers_via_node() -> None:
 
     js_text = (EXT_DIR / "extension.js").read_text(encoding="utf-8")
     pure_chunk = (
-        "const DEFAULT_HEIGHT_RATIO = 0.75;\n"
+        "const DEFAULT_HEIGHT_RATIO = 1.0;\n"
         "const MIN_HEIGHT_RATIO = 0.40;\n"
-        "const MAX_HEIGHT_RATIO = 0.95;\n"
+        "const MAX_HEIGHT_RATIO = 1.0;\n"
         "const LED_COLORS = ['indigo', 'rose', 'amber', 'emerald', 'slate', 'neutral'];\n"
         "const DROPDOWN_APP_ID = 'org.mypai.Dropdown';\n"
         "function clampHeightRatio"
@@ -121,11 +121,11 @@ def test_gnome_extension_pure_geometry_and_badge_helpers_via_node() -> None:
         pure_chunk
         + """
 const assert = await import('node:assert/strict');
-const geom = computeQuakeGeometry({x: 0, y: 0, width: 2560, height: 1440}, 32, 0.75);
+const geom = computeQuakeGeometry({x: 0, y: 0, width: 2560, height: 1440}, 32, 1.0);
 assert.equal(geom.x, 0);
 assert.equal(geom.y, 32);
 assert.equal(geom.width, 2560);
-assert.equal(geom.height, Math.round((1440 - 32) * 0.75));
+assert.equal(geom.height, 1440 - 32);
 
 assert.equal(formatCompactBadge({ap_count: 0, ak_count: 0, urgent_count: 0}), '');
 assert.equal(formatCompactBadge({ap_count: 3, ak_count: 1, urgent_count: 1}), '4 · 1⚡');

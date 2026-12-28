@@ -545,8 +545,8 @@ desktop:
     terminal: false
     startup_notify: false
   - id: mypai-dropdown
-    name: "MyPAI Unified Chat"
-    comment: "Toggle the MyPAI GNOME Quake Dropdown Unified Chat"
+    name: "MyPAI Console"
+    comment: "Toggle the MyPAI GNOME Quake Console"
     exec: "${LAUNCHER_BIN_DIR}/mypai-dropdown --toggle"
     try_exec: "${LAUNCHER_BIN_DIR}/mypai-dropdown"
     icon: mypai

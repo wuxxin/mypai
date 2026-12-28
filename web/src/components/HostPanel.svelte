@@ -83,7 +83,7 @@
     const raw = String(
       presence?.last_interaction_surface ?? presence?.last_interaction_channel ?? 'webui',
     ).toLowerCase();
-    if (raw === 'gnome-webview') return 'Quake WebView';
+    if (raw === 'gnome-webview') return 'Console';
     if (raw === 'signal' || raw === 'messenger') return 'Signal';
     return 'WebUI';
   });

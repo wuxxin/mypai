@@ -247,6 +247,11 @@
       >
         MP
       </span>
+      {#if dropdown}
+        <span class="text-[11px] font-semibold tracking-tight text-slate-800 dark:text-slate-100">
+          Console
+        </span>
+      {/if}
       <span
         class="h-1.5 w-1.5 rounded-full {curSseStatus === 'live'
           ? 'bg-emerald-400'
