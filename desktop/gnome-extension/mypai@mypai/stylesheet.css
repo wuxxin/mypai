@@ -1,52 +1,59 @@
+/* Unified MyPAI GNOME Shell 51 Extension Stylesheet */
+
+.mypai-myinfo-button {
+    -natural-hpadding: 4px;
+    -minimum-hpadding: 2px;
+    padding-left: 0px;
+    padding-right: 4px;
+}
+
 .mypai-myinfo-box {
-    spacing: 5px;
-    padding: 0 6px;
-    font-size: 0.85em;
-    font-variant-numeric: tabular-nums;
+    spacing: 0px;
+    padding: 0px;
 }
 
 .mypai-myinfo-icon {
-    icon-size: 13px;
-    color: rgba(203, 213, 225, 0.85);
+    icon-size: 16px;
+    color: #eeeeee;
+    margin-right: 0px;
+    margin-left: 10px;
 }
 
+.mypai-myinfo-icon-first {
+    margin-left: 0px;
+}
+
+#panel .panel-button .mypai-myinfo-label,
 .mypai-myinfo-label {
-    font-weight: 600;
-    color: rgba(226, 232, 240, 0.92);
-}
-
-.mypai-myinfo-muted {
-    font-weight: 500;
-    color: rgba(148, 163, 184, 0.9);
-}
-
-.mypai-myinfo-sep {
-    color: rgba(148, 163, 184, 0.42);
-    padding: 0 1px;
+    font-family:
+        "JetBrains Mono", "Fira Code", "Liberation Mono", "Courier New", monospace;
+    font-feature-settings: "tnum";
+    font-variant-numeric: tabular-nums;
+    font-size: 10pt;
+    font-weight: bold;
+    color: #eeeeee;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+    margin-left: 4px;
 }
 
 .mypai-mem-calm {
-    color: #2dd4bf;
-    font-weight: 600;
+    color: #eeeeee;
+    font-weight: bold;
 }
 
 .mypai-mem-amber {
-    color: #f59e0b;
-    font-weight: 700;
+    color: #f97316;
+    font-weight: bold;
 }
 
 .mypai-mem-rose {
-    color: #fb7185;
-    font-weight: 700;
-    background-color: rgba(244, 63, 94, 0.18);
-    border: 1px solid rgba(244, 63, 94, 0.55);
-    border-radius: 5px;
-    padding: 0 4px;
+    color: #ef4444;
+    font-weight: bold;
 }
 
 .mypai-mem-neutral {
-    color: rgba(203, 213, 225, 0.85);
-    font-weight: 600;
+    color: #eeeeee;
+    font-weight: bold;
 }
 
 .mypai-indicator-box {
@@ -113,11 +120,11 @@
 .mypai-agents-label {
     font-size: 0.84em;
     font-weight: 600;
-    color: #cbd5e1;
+    color: #eeeeee;
 }
 
 .mypai-cluster-sep {
-    color: rgba(148, 163, 184, 0.45);
+    color: rgba(238, 238, 238, 0.45);
 }
 
 .mypai-badge-label {

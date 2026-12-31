@@ -372,22 +372,148 @@ function parseProcDiskstats(text) {
 
 function formatCompactGiB(gib) {
     if (gib === null || gib === undefined || !Number.isFinite(Number(gib)))
-        return '—';
-    const val = Math.max(0, Number(gib));
-    if (val >= 10)
-        return `${Math.round(val)}G`;
-    return `${val.toFixed(1)}G`;
+        return ' ??g';
+    return formatFixedMemBytes(Math.max(0, Number(gib)) * GIB);
+}
+
+function formatFixedPercent(pct) {
+    // Always exactly 3 chars: " 0%".."99%" or " ?%" (matches gnome-extension-myinfo)
+    if (pct === null || pct === undefined || !Number.isFinite(Number(pct)))
+        return ' ?%';
+    const clamped = Math.max(0, Math.min(99, Math.round(Number(pct))));
+    return `${String(clamped).padStart(2, ' ')}%`;
+}
+
+function formatFixedTemp(tempC) {
+    // Always exactly 3 chars: "32°", " 9°", "??°" (matches gnome-extension-myinfo)
+    if (tempC === null || tempC === undefined || !Number.isFinite(Number(tempC)) || Number(tempC) <= 0)
+        return '??°';
+    const clamped = Math.max(0, Math.min(99, Math.round(Number(tempC))));
+    return `${String(clamped).padStart(2, ' ')}°`;
+}
+
+function formatFixedMemBytes(bytesVal) {
+    // Always exactly 4 chars: "600m", "1.6g", " 26g", "120g", " ??g" (zero horizontal jitter)
+    if (bytesVal === null || bytesVal === undefined || !Number.isFinite(Number(bytesVal)))
+        return ' ??g';
+    const mb = Math.max(0, Number(bytesVal)) / (1024 * 1024);
+    if (mb < 999.5) {
+        if (mb < 9.95)
+            return `${mb.toFixed(1).padStart(3, ' ')}m`;
+        if (mb < 99.5)
+            return ` ${String(Math.round(mb)).padStart(2, ' ')}m`;
+        return `${String(Math.round(mb)).padStart(3, ' ')}m`;
+    }
+    const gb = mb / 1024;
+    if (gb < 9.95)
+        return `${gb.toFixed(1).padStart(3, ' ')}g`;
+    if (gb < 99.5)
+        return ` ${String(Math.round(gb)).padStart(2, ' ')}g`;
+    return `${String(Math.round(gb)).padStart(3, ' ')}g`;
+}
+
+function formatFixedSpeed(bytesPerSec) {
+    // Always exactly 4 chars: "  0k", "  1k", "3.2k", " 74k", "5.5m", "500m", "1.2g"
+    if (bytesPerSec === null || bytesPerSec === undefined || !Number.isFinite(Number(bytesPerSec)))
+        return '  ?k';
+    const bps = Number(bytesPerSec);
+    if (bps <= 0)
+        return '  0k';
+    const kb = bps / 1024;
+    if (kb < 1.0)
+        return '  1k';
+    if (kb < 9.95)
+        return `${kb.toFixed(1).padStart(3, ' ')}k`;
+    if (kb < 99.5)
+        return ` ${String(Math.round(kb)).padStart(2, ' ')}k`;
+    const mb = kb / 1024;
+    if (mb < 9.95)
+        return `${mb.toFixed(1).padStart(3, ' ')}m`;
+    if (mb < 99.5)
+        return ` ${String(Math.round(mb)).padStart(2, ' ')}m`;
+    if (mb < 999.5)
+        return `${String(Math.round(mb)).padStart(3, ' ')}m`;
+    const gb = mb / 1024;
+    if (gb < 9.95)
+        return `${gb.toFixed(1).padStart(3, ' ')}g`;
+    if (gb < 99.5)
+        return ` ${String(Math.round(gb)).padStart(2, ' ')}g`;
+    return `${String(Math.round(gb)).padStart(3, ' ')}g`;
 }
 
 function formatByteRate(bytesPerSec) {
-    const bps = Math.max(0, Number(bytesPerSec) || 0);
-    if (bps < 1024)
-        return `${Math.round(bps)}B`;
-    if (bps < 1024 * 1024)
-        return `${Math.round(bps / 1024)}K`;
-    if (bps < GIB)
-        return `${(bps / (1024 * 1024)).toFixed(1)}M`;
-    return `${(bps / GIB).toFixed(1)}G`;
+    return formatFixedSpeed(bytesPerSec);
+}
+
+function colorizeMarkup(text, hexColor) {
+    return `<span foreground="${hexColor}">${text}</span>`;
+}
+
+function colorizeUtil(pct, text, warnThresh = 80, heavyThresh = 95) {
+    if (pct === null || pct === undefined || !Number.isFinite(Number(pct)))
+        return text;
+    if (Number(pct) >= heavyThresh)
+        return colorizeMarkup(text, '#ef4444');
+    if (Number(pct) >= warnThresh)
+        return colorizeMarkup(text, '#f97316');
+    return text;
+}
+
+function colorizeTemp(tempC, text, warnThresh = 60, heavyThresh = 90) {
+    if (tempC === null || tempC === undefined || !Number.isFinite(Number(tempC)) || Number(tempC) <= 0)
+        return text;
+    if (Number(tempC) >= heavyThresh)
+        return colorizeMarkup(text, '#ef4444');
+    if (Number(tempC) >= warnThresh)
+        return colorizeMarkup(text, '#f97316');
+    return text;
+}
+
+function colorizeRemainingMem(colorClass, text) {
+    if (colorClass === 'rose')
+        return colorizeMarkup(text, '#ef4444');
+    if (colorClass === 'amber')
+        return colorizeMarkup(text, '#f97316');
+    return text;
+}
+
+function colorizeSpeedUnit(text) {
+    if (text.endsWith('m'))
+        return colorizeMarkup(text, '#f97316');
+    if (text.endsWith('g'))
+        return colorizeMarkup(text, '#af52de');
+    return text;
+}
+
+function buildMyInfoMarkup(metrics) {
+    const cpuPct = metrics?.cpuPercent ?? null;
+    const cpuStr = colorizeUtil(cpuPct, formatFixedPercent(cpuPct), 80, 95);
+    const ram = metrics?.ram ?? {};
+    const ramBytes = ram.freeBytes !== undefined ? ram.freeBytes : (ram.freeGib !== undefined ? ram.freeGib * GIB : null);
+    const ramStr = colorizeRemainingMem(ram.colorClass ?? 'neutral', formatFixedMemBytes(ramBytes));
+    const cpuTempC = metrics?.cpuTempC ?? null;
+    const cpuTempStr = colorizeTemp(cpuTempC, formatFixedTemp(cpuTempC), 60, 90);
+    const cpuMarkup = `<span face="monospace">${cpuStr} / ${ramStr} | ${cpuTempStr}</span>`;
+
+    const igpu = metrics?.igpu ?? null;
+    const igpuMarkup = igpu
+        ? `<span face="monospace">${colorizeUtil(igpu.busyPercent, formatFixedPercent(igpu.busyPercent), 80, 95)} | ${colorizeRemainingMem(igpu.colorClass, formatFixedMemBytes(igpu.remainingBytes))} | ${colorizeTemp(igpu.tempC, formatFixedTemp(igpu.tempC), 60, 90)}</span>`
+        : null;
+
+    const dgpu = metrics?.dgpu ?? null;
+    const dgpuMarkup = dgpu
+        ? `<span face="monospace">${colorizeUtil(dgpu.busyPercent, formatFixedPercent(dgpu.busyPercent), 80, 95)} | ${colorizeRemainingMem(dgpu.colorClass, formatFixedMemBytes(dgpu.remainingBytes))} | ${colorizeTemp(dgpu.tempC, formatFixedTemp(dgpu.tempC), 95, 109)}</span>`
+        : null;
+
+    const netRx = colorizeSpeedUnit(formatFixedSpeed(metrics?.netRxBps ?? 0));
+    const netTx = colorizeSpeedUnit(formatFixedSpeed(metrics?.netTxBps ?? 0));
+    const netMarkup = `<span face="monospace">${netRx}<span foreground="#22c55e">▼</span> ${netTx}<span foreground="#22c55e">▲</span></span>`;
+
+    const diskWrite = colorizeSpeedUnit(formatFixedSpeed(metrics?.diskWriteBps ?? 0));
+    const diskRead = colorizeSpeedUnit(formatFixedSpeed(metrics?.diskReadBps ?? 0));
+    const diskMarkup = `<span face="monospace">${diskWrite}<span foreground="#3b82f6">▼</span> ${diskRead}<span foreground="#22c55e">▲</span></span>`;
+
+    return {cpuMarkup, igpuMarkup, dgpuMarkup, netMarkup, diskMarkup};
 }
 
 function isDropdownWindow(metaWindow) {
@@ -578,8 +704,7 @@ function readGpuTempCelsius(deviceDir) {
     const hwmonRoot = `${deviceDir}/hwmon`;
     for (const hname of listDirNamesSync(hwmonRoot).sort()) {
         const hdir = `${hwmonRoot}/${hname}`;
-        let edge = null;
-        let fallback = null;
+        const byLabel = new Map();
         for (const fname of listDirNamesSync(hdir).sort()) {
             const m = /^temp(\d+)_label$/.exec(fname);
             if (!m)
@@ -588,16 +713,14 @@ function readGpuTempCelsius(deviceDir) {
             const raw = readIntFileSync(`${hdir}/temp${m[1]}_input`);
             if (raw === null)
                 continue;
-            const deg = Math.round(raw / 1000);
-            if (label === 'edge')
-                edge = deg;
-            else if (fallback === null)
-                fallback = deg;
+            byLabel.set(label, Math.round(raw / 1000));
         }
-        if (edge !== null)
-            return edge;
-        if (fallback !== null)
-            return fallback;
+        for (const prio of ['edge', 'junction', 'mem']) {
+            if (byLabel.has(prio))
+                return byLabel.get(prio);
+        }
+        for (const val of byLabel.values())
+            return val;
         const t1 = readIntFileSync(`${hdir}/temp1_input`);
         if (t1 !== null)
             return Math.round(t1 / 1000);
@@ -612,6 +735,7 @@ function collectDrmGpuMetrics() {
         .filter(name => /^card\d+$/.test(name))
         .sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)));
 
+    const entries = [];
     for (const card of cards) {
         const devDir = `${drmRoot}/${card}/device`;
         const vendor = (readTextFileSync(`${devDir}/vendor`) ?? '').trim().toLowerCase();
@@ -621,45 +745,96 @@ function collectDrmGpuMetrics() {
         const gttUsed = readIntFileSync(`${devDir}/mem_info_gtt_used`);
         const gttTotal = readIntFileSync(`${devDir}/mem_info_gtt_total`);
         const busy = readIntFileSync(`${devDir}/gpu_busy_percent`);
+        const bootVga = readIntFileSync(`${devDir}/boot_vga`) ?? 0;
         if (!vendor && !device && vramTotal === null)
             continue;
-
-        let role = 'dgpu';
-        if (vendor === '0x1002' && (device.startsWith('0x15') || device.startsWith('0x16')))
-            role = 'igpu';
-        else if (vendor === '0x8086' && (vramTotal === null || vramTotal < 4 * GIB))
-            role = 'igpu';
 
         const memUsed = vramTotal && vramTotal > 0 ? vramUsed : gttUsed;
         const memTotal = vramTotal && vramTotal > 0 ? vramTotal : gttTotal;
         const rem = computeGpuRemaining(memUsed, memTotal);
         const tempC = readGpuTempCelsius(devDir);
-        const entry = {
+        entries.push({
             card,
-            role,
+            bootVga,
+            vramTotal: vramTotal ?? 0,
             busyPercent: busy,
             tempC,
             ...rem,
-        };
-        if (role === 'igpu' && !out.igpu)
-            out.igpu = entry;
-        else if (role === 'dgpu' && !out.dgpu)
-            out.dgpu = entry;
+        });
+    }
+
+    if (entries.length === 1) {
+        out.dgpu = {...entries[0], role: 'dgpu'};
+    } else if (entries.length >= 2) {
+        // Match gnome-extension-myinfo daemon.py auto-detection: boot_vga == 1 -> iGPU, else sort by VRAM
+        const bootCards = entries.filter(e => e.bootVga === 1);
+        let igpuEntry = null;
+        let dgpuEntry = null;
+        if (bootCards.length === 1) {
+            igpuEntry = bootCards[0];
+            dgpuEntry = entries.find(e => e.card !== igpuEntry.card) ?? null;
+        } else {
+            const byVram = [...entries].sort((a, b) => a.vramTotal - b.vramTotal);
+            igpuEntry = byVram[0];
+            dgpuEntry = byVram[byVram.length - 1];
+        }
+        if (igpuEntry)
+            out.igpu = {...igpuEntry, role: 'igpu'};
+        if (dgpuEntry && dgpuEntry.card !== igpuEntry?.card)
+            out.dgpu = {...dgpuEntry, role: 'dgpu'};
     }
     return out;
 }
 
-function applyMemColorClass(widget, colorClass) {
-    for (const cls of MEM_COLOR_CLASSES)
-        widget.remove_style_class_name(`mypai-mem-${cls}`);
-    const eff = MEM_COLOR_CLASSES.includes(colorClass) ? colorClass : 'neutral';
-    widget.add_style_class_name(`mypai-mem-${eff}`);
+function getPhysicalNetInterfaces() {
+    const netRoot = '/sys/class/net';
+    const phys = new Set();
+    for (const iface of listDirNamesSync(netRoot)) {
+        try {
+            if (Gio.File.new_for_path(`${netRoot}/${iface}/device`).query_exists(null))
+                phys.add(iface);
+        } catch (_err) {
+            // Ignore
+        }
+    }
+    return phys;
+}
+
+function parseProcNetDevFiltered(text, allowedIfaces) {
+    if (!allowedIfaces || allowedIfaces.size === 0)
+        return parseProcNetDev(text);
+    let rxBytes = 0;
+    let txBytes = 0;
+    for (const rawLine of String(text ?? '').split('\n')) {
+        const idx = rawLine.indexOf(':');
+        if (idx < 0)
+            continue;
+        const iface = rawLine.slice(0, idx).trim();
+        if (!allowedIfaces.has(iface))
+            continue;
+        const fields = rawLine.slice(idx + 1).trim().split(/\s+/);
+        if (fields.length < 9)
+            continue;
+        const rx = Number(fields[0]);
+        const tx = Number(fields[8]);
+        if (Number.isFinite(rx) && rx >= 0)
+            rxBytes += rx;
+        if (Number.isFinite(tx) && tx >= 0)
+            txBytes += tx;
+    }
+    return {rxBytes, txBytes};
+}
+
+function setLabelMarkup(label, markup) {
+    label.clutter_text.use_markup = true;
+    label.clutter_text.set_markup(markup);
 }
 
 const MyInfoTopBarIndicator = GObject.registerClass(
 class MyInfoTopBarIndicator extends PanelMenu.Button {
     _init(actions) {
         super._init(0.0, 'MyPAI Host Telemetry', false);
+        this.add_style_class_name('mypai-myinfo-button');
         this._actions = actions;
         this._showNetDisk = true;
 
@@ -669,171 +844,83 @@ class MyInfoTopBarIndicator extends PanelMenu.Button {
         });
 
         this._cpuIcon = new St.Icon({
-            icon_name: 'utilities-system-monitor-symbolic',
-            style_class: 'mypai-myinfo-icon',
+            icon_name: 'cpu-symbolic',
+            style_class: 'mypai-myinfo-icon mypai-myinfo-icon-first',
             y_align: Clutter.ActorAlign.CENTER,
         });
-        this._cpuPctLabel = new St.Label({
-            text: 'CPU —%',
+        this._cpuLabel = new St.Label({
             style_class: 'mypai-myinfo-label',
             y_align: Clutter.ActorAlign.CENTER,
         });
-        this._cpuSlash = new St.Label({
-            text: '/',
-            style_class: 'mypai-myinfo-sep',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        this._ramLabel = new St.Label({
-            text: 'RAM —',
-            style_class: 'mypai-mem-neutral',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        this._cpuTempSep = new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        this._cpuTempLabel = new St.Label({
-            text: '—°C',
-            style_class: 'mypai-myinfo-muted',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-
+        setLabelMarkup(this._cpuLabel, '<span face="monospace"> 0% /  ??g | ??°</span>');
         box.add_child(this._cpuIcon);
-        box.add_child(this._cpuPctLabel);
-        box.add_child(this._cpuSlash);
-        box.add_child(this._ramLabel);
-        box.add_child(this._cpuTempSep);
-        box.add_child(this._cpuTempLabel);
+        box.add_child(this._cpuLabel);
 
-        this._igpuBox = new St.BoxLayout({
-            style_class: 'mypai-myinfo-box',
+        this._igpuIcon = new St.Icon({
+            icon_name: 'video-single-display-symbolic',
+            style_class: 'mypai-myinfo-icon',
             y_align: Clutter.ActorAlign.CENTER,
             visible: false,
         });
-        this._igpuBox.add_child(new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._igpuBox.add_child(new St.Icon({
-            icon_name: 'video-display-symbolic',
-            style_class: 'mypai-myinfo-icon',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._igpuPctLabel = new St.Label({
-            text: 'iGPU —%',
-            style_class: 'mypai-myinfo-muted',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        this._igpuBox.add_child(this._igpuPctLabel);
-        this._igpuBox.add_child(new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._igpuMemLabel = new St.Label({
-            text: '—',
-            style_class: 'mypai-mem-neutral',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        this._igpuBox.add_child(this._igpuMemLabel);
-        this._igpuBox.add_child(new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._igpuTempLabel = new St.Label({
-            text: '—°C',
-            style_class: 'mypai-myinfo-muted',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        this._igpuBox.add_child(this._igpuTempLabel);
-        box.add_child(this._igpuBox);
-
-        this._dgpuBox = new St.BoxLayout({
-            style_class: 'mypai-myinfo-box',
+        this._igpuLabel = new St.Label({
+            style_class: 'mypai-myinfo-label',
             y_align: Clutter.ActorAlign.CENTER,
             visible: false,
         });
-        this._dgpuBox.add_child(new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._dgpuBox.add_child(new St.Icon({
-            icon_name: 'applications-graphics-symbolic',
+        setLabelMarkup(this._igpuLabel, '<span face="monospace"> 0% |  ??g | ??°</span>');
+        box.add_child(this._igpuIcon);
+        box.add_child(this._igpuLabel);
+
+        this._dgpuIcon = new St.Icon({
+            icon_name: 'system-run-symbolic',
             style_class: 'mypai-myinfo-icon',
             y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._dgpuPctLabel = new St.Label({
-            text: 'dGPU —%',
-            style_class: 'mypai-myinfo-muted',
-            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
         });
-        this._dgpuBox.add_child(this._dgpuPctLabel);
-        this._dgpuBox.add_child(new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
+        this._dgpuLabel = new St.Label({
+            style_class: 'mypai-myinfo-label',
             y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._dgpuMemLabel = new St.Label({
-            text: '—',
-            style_class: 'mypai-mem-neutral',
-            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
         });
-        this._dgpuBox.add_child(this._dgpuMemLabel);
-        this._dgpuBox.add_child(new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._dgpuTempLabel = new St.Label({
-            text: '—°C',
-            style_class: 'mypai-myinfo-muted',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        this._dgpuBox.add_child(this._dgpuTempLabel);
-        box.add_child(this._dgpuBox);
+        setLabelMarkup(this._dgpuLabel, '<span face="monospace"> 0% |  ??g | ??°</span>');
+        box.add_child(this._dgpuIcon);
+        box.add_child(this._dgpuLabel);
 
-        this._ioBox = new St.BoxLayout({
-            style_class: 'mypai-myinfo-box',
-            y_align: Clutter.ActorAlign.CENTER,
-            visible: true,
-        });
-        this._ioBox.add_child(new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._ioBox.add_child(new St.Icon({
+        this._netIcon = new St.Icon({
             icon_name: 'network-transmit-receive-symbolic',
             style_class: 'mypai-myinfo-icon',
             y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._netLabel = new St.Label({
-            text: '▼0B ▲0B',
-            style_class: 'mypai-myinfo-muted',
-            y_align: Clutter.ActorAlign.CENTER,
+            visible: true,
         });
-        this._ioBox.add_child(this._netLabel);
-        this._ioBox.add_child(new St.Label({
-            text: '|',
-            style_class: 'mypai-myinfo-sep',
+        this._netLabel = new St.Label({
+            style_class: 'mypai-myinfo-label',
             y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._ioBox.add_child(new St.Icon({
+            visible: true,
+        });
+        setLabelMarkup(
+            this._netLabel,
+            '<span face="monospace">  0k<span foreground="#22c55e">▼</span>   0k<span foreground="#22c55e">▲</span></span>'
+        );
+        box.add_child(this._netIcon);
+        box.add_child(this._netLabel);
+
+        this._diskIcon = new St.Icon({
             icon_name: 'drive-harddisk-symbolic',
             style_class: 'mypai-myinfo-icon',
             y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._diskLabel = new St.Label({
-            text: '▼0B ▲0B',
-            style_class: 'mypai-myinfo-muted',
-            y_align: Clutter.ActorAlign.CENTER,
+            visible: true,
         });
-        this._ioBox.add_child(this._diskLabel);
-        box.add_child(this._ioBox);
+        this._diskLabel = new St.Label({
+            style_class: 'mypai-myinfo-label',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: true,
+        });
+        setLabelMarkup(
+            this._diskLabel,
+            '<span face="monospace">  0k<span foreground="#3b82f6">▼</span>   0k<span foreground="#22c55e">▲</span></span>'
+        );
+        box.add_child(this._diskIcon);
+        box.add_child(this._diskLabel);
 
         this.add_child(box);
         this._buildMenu();
@@ -843,6 +930,22 @@ class MyInfoTopBarIndicator extends PanelMenu.Button {
         const hostItem = new PopupMenu.PopupMenuItem('Open Host Telemetry in Console');
         hostItem.connect('activate', () => this._actions.openHostView());
         this.menu.addMenuItem(hostItem);
+
+        const monitorItem = new PopupMenu.PopupMenuItem('GNOME System Monitor');
+        monitorItem.connect('activate', () => {
+            try {
+                const app = Gio.DesktopAppInfo.new('org.gnome.SystemMonitor.desktop');
+                if (app)
+                    app.launch([], null);
+                else
+                    Gio.Subprocess.new(['gnome-system-monitor'], Gio.SubprocessFlags.NONE);
+            } catch (_err) {
+                // Ignore
+            }
+        });
+        this.menu.addMenuItem(monitorItem);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         const prefsItem = new PopupMenu.PopupMenuItem('MyPAI Extension Preferences…');
         prefsItem.connect('activate', () => this._actions.openPreferences());
@@ -868,47 +971,35 @@ class MyInfoTopBarIndicator extends PanelMenu.Button {
 
     setShowNetDisk(visible) {
         this._showNetDisk = Boolean(visible);
-        this._ioBox.visible = this._showNetDisk;
+        this._netIcon.visible = this._showNetDisk;
+        this._netLabel.visible = this._showNetDisk;
+        this._diskIcon.visible = this._showNetDisk;
+        this._diskLabel.visible = this._showNetDisk;
     }
 
     applyMetrics(metrics) {
-        const cpuStr = metrics.cpuPercent !== null && metrics.cpuPercent !== undefined
-            ? `${metrics.cpuPercent}%`
-            : '—%';
-        this._cpuPctLabel.text = cpuStr;
+        const {cpuMarkup, igpuMarkup, dgpuMarkup, netMarkup, diskMarkup} = buildMyInfoMarkup(metrics);
+        setLabelMarkup(this._cpuLabel, cpuMarkup);
 
-        const ram = metrics.ram ?? {};
-        this._ramLabel.text = formatCompactGiB(ram.freeGib);
-        applyMemColorClass(this._ramLabel, ram.colorClass ?? 'neutral');
+        const hasIgpu = Boolean(igpuMarkup);
+        this._igpuIcon.visible = hasIgpu;
+        this._igpuLabel.visible = hasIgpu;
+        if (hasIgpu)
+            setLabelMarkup(this._igpuLabel, igpuMarkup);
 
-        const cpuTempVisible = metrics.cpuTempC !== null && metrics.cpuTempC !== undefined;
-        this._cpuTempSep.visible = cpuTempVisible;
-        this._cpuTempLabel.visible = cpuTempVisible;
-        if (cpuTempVisible)
-            this._cpuTempLabel.text = `${metrics.cpuTempC}°C`;
+        const hasDgpu = Boolean(dgpuMarkup);
+        this._dgpuIcon.visible = hasDgpu;
+        this._dgpuLabel.visible = hasDgpu;
+        if (hasDgpu)
+            setLabelMarkup(this._dgpuLabel, dgpuMarkup);
 
-        const igpu = metrics.igpu;
-        this._igpuBox.visible = Boolean(igpu);
-        if (igpu) {
-            this._igpuPctLabel.text = igpu.busyPercent !== null ? `${igpu.busyPercent}%` : '—%';
-            this._igpuMemLabel.text = formatCompactGiB(igpu.remainingGib);
-            applyMemColorClass(this._igpuMemLabel, igpu.colorClass);
-            this._igpuTempLabel.text = igpu.tempC !== null ? `${igpu.tempC}°C` : '—°C';
-        }
-
-        const dgpu = metrics.dgpu;
-        this._dgpuBox.visible = Boolean(dgpu);
-        if (dgpu) {
-            this._dgpuPctLabel.text = dgpu.busyPercent !== null ? `${dgpu.busyPercent}%` : '—%';
-            this._dgpuMemLabel.text = formatCompactGiB(dgpu.remainingGib);
-            applyMemColorClass(this._dgpuMemLabel, dgpu.colorClass);
-            this._dgpuTempLabel.text = dgpu.tempC !== null ? `${dgpu.tempC}°C` : '—°C';
-        }
-
-        this._ioBox.visible = this._showNetDisk;
+        this._netIcon.visible = this._showNetDisk;
+        this._netLabel.visible = this._showNetDisk;
+        this._diskIcon.visible = this._showNetDisk;
+        this._diskLabel.visible = this._showNetDisk;
         if (this._showNetDisk) {
-            this._netLabel.text = `▼${formatByteRate(metrics.netRxBps)} ▲${formatByteRate(metrics.netTxBps)}`;
-            this._diskLabel.text = `▼${formatByteRate(metrics.diskReadBps)} ▲${formatByteRate(metrics.diskWriteBps)}`;
+            setLabelMarkup(this._netLabel, netMarkup);
+            setLabelMarkup(this._diskLabel, diskMarkup);
         }
     }
 });
@@ -1146,6 +1237,7 @@ export default class MyPaiExtension extends Extension {
         this._prevCpu = null;
         this._prevNet = null;
         this._prevDisk = null;
+        this._physNetIfaces = null;
         this._prevSampleMs = 0;
         this._lastIndicatorState = {};
 
@@ -1256,6 +1348,7 @@ export default class MyPaiExtension extends Extension {
         this._prevCpu = null;
         this._prevNet = null;
         this._prevDisk = null;
+        this._physNetIfaces = null;
         this._prevSampleMs = 0;
         this._settings = null;
     }
@@ -1412,7 +1505,12 @@ export default class MyPaiExtension extends Extension {
         let diskReadBps = 0;
         let diskWriteBps = 0;
         if (this._settings?.get_boolean('show-net-disk')) {
-            const currNet = parseProcNetDev(readTextFileSync('/proc/net/dev'));
+            if (!this._physNetIfaces)
+                this._physNetIfaces = getPhysicalNetInterfaces();
+            const currNet = parseProcNetDevFiltered(
+                readTextFileSync('/proc/net/dev'),
+                this._physNetIfaces
+            );
             const currDisk = parseProcDiskstats(readTextFileSync('/proc/diskstats'));
             if (dtSec > 0 && this._prevNet) {
                 netRxBps = Math.max(0, currNet.rxBytes - this._prevNet.rxBytes) / dtSec;
