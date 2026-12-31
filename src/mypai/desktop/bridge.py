@@ -17,6 +17,8 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -60,6 +62,7 @@ from mypai.desktop.dictation import (
 )
 from mypai.desktop.dropdown import (
     DROPDOWN_DBUS_NAME,
+    normalize_geometry_mode,
     send_dbus_command,
 )
 from mypai.desktop.gsconnect import (
@@ -71,6 +74,7 @@ from mypai.desktop.gsconnect import (
     default_allowed_share_roots,
 )
 from mypai.desktop.inspector import (
+    collect_host_metrics,
     collect_inference_host,
     collect_local_inference_procs,
     collect_local_inference_units,
@@ -78,22 +82,41 @@ from mypai.desktop.inspector import (
     collect_mypai_units,
 )
 from mypai.desktop.shortcuts import (
-    SHORTCUT_ID_BOARD,
     SHORTCUT_ID_CAPTURE,
-    SHORTCUT_ID_CHAT_BROWSER,
-    SHORTCUT_ID_CHAT_DROPDOWN,
+    SHORTCUT_ID_CONSOLE_MODE,
+    SHORTCUT_ID_CONSOLE_TOGGLE,
     SHORTCUT_ID_DICTATION,
     SHORTCUT_ID_INBOX_DROPDOWN,
-    SHORTCUT_ID_SESSIONS,
     SHORTCUT_ID_VOICE_LIVE,
     SHORTCUT_ID_VOICE_NOTE,
     GlobalShortcutsManager,
 )
 from mypai.desktop.system_ops import SystemOpsManager
-from mypai.desktop.tray import RoutingMode, StatusNotifierTray, TrayCallbacks
 from mypai.desktop.voice_note import DesktopVoiceNoteController, VoiceNoteCaptureResult
 
 log = logging.getLogger("mypai.desktop.bridge")
+
+RoutingMode = Literal["auto", "desktop", "mobile", "dnd"]
+
+
+@dataclass
+class IndicatorState:
+    """Strictly non-PII top-bar indicator counters and flags for ``mypai@mypai``."""
+
+    attention_count: int = 0
+    urgent_count: int = 0
+    ap_count: int = 0
+    ak_count: int = 0
+    in_count: int = 0
+    tok_per_sec: float = 0.0
+    active_agents: int = 0
+    routing_mode: RoutingMode = "auto"
+    preferred_channel: str = "desktop"
+    desktop_dnd: bool = False
+    working: bool = False
+    recording: bool = False
+    voice_note_recording: bool = False
+
 
 VALID_NOTIFICATION_KINDS: frozenset[str] = frozenset({"inform", "ask", "approval"})
 VALID_MEDIA_ACTIONS: frozenset[str] = frozenset(
@@ -187,6 +210,8 @@ ALLOWED_DBUS_INDICATOR_KEYS: frozenset[str] = frozenset(
         "in_count",
         "attention_count",
         "urgent_count",
+        "tok_per_sec",
+        "active_agents",
         "mic_active",
         "mic_mode",
         "music_status",
@@ -194,6 +219,8 @@ ALLOWED_DBUS_INDICATOR_KEYS: frozenset[str] = frozenset(
         "routing_mode",
         "preferred_channel",
         "working",
+        "phone_call_active",
+        "call_state",
     }
 )
 
@@ -208,10 +235,13 @@ __all__ = [
     "DesktopBridgeService",
     "DesktopDbusBackend",
     "DesktopPresenceSnapshot",
+    "IndicatorState",
+    "RoutingMode",
     "TrackedNotification",
     "VALID_MEDIA_ACTIONS",
     "VALID_MIC_RECORDING_MODES",
     "VALID_NOTIFICATION_KINDS",
+    "bind_unix_socket",
     "compute_top_bar_led_state",
     "create_bridge_app",
     "default_allowed_sound_roots",
@@ -219,6 +249,30 @@ __all__ = [
     "resolve_desktop_bridge_token",
     "sanitize_desktop_attachment_name",
 ]
+
+
+def bind_unix_socket(socket_path: Path, *, mode: int = 0o600, backlog: int = 128) -> socket.socket:
+    """Pre-bind and chmod a Unix stream socket BEFORE starting uvicorn (zero chmod poll race)."""
+    socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(socket_path.parent, 0o700)
+
+    if socket_path.exists() or socket_path.is_symlink():
+        st = os.lstat(socket_path)
+        if not stat.S_ISSOCK(st.st_mode):
+            raise RuntimeError(f"Refusing to remove non-socket path: {socket_path}")
+        socket_path.unlink()
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.bind(str(socket_path))
+        os.chmod(socket_path, mode)
+        sock.listen(backlog)
+        sock.setblocking(False)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
 
 
 def resolve_desktop_bridge_token(*, env: Mapping[str, str] | None = None) -> str:
@@ -286,19 +340,23 @@ def compute_top_bar_led_state(
     ap_count: int = 0,
     ak_count: int = 0,
     in_count: int = 0,
+    tok_per_sec: float = 0.0,
+    active_agents: int = 0,
     routing_mode: RoutingMode = "auto",
     preferred_channel: str = "desktop",
     desktop_dnd: bool = False,
     working: bool = False,
     mic_recording: Mapping[str, Any] | None = None,
     desktop_music: Mapping[str, Any] | None = None,
+    phone_call_active: bool = False,
+    call_state: str = "idle",
 ) -> dict[str, Any]:
-    """Build strictly non-PII LED & badge state payload for the GNOME Shell 51 top-bar indicator.
+    """Build strictly non-PII LED & badge state payload for the GNOME Shell 51 ``mypai@mypai`` extension.
 
-    Priority (Phase 21 §1.2):
+    Priority:
     Indigo (Voice/Mic) > Rose (Urgent) > Amber (Pending Action / DND) > Emerald (Working) > Slate (Idle).
 
-    Zero PII invariant: never includes message text, titles, sender names, track names, or tokens.
+    Zero PII invariant: never includes message text, titles, sender names, caller info, track names, or tokens.
     """
     mic_active = bool((mic_recording or {}).get("active", False))
     raw_mic_mode = str((mic_recording or {}).get("mode") or "idle").strip().lower()
@@ -312,7 +370,16 @@ def compute_top_bar_led_state(
     inf = max(0, int(in_count))
     att = max(0, int(attention_count), ap + ak)
     urg = max(0, int(urgent_count))
-    is_working = bool(working)
+    eff_tok = max(0.0, round(float(tok_per_sec or 0.0), 1))
+    eff_agents = max(0, int(active_agents))
+    is_working = bool(working or eff_agents > 0 or eff_tok > 0.0)
+    norm_call = str(call_state or "idle").strip().lower()
+    eff_call_state = norm_call if norm_call in ("idle", "ringing", "talking") else "idle"
+    eff_call_active = bool(phone_call_active or eff_call_state in ("ringing", "talking"))
+    if not eff_call_active:
+        eff_call_state = "idle"
+    elif eff_call_state == "idle":
+        eff_call_state = "ringing"
     eff_channel = (
         "mobile"
         if str(preferred_channel).strip().lower() in ("messenger", "mobile", "signal")
@@ -354,6 +421,8 @@ def compute_top_bar_led_state(
         "in_count": inf,
         "attention_count": att,
         "urgent_count": urg,
+        "tok_per_sec": eff_tok,
+        "active_agents": eff_agents,
         "mic_active": mic_active,
         "mic_mode": mic_mode,
         "music_status": music_status,
@@ -361,6 +430,8 @@ def compute_top_bar_led_state(
         "routing_mode": routing_mode,
         "preferred_channel": eff_channel,
         "working": is_working,
+        "phone_call_active": eff_call_active,
+        "call_state": eff_call_state,
     }
 
 
@@ -388,6 +459,8 @@ def _indicator_state_to_dbus_variants(state: Mapping[str, Any]) -> dict[str, Any
         val = state[key]
         if isinstance(val, bool):
             out[key] = Variant("b", val)
+        elif isinstance(val, float):
+            out[key] = Variant("d", max(0.0, float(val)))
         elif isinstance(val, int):
             out[key] = Variant("u", max(0, val))
         else:
@@ -510,6 +583,26 @@ class DesktopBridgeDbusExporter:
             def Working(self) -> bool:
                 return bool(svc.top_bar_led_state()["working"])
 
+            @dbus_property(access=PropertyAccess.READ)
+            @_dbus_bridge_sig("d")
+            def TokPerSec(self) -> float:
+                return float(svc.top_bar_led_state()["tok_per_sec"])
+
+            @dbus_property(access=PropertyAccess.READ)
+            @_dbus_bridge_sig("u")
+            def ActiveAgents(self) -> int:
+                return int(svc.top_bar_led_state()["active_agents"])
+
+            @dbus_property(access=PropertyAccess.READ)
+            @_dbus_bridge_sig("b")
+            def PhoneCallActive(self) -> bool:
+                return bool(svc.top_bar_led_state()["phone_call_active"])
+
+            @dbus_property(access=PropertyAccess.READ)
+            @_dbus_bridge_sig("s")
+            def CallState(self) -> str:
+                return str(svc.top_bar_led_state()["call_state"])
+
             @method()
             @_dbus_bridge_sig("a{sv}")
             def GetIndicatorState(self) -> dict[str, Any]:
@@ -522,9 +615,36 @@ class DesktopBridgeDbusExporter:
                 return True
 
             @method()
+            @_dbus_bridge_sig("b")
+            def ToggleConsole(self) -> bool:
+                exporter._spawn(svc.toggle_dropdown())
+                return True
+
+            @method()
             @_dbus_bridge_sig("b", focus_target="s")
             def ShowDropdown(self, focus_target: str) -> bool:
                 exporter._spawn(svc.show_dropdown(str(focus_target or "")))
+                return True
+
+            @method()
+            @_dbus_bridge_sig("b", focus_target="s")
+            def FocusConsole(self, focus_target: str) -> bool:
+                exporter._spawn(svc.show_dropdown(str(focus_target or "")))
+                return True
+
+            @method()
+            @_dbus_bridge_sig("b")
+            def ToggleHalfFull(self) -> bool:
+                exporter._spawn(svc.toggle_dropdown_half_full())
+                return True
+
+            @method()
+            @_dbus_bridge_sig("b", mode="s")
+            def SetGeometryMode(self, mode: str) -> bool:
+                clean = str(mode or "").strip().lower()
+                if clean not in ("half", "full"):
+                    return False
+                exporter._spawn(svc.set_dropdown_geometry_mode(clean))
                 return True
 
             @method()
@@ -574,9 +694,17 @@ class DesktopBridgeDbusExporter:
                 return True
 
             @method()
+            @_dbus_bridge_sig("b", active="b", call_state="s")
+            def ReportPhoneCallState(self, active: bool, call_state: str) -> bool:
+                exporter._spawn(
+                    svc.report_shell_phone_call(bool(active), str(call_state or "idle"))
+                )
+                return True
+
+            @method()
             @_dbus_bridge_sig("b")
             def RefreshState(self) -> bool:
-                exporter._spawn(svc.refresh_tray_from_gateway())
+                exporter._spawn(svc.refresh_indicator_from_gateway())
                 return True
 
             @signal()
@@ -744,11 +872,9 @@ class DesktopBridgeService:
         max_attachment_bytes: int = DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES,
         attachment_ttl_seconds: float = float(DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS),
         router_base_url: str | None = None,
-        tray: StatusNotifierTray | None = None,
         shortcuts: GlobalShortcutsManager | None = None,
         dictation: DictationController | None = None,
         voice_note: DesktopVoiceNoteController | None = None,
-        enable_tray: bool = True,
         enable_shortcuts: bool = True,
         enable_dbus_indicator: bool = True,
     ) -> None:
@@ -783,25 +909,10 @@ class DesktopBridgeService:
             on_changed=self._on_mobile_presence_changed,
         )
         self._gsconnect.set_callback(self._on_mobile_presence_changed)
-        self._enable_tray = bool(enable_tray)
         self._enable_shortcuts = bool(enable_shortcuts)
         self._enable_dbus_indicator = bool(enable_dbus_indicator)
+        self._indicator_state = IndicatorState()
         self._dbus_exporter = DesktopBridgeDbusExporter(self)
-        self._tray = tray or StatusNotifierTray()
-        self._tray.set_callbacks(
-            TrayCallbacks(
-                on_toggle_dropdown=self.toggle_dropdown,
-                on_open_inbox_dropdown=lambda: self.show_dropdown("inbox"),
-                on_open_voice_live=self.show_voice_live,
-                on_open_webui=self.open_control_plane_ui,
-                on_capture_screen=self.capture_screen,
-                on_capture_wish=self.capture_ui_wish,
-                on_set_routing_mode=self.set_routing_mode,
-                on_toggle_dictation=self.toggle_dictation,
-                on_toggle_voice_note=self.toggle_voice_note,
-                on_refresh_state=self.refresh_tray_from_gateway,
-            )
-        )
         self._shortcuts = shortcuts or GlobalShortcutsManager()
         self._shortcuts.set_callback(self.handle_shortcut_activated)
         if dictation is not None:
@@ -893,8 +1004,8 @@ class DesktopBridgeService:
         return self._dbus_exporter
 
     @property
-    def tray(self) -> StatusNotifierTray:
-        return self._tray
+    def indicator_state(self) -> IndicatorState:
+        return self._indicator_state
 
     @property
     def shortcuts(self) -> GlobalShortcutsManager:
@@ -935,6 +1046,54 @@ class DesktopBridgeService:
             return {"active": True, "mode": self._mic_mode_override}
         return {"active": False, "mode": "idle"}
 
+    def update_indicator_state(
+        self,
+        *,
+        attention_count: int | None = None,
+        urgent_count: int | None = None,
+        ap_count: int | None = None,
+        ak_count: int | None = None,
+        in_count: int | None = None,
+        tok_per_sec: float | None = None,
+        active_agents: int | None = None,
+        routing_mode: RoutingMode | None = None,
+        preferred_channel: str | None = None,
+        desktop_dnd: bool | None = None,
+        working: bool | None = None,
+        recording: bool | None = None,
+        voice_note_recording: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update strictly non-PII indicator state for ``mypai@mypai`` and emit D-Bus delta."""
+        st = self._indicator_state
+        if attention_count is not None:
+            st.attention_count = max(0, int(attention_count))
+        if urgent_count is not None:
+            st.urgent_count = max(0, int(urgent_count))
+        if ap_count is not None:
+            st.ap_count = max(0, int(ap_count))
+        if ak_count is not None:
+            st.ak_count = max(0, int(ak_count))
+        if in_count is not None:
+            st.in_count = max(0, int(in_count))
+        if tok_per_sec is not None:
+            st.tok_per_sec = max(0.0, round(float(tok_per_sec), 1))
+        if active_agents is not None:
+            st.active_agents = max(0, int(active_agents))
+        if routing_mode is not None:
+            st.routing_mode = routing_mode
+        if preferred_channel is not None:
+            st.preferred_channel = preferred_channel
+        if desktop_dnd is not None:
+            st.desktop_dnd = bool(desktop_dnd)
+        if working is not None:
+            st.working = bool(working)
+        if recording is not None:
+            st.recording = bool(recording)
+        if voice_note_recording is not None:
+            st.voice_note_recording = bool(voice_note_recording)
+        self._dbus_exporter.emit_if_changed()
+        return self.top_bar_led_state()
+
     def set_mic_recording_mode(self, mode: str) -> dict[str, Any]:
         """Update external microphone recording mode (e.g. ``live_voice``, ``passive_coach``)."""
         norm = str(mode or "idle").strip().lower()
@@ -944,14 +1103,14 @@ class DesktopBridgeService:
                 f"Invalid mic_recording mode {mode!r}; expected one of {', '.join(sorted(VALID_MIC_RECORDING_MODES))}"
             )
         self._mic_mode_override = typed_mode
-        self._tray.update_state(recording=bool(self.mic_recording_state()["active"]))
+        self._indicator_state.recording = bool(self.mic_recording_state()["active"])
         self._dbus_exporter.emit_if_changed()
         self._schedule_presence_push()
         return self.mic_recording_state()
 
     def set_working_state(self, working: bool) -> dict[str, Any]:
         """Update non-PII streaming/working LED state for the GNOME top-bar indicator."""
-        self._tray.update_state(working=bool(working))
+        self._indicator_state.working = bool(working)
         self._dbus_exporter.emit_if_changed()
         return self.top_bar_led_state()
 
@@ -964,21 +1123,40 @@ class DesktopBridgeService:
         }
 
     def top_bar_led_state(self) -> dict[str, Any]:
-        """Return strictly non-PII LED & count state payload for the GNOME Shell 51 indicator."""
-        ts = self._tray.state
+        """Return strictly non-PII LED, tok/s, active agents, and badge state for ``mypai@mypai``."""
+        st = self._indicator_state
         return compute_top_bar_led_state(
-            attention_count=ts.attention_count,
-            urgent_count=ts.urgent_count,
-            ap_count=ts.ap_count,
-            ak_count=ts.ak_count,
-            in_count=ts.in_count,
-            routing_mode=ts.routing_mode,
-            preferred_channel=ts.preferred_channel,
-            desktop_dnd=self._presence.dnd or ts.desktop_dnd,
-            working=ts.working,
+            attention_count=st.attention_count,
+            urgent_count=st.urgent_count,
+            ap_count=st.ap_count,
+            ak_count=st.ak_count,
+            in_count=st.in_count,
+            tok_per_sec=st.tok_per_sec,
+            active_agents=st.active_agents,
+            routing_mode=st.routing_mode,
+            preferred_channel=st.preferred_channel,
+            desktop_dnd=self._presence.dnd or st.desktop_dnd,
+            working=st.working,
             mic_recording=self.mic_recording_state(),
             desktop_music=self._desktop_music,
+            phone_call_active=self._mobile_presence.phone_call_active,
+            call_state=self._mobile_presence.call_state,
         )
+
+    async def report_shell_phone_call(
+        self,
+        active: bool,
+        call_state: str = "idle",
+    ) -> dict[str, Any]:
+        """Ingest strictly non-PII ``phone_call_active`` / ``call_state`` from ``mypai@mypai``."""
+        snap = await self._gsconnect.report_shell_call_state(active, call_state)
+        self._mobile_presence = snap
+        self._dbus_exporter.emit_if_changed()
+        return {
+            "ok": True,
+            "phone_call_active": snap.phone_call_active,
+            "call_state": snap.call_state,
+        }
 
     def _schedule_presence_push(self) -> None:
         try:
@@ -1001,12 +1179,12 @@ class DesktopBridgeService:
             await remove_match(rule)
 
     def _on_dictation_recording_changed(self, recording: bool) -> None:
-        self._tray.update_state(recording=recording)
+        self._indicator_state.recording = recording
         self._dbus_exporter.emit_if_changed()
         self._schedule_presence_push()
 
     def _on_voice_note_recording_changed(self, recording: bool) -> None:
-        self._tray.update_state(voice_note_recording=recording)
+        self._indicator_state.voice_note_recording = recording
         self._dbus_exporter.emit_if_changed()
         self._schedule_presence_push()
 
@@ -1022,13 +1200,13 @@ class DesktopBridgeService:
             )
 
     async def toggle_dictation(self) -> DictationResult:
-        """Strictly host-local dictation toggle (Ctrl+Alt+Space or SNI tray only)."""
+        """Strictly host-local dictation toggle (Ctrl+Alt+Space or mypai@mypai menu only)."""
         if getattr(self._voice_note, "recording", False):
             return DictationResult(ok=False, error="Voice note recording already in progress")
         return await self._dictation.toggle()
 
     async def toggle_voice_note(self) -> VoiceNoteCaptureResult:
-        """Strictly host-local voice-note capture toggle (SNI tray only; never over bridge sock)."""
+        """Strictly host-local voice-note capture toggle (Super+Shift+E or mypai@mypai menu only)."""
         if getattr(self._dictation, "recording", False):
             return VoiceNoteCaptureResult(ok=False, error="Dictation recording already in progress")
         return await self._voice_note.toggle()
@@ -1041,13 +1219,12 @@ class DesktopBridgeService:
             norm_mode: RoutingMode = (
                 eff_mode if eff_mode in ("auto", "desktop", "mobile", "dnd") else mode
             )  # type: ignore[assignment]
-            pref_chan = str(res.get("preferred_channel") or self._tray.state.preferred_channel)
-            self._tray.update_state(routing_mode=norm_mode, preferred_channel=pref_chan)
-            self._dbus_exporter.emit_if_changed()
+            pref_chan = str(res.get("preferred_channel") or self._indicator_state.preferred_channel)
+            self.update_indicator_state(routing_mode=norm_mode, preferred_channel=pref_chan)
         return res
 
-    async def refresh_tray_from_gateway(self) -> None:
-        """Fetch strictly non-PII counts and routing mode from Gateway to refresh indicator & tray."""
+    async def refresh_indicator_from_gateway(self) -> None:
+        """Fetch strictly non-PII counts, live tok/s, active agents & routing mode from Gateway."""
         att = await self._gateway_get("/v1/attention?include_informs=true")
         pres = await self._gateway_get("/v1/presence")
         att_count: int | None = None
@@ -1055,6 +1232,8 @@ class DesktopBridgeService:
         ap_count: int | None = None
         ak_count: int | None = None
         in_count: int | None = None
+        tok_per_sec: float | None = None
+        active_agents: int | None = None
         if isinstance(att, dict):
             if isinstance(att.get("count"), int):
                 att_count = int(att["count"])
@@ -1090,37 +1269,38 @@ class DesktopBridgeService:
                 r_mode = "dnd"
             if isinstance(pres.get("preferred_channel"), str) and pres["preferred_channel"].strip():
                 pref_chan = pres["preferred_channel"].strip()
-        self._tray.update_state(
+            raw_tps = pres.get("tok_per_sec")
+            if isinstance(raw_tps, (int, float)) and not isinstance(raw_tps, bool):
+                tok_per_sec = float(raw_tps)
+            raw_agents = pres.get("active_agents")
+            if isinstance(raw_agents, int) and not isinstance(raw_agents, bool):
+                active_agents = int(raw_agents)
+        self.update_indicator_state(
             attention_count=att_count,
             urgent_count=urg_count,
             ap_count=ap_count,
             ak_count=ak_count,
             in_count=in_count,
+            tok_per_sec=tok_per_sec,
+            active_agents=active_agents,
             routing_mode=r_mode,
             preferred_channel=pref_chan,
             desktop_dnd=self._presence.dnd,
         )
-        self._dbus_exporter.emit_if_changed()
 
     async def handle_shortcut_activated(self, shortcut_id: str) -> None:
-        """Dispatch a Wayland XDG GlobalShortcuts activation to its locked Phase 21 §4.1 surface."""
-        if shortcut_id == SHORTCUT_ID_CHAT_DROPDOWN:
+        """Dispatch a Wayland XDG GlobalShortcuts activation to its 7 locked M22 surfaces."""
+        if shortcut_id == SHORTCUT_ID_CONSOLE_TOGGLE:
             await self.toggle_dropdown()
             return
         if shortcut_id == SHORTCUT_ID_INBOX_DROPDOWN:
             await self.show_dropdown("inbox")
             return
-        if shortcut_id == SHORTCUT_ID_CHAT_BROWSER:
-            await self.open_control_plane_ui("/ui#/chat")
-            return
-        if shortcut_id == SHORTCUT_ID_BOARD:
-            await self.open_control_plane_ui("/ui#/board")
+        if shortcut_id == SHORTCUT_ID_CONSOLE_MODE:
+            await self.toggle_dropdown_half_full()
             return
         if shortcut_id == SHORTCUT_ID_CAPTURE:
             await self.capture_screen()
-            return
-        if shortcut_id == SHORTCUT_ID_SESSIONS:
-            await self.open_control_plane_ui("/ui#/sessions")
             return
         if shortcut_id == SHORTCUT_ID_DICTATION:
             await self.toggle_dictation()
@@ -1158,16 +1338,9 @@ class DesktopBridgeService:
         if dbus_bus is not None and self._enable_dbus_indicator:
             with contextlib.suppress(Exception):
                 await self._dbus_exporter.start(bus=dbus_bus)
-        if dbus_bus is not None and self._enable_tray:
+            self._indicator_state.desktop_dnd = self._presence.dnd
             with contextlib.suppress(Exception):
-                await self._tray.start(
-                    bus=dbus_bus,
-                    match_adder=match_adder,
-                    match_remover=match_remover,
-                )
-            self._tray.update_state(desktop_dnd=self._presence.dnd)
-            with contextlib.suppress(Exception):
-                await self.refresh_tray_from_gateway()
+                await self.refresh_indicator_from_gateway()
         self._dbus_exporter.emit_if_changed(force=True)
         if dbus_bus is not None and self._enable_shortcuts:
             with contextlib.suppress(Exception):
@@ -1351,13 +1524,11 @@ class DesktopBridgeService:
         for nid in list(self._notifications):
             tracked = self._notifications.pop(nid, None)
             if tracked is not None:
-                self._prune_tracked_attachments(tracked)
+                self._prune_tracked_attachments(tracked, force_opened=True)
         self._req_to_nid.clear()
 
         with contextlib.suppress(Exception):
             await self._shortcuts.stop()
-        with contextlib.suppress(Exception):
-            await self._tray.stop()
         with contextlib.suppress(Exception):
             await self._dbus_exporter.stop()
         with contextlib.suppress(Exception):
@@ -1412,12 +1583,13 @@ class DesktopBridgeService:
 
     async def _on_presence_changed(self, snapshot: DesktopPresenceSnapshot) -> None:
         self._presence = snapshot
-        self._tray.update_state(desktop_dnd=snapshot.dnd)
+        self._indicator_state.desktop_dnd = snapshot.dnd
         self._dbus_exporter.emit_if_changed()
         await self._push_presence()
 
     async def _on_mobile_presence_changed(self, snapshot: MobilePresenceSnapshot) -> None:
         self._mobile_presence = snapshot
+        self._dbus_exporter.emit_if_changed()
         await self._push_mobile_presence()
 
     async def sync_mobile_presence(self, *, force_push: bool = False) -> MobilePresenceSnapshot:
@@ -2134,14 +2306,14 @@ class DesktopBridgeService:
             self._req_to_nid[eff_request_id] = nid
         return nid
 
-    async def close_notification(self, notification_id: int) -> bool:
+    async def close_notification(self, notification_id: int, *, force_opened: bool = True) -> bool:
         tracked = self._notifications.pop(notification_id, None)
         if tracked is not None:
             if tracked.request_id and self._req_to_nid.get(tracked.request_id) == notification_id:
                 self._req_to_nid.pop(tracked.request_id, None)
             if tracked.request_id:
                 await self.close_dialog(tracked.request_id)
-            self._prune_tracked_attachments(tracked)
+            self._prune_tracked_attachments(tracked, force_opened=force_opened)
         await self._dbus.close_notification(notification_id)
         return tracked is not None
 
@@ -2152,7 +2324,7 @@ class DesktopBridgeService:
         if nid is not None:
             tracked = self._notifications.pop(nid, None)
             if tracked is not None:
-                self._prune_tracked_attachments(tracked)
+                self._prune_tracked_attachments(tracked, force_opened=True)
             await self._dbus.close_notification(nid)
             closed = True
         return closed
@@ -2276,12 +2448,13 @@ class DesktopBridgeService:
                     f"/v1/informs/{inform_id}/read",
                     {"read_channel": "desktop"},
                 )
-            await self.close_notification(notification_id)
+            await self.close_notification(notification_id, force_opened=False)
             return
 
         if action_key == "default":
             if tracked is None:
                 return
+            opened_any = False
             if tracked.local_attachments:
                 target_id = (
                     tracked.preview_attachment_id
@@ -2294,13 +2467,13 @@ class DesktopBridgeService:
                 local_path = tracked.local_attachments[target_id]
                 if local_path.is_file():
                     tracked.opened_attachment_paths.add(local_path)
-                    await self._open_local_file(local_path)
+                    opened_any = await self._open_local_file(local_path)
             if tracked.kind == "inform" and tracked.request_id:
                 await self._gateway_post(
                     f"/v1/informs/{tracked.request_id}/read",
                     {"read_channel": "desktop"},
                 )
-                await self.close_notification(notification_id)
+                await self.close_notification(notification_id, force_opened=not opened_any)
             return
 
         if action_key.startswith("pick:"):
@@ -2342,18 +2515,28 @@ class DesktopBridgeService:
             spec.setdefault("request_id", req_id)
             self._spawn_dialog_task(req_id, spec)
 
-    async def _call_dropdown(self, method: str, focus_target: str = "") -> dict[str, Any]:
+    async def _call_dropdown(
+        self,
+        method: str,
+        focus_target: str = "",
+        *,
+        geometry_mode: str = "",
+    ) -> dict[str, Any]:
         """Invoke ``org.mypai.Dropdown`` over session D-Bus (or injected test hook)."""
         if self._dropdown_caller is not None:
-            return await self._dropdown_caller(method, focus_target)
+            arg = geometry_mode if method == "SetGeometryMode" else focus_target
+            return await self._dropdown_caller(method, arg)
         dbus_bus = getattr(self._dbus, "bus", None)
         if dbus_bus is not None and hasattr(dbus_bus, "call"):
             ok, detail = await send_dbus_command(
                 method,
                 focus_target=focus_target,
+                geometry_mode=geometry_mode,
                 bus=dbus_bus,
             )
             if ok:
+                if method in ("ToggleHalfFull", "SetGeometryMode"):
+                    return {"ok": True, "method": method, "mode": str(detail)}
                 return {"ok": True, "method": method, "visible": bool(detail)}
             log.debug(
                 "%s.%s over session D-Bus failed (%s); falling back to browser",
@@ -2364,9 +2547,13 @@ class DesktopBridgeService:
         # Fallback if preloaded dropdown daemon is not running
         if method == "Hide":
             return {"ok": True, "method": method, "visible": False}
+        if method in ("ToggleHalfFull", "SetGeometryMode"):
+            return await self.open_control_plane_ui("/ui#/chat")
         route = "/ui#/chat"
         if method == "Show" and focus_target == "inbox":
             route = "/ui#/chat?focus=inbox"
+        elif method == "Show" and focus_target in ("host", "board", "sessions", "bio"):
+            route = f"/ui#/{focus_target}"
         elif method == "ShowWishModal":
             route = "/ui#/chat?modal=wish"
         elif method == "ShowVoiceLive":
@@ -2376,6 +2563,15 @@ class DesktopBridgeService:
     async def toggle_dropdown(self) -> dict[str, Any]:
         """Toggle the preloaded GNOME Quake dropdown (``org.mypai.Dropdown.Toggle``)."""
         return await self._call_dropdown("Toggle")
+
+    async def toggle_dropdown_half_full(self) -> dict[str, Any]:
+        """Toggle the Quake Console between Half-GUI (50%) and Full-GUI (100%)."""
+        return await self._call_dropdown("ToggleHalfFull")
+
+    async def set_dropdown_geometry_mode(self, mode: str) -> dict[str, Any]:
+        """Set the Quake Console geometry mode to ``'half'`` or ``'full'``."""
+        norm = normalize_geometry_mode(mode)
+        return await self._call_dropdown("SetGeometryMode", geometry_mode=norm)
 
     async def show_dropdown(self, focus_target: str = "") -> dict[str, Any]:
         """Show the preloaded GNOME Quake dropdown focused on *focus_target*."""
@@ -2721,7 +2917,7 @@ class DesktopBridgeService:
             return
         if tracked.request_id and self._req_to_nid.get(tracked.request_id) == notification_id:
             self._req_to_nid.pop(tracked.request_id, None)
-        self._prune_tracked_attachments(tracked)
+        self._prune_tracked_attachments(tracked, force_opened=True)
         # reason == 2 -> explicitly dismissed by user without clicking an action
         if (
             reason == 2
@@ -2925,6 +3121,46 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
 
     async def get_inference_host(_request: Request) -> JSONResponse:
         return JSONResponse(await asyncio.to_thread(collect_inference_host))
+
+    async def get_host_metrics(_request: Request) -> JSONResponse:
+        return JSONResponse(await asyncio.to_thread(collect_host_metrics))
+
+    async def post_indicator(request: Request) -> JSONResponse:
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
+        kwargs: dict[str, Any] = {}
+        for int_key in (
+            "attention_count",
+            "urgent_count",
+            "ap_count",
+            "ak_count",
+            "in_count",
+            "active_agents",
+        ):
+            val = body.get(int_key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                kwargs[int_key] = val
+        raw_tps = body.get("tok_per_sec")
+        if isinstance(raw_tps, (int, float)) and not isinstance(raw_tps, bool):
+            kwargs["tok_per_sec"] = float(raw_tps)
+        if isinstance(body.get("working"), bool):
+            kwargs["working"] = body["working"]
+        raw_rm = body.get("routing_mode")
+        if isinstance(raw_rm, str) and raw_rm.strip().lower() in (
+            "auto",
+            "desktop",
+            "mobile",
+            "dnd",
+        ):
+            kwargs["routing_mode"] = raw_rm.strip().lower()
+        raw_pc = body.get("preferred_channel")
+        if isinstance(raw_pc, str) and raw_pc.strip():
+            kwargs["preferred_channel"] = raw_pc.strip()
+        state = service.update_indicator_state(**kwargs)
+        return JSONResponse({"ok": True, "led_state": state})
 
     async def get_devices(_request: Request) -> JSONResponse:
         return JSONResponse(await collect_gsconnect_devices())
@@ -3213,6 +3449,8 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/presence/mobile", get_mobile_presence, methods=["GET"]),
         Route("/v1/led-state", get_led_state, methods=["GET"]),
+        Route("/v1/indicator", post_indicator, methods=["POST"]),
+        Route("/v1/host-metrics", get_host_metrics, methods=["GET"]),
         Route("/v1/media/status", get_media_status_route, methods=["GET"]),
         Route("/v1/media/control", post_media_control, methods=["POST"]),
         Route("/v1/media/sound", post_play_sound, methods=["POST"]),
@@ -3262,11 +3500,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     sock_path = Path(args.socket)
-    sock_path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(sock_path.parent, 0o700)
-    if sock_path.exists():
-        sock_path.unlink()
+    sock = bind_unix_socket(sock_path, mode=0o600)
 
     role_token = resolve_desktop_bridge_token()
     sys_ops = SystemOpsManager(
@@ -3286,25 +3520,15 @@ def main(argv: list[str] | None = None) -> int:
     async def _serve() -> None:
         config = uvicorn.Config(
             app,
-            uds=str(sock_path),
             log_level=args.log_level.lower(),
             access_log=False,
         )
         server = uvicorn.Server(config)
-
-        async def _chmod_when_ready() -> None:
-            for _ in range(50):
-                if sock_path.exists():
-                    with contextlib.suppress(OSError):
-                        os.chmod(sock_path, 0o600)
-                    return
-                await asyncio.sleep(0.1)
-
-        chmod_task = asyncio.create_task(_chmod_when_ready())
         try:
-            await server.serve()
+            await server.serve(sockets=[sock])
         finally:
-            chmod_task.cancel()
+            with contextlib.suppress(OSError):
+                sock.close()
             with contextlib.suppress(OSError):
                 if sock_path.exists():
                     sock_path.unlink()

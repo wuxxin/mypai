@@ -1,0 +1,143 @@
+.mypai-myinfo-box {
+    spacing: 5px;
+    padding: 0 6px;
+    font-size: 0.85em;
+    font-variant-numeric: tabular-nums;
+}
+
+.mypai-myinfo-icon {
+    icon-size: 13px;
+    color: rgba(203, 213, 225, 0.85);
+}
+
+.mypai-myinfo-label {
+    font-weight: 600;
+    color: rgba(226, 232, 240, 0.92);
+}
+
+.mypai-myinfo-muted {
+    font-weight: 500;
+    color: rgba(148, 163, 184, 0.9);
+}
+
+.mypai-myinfo-sep {
+    color: rgba(148, 163, 184, 0.42);
+    padding: 0 1px;
+}
+
+.mypai-mem-calm {
+    color: #2dd4bf;
+    font-weight: 600;
+}
+
+.mypai-mem-amber {
+    color: #f59e0b;
+    font-weight: 700;
+}
+
+.mypai-mem-rose {
+    color: #fb7185;
+    font-weight: 700;
+    background-color: rgba(244, 63, 94, 0.18);
+    border: 1px solid rgba(244, 63, 94, 0.55);
+    border-radius: 5px;
+    padding: 0 4px;
+}
+
+.mypai-mem-neutral {
+    color: rgba(203, 213, 225, 0.85);
+    font-weight: 600;
+}
+
+.mypai-indicator-box {
+    spacing: 6px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background-color: rgba(15, 23, 42, 0.45);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    font-variant-numeric: tabular-nums;
+}
+
+.mypai-mp-pill {
+    background-color: rgba(56, 189, 248, 0.18);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    border-radius: 999px;
+    padding: 0 6px;
+}
+
+.mypai-mp-label {
+    font-weight: 700;
+    font-size: 0.85em;
+    letter-spacing: 0.03em;
+    color: #e0f2fe;
+}
+
+.mypai-led-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    margin: 0 1px;
+}
+
+.mypai-led-indigo {
+    background-color: #6366f1;
+    box-shadow: 0 0 6px rgba(99, 102, 241, 0.85);
+}
+
+.mypai-led-rose {
+    background-color: #f43f5e;
+    box-shadow: 0 0 6px rgba(244, 63, 94, 0.85);
+}
+
+.mypai-led-amber {
+    background-color: #f59e0b;
+    box-shadow: 0 0 4px rgba(245, 158, 11, 0.7);
+}
+
+.mypai-led-emerald {
+    background-color: #10b981;
+    box-shadow: 0 0 5px rgba(16, 185, 129, 0.75);
+}
+
+.mypai-led-slate,
+.mypai-led-neutral {
+    background-color: rgba(148, 163, 184, 0.55);
+}
+
+.mypai-tok-label {
+    font-size: 0.84em;
+    font-weight: 600;
+    color: #34d399;
+}
+
+.mypai-agents-label {
+    font-size: 0.84em;
+    font-weight: 600;
+    color: #cbd5e1;
+}
+
+.mypai-cluster-sep {
+    color: rgba(148, 163, 184, 0.45);
+}
+
+.mypai-badge-label {
+    font-size: 0.82em;
+    font-weight: 700;
+    padding: 0 5px;
+    border-radius: 5px;
+}
+
+.mypai-ap-badge {
+    color: #fda4af;
+    background-color: rgba(244, 63, 94, 0.16);
+}
+
+.mypai-ak-badge {
+    color: #fcd34d;
+    background-color: rgba(245, 158, 11, 0.16);
+}
+
+.mypai-badge-urgent {
+    color: #fb7185;
+    font-weight: 700;
+}

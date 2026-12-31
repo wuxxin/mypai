@@ -588,10 +588,14 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         assert host_bin not in install_blob, (
             f"Host-only {host_bin} must NOT be installed in sandbox"
         )
-    # GNOME Shell 51 companion extension is deployed strictly on host
-    assert "mypai-dropdown@mypai" in host_install_blob
+    # Unified GNOME Shell 51 extension (mypai@mypai) is deployed & schema-compiled strictly on host
+    assert "mypai@mypai" in host_install_blob
+    assert ".local/share/gnome-shell/extensions/mypai@mypai" in host_install_blob
+    assert "glib-compile-schemas" in host_install_blob
     assert ".local/share/gnome-shell/extensions/mypai-dropdown@mypai" in host_install_blob
+    assert ".local/share/gnome-shell/extensions/mypai@mypai" in host_uninstall_blob
     assert ".local/share/gnome-shell/extensions/mypai-dropdown@mypai" in host_uninstall_blob
+    assert "mypai@mypai" not in install_blob
     assert "mypai-dropdown@mypai" not in install_blob
     assert "chmod 0600" in install_blob and "chmod 0600" in host_install_blob
     for cleanup_name in (

@@ -1348,3 +1348,365 @@ def collect_inference_host(
             marker_dir=marker_dir,
         ),
     }
+
+
+_GIB = 1024**3
+_WHOLE_DISK_RE = re.compile(r"^(?:nvme\d+n\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|mmcblk\d+)$")
+_IGNORED_NET_PREFIXES: tuple[str, ...] = ("lo", "veth", "docker", "br-", "virbr")
+_CPU_HWMON_DRIVERS: frozenset[str] = frozenset({"k10temp", "coretemp", "zenpower", "cpu_thermal"})
+_CPU_STAT_CACHE: dict[str, tuple[int, int]] = {}
+_IO_RATE_CACHE: dict[str, tuple[float, int, int]] = {}
+
+
+def classify_remaining_percent(remaining_pct: float | None) -> str:
+    """Classify inverse remaining-% color ramp: >30% calm, <=30% amber, <=10% rose."""
+    if remaining_pct is None:
+        return "neutral"
+    try:
+        pct = float(remaining_pct)
+    except (TypeError, ValueError):
+        return "neutral"
+    if pct <= 10.0:
+        return "rose"
+    if pct <= 30.0:
+        return "amber"
+    return "calm"
+
+
+def collect_reclaimable_memory(
+    *,
+    proc_root: Path = Path("/proc"),
+    arcstats_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compute host reclaimable-free RAM = ``MemAvailable + max(0, arc_size - arc_c_min)``.
+
+    Fail-soft when ZFS is absent (``zfs_arc_reclaimable_bytes = 0``).
+    """
+    mem_total_bytes = 0
+    mem_available_bytes = 0
+    mem_free_bytes = 0
+    has_available = False
+
+    try:
+        meminfo_text = (proc_root / "meminfo").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        meminfo_text = ""
+
+    for raw_line in meminfo_text.splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        tokens = rest.strip().split()
+        if not tokens or not tokens[0].isdigit():
+            continue
+        val_bytes = int(tokens[0]) * 1024
+        if key == "MemTotal":
+            mem_total_bytes = val_bytes
+        elif key == "MemAvailable":
+            mem_available_bytes = val_bytes
+            has_available = True
+        elif key == "MemFree":
+            mem_free_bytes = val_bytes
+
+    if not has_available:
+        mem_available_bytes = mem_free_bytes
+
+    eff_arcstats = (
+        arcstats_path
+        if arcstats_path is not None
+        else proc_root / "spl" / "kstat" / "zfs" / "arcstats"
+    )
+    zfs_present = False
+    arc_size_bytes = 0
+    arc_c_min_bytes = 0
+    try:
+        arc_text = eff_arcstats.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        arc_text = ""
+
+    for raw_line in arc_text.splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) < 3 or not parts[2].isdigit():
+            continue
+        if parts[0] == "size":
+            arc_size_bytes = int(parts[2])
+            zfs_present = True
+        elif parts[0] == "c_min":
+            arc_c_min_bytes = int(parts[2])
+
+    zfs_reclaimable_bytes = max(0, arc_size_bytes - arc_c_min_bytes) if zfs_present else 0
+    raw_free = mem_available_bytes + zfs_reclaimable_bytes
+    reclaimable_free_bytes = min(mem_total_bytes, raw_free) if mem_total_bytes > 0 else raw_free
+    remaining_pct = (
+        round((reclaimable_free_bytes / mem_total_bytes) * 100.0, 1)
+        if mem_total_bytes > 0
+        else None
+    )
+
+    return {
+        "total_bytes": mem_total_bytes,
+        "available_bytes": mem_available_bytes,
+        "zfs_present": zfs_present,
+        "zfs_arc_size_bytes": arc_size_bytes,
+        "zfs_arc_c_min_bytes": arc_c_min_bytes,
+        "zfs_arc_reclaimable_bytes": zfs_reclaimable_bytes,
+        "reclaimable_free_bytes": reclaimable_free_bytes,
+        "reclaimable_free_gib": round(reclaimable_free_bytes / _GIB, 2),
+        "total_gib": round(mem_total_bytes / _GIB, 2),
+        "remaining_pct": remaining_pct,
+        "color_class": classify_remaining_percent(remaining_pct),
+    }
+
+
+def _read_cpu_temp_celsius(hwmon_root: Path = Path("/sys/class/hwmon")) -> float | None:
+    if not hwmon_root.is_dir():
+        return None
+    try:
+        hdirs = sorted(hwmon_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+
+    for hdir in hdirs:
+        if not hdir.is_dir():
+            continue
+        drv = (_read_sysfs_text(hdir / "name") or "").lower()
+        if drv not in _CPU_HWMON_DRIVERS:
+            continue
+        fallback: float | None = None
+        try:
+            entries = sorted(hdir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            m = _TEMP_LABEL_RE.match(entry.name)
+            if not m:
+                continue
+            label = (_read_sysfs_text(entry) or "").lower()
+            raw = _read_sysfs_int(hdir / f"temp{m.group(1)}_input")
+            if raw is None:
+                continue
+            deg = round(raw / 1000.0, 1)
+            if label in ("tctl", "tdie", "package id 0"):
+                return deg
+            if fallback is None:
+                fallback = deg
+        if fallback is not None:
+            return fallback
+        raw_t1 = _read_sysfs_int(hdir / "temp1_input")
+        if raw_t1 is not None:
+            return round(raw_t1 / 1000.0, 1)
+    return None
+
+
+def collect_cpu_metrics(
+    *,
+    proc_root: Path = Path("/proc"),
+    hwmon_root: Path = Path("/sys/class/hwmon"),
+    sample_cache: dict[str, tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+    """Read host CPU% from ``/proc/stat`` deltas and CPU package temperature from hwmon."""
+    cache = _CPU_STAT_CACHE if sample_cache is None else sample_cache
+    cpu_percent: float | None = None
+    try:
+        stat_text = (proc_root / "stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        stat_text = ""
+
+    for line in stat_text.splitlines():
+        if not line.startswith("cpu "):
+            continue
+        parts = line.split()[1:]
+        if len(parts) >= 4 and all(p.isdigit() for p in parts[:4]):
+            vals = [int(p) for p in parts if p.isdigit()]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            key = str(proc_root)
+            prev = cache.get(key)
+            cache[key] = (total, idle)
+            if prev is not None:
+                d_total = total - prev[0]
+                d_idle = max(0, idle - prev[1])
+                if d_total > 0:
+                    busy = max(0, min(d_total, d_total - d_idle))
+                    cpu_percent = round((busy / d_total) * 100.0, 1)
+                else:
+                    cpu_percent = 0.0
+        break
+
+    return {
+        "cpu_percent": cpu_percent,
+        "temp_c": _read_cpu_temp_celsius(hwmon_root),
+    }
+
+
+def collect_gpu_remaining_metrics(
+    *,
+    drm_root: Path = Path("/sys/class/drm"),
+    gpus: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute iGPU & dGPU remaining GiB, remaining %, and inverse color ramp class."""
+    gpu_list = collect_gpu_telemetry(drm_root=drm_root) if gpus is None else gpus
+    by_role: dict[str, dict[str, Any] | None] = {"igpu": None, "dgpu": None}
+    entries: list[dict[str, Any]] = []
+
+    for g in gpu_list:
+        role = str(g.get("role") or "dgpu")
+        vram_total = g.get("vram_total_bytes")
+        vram_used = g.get("vram_used_bytes")
+        gtt_total = g.get("gtt_total_bytes")
+        gtt_used = g.get("gtt_used_bytes")
+
+        use_vram = isinstance(vram_total, int) and vram_total > 0 and isinstance(vram_used, int)
+        total_b = vram_total if use_vram else gtt_total
+        used_b = vram_used if use_vram else gtt_used
+
+        remaining_bytes: int | None = None
+        remaining_gib: float | None = None
+        total_gib: float | None = None
+        remaining_pct: float | None = None
+        if isinstance(total_b, int) and total_b > 0 and isinstance(used_b, int) and used_b >= 0:
+            remaining_bytes = max(0, total_b - used_b)
+            remaining_gib = round(remaining_bytes / _GIB, 2)
+            total_gib = round(total_b / _GIB, 2)
+            remaining_pct = round((remaining_bytes / total_b) * 100.0, 1)
+
+        temp_c = g.get("temp_edge_c")
+        if temp_c is None:
+            temp_c = g.get("temp_junction_c")
+
+        item = {
+            "card": g.get("card"),
+            "name": g.get("name"),
+            "role": role,
+            "busy_percent": g.get("gpu_busy_percent"),
+            "temp_c": temp_c,
+            "total_bytes": total_b,
+            "used_bytes": used_b,
+            "remaining_bytes": remaining_bytes,
+            "remaining_gib": remaining_gib,
+            "total_gib": total_gib,
+            "remaining_pct": remaining_pct,
+            "color_class": classify_remaining_percent(remaining_pct),
+        }
+        entries.append(item)
+        if role in by_role and by_role[role] is None:
+            by_role[role] = item
+
+    return {
+        "igpu": by_role["igpu"],
+        "dgpu": by_role["dgpu"],
+        "gpus": entries,
+    }
+
+
+def collect_net_disk_rates(
+    *,
+    proc_root: Path = Path("/proc"),
+    now: float | None = None,
+    sample_cache: dict[str, tuple[float, int, int]] | None = None,
+) -> dict[str, Any]:
+    """Compute host network RX/TX and whole-disk Read/Write throughput (bytes/sec)."""
+    cache = _IO_RATE_CACHE if sample_cache is None else sample_cache
+    ts = time.monotonic() if now is None else float(now)
+
+    net_rx = 0
+    net_tx = 0
+    try:
+        net_text = (proc_root / "net" / "dev").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        net_text = ""
+
+    for raw_line in net_text.splitlines():
+        if ":" not in raw_line:
+            continue
+        iface, rest = raw_line.split(":", 1)
+        iface = iface.strip()
+        if not iface or any(iface == p or iface.startswith(p) for p in _IGNORED_NET_PREFIXES):
+            continue
+        fields = rest.split()
+        if len(fields) >= 9 and fields[0].isdigit() and fields[8].isdigit():
+            net_rx += int(fields[0])
+            net_tx += int(fields[8])
+
+    disk_read = 0
+    disk_write = 0
+    try:
+        disk_text = (proc_root / "diskstats").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        disk_text = ""
+
+    for raw_line in disk_text.splitlines():
+        fields = raw_line.split()
+        if len(fields) < 10:
+            continue
+        if not _WHOLE_DISK_RE.match(fields[2]):
+            continue
+        if fields[5].isdigit() and fields[9].isdigit():
+            disk_read += int(fields[5]) * 512
+            disk_write += int(fields[9]) * 512
+
+    net_key = f"net:{proc_root}"
+    disk_key = f"disk:{proc_root}"
+
+    net_rx_bps = 0.0
+    net_tx_bps = 0.0
+    prev_net = cache.get(net_key)
+    cache[net_key] = (ts, net_rx, net_tx)
+    if prev_net is not None:
+        dt = ts - prev_net[0]
+        if dt > 0.0:
+            net_rx_bps = round(max(0, net_rx - prev_net[1]) / dt, 1)
+            net_tx_bps = round(max(0, net_tx - prev_net[2]) / dt, 1)
+
+    disk_read_bps = 0.0
+    disk_write_bps = 0.0
+    prev_disk = cache.get(disk_key)
+    cache[disk_key] = (ts, disk_read, disk_write)
+    if prev_disk is not None:
+        dt = ts - prev_disk[0]
+        if dt > 0.0:
+            disk_read_bps = round(max(0, disk_read - prev_disk[1]) / dt, 1)
+            disk_write_bps = round(max(0, disk_write - prev_disk[2]) / dt, 1)
+
+    return {
+        "net_rx_bytes": net_rx,
+        "net_tx_bytes": net_tx,
+        "net_rx_bps": net_rx_bps,
+        "net_tx_bps": net_tx_bps,
+        "disk_read_bytes": disk_read,
+        "disk_write_bytes": disk_write,
+        "disk_read_bps": disk_read_bps,
+        "disk_write_bps": disk_write_bps,
+    }
+
+
+def collect_host_metrics(
+    *,
+    proc_root: Path = Path("/proc"),
+    drm_root: Path = Path("/sys/class/drm"),
+    hwmon_root: Path = Path("/sys/class/hwmon"),
+    arcstats_path: Path | None = None,
+    now: float | None = None,
+    cpu_sample_cache: dict[str, tuple[int, int]] | None = None,
+    io_sample_cache: dict[str, tuple[float, int, int]] | None = None,
+) -> dict[str, Any]:
+    """Assemble strictly non-PII numeric host hardware telemetry (RAM+ZFS ARC, CPU, iGPU/dGPU, Net/Disk)."""
+    cpu = collect_cpu_metrics(
+        proc_root=proc_root,
+        hwmon_root=hwmon_root,
+        sample_cache=cpu_sample_cache,
+    )
+    ram = collect_reclaimable_memory(proc_root=proc_root, arcstats_path=arcstats_path)
+    gpu_rem = collect_gpu_remaining_metrics(drm_root=drm_root)
+    io = collect_net_disk_rates(proc_root=proc_root, now=now, sample_cache=io_sample_cache)
+    return {
+        "ok": True,
+        "collected_at": _iso_now(),
+        "cpu": cpu,
+        "ram": ram,
+        "igpu": gpu_rem["igpu"],
+        "dgpu": gpu_rem["dgpu"],
+        "gpus": gpu_rem["gpus"],
+        "io": io,
+    }

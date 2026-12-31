@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <enum id="org.gnome.shell.extensions.mypai.PanelPosition">
+    <value nick="left" value="0"/>
+    <value nick="center" value="1"/>
+    <value nick="right" value="2"/>
+  </enum>
+
+  <enum id="org.gnome.shell.extensions.mypai.ConsoleMode">
+    <value nick="half" value="0"/>
+    <value nick="full" value="1"/>
+  </enum>
+
+  <schema id="org.gnome.shell.extensions.mypai" path="/org/gnome/shell/extensions/mypai/">
+    <key name="show-myinfo" type="b">
+      <default>true</default>
+      <summary>Show hardware telemetry strip (myinfo)</summary>
+      <description>Display compact CPU, reclaimable-free RAM, iGPU/dGPU remaining GiB, temperatures, and optional Net/Disk rates in the GNOME top bar while unlocked.</description>
+    </key>
+
+    <key name="myinfo-position" enum="org.gnome.shell.extensions.mypai.PanelPosition">
+      <default>'left'</default>
+      <summary>Top-bar position for myinfo strip</summary>
+      <description>GNOME panel box (left, center, or right) where the myinfo hardware telemetry strip is placed.</description>
+    </key>
+
+    <key name="show-net-disk" type="b">
+      <default>true</default>
+      <summary>Show Net and Disk rates in myinfo</summary>
+      <description>Append compact monochrome Net ▼/▲ and Disk ▼/▲ throughput indicators to the myinfo strip.</description>
+    </key>
+
+    <key name="hide-activities-button" type="b">
+      <default>true</default>
+      <summary>Hide GNOME Overview / Activities button</summary>
+      <description>Cleanly hide the top-left GNOME Activities indicator while enabled and restore it when toggled off or when the extension is disabled.</description>
+    </key>
+
+    <key name="mypai-position" enum="org.gnome.shell.extensions.mypai.PanelPosition">
+      <default>'right'</default>
+      <summary>Top-bar position for MyPAI agent status cluster</summary>
+      <description>GNOME panel box (left, center, or right) where the MyPAI LED, tok/s, active agents, and AP/AK badge cluster is placed.</description>
+    </key>
+
+    <key name="default-console-mode" enum="org.gnome.shell.extensions.mypai.ConsoleMode">
+      <default>'half'</default>
+      <summary>Default Quake Console geometry mode</summary>
+      <description>Initial geometry mode for the MyPAI Quake Console: half (50% right-docked) or full (100% monitor width).</description>
+    </key>
+
+    <key name="myinfo-refresh-seconds" type="i">
+      <range min="1" max="30"/>
+      <default>2</default>
+      <summary>Hardware telemetry refresh interval in seconds</summary>
+      <description>Active-only kernel sysfs/proc sampling interval while show-myinfo is enabled and the session is unlocked.</description>
+    </key>
+
+    <key name="keybinding-console-toggle" type="as">
+      <default>['&lt;Super&gt;greater', '&lt;Super&gt;&lt;Shift&gt;less']</default>
+      <summary>Central MyPAI Quake Console toggle shortcut</summary>
+      <description>Locked German ISO QWERTZ central key (Super+Shift+&lt;) toggling the MyPAI Quake Console.</description>
+    </key>
+
+    <key name="keybinding-inbox-dropdown" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;a']</default>
+      <summary>Open Quake Console focused on Attention Inbox</summary>
+      <description>Locked global shortcut (Super+Shift+A) opening the Quake Console on the Attention Inbox.</description>
+    </key>
+
+    <key name="keybinding-console-half-full" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;y']</default>
+      <summary>Toggle Half (50%) and Full (100%) Console mode</summary>
+      <description>Locked global shortcut (Super+Shift+Y) toggling right-docked Half-GUI and Full-GUI console geometry.</description>
+    </key>
+
+    <key name="keybinding-capture-screen" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;s']</default>
+      <summary>Interactive screen capture shortcut</summary>
+      <description>Locked global shortcut (Super+Shift+S) triggering interactive mypai-capture.</description>
+    </key>
+
+    <key name="keybinding-dictation" type="as">
+      <default>['&lt;Control&gt;&lt;Alt&gt;space']</default>
+      <summary>Voice 1: Dictate, Clean and Paste shortcut</summary>
+      <description>Locked global shortcut (Ctrl+Alt+Space) toggling host dictation.</description>
+    </key>
+
+    <key name="keybinding-voice-note" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;e']</default>
+      <summary>Voice 2: Quick Voice Note shortcut</summary>
+      <description>Locked global shortcut (Super+Shift+E) toggling quick voice note capture.</description>
+    </key>
+
+    <key name="keybinding-voice-live" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;c']</default>
+      <summary>Voice 3: Live Voice / Audio Dock shortcut</summary>
+      <description>Locked global shortcut (Super+Shift+C) opening the Live Voice / Audio Dock.</description>
+    </key>
+  </schema>
+</schemalist>

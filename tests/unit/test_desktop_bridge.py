@@ -1771,10 +1771,10 @@ async def test_desktop_bridge_phase18_security_no_socket_dictation_and_local_wir
     assert res_ui["ok"] is True
     assert ("/v1/ui/tickets", {"next": "/ui#/board"}, "Bearer host-cb-tok") in recorded
 
-    # Routing mode switch uses host-only callback.token and updates tray state
+    # Routing mode switch uses host-only callback.token and updates indicator state
     await svc.set_routing_mode("mobile")
     assert ("/v1/presence/routing", {"mode": "mobile"}, "Bearer host-cb-tok") in recorded
-    assert svc.tray.state.routing_mode == "mobile"
+    assert svc.indicator_state.routing_mode == "mobile"
 
     # Local shortcut activation toggles dictation directly (never via HTTP socket)
     await svc.handle_shortcut_activated("mypai-dictation")
@@ -1911,7 +1911,6 @@ async def test_desktop_bridge_dbus_indicator_export_non_pii_and_zero_attention_r
         dropdown_caller=_fake_dd,
         http_client=gw_client,
         attachments_dir=tmp_path / "att",
-        enable_tray=False,
         enable_shortcuts=False,
         presence_refresh_interval_seconds=0.0,
     )
@@ -1921,7 +1920,7 @@ async def test_desktop_bridge_dbus_indicator_export_non_pii_and_zero_attention_r
     assert BRIDGE_DBUS_NAME in export_bus.requested_names
     iface = export_bus.exported[BRIDGE_DBUS_PATH]
 
-    await svc.refresh_tray_from_gateway()
+    await svc.refresh_indicator_from_gateway()
     # Properties reflect exact non-PII counts & Rose urgent priority
     assert iface.ApCount == 2
     assert iface.AkCount == 1
@@ -1938,7 +1937,9 @@ async def test_desktop_bridge_dbus_indicator_export_non_pii_and_zero_attention_r
 
     # Emerald when working and no pending/urgent/mic
     svc.set_mic_recording_mode("idle")
-    svc.tray.update_state(attention_count=0, urgent_count=0, ap_count=0, ak_count=0, in_count=0)
+    svc.update_indicator_state(
+        attention_count=0, urgent_count=0, ap_count=0, ak_count=0, in_count=0
+    )
     svc.set_working_state(True)
     assert iface.LedColor == "emerald"
     assert iface.Working is True
