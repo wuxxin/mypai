@@ -1,10 +1,12 @@
 /* Unified MyPAI GNOME Shell 51 Extension Stylesheet */
 
+#panel .panel-button.mypai-myinfo-button,
 .mypai-myinfo-button {
-    -natural-hpadding: 4px;
-    -minimum-hpadding: 2px;
+    -natural-hpadding: 2px;
+    -minimum-hpadding: 0px;
     padding-left: 0px;
     padding-right: 4px;
+    margin-left: 0px;
 }
 
 .mypai-myinfo-box {
