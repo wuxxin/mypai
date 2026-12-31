@@ -241,10 +241,21 @@ assert.equal('secret_title' in clean, false);
 assert.equal('token' in clean, false);
 assert.equal('caller_name' in clean, false);
 
-// 7. Fixed-width non-jittering myinfo formatters (exact gnome-extension-myinfo widths)
-for (const pct of [null, 0, 5, 14, 99, 120]) {
-    assert.equal(formatFixedPercent(pct).length, 3, `pct ${pct} must be 3 chars`);
+// 7. Fixed-width non-jittering myinfo formatters (exact gnome-extension-myinfo widths, clamped <= 99%)
+for (const pct of [null, 0, 5, 14, 99, 100, 120]) {
+    const out = formatFixedPercent(pct);
+    assert.equal(out.length, 3, `pct ${pct} must be 3 chars`);
+    assert.ok(!out.includes('100'), `pct ${pct} must never display 100%`);
 }
+assert.equal(formatFixedPercent(100), '99%');
+assert.equal(formatFixedPercent(99.6), '99%');
+
+const statPrev = parseProcStatCpu('cpu  100 0 0 900 0 0 0 0\\ncpu0 50 0 0 450 0 0 0 0\\ncpu1 50 0 0 450 0 0 0 0\\n');
+const statCurr = parseProcStatCpu('cpu  200 0 0 1000 0 0 0 0\\ncpu0 150 0 0 450 0 0 0 0\\ncpu1 50 0 0 550 0 0 0 0\\n');
+const cpuStats = computeCpuDeltaStats(statPrev, statCurr);
+assert.equal(cpuStats.totalPercent, 50);
+assert.equal(cpuStats.maxCorePercent, 99);
+
 for (const tc of [null, 0, 9, 32, 99, 110]) {
     assert.equal(formatFixedTemp(tc).length, 3, `temp ${tc} must be 3 chars`);
 }
@@ -256,17 +267,18 @@ for (const bps of [null, 0, 100, 3200, 74000, 5.5 * 1024 * 1024, 500 * 1024 * 10
 }
 const mk = buildMyInfoMarkup({
     cpuPercent: 5,
+    cpuMaxCorePercent: 14,
     cpuTempC: 45,
     ram: ramWithZfs,
-    igpu: {busyPercent: 11, tempC: 32, remainingBytes: 7.2 * GIB, colorClass: 'amber'},
+    igpu: {busyPercent: 100, tempC: 32, remainingBytes: 7.2 * GIB, colorClass: 'amber'},
     dgpu: {busyPercent: 0, tempC: 38, remainingBytes: 600 * 1024 * 1024, colorClass: 'rose'},
     netRxBps: 3200,
     netTxBps: 74000,
     diskReadBps: 70000,
     diskWriteBps: 5.5 * 1024 * 1024,
 });
-assert.ok(mk.cpuMarkup.includes(' 5% /  32g | 45°'));
-assert.ok(mk.igpuMarkup.includes('11%') && mk.igpuMarkup.includes('#f97316'));
+assert.ok(mk.cpuMarkup.includes(' 5% / 14% |  32g | 45°'));
+assert.ok(mk.igpuMarkup.includes('99%') && !mk.igpuMarkup.includes('100%') && mk.igpuMarkup.includes('#f97316'));
 assert.ok(mk.dgpuMarkup.includes(' 0%') && mk.dgpuMarkup.includes('600m') && mk.dgpuMarkup.includes('#ef4444'));
 assert.ok(mk.netMarkup.includes('#22c55e'));
 assert.ok(mk.diskMarkup.includes('#3b82f6') && mk.diskMarkup.includes('#22c55e'));

@@ -303,28 +303,62 @@ function computeGpuRemaining(usedBytes, totalBytes) {
 }
 
 function parseProcStatCpu(text) {
+    let agg = null;
+    const cores = {};
     for (const rawLine of String(text ?? '').split('\n')) {
-        if (!rawLine.startsWith('cpu '))
+        const m = /^(cpu\d*)\s+(.+)$/.exec(rawLine.trim());
+        if (!m)
             continue;
-        const parts = rawLine.trim().split(/\s+/).slice(1).map(Number);
+        const key = m[1];
+        const parts = m[2].trim().split(/\s+/).map(Number);
         if (parts.length < 4 || parts.some(n => !Number.isFinite(n)))
-            return null;
+            continue;
         const idle = (parts[3] || 0) + (parts[4] || 0);
         const total = parts.reduce((acc, n) => acc + n, 0);
-        return {total, idle};
+        if (key === 'cpu')
+            agg = {total, idle};
+        else
+            cores[key] = {total, idle};
     }
-    return null;
+    if (!agg)
+        return null;
+    return {...agg, cores};
 }
 
-function computeCpuDeltaPercent(prev, curr) {
-    if (!prev || !curr)
+function _deltaBusyPercent(prevSample, currSample) {
+    if (!prevSample || !currSample)
         return null;
-    const dTotal = curr.total - prev.total;
-    const dIdle = curr.idle - prev.idle;
+    const dTotal = currSample.total - prevSample.total;
+    const dIdle = currSample.idle - prevSample.idle;
     if (dTotal <= 0)
         return 0;
     const busy = Math.max(0, Math.min(dTotal, dTotal - Math.max(0, dIdle)));
-    return Math.round((busy / dTotal) * 100);
+    return Math.min(99, Math.round((busy / dTotal) * 100));
+}
+
+function computeCpuDeltaPercent(prev, curr) {
+    return _deltaBusyPercent(prev, curr);
+}
+
+function computeCpuDeltaStats(prev, curr) {
+    const totalPercent = _deltaBusyPercent(prev, curr);
+    if (totalPercent === null)
+        return {totalPercent: null, maxCorePercent: null};
+    const prevCores = prev?.cores ?? {};
+    const currCores = curr?.cores ?? {};
+    let maxCore = null;
+    for (const [coreKey, currCore] of Object.entries(currCores)) {
+        const prevCore = prevCores[coreKey];
+        if (!prevCore)
+            continue;
+        const pct = _deltaBusyPercent(prevCore, currCore);
+        if (pct !== null && (maxCore === null || pct > maxCore))
+            maxCore = pct;
+    }
+    return {
+        totalPercent,
+        maxCorePercent: maxCore !== null ? Math.min(99, maxCore) : totalPercent,
+    };
 }
 
 function parseProcNetDev(text) {
@@ -487,13 +521,15 @@ function colorizeSpeedUnit(text) {
 
 function buildMyInfoMarkup(metrics) {
     const cpuPct = metrics?.cpuPercent ?? null;
+    const cpuMaxPct = metrics?.cpuMaxCorePercent ?? cpuPct;
     const cpuStr = colorizeUtil(cpuPct, formatFixedPercent(cpuPct), 80, 95);
+    const cpuMaxStr = colorizeUtil(cpuMaxPct, formatFixedPercent(cpuMaxPct), 80, 95);
     const ram = metrics?.ram ?? {};
     const ramBytes = ram.freeBytes !== undefined ? ram.freeBytes : (ram.freeGib !== undefined ? ram.freeGib * GIB : null);
     const ramStr = colorizeRemainingMem(ram.colorClass ?? 'neutral', formatFixedMemBytes(ramBytes));
     const cpuTempC = metrics?.cpuTempC ?? null;
     const cpuTempStr = colorizeTemp(cpuTempC, formatFixedTemp(cpuTempC), 60, 90);
-    const cpuMarkup = `<span face="monospace">${cpuStr} / ${ramStr} | ${cpuTempStr}</span>`;
+    const cpuMarkup = `<span face="monospace">${cpuStr} / ${cpuMaxStr} | ${ramStr} | ${cpuTempStr}</span>`;
 
     const igpu = metrics?.igpu ?? null;
     const igpuMarkup = igpu
@@ -852,7 +888,7 @@ class MyInfoTopBarIndicator extends PanelMenu.Button {
             style_class: 'mypai-myinfo-label',
             y_align: Clutter.ActorAlign.CENTER,
         });
-        setLabelMarkup(this._cpuLabel, '<span face="monospace"> 0% /  ??g | ??°</span>');
+        setLabelMarkup(this._cpuLabel, '<span face="monospace"> 0% /  0% |  ??g | ??°</span>');
         box.add_child(this._cpuIcon);
         box.add_child(this._cpuLabel);
 
@@ -1491,7 +1527,8 @@ export default class MyPaiExtension extends Extension {
         const dtSec = this._prevSampleMs > 0 ? Math.max(0.2, (nowMs - this._prevSampleMs) / 1000) : 0;
 
         const currCpu = parseProcStatCpu(readTextFileSync('/proc/stat'));
-        const cpuPercent = computeCpuDeltaPercent(this._prevCpu, currCpu);
+        const {totalPercent: cpuPercent, maxCorePercent: cpuMaxCorePercent} =
+            computeCpuDeltaStats(this._prevCpu, currCpu);
         this._prevCpu = currCpu;
 
         const ram = computeReclaimableRam(
@@ -1528,6 +1565,7 @@ export default class MyPaiExtension extends Extension {
 
         this._myinfoIndicator.applyMetrics({
             cpuPercent,
+            cpuMaxCorePercent,
             cpuTempC,
             ram,
             igpu: gpus.igpu,
