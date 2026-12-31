@@ -20,7 +20,7 @@ from starlette.routing import Route
 
 from mypai.defaults import default_web_dist_dir
 from mypai.gateway.attachments import is_inline_safe_mime
-from mypai.gateway.biofeedback import spawn_biofeedback_checkin
+from mypai.gateway.biofeedback import BioFeedbackSnapshotReader, spawn_biofeedback_checkin
 from mypai.gateway.board_schemas import (
     BoardCardCreateRequest,
     BoardCardPatchRequest,
@@ -38,6 +38,7 @@ from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 from mypai.gateway.routes.principal_io import build_attention_queue, read_approval_plan
 from mypai.gateway.rpc_session_base import redact_trace_preview
 from mypai.gateway.schemas import (
+    BioFeedbackLogRequest,
     BioFeedbackUiSnapshotResponse,
     DeviceActionRequest,
     DeviceActionResponse,
@@ -274,6 +275,65 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             )
         return JSONResponse(
             payload.model_dump(mode="json"),
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_biofeedback_log(request: Request) -> Response:
+        """Cookie + CSRF-protected 0-LLM BioFeedback & Bodyscale write to ``body.jsonl``."""
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        if not ctx.config.biofeedback.enabled:
+            return JSONResponse(
+                {"ok": False, "error": "Bio-Feedback is disabled in gateway config"},
+                status_code=503,
+                headers=NO_STORE_HEADERS,
+            )
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS
+            )
+        try:
+            req = BioFeedbackLogRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS
+            )
+        reader = _resolve_biofeedback_reader(request)
+        if reader is None or not hasattr(reader, "log_entry"):
+            reader = BioFeedbackSnapshotReader(ctx.config.biofeedback)
+        try:
+            entry, snapshot = reader.log_entry(req)
+        except PermissionError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=403, headers=NO_STORE_HEADERS
+            )
+        except OSError as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"Failed to write biofeedback log: {exc}"},
+                status_code=500,
+                headers=NO_STORE_HEADERS,
+            )
+        if ctx.presence is not None:
+            ctx.presence.record_interaction("desktop")
+        ctx.event_bus.publish(
+            "biofeedback",
+            {"action": "logged", "date": entry.get("date"), "kind": entry.get("kind")},
+        )
+        await ctx.log_ui_mutation(
+            "biofeedback_log",
+            f"logged 0-LLM biofeedback ({entry.get('kind')}) to body.jsonl",
+            {"date": entry.get("date"), "kind": entry.get("kind"), "source": entry.get("source")},
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "entry": entry,
+                "snapshot": snapshot.model_dump(mode="json"),
+            },
+            status_code=201,
             headers=NO_STORE_HEADERS,
         )
 
@@ -2324,6 +2384,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/attention", ui_attention, methods=["GET"]),
         Route("/ui/pim", ui_pim, methods=["GET"]),
         Route("/ui/biofeedback", ui_biofeedback, methods=["GET"]),
+        Route("/ui/biofeedback/log", ui_biofeedback_log, methods=["POST"]),
         Route("/ui/biofeedback/checkin", ui_biofeedback_checkin, methods=["POST"]),
         Route("/ui/capture", ui_capture, methods=["POST"]),
         Route("/ui/devices/{device_id}/action", ui_device_action, methods=["POST"]),

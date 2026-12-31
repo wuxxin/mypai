@@ -42,6 +42,7 @@ from mypai.gateway.chat_memory import (
 )
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.gateway.delivery import promote_signal_progress_bubble
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
 from mypai.gateway.rpc_session_base import (
@@ -235,9 +236,13 @@ class PrincipalChatController(BaseRpcSession):
         self._typing_sent: bool = False
         self._progress_task: asyncio.Task[None] | None = None
         self._signal_progress_ts: int | None = None
-        self._signal_progress_delay_seconds: float = 5.0
+        self._signal_progress_delay_seconds: float = 3.0
+        self._signal_thinking_delay_seconds: float = 8.0
+        self._signal_progress_edit_throttle_seconds: float = 2.0
         self._signal_progress_last_edit_mono: float = 0.0
-        self._signal_progress_tool: str = ""
+        self._signal_progress_had_tool: bool = False
+        self._signal_progress_tool_line: str = ""
+        self._signal_progress_last_text: str = ""
 
         self._turn_assistant_text: str = ""
         self._turn_thinking_chars: int = 0
@@ -610,8 +615,10 @@ class PrincipalChatController(BaseRpcSession):
                     }
                 )
                 if self._active_source_channel == "signal":
-                    self._signal_progress_tool = tool_name
-                    self._maybe_update_signal_progress(tool_name)
+                    self._signal_progress_had_tool = True
+                    line = self._format_signal_tool_progress(tool_name, frame.get("args"))
+                    self._signal_progress_tool_line = line
+                    self._maybe_update_signal_progress(line)
             return
 
         if ftype == "tool_execution_update":
@@ -714,23 +721,48 @@ class PrincipalChatController(BaseRpcSession):
                     }
                 )
 
-    def _maybe_update_signal_progress(self, tool_name: str) -> None:
-        """Throttle in-place edits of the single ``⏳ Working`` progress message on Signal."""
+    @staticmethod
+    def _format_signal_tool_progress(tool_name: str, args: Any) -> str:
+        """Build a concise, redacted ``⏳ <tool>: <target>`` line for Signal in-place edits."""
+        short_tool = tool_name.split("__")[-1].strip()[:32] or "tool"
+        target = ""
+        if isinstance(args, dict):
+            for key in ("command", "cmd", "path", "file_path", "pattern", "query", "url", "target"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    target = " ".join(val.strip().split())
+                    break
+        if not target:
+            preview = format_tool_args_preview(args)
+            if preview:
+                target = " ".join(preview.strip().split())
+        if target:
+            target = redact_trace_preview(target)[:56].strip()
+        if target:
+            return f"⏳ {short_tool}: {target}"
+        return f"⏳ {short_tool}"
+
+    def _maybe_update_signal_progress(self, progress_text: str) -> None:
+        """Throttle in-place edits (>= 2.0s) of the single ``⏳`` progress bubble on Signal."""
         ts = self._signal_progress_ts
         if ts is None or self._turn_notified:
             return
+        if progress_text == self._signal_progress_last_text:
+            return
         now_m = time.monotonic()
-        if (now_m - self._signal_progress_last_edit_mono) < 2.0:
+        throttle = max(0.0, float(self._signal_progress_edit_throttle_seconds))
+        if (now_m - self._signal_progress_last_edit_mono) < throttle:
             return
         self._signal_progress_last_edit_mono = now_m
-        short_tool = tool_name.split("__")[-1][:40]
+        self._signal_progress_last_text = progress_text
 
         async def _edit() -> None:
             try:
                 await self._channel.send_message(
-                    f"⏳ Working… (`{short_tool}`)",
+                    progress_text,
                     edit_timestamp=ts,
                     text_mode="styled",
+                    no_urgent=True,
                 )
             except Exception:
                 log.debug("Signal progress edit failed (non-fatal)", exc_info=True)
@@ -742,46 +774,82 @@ class PrincipalChatController(BaseRpcSession):
         self._typing_active = True
         self._typing_sent = False
         self._signal_progress_ts = None
-        self._signal_progress_tool = ""
+        self._signal_progress_had_tool = False
+        self._signal_progress_tool_line = ""
+        self._signal_progress_last_text = ""
         self._signal_progress_last_edit_mono = 0.0
-        initial_delay = max(0.0, float(self._cfg.chat_typing_delay_seconds))
+
+        # 0ms: send native Signal typing indicator immediately (zero artificial delay).
+        try:
+            await self._channel.send_typing(active=True)
+            self._typing_sent = True
+        except Exception:
+            pass
 
         async def _loop() -> None:
-            if initial_delay > 0.0:
-                await asyncio.sleep(initial_delay)
+            interval = max(1.0, float(self._cfg.chat_typing_interval_seconds))
             while True:
+                await asyncio.sleep(interval)
                 try:
                     await self._channel.send_typing(active=True)
                     self._typing_sent = True
                 except Exception:
                     pass
-                await asyncio.sleep(max(1.0, self._cfg.chat_typing_interval_seconds))
 
         async def _progress_timer() -> None:
-            delay = max(0.05, float(self._signal_progress_delay_seconds))
-            await asyncio.sleep(delay)
+            progress_delay = max(0.01, float(self._signal_progress_delay_seconds))
+            thinking_delay = max(progress_delay, float(self._signal_thinking_delay_seconds))
+
+            # t = 3.0s: send single minimal editable ⏳ bubble (no "Working…" clutter).
+            await asyncio.sleep(progress_delay)
             if (
                 not self._typing_active
                 or self._turn_notified
                 or self._signal_progress_ts is not None
             ):
                 return
-            tool_note = (
-                f" (`{self._signal_progress_tool.split('__')[-1][:40]}`)"
-                if self._signal_progress_tool
-                else ""
+            initial_text = (
+                self._signal_progress_tool_line
+                if (self._signal_progress_had_tool and self._signal_progress_tool_line)
+                else "⏳"
             )
             try:
                 res = await self._channel.send_message(
-                    f"⏳ Working…{tool_note}",
+                    initial_text,
                     text_mode="styled",
                     no_urgent=True,
                 )
                 if res.sent_ts is not None and self._typing_active:
                     self._signal_progress_ts = res.sent_ts
                     self._signal_progress_last_edit_mono = time.monotonic()
+                    self._signal_progress_last_text = initial_text
             except Exception:
-                log.debug("Signal progress banner send failed (non-fatal)", exc_info=True)
+                log.debug("Signal progress bubble send failed (non-fatal)", exc_info=True)
+                return
+
+            # t = 8.0s: if extended reasoning without any tool call, edit in-place -> ⏳ Thinking…
+            rem_thinking = max(0.0, thinking_delay - progress_delay)
+            if rem_thinking > 0.0:
+                await asyncio.sleep(rem_thinking)
+            if (
+                not self._typing_active
+                or self._turn_notified
+                or self._signal_progress_had_tool
+                or self._signal_progress_ts is None
+            ):
+                return
+            thinking_text = "⏳ Thinking…"
+            try:
+                await self._channel.send_message(
+                    thinking_text,
+                    edit_timestamp=self._signal_progress_ts,
+                    text_mode="styled",
+                    no_urgent=True,
+                )
+                self._signal_progress_last_edit_mono = time.monotonic()
+                self._signal_progress_last_text = thinking_text
+            except Exception:
+                log.debug("Signal thinking progress edit failed (non-fatal)", exc_info=True)
 
         self._typing_task = asyncio.create_task(_loop(), name=f"{self._spec.name}-typing")
         self._progress_task = asyncio.create_task(
@@ -1311,20 +1379,12 @@ class PrincipalChatController(BaseRpcSession):
             )
             prog_ts = self.pop_signal_progress_ts()
             try:
-                use_edit = (
-                    prog_ts is not None and len(signal_text) <= self._cfg.outbound_chunk_chars
-                )
-                if prog_ts is not None and not use_edit:
-                    rm_fn = getattr(self._channel, "remote_delete", None)
-                    if callable(rm_fn):
-                        try:
-                            await rm_fn(prog_ts)
-                        except Exception:
-                            pass
-                send_res = await self._channel.send_message(
+                send_res = await promote_signal_progress_bubble(
+                    self._channel,
                     signal_text,
-                    edit_timestamp=prog_ts if use_edit else None,
+                    progress_ts=prog_ts,
                     text_mode="styled",
+                    max_edit_chars=self._cfg.outbound_chunk_chars,
                 )
                 if (
                     send_res.sent_ts is not None

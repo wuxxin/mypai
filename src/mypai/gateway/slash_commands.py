@@ -29,7 +29,10 @@ from mypai.gateway.approvals import (
     format_approval_outcome,
 )
 from mypai.gateway.biofeedback import (
+    BioFeedbackSnapshotReader,
     build_biofeedback_checkin_surface,
+    format_bio_log_confirmation,
+    parse_bio_shorthand,
     resolve_biofeedback_tool_path,
     spawn_biofeedback_checkin,
 )
@@ -109,10 +112,17 @@ SLASH_COMMANDS: list[SlashCommandSpec] = [
         category="general",
     ),
     SlashCommandSpec(
+        name="/hotkeys",
+        aliases=["/keys"],
+        usage="/hotkeys [filter]",
+        summary="Show concise German QWERTZ global & WebUI keymap summary (opens searchable Hotkeys modal in WebUI)",
+        category="general",
+    ),
+    SlashCommandSpec(
         name="/bio",
         aliases=[],
-        usage="/bio",
-        summary="Trigger an on-demand (Bio)-Feedback check-in (AK- A2UI form)",
+        usage="/bio [+2 b1 neck note | weight 78.4 fat 14.2 muscle 61.5]",
+        summary="0-LLM BioFeedback & Bodyscale logger (shorthand -> body.jsonl; no args -> Signal poll / check-in)",
         category="general",
     ),
     SlashCommandSpec(
@@ -188,8 +198,8 @@ SLASH_COMMANDS: list[SlashCommandSpec] = [
     SlashCommandSpec(
         name="/board",
         aliases=[],
-        usage="/board [list|add|promote|ok|ship|changes|merge|park|resume ...]",
-        summary="Inspect or manage Work Board cards",
+        usage="/board [list|add|promote|ok|ship|changes|merge|verify|park|resume ...]",
+        summary="Inspect or manage Work Board cards (including /board verify [card_id])",
         category="board",
     ),
     SlashCommandSpec(
@@ -1734,16 +1744,183 @@ async def _cmd_wish(env: SlashCommandEnv, *, invoked_as: str, raw_args: str) -> 
     )
 
 
-async def _cmd_bio(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandResult:
+_HOTKEYS_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "Global Desktop (German ISO QWERTZ)",
+        (
+            ("Super+Shift+< (>)", "Toggle Quake Console (last state)"),
+            ("Super+Shift+A", "Open Quake Console -> Attention Inbox"),
+            ("Super+Shift+Y", "Toggle Half (50%) <-> Full (100%) Console"),
+            ("Super+Shift+S", "Interactive Screen Capture (mypai-capture)"),
+            ("Ctrl+Alt+Space", "Voice 1: Dictate, Clean & Paste"),
+            ("Super+Shift+E", "Voice 2: Quick Voice Note"),
+            ("Super+Shift+C", "Voice 3: Live Voice / Audio Dock"),
+        ),
+    ),
+    (
+        "2D Spatial Console & Navigation",
+        (
+            (
+                "Alt+Shift+W/S (or ↑/↓)",
+                "Slide vertical rows (Sessions / Chat / Board / PIM+Bio / Host)",
+            ),
+            ("Alt+Shift+A/D (or ←/→)", "Slide horizontal depth / focus pane"),
+            ("Alt+Shift+1..5", "Direct row jump (1=Sessions 2=Chat 3=Board 4=PIM+Bio 5=Host)"),
+            ("Alt+Shift+F (or f)", "Toggle Half (50%) <-> Full (100%) layout"),
+            ("Alt+Shift+H", "Toggle Focus Halo highlight"),
+            ("Tab", "Switch Left <-> Right pane focus"),
+            ("? or /hotkeys", "Open searchable Hotkeys & Usage modal"),
+            ("/", "Focus search input"),
+            ("i", "Focus chat composer"),
+            ("Esc", "Layered close modal / step back / retract console"),
+        ),
+    ),
+    (
+        "Cards, Attention & Bio Actions",
+        (
+            ("↑/↓ · w/s · j/k", "Move Focus Halo across items"),
+            (
+                "1–5 (or 1–6 in #/bio)",
+                "Remembered sub-tabs, Ask options, or 1-keystroke Mind ±3 ramp",
+            ),
+            ("a", "Unified Approve / Promote / Ship"),
+            ("x", "Deny / Dismiss"),
+            ("e", "Open Detail / Edit"),
+            ("d", "Discuss in Chat"),
+            ("v / Shift+V", "Verify Still Applicable (card / Verify All)"),
+            ("m", "Merge duplicate card"),
+            ("p", "Park / Resume card"),
+            ("r", "Replan (Fresh vs. Extend on Branch)"),
+        ),
+    ),
+)
+
+
+def _cmd_hotkeys(env: SlashCommandEnv, *, invoked_as: str, raw_args: str) -> SlashCommandResult:
+    query = raw_args.strip().lower()
+    lines = ["⌨️ **MyPAI Keymap (German ISO QWERTZ)**"]
+    matched_count = 0
+    for group_title, bindings in _HOTKEYS_GROUPS:
+        group_lines: list[str] = []
+        for chord, desc in bindings:
+            if query and query not in chord.lower() and query not in desc.lower():
+                continue
+            group_lines.append(f"• `{chord}` — {desc}")
+            matched_count += 1
+        if group_lines:
+            lines.append(f"\n**{group_title}**")
+            lines.extend(group_lines)
+    if matched_count == 0:
+        lines.append(f"\n_No shortcuts matching `{query}` — run `/hotkeys` for the full list._")
+    else:
+        lines.append(
+            "\n*Tip: press `?` anywhere in WebUI/Console to open the searchable Hotkeys modal.*"
+        )
+    return SlashCommandResult(
+        ok=True,
+        command="/hotkeys",
+        invoked_as=invoked_as,
+        args=raw_args.strip(),
+        category="general",
+        surface=env.surface,
+        reply="\n".join(lines),
+        data={
+            "ui_action": "open_hotkeys_modal",
+            "query": query,
+            "matched": matched_count,
+        },
+    )
+
+
+async def _cmd_bio(
+    env: SlashCommandEnv,
+    *,
+    invoked_as: str,
+    raw_args: str = "",
+) -> SlashCommandResult:
     if env.config is not None and not env.config.biofeedback.enabled:
         return SlashCommandResult(
             ok=False,
             command="/bio",
             invoked_as=invoked_as,
-            args="",
+            args=raw_args.strip(),
             category="general",
             surface=env.surface,
             reply="⚠️ **(Bio)-Feedback** is disabled in `gateway.yml`.",
+        )
+
+    cleaned_args = raw_args.strip()
+    if cleaned_args:
+        # Decoupled 0-LLM shorthand & bodyscale logger -> $LIFEOS_CWD/USER/STATE/body.jsonl
+        try:
+            req = parse_bio_shorthand(cleaned_args, source=env.source_channel)
+        except ValueError as exc:
+            return SlashCommandResult(
+                ok=False,
+                command="/bio",
+                invoked_as=invoked_as,
+                args=cleaned_args,
+                category="general",
+                surface=env.surface,
+                reply=(
+                    f"⚠️ **Invalid `/bio` shorthand** · {exc}\n"
+                    "Examples: `/bio +2 b1 neck slept well` or "
+                    "`/bio weight 78.4 fat 14.2 muscle 61.5`"
+                ),
+            )
+
+        reader = env.biofeedback
+        if reader is None or not hasattr(reader, "log_entry"):
+            if env.config is not None:
+                reader = BioFeedbackSnapshotReader(env.config.biofeedback)
+            else:
+                reader = BioFeedbackSnapshotReader()
+        try:
+            entry, _snapshot = reader.log_entry(req)
+        except (PermissionError, OSError) as exc:
+            return SlashCommandResult(
+                ok=False,
+                command="/bio",
+                invoked_as=invoked_as,
+                args=cleaned_args,
+                category="general",
+                surface=env.surface,
+                reply=f"❌ **Could not save `/bio` entry** · {exc}",
+            )
+
+        confirm = format_bio_log_confirmation(entry)
+        await env.log_event(
+            f"Principal logged 0-LLM /bio ({entry.get('kind')}) on {env.surface}",
+            payload={"date": entry.get("date"), "kind": entry.get("kind")},
+        )
+        env.publish_bus(
+            "biofeedback",
+            {"action": "logged", "date": entry.get("date"), "kind": entry.get("kind")},
+        )
+        return SlashCommandResult(
+            ok=True,
+            command="/bio",
+            invoked_as=invoked_as,
+            args=cleaned_args,
+            category="general",
+            surface=env.surface,
+            reply=confirm,
+            data={"mode": "direct_log", "entry": entry},
+        )
+
+    # 0-arg `/bio` on Signal -> native 1-tap Signal Poll card (Mind ±3, Body 0-5) with 0 LLM calls
+    if env.surface == "signal":
+        await env.log_event("Principal triggered 0-LLM Signal /bio 1-tap poll")
+        return SlashCommandResult(
+            ok=True,
+            command="/bio",
+            invoked_as=invoked_as,
+            args="",
+            category="general",
+            surface=env.surface,
+            reply="",
+            suppress_signal_reply=True,
+            data={"mode": "signal_bio_polls"},
         )
 
     state_dir = (
@@ -1778,7 +1955,7 @@ async def _cmd_bio(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandResu
             urgency="normal",
             ui_surface=surface,
             metadata={"kind": "biofeedback_checkin", "source": env.surface},
-            deliver=(env.surface == "signal"),
+            deliver=False,
         )
         badge = short_handle(str(ask["id"]))
         await env.log_event(f"Principal ran `/bio` -> opened check-in form {badge}")
@@ -1789,7 +1966,7 @@ async def _cmd_bio(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandResu
             args="",
             category="general",
             surface=env.surface,
-            reply=f"🩺 **(Bio)-Feedback check-in opened** · `{badge}` — open the form or swipe-reply to log Mind & Body.",
+            reply=f"🩺 **(Bio)-Feedback check-in opened** · `{badge}` — open `#/bio` or use `/bio +2 b1 neck <note>`.",
             data={"mode": "ask_form", "ask_id": str(ask["id"]), "short_id": badge},
         )
 
@@ -1800,7 +1977,7 @@ async def _cmd_bio(env: SlashCommandEnv, *, invoked_as: str) -> SlashCommandResu
         args="",
         category="general",
         surface=env.surface,
-        reply="⚠️ **(Bio)-Feedback** check-in unavailable (neither BioFeedback.ts nor AskService configured).",
+        reply="⚠️ **(Bio)-Feedback** check-in unavailable — try `/bio +2 b1 neck <note>`.",
     )
 
 
@@ -2376,7 +2553,9 @@ async def _cmd_board(
             for c in active[:6]:
                 scope_tag = c.get("privacy_scope", "private_required")
                 lines.append(f"  • `{c['short_id']}` [{scope_tag}] `{c['status']}` — {c['title']}")
-        lines.append("*Commands: `/board add|promote|ok|ship|changes|merge|park|resume ...`*")
+        lines.append(
+            "*Commands: `/board add|promote|ok|ship|changes|merge|verify|park|resume ...`*"
+        )
         msg = "\n".join(lines)
         actor_label = "Principal" if env.principal_verified else "API caller"
         await env.log_event(
@@ -2575,6 +2754,66 @@ async def _cmd_board(
             )
             msg = f"🅿️ **Parked** · `{card['short_id']}` {card['title']} (`{reason_raw}`)"
 
+        elif sub == "verify":
+            if target_id:
+                verify_res = await board.verify_card_applicable(target_id, actor=board_actor)
+                v_card = verify_res.get("card") or {}
+                v_app = verify_res.get("applicability") or {}
+                v_outcome = str(verify_res.get("outcome") or "kept_valid")
+                v_status = str(v_app.get("status") or "valid")
+                v_conf = str(v_app.get("confidence") or "high")
+                v_reason = str(v_app.get("reasoning") or "").strip()[:180]
+                v_short = str(
+                    v_card.get("short_id") or short_handle(str(v_card.get("id") or target_id))
+                )
+                msg = (
+                    f"🔎 **Verified** · `{v_short}` → `{v_outcome}` "
+                    f"(`{v_status}` / `{v_conf}`)" + (f" — {v_reason}" if v_reason else "")
+                )
+                await env.log_event(f"Principal ran `{text}` -> {msg}")
+                return SlashCommandResult(
+                    ok=True,
+                    command="/board",
+                    invoked_as=invoked_as,
+                    args=raw_args,
+                    category="board",
+                    surface=env.surface,
+                    reply=msg,
+                    data={
+                        "card_id": v_card.get("id"),
+                        "short_id": v_short,
+                        "outcome": v_outcome,
+                        "applicability": v_app,
+                    },
+                )
+            verify_all = await board.verify_all_cards(actor=board_actor)
+            counts_map = verify_all.get("counts") or {}
+            total_checked = int(
+                verify_all.get("checked") or verify_all.get("total") or sum(counts_map.values())
+            )
+            valid_n = int(counts_map.get("kept_valid", 0)) + int(
+                counts_map.get("skipped_precheck_unchanged", 0)
+            )
+            rewritten_n = int(counts_map.get("auto_rewritten_partial", 0))
+            archived_n = int(counts_map.get("auto_archived_obsolete", 0))
+            parked_n = int(counts_map.get("parked_needs_principal", 0))
+            msg = (
+                f"🔎 **Verified {total_checked} card(s)** · "
+                f"valid: {valid_n} · rewritten: {rewritten_n} · "
+                f"archived: {archived_n} · parked: {parked_n}"
+            )
+            await env.log_event(f"Principal ran `{text}` -> {msg}")
+            return SlashCommandResult(
+                ok=True,
+                command="/board",
+                invoked_as=invoked_as,
+                args=raw_args,
+                category="board",
+                surface=env.surface,
+                reply=msg,
+                data=dict(verify_all),
+            )
+
         elif sub == "resume":
             if not target_id:
                 return SlashCommandResult(
@@ -2597,7 +2836,7 @@ async def _cmd_board(
                 args=raw_args,
                 category="board",
                 surface=env.surface,
-                reply="⚠️ **Usage** · `/board [list|add|promote|ok|ship|changes|merge|park|resume] ...`",
+                reply="⚠️ **Usage** · `/board [list|add|promote|ok|ship|changes|merge|verify|park|resume] ...`",
             )
     except BoardError as exc:
         return SlashCommandResult(
@@ -2706,12 +2945,14 @@ async def execute_slash_command(
             )
     if cmd == "/help":
         return _cmd_help(env, invoked_as=invoked, arg1=arg1)
+    if cmd == "/hotkeys":
+        return _cmd_hotkeys(env, invoked_as=invoked, raw_args=raw_args)
     if cmd == "/status":
         return await _cmd_status(env, invoked_as=invoked)
     if cmd == "/wish":
         return await _cmd_wish(env, invoked_as=invoked, raw_args=raw_args)
     if cmd == "/bio":
-        return await _cmd_bio(env, invoked_as=invoked)
+        return await _cmd_bio(env, invoked_as=invoked, raw_args=raw_args)
     if cmd == "/friction":
         return await _cmd_friction(env, invoked_as=invoked, arg1=arg1)
     if cmd == "/askme":
@@ -2794,6 +3035,14 @@ async def handle_slash_command(
         )
         return result
 
+    if (
+        isinstance(result.data, dict)
+        and result.data.get("mode") == "signal_bio_polls"
+        and hasattr(router, "send_bio_polls")
+    ):
+        await router.send_bio_polls()
+        return result
+
     if result.reply and not result.suppress_signal_reply:
         send_res = await router._channel.send_message(result.reply, text_mode="styled")
         stepper_kind = result.data.get("stepper") if isinstance(result.data, dict) else None
@@ -2824,4 +3073,7 @@ async def handle_slash_command(
                     queue=list(result.data["queue"]),
                     current_ts=send_res.sent_ts,
                 )
+            persist_stepper = getattr(router, "persist_active_stepper", None)
+            if callable(persist_stepper):
+                await persist_stepper()
     return result

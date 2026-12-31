@@ -11,6 +11,8 @@ import httpx
 
 from mypai.defaults import DEFAULT_RETRY_BACKOFFS
 from mypai.gateway.backends import WorkflowTrigger
+from mypai.gateway.channels.base import ChannelAdapter, OutboundResult
+from mypai.gateway.channels.signal import SIGNAL_EDIT_MAX_CHARS, chunk_message
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.presence import PrincipalPresenceState
@@ -236,6 +238,80 @@ async def close_desktop_for_entity(
             )
 
 
+async def promote_signal_progress_bubble(
+    channel: ChannelAdapter,
+    text: str,
+    *,
+    progress_ts: int | None = None,
+    text_mode: str = "styled",
+    no_urgent: bool = False,
+    max_edit_chars: int = SIGNAL_EDIT_MAX_CHARS,
+) -> OutboundResult:
+    """Single gateway helper to promote a Signal ``⏳`` progress bubble into the final reply.
+
+    Delegates to ``SignalChannel.promote_progress_bubble`` when implemented on *channel*, and
+    runs identical 0-delete in-place edit / 3500-char chunked follow-up logic for stub channels.
+    """
+    promote_fn = getattr(channel, "promote_progress_bubble", None)
+    if callable(promote_fn):
+        return await promote_fn(
+            text,
+            progress_ts=progress_ts,
+            text_mode=text_mode,
+            no_urgent=no_urgent,
+            max_edit_chars=max_edit_chars,
+        )
+
+    clean_text = text.strip()
+    if not clean_text:
+        if progress_ts is not None:
+            rm_fn = getattr(channel, "remote_delete", None)
+            if callable(rm_fn):
+                try:
+                    await rm_fn(progress_ts)
+                except Exception:
+                    pass
+        return OutboundResult(channel=getattr(channel, "name", "signal"), sent_ts=None, chunks=0)
+
+    if progress_ts is None:
+        return await channel.send_message(
+            clean_text,
+            text_mode=text_mode,
+            no_urgent=no_urgent,
+        )
+
+    eff_limit = max(200, min(int(max_edit_chars), SIGNAL_EDIT_MAX_CHARS))
+    if len(clean_text) <= eff_limit:
+        return await channel.send_message(
+            clean_text,
+            edit_timestamp=progress_ts,
+            text_mode=text_mode,
+            no_urgent=no_urgent,
+        )
+
+    parts = chunk_message(clean_text, eff_limit)
+    first_res = await channel.send_message(
+        parts[0],
+        edit_timestamp=progress_ts,
+        text_mode=text_mode,
+        no_urgent=no_urgent,
+    )
+    last_ts = first_res.sent_ts
+    for extra in parts[1:]:
+        extra_res = await channel.send_message(
+            extra,
+            text_mode=text_mode,
+            no_urgent=no_urgent,
+        )
+        if extra_res.sent_ts is not None:
+            last_ts = extra_res.sent_ts
+    return OutboundResult(
+        channel=getattr(channel, "name", "signal"),
+        sent_ts=first_res.sent_ts if first_res.sent_ts is not None else last_ts,
+        chunks=len(parts),
+    )
+
+
 def publish_event_safe(
     event_bus: UiEventBus | None,
     topic: str,
@@ -255,6 +331,7 @@ __all__ = [
     "deliver_callback_with_retry",
     "deliver_with_desktop_fallback",
     "format_resolved_via",
+    "promote_signal_progress_bubble",
     "publish_event_safe",
     "should_fallback_to_messenger",
     "surface_from_resolved_by",

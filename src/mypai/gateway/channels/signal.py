@@ -39,6 +39,9 @@ SIGNAL_POLL_MAX_OPTION_UTF16 = 100
 SIGNAL_POLL_MIN_OPTIONS = 2
 SIGNAL_POLL_MAX_OPTIONS = 10
 
+# Signal edit-in-place limit (Seam 6: edit directly onto ⏳ bubble up to 3500 chars; chunk beyond).
+SIGNAL_EDIT_MAX_CHARS = 3500
+
 
 def _utf16_len(text: str) -> int:
     """Return exact UTF-16 code-unit length (handling multi-byte UTF-8 and surrogate pairs)."""
@@ -499,7 +502,18 @@ def parse_signal_envelope(
                 )
         return None
 
+    edit_target_ts: int | None = None
     data_msg = envelope.get("dataMessage")
+
+    # Inbound editMessage envelope (direct or inside syncMessage.sentMessage addressed to self)
+    raw_edit = envelope.get("editMessage")
+    if not isinstance(data_msg, dict) and isinstance(raw_edit, dict):
+        inner = raw_edit.get("dataMessage")
+        raw_target = raw_edit.get("targetSentTimestamp")
+        if isinstance(inner, dict) and raw_target is not None:
+            data_msg = inner
+            edit_target_ts = int(raw_target)
+
     if not isinstance(data_msg, dict):
         sync = envelope.get("syncMessage")
         if isinstance(sync, dict):
@@ -533,7 +547,14 @@ def parse_signal_envelope(
                 dest_uuid = str(sent.get("destinationUuid") or "").strip()
                 if dest_uuid.lower() != owner_uuid.lower():
                     return None
-                data_msg = sent
+                sent_edit = sent.get("editMessage")
+                if isinstance(sent_edit, dict) and isinstance(sent_edit.get("dataMessage"), dict):
+                    raw_target = sent_edit.get("targetSentTimestamp")
+                    if raw_target is not None:
+                        edit_target_ts = int(raw_target)
+                        data_msg = sent_edit["dataMessage"]
+                if not isinstance(data_msg, dict):
+                    data_msg = sent
             else:
                 return None
         else:
@@ -548,6 +569,23 @@ def parse_signal_envelope(
         return None
 
     if own_sent_timestamps and envelope_ts in own_sent_timestamps:
+        return None
+
+    # Remote delete event (dataMessage.remoteDelete)
+    remote_del = data_msg.get("remoteDelete")
+    if isinstance(remote_del, dict):
+        raw_del_ts = remote_del.get("timestamp") or remote_del.get("targetSentTimestamp")
+        if raw_del_ts is not None and (
+            isinstance(raw_del_ts, int) or (isinstance(raw_del_ts, str) and raw_del_ts.isdigit())
+        ):
+            return InboundEvent(
+                channel="signal",
+                sender_id=source_uuid,
+                envelope_ts=envelope_ts,
+                event_kind="remote_delete",
+                delete_target_ts=int(raw_del_ts),
+                is_unidentified_sender=is_unidentified_sender,
+            )
         return None
 
     # Reaction event
@@ -636,7 +674,10 @@ def parse_signal_envelope(
     if not text and not attachments:
         return None
 
-    event_kind = "attachment" if (attachments and not text) else "message"
+    if edit_target_ts is not None:
+        event_kind = "edit_message"
+    else:
+        event_kind = "attachment" if (attachments and not text) else "message"
     return InboundEvent(
         channel="signal",
         sender_id=source_uuid,
@@ -645,6 +686,7 @@ def parse_signal_envelope(
         text=text,
         quote_target_ts=quote_target_ts,
         quote_text=quote_text,
+        edit_target_ts=edit_target_ts,
         attachments=attachments,
         previews=previews,
         mentions=mentions,
@@ -979,6 +1021,75 @@ class SignalChannel:
             await self._rpc_call("sendPollTerminate", params, timeout=15.0)
         except Exception:
             log.warning("Failed to terminate Signal poll ts=%s", poll_ts, exc_info=True)
+
+    async def promote_progress_bubble(
+        self,
+        text: str,
+        *,
+        progress_ts: int | None = None,
+        text_mode: str = "styled",
+        no_urgent: bool = False,
+        max_edit_chars: int | None = None,
+    ) -> OutboundResult:
+        """Canonical Signal progress-bubble promotion: edit ``⏳`` in-place (0 deleted) or chunk beyond 3500 chars.
+
+        - If *text* is empty and *progress_ts* is set, deletes the orphaned placeholder bubble.
+        - If *progress_ts* is set and ``len(text) <= edit_limit`` (default ``3500``), edits the
+          existing ``⏳`` bubble directly in-place with zero remote deletes.
+        - If *progress_ts* is set and ``len(text) > edit_limit``, chunks with ``chunk_message``:
+          edits chunk 1 directly onto ``progress_ts`` (0 deleted) and sends chunks 2..N sequentially.
+        - If *progress_ts* is ``None``, sends normally via ``send_message``.
+        """
+        clean_text = text.strip()
+        if not clean_text:
+            if progress_ts is not None:
+                await self.remote_delete(progress_ts)
+            return OutboundResult(channel=self.name, sent_ts=None, chunks=0)
+
+        if progress_ts is None:
+            return await self.send_message(
+                clean_text,
+                text_mode=text_mode,
+                no_urgent=no_urgent,
+            )
+
+        cfg_limit = int(getattr(self._cfg, "outbound_chunk_chars", SIGNAL_EDIT_MAX_CHARS))
+        eff_limit = min(
+            int(max_edit_chars) if max_edit_chars is not None else SIGNAL_EDIT_MAX_CHARS,
+            SIGNAL_EDIT_MAX_CHARS,
+            cfg_limit if cfg_limit > 0 else SIGNAL_EDIT_MAX_CHARS,
+        )
+        eff_limit = max(200, eff_limit)
+
+        if len(clean_text) <= eff_limit:
+            return await self.send_message(
+                clean_text,
+                edit_timestamp=progress_ts,
+                text_mode=text_mode,
+                no_urgent=no_urgent,
+            )
+
+        parts = chunk_message(clean_text, eff_limit)
+        first_res = await self.send_message(
+            parts[0],
+            edit_timestamp=progress_ts,
+            text_mode=text_mode,
+            no_urgent=no_urgent,
+        )
+        last_ts = first_res.sent_ts
+        for extra in parts[1:]:
+            extra_res = await self.send_message(
+                extra,
+                text_mode=text_mode,
+                no_urgent=no_urgent,
+            )
+            if extra_res.sent_ts is not None:
+                last_ts = extra_res.sent_ts
+        return OutboundResult(
+            channel=self.name,
+            sent_ts=first_res.sent_ts if first_res.sent_ts is not None else last_ts,
+            chunks=len(parts),
+        )
 
     async def remote_delete(self, target_ts: int) -> bool:
         """Delete a previously sent Signal message/poll via JSON-RPC remoteDelete."""

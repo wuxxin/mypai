@@ -16,7 +16,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from mypai.defaults import default_lifeos_cwd
-from mypai.gateway.biofeedback import spawn_biofeedback_checkin
+from mypai.gateway.biofeedback import BioFeedbackSnapshotReader, spawn_biofeedback_checkin
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.schemas import (
@@ -28,6 +28,7 @@ from mypai.gateway.schemas import (
     AttentionItemResponse,
     AttentionQueueResponse,
     AttentionUrgency,
+    BioFeedbackLogRequest,
     BioFeedbackSummaryResponse,
     DesktopDismissedRequest,
     DesktopPresenceUpdateRequest,
@@ -1081,6 +1082,82 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         raw = getattr(request.state, "caller_role", None)
         return str(raw).strip().lower() if isinstance(raw, str) else ""
 
+    async def log_biofeedback(request: Request) -> JSONResponse:
+        """Role-gated 0-LLM BioFeedback & Bodyscale write to ``body.jsonl`` (Bearer parity with ``/ui/biofeedback/log``)."""
+        if _caller_role(request) not in ("admin", "coordinator", "desktop-bridge"):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Bio-Feedback log requires admin, coordinator, or desktop-bridge role token",
+                },
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not ctx.config.biofeedback.enabled:
+            return JSONResponse(
+                {"ok": False, "error": "Bio-Feedback is disabled in gateway config"},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            raw = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"},
+                status_code=422,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not isinstance(raw, dict):
+            return JSONResponse(
+                {"ok": False, "error": "Request body must be a JSON object"},
+                status_code=422,
+                headers={"Cache-Control": "no-store"},
+            )
+        if "source" not in raw:
+            raw = {**raw, "source": "api"}
+        try:
+            req = BioFeedbackLogRequest.model_validate(raw)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)},
+                status_code=422,
+                headers={"Cache-Control": "no-store"},
+            )
+        reader = (
+            ctx.biofeedback
+            or getattr(request.app.state, "biofeedback", None)
+            or ctx.get_biofeedback_reader()
+        )
+        if reader is None or not hasattr(reader, "log_entry"):
+            reader = BioFeedbackSnapshotReader(ctx.config.biofeedback)
+        try:
+            entry, snapshot = reader.log_entry(req)
+        except PermissionError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        except OSError as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"Failed to write biofeedback log: {exc}"},
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+        ctx.event_bus.publish(
+            "biofeedback",
+            {"action": "logged", "date": entry.get("date"), "kind": entry.get("kind")},
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "entry": entry,
+                "snapshot": snapshot.model_dump(mode="json"),
+            },
+            status_code=201,
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def trigger_biofeedback_checkin(request: Request) -> JSONResponse:
         """Role-gated async trigger for local ``BioFeedback.ts checkin`` (spawns with role='limited')."""
         if _caller_role(request) not in ("admin", "coordinator", "desktop-bridge"):
@@ -1261,6 +1338,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/desktop/dismissed", desktop_dismissed, methods=["POST"]),
         Route("/v1/pim/summary", get_pim_summary, methods=["GET"]),
         Route("/v1/biofeedback/summary", get_biofeedback_summary, methods=["GET"]),
+        Route("/v1/biofeedback/log", log_biofeedback, methods=["POST"]),
         Route("/v1/biofeedback/checkin", trigger_biofeedback_checkin, methods=["POST"]),
         Route("/v1/presence", get_presence, methods=["GET"]),
         Route("/v1/presence/desktop", update_desktop_presence, methods=["POST"]),
