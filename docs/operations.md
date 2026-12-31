@@ -1,10 +1,10 @@
 # Operations, Live E2E Battery & Troubleshooting
 
-Operational runbook and cumulative live E2E regression gate (**Milestones 0 → 21**) proving MyPAI end-to-end from the Principal's perspective across **Whole-WebUI 50/50 (`:22085/ui`)**, **GNOME 51 Quake Dropdown (`mypai-dropdown`)**, **Signal Companion**, **`omp` / `lifeos`**, and **Antigravity (`agy`)**. Includes the **PIM Activation & `local-pim doctor` Guide** and common troubleshooting recipes.
+Operational runbook and cumulative live E2E regression gate (**Milestones 0 → 22**) proving MyPAI end-to-end from the Principal's perspective across the **2D Spatial Console & Half/Full Svelte 5 WebUI (`:22085/ui`)**, the **unified `mypai@mypai` GNOME Shell 51 extension & Quake Console (`Super+Shift+<`)**, the **Zero-Wait Signal Companion**, **`omp` `v19.9.1` / `lifeos`**, and **Antigravity (`agy` / `mypai-agy-ops`)**. Includes the **PIM Activation & `local-pim doctor` Guide** and common troubleshooting recipes.
 
 Offline gates run first (`make all && make docs`); this page covers live verification and day-to-day operations.
 
-> **Cumulative regression gate:** Always run the full battery (Parts 0 → 21), not just the area you changed. Ask the Principal to keep a `lifeos` terminal open (Part 3) and be available on Desktop + Signal for Parts 4–21.
+> **Cumulative regression gate:** Always run the full battery (Parts 0 → 22), not just the area you changed. Ask the Principal to keep a `lifeos` terminal open (Part 3) and be available on Desktop + Signal for Parts 4–22.
 
 ---
 
@@ -33,8 +33,8 @@ sequenceDiagram
 
 ## Prerequisites
 
-1. **Stack up:** `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target mypai-desktop-bridge.service mypai-dropdown.service` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-fim.service`, `local-stt.service`, and `local-tts.service`; `Host & Presence` (`Alt+R`) shows all 5 daemon LEDs green.
-2. **GNOME 51 extension & KeePassXC:** `gnome-extensions info mypai-dropdown@mypai` is `ACTIVE`; KeePassXC unlocked and `signal-ctl test` green.
+1. **Stack up:** `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target mypai-agy-ops.service mypai-desktop-bridge.service mypai-dropdown.service` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-fim.service`, `local-stt.service`, and `local-tts.service`; Row 5 (`Host`) shows all 5 daemon LEDs green.
+2. **GNOME 51 extension & KeePassXC:** `gnome-extensions info mypai@mypai` is `ACTIVE`; KeePassXC unlocked and `signal-ctl test` green.
 3. **Antigravity connected:** Started via `antigravity` wrapper (`mypai` sandbox), single `mypai` MCP (`bin/mypai-mcp`) connected with `token:admin` (`35` tools).
 4. **Live peer & desktop:** A terminal `lifeos` (or `omp`) session open; phone with Signal; desktop unlocked.
 
@@ -44,9 +44,9 @@ sequenceDiagram
 
 | Check | Command | Expect |
 | :--- | :--- | :--- |
-| Full CI suite | `make all` | green (`format`, `lint`, `typecheck`, `ts-typecheck`, `web-check`, `web-test`, `test`, `bridge-test`) |
-| Isolated Postgres tests | `make test-pg` (`tools/test-pg.sh`) | green against `mypai_gateway_test` (`001`–`017`) |
-| Docs + Mermaid gate | `make docs` | `mkdocs build --strict` 0 warnings + `tests/test_docs_mermaid.py` green (all active Mermaid blocks `<= 9`) |
+| Full CI suite | `make all` | green (`format`, `lint`, `typecheck`, `ts-typecheck`, `web-check`, `web-test`, `test` via `pytest -n auto` ~10s, `bridge-test`) |
+| Isolated Postgres tests | `make test-pg` (`tools/test-pg.sh`) | green against `mypai_gateway_test` (`001`–`018`) |
+| Docs + Mermaid gate | `make docs` | `mkdocs build --strict` 0 warnings + `tests/test_docs_mermaid.py` green (`<5s`, all active Mermaid blocks `<= 9`) |
 | Sandbox & confinement | `pytest tests/unit/test_sandbox_ctl.py tests/unit/test_sandbox_confinement.py tests/unit/test_sandbox_manifests.py tests/unit/test_local_router.py` | green |
 | Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all **25** valid |
 | LifeOS overlay | `bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check` and `lifeos-overlay.ts --privacy-scan` | `issues=0`, `0 hits` |
@@ -54,7 +54,7 @@ sequenceDiagram
 
 ---
 
-## Cumulative Live E2E Battery (Parts 1 → 21)
+## Cumulative Live E2E Battery (Parts 1 → 22)
 
 ### Part 1: Single Role-Gated `mypai` MCP & `xberg` Extraction
 
@@ -135,11 +135,9 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
     - Request a pre-declared profile (`git-push`, `gh-pr-merge`, or `web-task` from `src/mypai/privileged_profiles.py`) via `POST /v1/privileged/run` or `mypai:privileged_run`.
     - Confirm unknown profiles or raw `kpxc://` URIs are rejected (`400`/`403`), valid requests require `HIGH-RISK` `cc_both` approval with SHA-256 TOCTOU digest verification, execution runs inside a transient `mypai-priv-<uuid>.service` unit (valueless `--setenv=KEY`, `ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`), output scrubs secret values, and zero transient files remain after exit.
 
-4. **GNOME 51 Quake Dropdown (`mypai-dropdown` & `mypai-dropdown@mypai`) & 9-Key QWERTZ Map:**
+4. **Legacy GNOME 51 Quake Check (superseded by Part 22 `mypai@mypai` / `Super+Shift+<`):**
 
-    - Press `Super+Shift+Y` (and click top-bar `MP` icon): confirm `<30 ms` toggle, full-width square-corner geometry flush under the GNOME top bar, ephemeral WebKit cookie auth via `/v1/ui/tickets` (zero Bearer in DOM), loopback-only navigation (`xdg-open` for external links), and loopback-only microphone permission grant.
-    - Verify `mypai-dropdown@mypai` reflects non-PII LED priority (Indigo > Rose > Amber > Emerald > Dim) and numeric counts over `org.mypai.DesktopBridge`.
-    - Verify all 9 left-hand German QWERTZ global shortcuts (`Super+Shift+{Y,A,D,W,S,X,E,C}`, `Ctrl+Alt+Space`), including `Super+Shift+E` voice note auto-popping Quake when routed to `chat`.
+    - Verify `mypai-dropdown.service` authenticates via ephemeral `WebKit.NetworkSession` + `/v1/ui/tickets` (zero Bearer in DOM), loopback-only navigation (`xdg-open` for external links), and loopback-only microphone permission grant.
 
 5. **Whole-WebUI 50/50 Consolidation, Formal Watchdog & 2-Year Weekly Rollups:**
 
@@ -162,6 +160,45 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
     - Validate `board-dedup-triage.yaml` (non-destructive `AK-` merge proposal) and `hillclimb-local.yaml` (`exec-local`, `AP-` winning diff submission), plus `VERIFY_STOP_REASONS` in `verify-{local,cloud}.yaml`.
     - Verify `local-router` `:21080`: `GET /v1/usage/weekly?weeks=12`, `GET /v1/usage/audit?exclude_service=fim&limit=200`, `httpx.TimeoutException` -> `504`, client disconnect -> `499`, saturated `fim` fast-shed -> `429`, Zed `"mode": "subtle"`, and `review-judge` `max_tokens: 8192`.
     - Verify GSConnect call end clears `IN CALL` reliably (`python3 -m mypai.desktop.gsconnect --check`), and run `python3 tools/benchmarks/bench_pipeline_cost.py --dry-run`.
+
+---
+
+### Part 22: Milestone 22 Permanent Acceptance Checks
+
+1. **Isolated Non-Private `mypai-agy-ops` Sandbox (`session:agy-ops`):**
+
+    - Confirm `mypai-agy-ops.service` is `active` under `mypai-core.slice` with **zero `mounts.private`** (`~/agent-private/lifeos` absent inside sandbox), `dbus-secrets.sock` mounted, `token:peer` `MYPAI_GATEWAY_TOKEN`, and pre-bound `0600` `$XDG_RUNTIME_DIR/mypai/agy-ops/agy-ops.sock`.
+    - Verify `mypai:list_peers` lists `session:agy-ops` reachable via `RemoteSocketSession` without spawning `agy` inside `lifeos`-mounted `mypai-gateway`.
+
+2. **Unified `mypai@mypai` GNOME Shell 51 Top Bar & 7 Locked Global Hotkeys:**
+
+    - Confirm `gnome-extensions info mypai@mypai` is `ACTIVE` (and legacy `mypai-dropdown@mypai` & `tray.py` are absent).
+    - Verify left-aligned `myinfo` displays reclaimable-free RAM (`MemAvailable + ZFS ARC reclaimable`), iGPU/dGPU remaining GiB with inverse remaining-% color ramp, hideable Activities button, and auto-pause on screen lock; verify right-side cluster shows zero-PII `MP LED · live tok/s · active agents · AP/AK` badges and native `Main.messageTray` boolean call detector.
+    - Press **`Super+Shift+<`** (central Console toggle, `<30 ms`), **`Super+Shift+Y`** (Half↔Full mode), and verify all 7 locked German ISO QWERTZ globals (confirming `Super+Shift+{W,D,X}` are unbound).
+
+3. **2D Spatial Console, Half/Full Mode, Focus Halo, Searchable `/hotkeys` & Zero-Flat-Input Modals:**
+
+    - Verify 5 vertical rows (`Sessions ↑ Chat ↓ Board ↓ PIM+Bio ↓ Host`), `Alt+Shift+F`/`f` Half (`50%`) ↔ Full (`100%`) toggle, `Alt+Shift+H` Focus Halo toggle, and `?`/`/hotkeys` searchable modal filtering chords and descriptions.
+    - In `#/board`: confirm zero flat `Decision note` text box, remembered sub-tab across cards, and keyboard-first `BoardActionModal` (`Enter` confirms, `Esc` cancels) for `Verify`, `Replan Fresh`/`Extend`, and `Merge` Target↔Source swap.
+
+4. **Auto-Decision Work Board (`Verify Still Applicable`, `Verify-Before-Merge`, `Replan Fresh`, `_cleanup_card_resources()`):**
+
+    - Run `POST /v1/board/cards/{id}/verify-applicable` (and `/board verify`): confirm `llguidance` `json_schema` strict output, `obsolete+high` auto-archive with restore, `partially_valid+high` in-lane rewrite, and `medium/low` annotate & park.
+    - Confirm `board-dedup-triage.yaml` runs `verify-all` before dedup, `Replan Fresh` / `request-changes` work from `approved_to_ship`, and `delete`/`merge`/`replan-fresh`/`ship` leave **zero** orphaned worktrees, `board/<id>` branches, or `<work_root>/<card_id>/` dirs.
+
+5. **Recursive Call-Tree Telemetry, Hook ROI, `omp v19.9.1` & `llguidance`:**
+
+    - Query `GET /ui/telemetry/tree/{call_id}` (and `401` on Bearer) + `GET /ui/telemetry/roi` (showing `hook_roi` & `get_context_breakdown`), `GET /v1/telemetry/turns?root_session_class=interactive-terminal`, and weekly `anomalies`/`by_root_session_class`.
+    - Confirm `agy-hook` emits session root `CL-<cid>` + per-turn child spans `CL-<cid>-t<N>`, `omp v19.9.1` carries `tool_approval_requested` `input`/`source`/`masked` + `tool_call_final` veto, and `local-chat-strata` runs `Strata v0.2.48` + `python-llguidance 1.11.0-1`.
+
+6. **Zero-Wait Signal Choreography & Decoupled `0`-LLM BioFeedback (`body.jsonl`):**
+
+    - Send a plain Signal message: confirm `0ms` `✓✓` + typing → `3.0s` minimal `⏳` → `8.0s` `⏳ Thinking…` → tool edit (`>= 2.0s` throttle) → steer `👀` → in-place `(edited)` reply (`0 DELETED`) + quiet `noUrgent` pending-decisions micro-notice.
+    - Log via Signal `/bio +2 b1 neck test`, voice-note bodyscale parse, `#/bio`, and `POST /v1/biofeedback/log`: verify `$LIFEOS_CWD/USER/STATE/body.jsonl` appends with `0` LLM calls and Bearer `POST /v1/biofeedback/log` returns strictly non-PII `summary` (no 14-day snapshot).
+
+7. **Zero-Polling Wakes & Bounded Retention:**
+
+    - Verify `POST /internal/workflows/hitl/wake` and `POST /internal/board/wake` fire via `board-stage wake` in `base.yaml`, `hitl-smoke.yaml`, and all 8 Work Board stage DAGs (zero raw `curl`), `lifeos-cost-aggregation.yaml` is scheduled nightly (`15 3 * * *`), and `local-router` SQLite enforces `request_events` `30d` / `daily_aggregates` `90d` retention.
 
 ---
 
@@ -207,7 +244,8 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
 | Symptom | Check / Cause | Fix |
 | :--- | :--- | :--- |
-| **Quake Dropdown fails to open on `Super+Shift+Y`** | `mypai-dropdown.service` inactive or GNOME Shell 51 extension disabled. | Run `systemctl --user status mypai-dropdown.service` and `gnome-extensions enable mypai-dropdown@mypai`; verify `token:desktop-bridge` ticket mint in journal. |
+| **Quake Console fails to open on `Super+Shift+<`** | `mypai-dropdown.service` inactive or GNOME Shell 51 extension disabled. | Run `systemctl --user status mypai-dropdown.service` and `gnome-extensions enable mypai@mypai`; verify `token:desktop-bridge` ticket mint in journal. |
+| **`session:agy-ops` unreachable** | `mypai-agy-ops.service` inactive or socket permissions mismatched. | Run `systemctl --user status mypai-agy-ops.service` and verify `$XDG_RUNTIME_DIR/mypai/agy-ops/agy-ops.sock` is `0600`. |
 | **`/pulse/*` or `/dagu/*` returns `401`** | Bearer token sent instead of Principal UI session cookie. | Open `:22085/ui` in browser (or Quake Dropdown) and sign in via UI cookie; agents reach Dagu strictly through `bin/mypai-mcp` → `/v1/workflows/*`. |
 | **`mypai` MCP missing expected tools** | Sandbox carries a lower-role `MYPAI_GATEWAY_TOKEN` or `AGY_EPHEMERAL=1` is set. | Inspect `GET /v1/mcp/capabilities` with the active token; verify role token assignment in `mypai.yml`. |
 | **`#/pim` shows `Degraded` or `Calendar Error` / `Mail Error`** | Partial sync failure, expired KeePassXC secret, or invalid Himalaya/pimsync config. | Run `local-pim doctor --json` inside `local-lifeos` (or via `session:lifeos-ops`); check `pim-sync-local` logs in Dagu (`/dagu/`). |

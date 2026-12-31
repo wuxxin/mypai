@@ -6,7 +6,7 @@ MyPAI's local inference plane runs inside a dedicated deny-by-default `sandbox-c
 flowchart LR
     CLR["Harnesses · Gateway · Dagu · Zed"]
     RTR["local-router (:21080)"]
-    STR["Strata v0.2.44 dGPU hip0 (:20080)"]
+    STR["Strata v0.2.48 dGPU hip0 (:20080)"]
     TNY["local-tiny iGPU (:20081)"]
     EMB["local-embedding iGPU (:20082)"]
     FIM["local-fim iGPU (:20083)"]
@@ -26,8 +26,8 @@ Every backend is addressed strictly by its **logical alias** in `config/inferenc
 | Service | Port | Logical Alias | Engine & Model | Device / Isolation |
 | :--- | :---: | :---: | :--- | :--- |
 | **`local-router`** | `21080` | — | FastAPI / `uvicorn` (`src/mypai/inference/router.py`) | CPU (`hardware: false`, RO models & `pricing.yml`) |
-| **`local-chat-strata`** | `20080` | `chat` | `strata` `v0.2.44` (`qwen3.8-flash-next` + vision) | dGPU `gfx1100` (`hip0`, `concurrency=1`) |
-| **`local-tiny`** | `20081` | `tiny` | `llama-server` (`Nanbeige4.3-3B-Q4_K_M`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
+| **`local-chat-strata`** | `20080` | `chat` | `strata` `v0.2.48` + `python-llguidance 1.11.0` (`qwen3.8-flash-next` + vision) | dGPU `gfx1100` (`hip0`, `concurrency=1`) |
+| **`local-tiny`** | `20081` | `tiny` | `llama-server` (`Nanbeige4.3-3B-Q4_K_M`, `ggml 1.3.0` / `llama-cpp 1.2.0`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
 | **`local-embedding`** | `20082` | `embedding` | `llama-server` (`Qwen3-Embedding-0.6B-Q8_0`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
 | **`local-fim`** | `20083` | `fim` | `llama-server` (`Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV) | iGPU `Vulkan0` (`0 MiB` dGPU) |
 | **`local-stt`** | `20090` | `stt` | `sherpa-stt-ctl` (`parakeet-tdt-0.6b-v3-int8`) | CPU (`OMP_NUM_THREADS=6`, `PASSIVE`) |
@@ -51,7 +51,13 @@ Target host: AMD RX 7900 XTX (**24,560 MiB** dGPU VRAM, `gfx1100` / `hip0`), int
 
 - **Core routes:** `GET /ui` (SSE-driven non-polling dashboard with grouped `model → |_ agent` table), `GET /v1/events` (localhost-only SSE), `GET /health`, `GET /v1/models`, `GET /v1/usage` (SQLite WAL), `GET /v1/usage/requests?call_id=...&service=...&exclude_service=...` (limit cap `1000`), `GET /v1/usage/audit` (with `service`/`exclude_service` filters + `1000` cap), **`GET /v1/usage/weekly?weeks=1..104`**, `GET /v1/metrics`, `POST /v1/{chat/completions,completions,infill,embeddings,audio/transcriptions,audio/dictations,audio/speech}`, `WS /v1/realtime`.
 - **2-Year ISO-Week Rollups (`weekly_aggregates`):** Persists up to `104` ISO-week (`Monday–Sunday`, `Europe/Berlin`) snapshots matching real `request_events` / `daily_aggregates` metrics (`service`, `model`, `agent`, calls, prompt/cached/completion tokens, cache-hit %, median/p95 `tok/s` & duration, HTTP error counts) with incremental upsert and periodic rollup refresh, surfaced alongside Gateway rollups in `#/sessions → Weekly (2y)`.
-- **Timeout, disconnect & FIM fast-shed resilience (Milestone 21 Live Bug #2 fix):**
+- **Zero-polling runtime & bounded SQLite retention (Milestone 22):**
+
+  - **ASGI `http.disconnect` race:** Replaces the legacy `50ms` disconnect poll with native ASGI `http.disconnect` racing alongside backend streaming for immediate concurrency-slot release (`499`).
+  - **Systemd D-Bus watcher:** Replaces `60s` backend probe loops with systemd D-Bus `PropertiesChanged`/`JobRemoved` unit signals plus passive offline transitions on `ECONNREFUSED`.
+  - **Dirty-flag debounced save:** Replaces periodic `10m` unconditional saves with dirty-flag debounced persistence (`LROUT_SAVE_DEBOUNCE_SECONDS`, default `30s`).
+  - **SQLite TTL retention:** Automatically prunes expired raw `request_events` (**`30d`**) and `daily_aggregates` (**`90d`**) after rolling up into 104-week `weekly_aggregates`.
+- **Timeout, disconnect & FIM fast-shed resilience:**
 
   - Catches `httpx.TimeoutException` cleanly as HTTP **`504`** (instead of generic `500 proxy_error`).
   - Detects client disconnects as HTTP **`499`** with immediate concurrency-slot release.
@@ -61,11 +67,12 @@ Target host: AMD RX 7900 XTX (**24,560 MiB** dGPU VRAM, `gfx1100` / `hip0`), int
 
 ---
 
-## 4. `local-chat-strata` (`:20080`), `v0.2.44`, NVMe Spill & S3 Sleep Reclaim
+## 4. `local-chat-strata` (`:20080`), `v0.2.48`, `llguidance`, NVMe Spill & S3 Sleep Reclaim
 
 Configured via `config/inference/strata.json` and 48-row `gfx1100` `hipBLASLt 100500` table `config/inference/strata-hipblaslt.txt` (`bin/strata-launcher` expands paths, sets `ENGINE_ENV_DEFAULTS`, and removes `memlock`/`as`/`data` limits):
 
-- **Strata `v0.2.44` (`464a7bd`) improvements:** RDNA3 TTM host KV cap deduction, Linux HIP VMM remap/fault fix, non-fatal elastic KV OOM, persistent SSD spill across restarts, solo `STOP` session restore, serve watchdog beats during slow spill I/O, and regenerated `strata-clear-cache.patch` (`CLEAR_CACHE` for S3 `SIGUSR1` reclaim).
+- **Strata `v0.2.48` (`0ad1f3d`) + `python-llguidance 1.11.0-1`:** Regenerated `strata-clear-cache.patch` (`CLEAR_CACHE` `SIGUSR1` S3 reclaim intact) alongside live-verified **`llguidance`** constrained JSON schema token masks (wired into `DecisionEngine` `board-verify-applicable.md` and `omp` `compat.supportsArgumentGrammars: true`), Universal Dynamic Elastic Vision (desktop-safe tail borrow), ARCH-15 3-tier session offload + chunked SSD spill, default-ON `Q4_0` DFlash2/attention/QSA on `gfx1100`, and multi-agent parked-conversation isolation (`#12649`).
+- **Resettable `IdleCacheClearTimer` (`strata_launcher.py`):** Replaced the legacy `30s` idle-clear polling loop with a resettable `threading.Timer` (`IdleCacheClearTimer`).
 - **Hybrid memory:** 24 GiB dGPU holds dense layers, attention, elastic `--kv k8v4 --kv-grow` KV cache, bilingual MTP speculative draft head (`--drafting mtp --spec 4`), projective control vector, and `strata-vision-hip` BF16 projector (`1,244 MiB`). Host RAM (`~89 GiB` RSS) holds the `42,000 MiB` expert arena (`STRATA_ARENA_RELEASE=0`), RAM-locked PLE n-gram table, and `8` in-RAM conversation slots (`16,384 MiB` cap, `4,096` min-tokens filter).
 - **Persistent NVMe spill (`24,576 MiB` LRU):** Spills evicted contexts to `~/.local/state/strata/spill/` (dedicated ZFS `recordsize=1M` dataset) surviving restarts.
 - **S3 suspend reclaim (`bin/strata-sleep-hook`):** Installs `/usr/lib/systemd/system-sleep/local-chat-strata.sh` + `SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=false`. Pre-suspend sends `SIGUSR1` (flushes cache, unloads GPU/vision weights, touches `strata-reclaimed`); wake accepts `SIGUSR2` as a no-op and reloads transparently on next request.

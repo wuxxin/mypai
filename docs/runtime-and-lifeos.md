@@ -1,6 +1,6 @@
 # Runtime & LifeOS Integration (`omp`)
 
-Integration reference for how MyPAI configures, extends, and drives **Oh-My-Pi (`omp` `v19.8.15`)** (`submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/`) and **LifeOS** (`v10.0.311.1+`) on Linux — covering configuration layering, custom TypeScript extensions, hook call-tree attribution, `TranscriptSource.ts` & direct `local-router` `Inference.ts` overlays, `codex-shim`, guard enforcement, and the fresh install & upgrade runbook.
+Integration reference for how MyPAI configures, extends, and drives **Oh-My-Pi (`omp` `v19.9.1`)** (`submodules/aur-packages/oh-my-pi-git/src/oh-my-pi/`) and **LifeOS** (`v10.0.311.1+`) on Linux — covering configuration layering, custom TypeScript extensions, hook call-tree attribution, `TranscriptSource.ts` (incl. `MemoryReviewer.ts`) & zero-polling direct `local-router` `Inference.ts` overlays, `codex-shim`, guard enforcement, and the fresh install & upgrade runbook.
 
 > For the authoritative SSOT contract tables, see [Naming & Contracts SSOT](naming-and-contracts.md). For cross-harness execution tiers and the single role-gated `mypai` MCP, see [Unified MCP & Execution Tiers](mcp-and-tiers.md).
 
@@ -12,8 +12,8 @@ Integration reference for how MyPAI configures, extends, and drives **Oh-My-Pi (
 
 - **Base coding config (`omp/agent/config.yml`):**
 
-  - **Logical model role split & explicit budgets:** Requests capability-aligned logical aliases (`chat`, `tiny`, `embedding`, `stt`, `tts`, `image`) resolved by `local-router` (`:21080`, response header `X-MyPAI-Resolved-Model`). `omp/agent/models.yml` enables `compat.alwaysSendMaxTokens: true` on `chat` and `tiny` so callers never hit silent `16384` fallbacks. Routes `tiny`, `commit`, `widget`, and `judge` to `llama.cpp/tiny` (`:20081` iGPU `Vulkan0`), keeping `smol` (`scout`, `patcher`, `librarian`) on `llama.cpp/chat:low` and primary reasoning on `llama.cpp/chat` (`:20080` Strata).
-  - **`omp v19.8.15` single-slot Strata hygiene:** Explicitly pins `steeringTarget: steer` across `omp/agent/{config,lifeos-config,principal-chat}.yml` (preventing concurrent `/btw` side calls against `concurrency=1` Strata) and `compaction.summaryMaxTokens: 4096`.
+  - **Logical model role split & explicit budgets:** Requests capability-aligned logical aliases (`chat`, `tiny`, `embedding`, `stt`, `tts`, `image`) resolved by `local-router` (`:21080`, response header `X-MyPAI-Resolved-Model`). `omp/agent/models.yml` enables `compat.alwaysSendMaxTokens: true` on `chat` and `tiny` (so callers never hit silent `16384` fallbacks) and **`compat.supportsArgumentGrammars: true`** on local Strata `llama.cpp/chat` (`llguidance` constrained tool-call decoding). Routes `tiny`, `commit`, `widget`, and `judge` to `llama.cpp/tiny` (`:20081` iGPU `Vulkan0`), keeping `smol` (`scout`, `patcher`, `librarian`) on `llama.cpp/chat:low` and primary reasoning on `llama.cpp/chat` (`:20080` Strata).
+  - **`omp v19.9.1` single-slot Strata hygiene & `media.enabled`:** Explicitly pins `steeringTarget: steer` across `omp/agent/{config,lifeos-config,principal-chat}.yml` (preventing concurrent `/btw` side calls against `concurrency=1` Strata), pins `compaction.summaryMaxTokens: 4096`, and migrates legacy `generate_image`/`speechgen` config & prompts to `omp v19.9.0+` `media.enabled` (pure-Rust `etude` drops `libopus`).
   - **Single role-gated MCP (`omp/agent/mcp.json`):** Registers only `"mypai"` (`bin/mypai-mcp`), forwarding `MYPAI_GATEWAY_TOKEN` and `MYPAI_CALLER_*` / `MYPAI_SESSION_*` so concurrent sessions never leak trust roles or attribution.
   - **Guards & timeouts:** `toolInterceptor.enabled: true` (0 ms regex prefilter → `modelRoles.judge`), `bashInterceptor.patterns` (including native `grep(...)` and `glob(...)` steering rules for recursive `grep -r` and `find`), `task.crossInstance: true`, `task.maxRecursionDepth: 2`, `eval.tools.enabled: true` (for `omp_rpc` loopback), `ask.timeout: 90` (for `PrincipalIoExtension.ts` `terminal_escalate` AFK routing through Gateway `DecisionEngine`), and `advisor.enabled: false`.
   - **Mnemopi memory:** `memory.backend: mnemopi`, `scoping: per-project-tagged`, `autoRetain: true`, `autoRecall: true`, `denseMinCosine: 0.5`, using local logical alias `embedding` (`:21080/v1` → `:20082` iGPU `Vulkan0`).
@@ -31,7 +31,7 @@ Deployed cleanly to `~/.omp/agent/extensions/` and verified offline via `make br
 
 | Extension | Responsibility |
 | :--- | :--- |
-| `OmpHooksBridge.ts` | Translates `omp` lifecycle events into Claude-shaped LifeOS hooks (`~/.claude/settings.json`), propagates hook call-tree parentage (`MYPAI_PARENT_CALL_ID`, `MYPAI_CALL_TITLE`, `LIFEOS_HOOK_NAME`), defaults `LIFEOS_FOLLOWUP_MODEL=off`, supports `ctx.getApprovalMode()` (`omp v19.8.15`), routes lightweight hooks to `tiny`, captures real redacted `PostToolUseFailure` errors, appends native `grep`/`glob` hints on `fast-scan` denials, mirrors transcripts incrementally, runs the 120 s `SessionTree.ts` reaper, and silences voice when `OMP_EPHEMERAL=1`. |
+| `OmpHooksBridge.ts` | Translates `omp` lifecycle events into Claude-shaped LifeOS hooks (`~/.claude/settings.json`), propagates hook call-tree parentage (`MYPAI_PARENT_CALL_ID`, `MYPAI_CALL_TITLE`, `LIFEOS_HOOK_NAME`), defaults `LIFEOS_FOLLOWUP_MODEL=off`, adopts `omp v19.9.1` hooks (`tool_approval_requested` `input`/`source`/`masked`, `ctx.resolveToolApproval(..., { reason })`, `tool_call_final` veto, real `edit` `path`/`paths`, RPC `get_context_breakdown` ROI capture), routes lightweight hooks to `tiny`, captures real redacted `PostToolUseFailure` errors, appends native `grep`/`glob` hints on `fast-scan` denials, mirrors transcripts incrementally (unlinking mirrors on `session_shutdown`/`session_clear`/`session_switch`), runs event-driven `SessionTree.ts` sweeps on `session_start`/`turn_end`/`session_shutdown`, and silences voice when `OMP_EPHEMERAL=1`. |
 | `SkillCatalogExtension.ts` | Reads declarative `skills.hotSkills` from layered `omp` config, hides cold skills at `session_start` via `ctx.hideSkill(name)`, and registers an in-process `<2 ms` read-only `find_skills(query, limit?, unhide_top?)` tool. |
 | `PrincipalIoExtension.ts` | Authenticates via `MYPAI_GATEWAY_TOKEN`, supports `ctx.getApprovalMode()`, routes headless approvals/asks to Gateway `:22085` immediately, escalates idle TTY approvals (`90 s`, first-answer-wins) and timed-out `ask` dialogs asynchronously with `origin_type: "terminal_escalate"` (default `human_only`, AFK/DND `policy-judge`), and clears timers/abort controllers on `session_switch` / `session_shutdown`. |
 | `LoopGuard.ts` | Stateful mid-turn oscillation (`a-b-a-b`), failure hammering (`>= 5/8` with `>= 3` failed), and non-consecutive exact repeat detection (`wait` exempt). Clears state on `session_switch` and `session_clear`. |
@@ -62,13 +62,13 @@ Every spawned hook subprocess and loopback HTTP hook receives sanitized attribut
 
 | Claude Code Event | `omp` Source Event | Fidelity & Behavior |
 | :--- | :--- | :--- |
-| `SessionStart` | `session_start` | Full; arms the 120 s in-sandbox `SessionTree.ts` reaper loop. |
+| `SessionStart` | `session_start` | Full; runs event-driven in-sandbox `SessionTree.ts` sweep (also triggered on `turn_end`/`session_shutdown`, zero `120s` poll). |
 | `UserPromptSubmit` | `message_start` (`role=user`) | Full; real prompt text, identical-text re-emissions deduped, `session_clear` resets mirror state, live `transcript_path`. |
 | `PreToolUse` | `tool_call` | Full; concurrent dispatch, `deny` wins over `ask`; `ask` routes via `isInteractiveSession(ctx)` & `ctx.getApprovalMode()` (TTY `confirm`, headless `requestPrincipalApproval()`, else fail-closed deny). |
 | `PostToolUse` / `PostToolUseFailure` | `tool_result` (`isError`) | Full; live `transcript_path`; real redacted/truncated error message + `failure_kind`. |
 | `Stop` | `session_stop` | Full; live `transcript_path`, `stop_hook_active`, blocking continuation support (`{ decision: "block", reason }`). `OMP_VOICE=0` drops `VoiceCompletion.hook.ts`. |
 | `SessionEnd` | `session_shutdown` | Full; final `transcript_path`. |
-| `PermissionRequest` | `tool_approval_requested` | Tab stamp (`TabState`). `tool_input` omitted by upstream `ToolApprovalRequestedEvent`. |
+| `PermissionRequest` | `tool_approval_requested` | Full (`omp v19.9.1`); carries `input`, `source`, `masked`, and supports `ctx.resolveToolApproval(..., { reason })` plus `tool_call_final` veto. |
 | `Notification(permission_prompt)` | Suppressed | `omp >= 18.20` natively reports dialogs as `blocked`; suppressing avoids double-stamping. |
 | `StopFailure` | Synthesized on non-zero `Stop` exit | Drives `EventLogger` and `TabState` failure stamp. |
 | `ConfigChange` | None (accepted gap) | `omp` has no settings-change extension event (`mode_changed` is harness mode only). |
@@ -98,7 +98,8 @@ Additional bridge contracts:
 Milestone 21 decoupled LifeOS completely from legacy external CLI shims:
 
 - **Direct `LIFEOS/TOOLS/Inference.ts`:** Calls loopback `local-router` (`http://127.0.0.1:21080/v1/chat/completions`, `X-Client-Id: lifeos`) directly in TypeScript — zero subprocess spawning, preserving single-slot admission, logical alias mapping (`haiku` → `tiny` on `:20081`), `reasoning_budget: 0` when effort is off, and explicit `max_tokens`.
-- **3-Format `LIFEOS/TOOLS/lib/TranscriptSource.ts`:** Unified session reader (`omp` native first, falling back to `claude` and `agy` transcripts) across LifeOS harvesting and synthesis (`SessionHarvester`, `LearningPatternSynthesis`, `VelocityAgents`), keeping transcript mirrors strictly as hook fallback.
+- **3-Format `LIFEOS/TOOLS/lib/TranscriptSource.ts` & Unified `MemoryReviewer.ts`:** Unified session reader (`omp` native first, falling back to `claude` and `agy` transcripts) across LifeOS harvesting and synthesis (`SessionHarvester`, `LearningPatternSynthesis`, `VelocityAgents`, and **`MemoryReviewer.ts`**, eliminating `~/.claude/projects`-only drift), keeping transcript mirrors strictly as hook fallback.
+- **Zero-Polling LifeOS Overlay Cleanup (Milestone 22):** Disabled `Observability/observability.ts` redundant `100ms` `statSync` poll whenever `fs.watch` is active, eliminated `VoiceServer/voice.ts` `40ms` mic poll, and deleted `pulse.ts` legacy `30s` macOS menubar tick.
 - **Updated `AgentJob.ts` & `SecretCanary.ts`:** Call `omp-call` / direct `local-router` cleanly with `EVAL_CONCURRENCY=1` and bounded `SECRET_CANARY_CASE_TIMEOUT_MS=180000`.
 
 ### `codex-shim` (`bin/codex-shim`, installed as `~/.local/bin/codex`)
@@ -109,8 +110,8 @@ Maps LifeOS `codex exec` calls (`REVIEW/Review.ts` `weekly-review` / `monthly-re
 
 - **Deterministic `resolve_caller_type()`:** Resolves `hook` (`LIFEOS_HOOK_NAME`), `workflow` (`DAG_RUN_ID`), `interactive-terminal` (TTY), else `headless-harness`. Never leaks `MYPAI_CALLER_TYPE=interactive-gui` into headless `llm-call` or `codex-shim` runs.
 - **Source & router header propagation:** Normalizes hook sources to `hook:<HookName>`, honors fail-local `LIFEOS_HOOK_MODEL`, and always attaches `X-MyPAI-Call-Id` and `X-MyPAI-Parent-Call-Id` on `local-router` HTTP calls.
-- **`agy-call --workflow` attribution:** `extract_agy_stream_json_meta()` parses `stats.models`, `modelName`, `cache_read_tokens`, `candidates`, and `conversation_id`, with numeric-only `transcript.jsonl` `PLANNER_RESPONSE` backfill so `workflow:{plan,build,verify}-cloud` record real model names and token counts.
-- **Pipeline cost & latency profiler:** `tools/benchmarks/bench_pipeline_cost.py` profiles end-to-end latency, tokens, cache-hit %, and hook overhead across `omp`, `lifeos`, `agy-call`, named sessions, and Dagu stages.
+- **`agy-call --workflow` & `agy-hook` attribution:** `extract_agy_stream_json_meta()` parses `stats.models`, `modelName`, `cache_read_tokens`, `candidates`, and `conversation_id`, with numeric-only `transcript.jsonl` `PLANNER_RESPONSE` backfill so `workflow:{plan,build,verify}-cloud` record real model names and token counts. Interactive `bin/agy-hook` emits session root `CL-<conversation_id>` plus per-turn child spans `CL-<conversation_id>-t<N>` (`root_session_class="interactive-terminal"`).
+- **Pipeline cost & ROI profiler:** `tools/benchmarks/bench_pipeline_cost.py` profiles end-to-end latency, tokens, cache-hit %, and **`hook_roi`** (Hook & Guard Cost-vs-Catch) overhead across `omp`, `lifeos`, `agy-call`, named sessions, and Dagu stages.
 
 ---
 
@@ -207,7 +208,7 @@ Canonical procedures for fresh provisioning and in-place upgrades of **MyPAI + L
     ./bin/sandbox-ctl install syncthing --new-config-from .
     ```
 
-    Optional GNOME mobile & Quake integration: `gnome-extensions enable mypai-dropdown@mypai && sudo pacman -S --needed gnome-shell-extension-gsconnect && gnome-extensions enable gsconnect@andyholmes.github.io && python3 -m mypai.desktop.gsconnect --check`.
+    Optional GNOME mobile & unified top-bar integration: `gnome-extensions enable mypai@mypai && sudo pacman -S --needed gnome-shell-extension-gsconnect && gnome-extensions enable gsconnect@andyholmes.github.io && python3 -m mypai.desktop.gsconnect --check`.
 
 2. **Verify `~/.claude -> ~/.omp` symlink & local private data home (no git remote):**
 
@@ -315,5 +316,5 @@ Canonical procedures for fresh provisioning and in-place upgrades of **MyPAI + L
 
 ## 8. Accepted Gaps & Related Docs
 
-- **Accepted upstream gaps:** (1) `ConfigChange` has no `omp` event; (2) `PermissionRequest` lacks `tool_input` (`ToolApprovalRequestedEvent` omits it).
+- **Accepted upstream gaps:** (1) `ConfigChange` has no `omp` event. *(Note: `omp v19.9.1` closed the prior `PermissionRequest` `tool_input` gap.)*
 - **Related docs:** [Sandbox & Host Topology](sandbox-and-topology.md) · [Gateway & Work Board](gateway-and-board.md) · [Unified MCP & Execution Tiers](mcp-and-tiers.md) · [Operations & E2E](operations.md) · [History](history.md).

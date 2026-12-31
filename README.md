@@ -1,6 +1,6 @@
 # mypai — Private, Local-First Personal AI Assistant
 
-**MyPAI** unifies **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp` `v19.8.15`)** (local agent harness), **Antigravity (`agy` / GUI)** (optional cloud coding harness, kernel-isolated from private LifeOS data), confined **local GPU/iGPU/CPU inference** (`local-router` `:21080` + `Strata v0.2.44`), declarative **`systemd --user` sandboxing (`sandbox-ctl` v2)**, the **Principal Gateway (`:22085`)** with **6 cryptographically role-bound tokens** and a **single role-gated `mypai` MCP (`bin/mypai-mcp`)**, a zero-top-chrome **50/50 Svelte 5 WebUI** + **`<30 ms` GNOME 51 Quake Dropdown** + **Signal Companion**, and **Dagu `v2.32.1`** workflows (`:22080`, 7 queues, 25 DAGs).
+**MyPAI** unifies **LifeOS** (intent engineering & Digital Assistant), **Oh-My-Pi (`omp` `v19.9.1`)** (local agent harness), **Antigravity (`agy` / GUI)** (optional cloud coding harness, kernel-isolated from private LifeOS data, plus isolated non-private `mypai-agy-ops`), confined **local GPU/iGPU/CPU inference** (`local-router` `:21080` + `Strata v0.2.48` + `python-llguidance 1.11.0`), declarative **`systemd --user` sandboxing (`sandbox-ctl` v2)**, the **Principal Gateway (`:22085`)** with **6 cryptographically role-bound tokens** and a **single role-gated `mypai` MCP (`bin/mypai-mcp`)**, a zero-top-chrome **2D Spatial Console & Half/Full Svelte 5 WebUI** + **`<30 ms` unified `mypai@mypai` GNOME Shell 51 extension** (`Super+Shift+<`) + **Zero-Wait Signal Companion**, and **Dagu `v2.32.1`** workflows (`:22080`, 7 queues, 25 DAGs).
 
 ---
 
@@ -84,8 +84,8 @@ sudo ./bin/strata-sleep-hook install
 ./bin/sandbox-ctl install signal --new-config-from .
 ./bin/sandbox-ctl install syncthing --new-config-from .
 
-# 3. Optional GNOME Shell 51 Quake extension, GSConnect check & QWERTZ hotkeys
-gnome-extensions enable mypai-dropdown@mypai
+# 3. Optional unified GNOME Shell 51 extension (mypai@mypai), GSConnect check & 7 QWERTZ hotkeys
+gnome-extensions enable mypai@mypai
 python3 -m mypai.desktop.gsconnect --check
 ./bin/mypai-hotkey-setup --install
 ```
@@ -102,14 +102,15 @@ For ongoing upgrades after repo edits, trigger `/system upgrade [target]` (or `g
 | :--- | :--- |
 | `omp` / `lifeos` / `agy` | Thin interactive wrappers (`omp-call --local`, `omp-call --local --lifeos`, `agy-call`) |
 | `mypai-mcp` | Single role-gated stdio MCP server (`GET /v1/mcp/capabilities`: 35/33/27/9 tools by token role) |
-| `mypai-dropdown` | Persistent GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Quake Dropdown (`Super+Shift+Y`) |
+| `mypai-dropdown` | Persistent GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Half/Full Quake Console (`Super+Shift+<`, `mypai@mypai`) |
+| `mypai-agy-ops` | Isolated non-private cloud `session:agy-ops` daemon (`mypai-agy-ops.service`, zero `mounts.private`, `0600` UDS) |
 | `principal-inform` / `principal-approval` / `principal-ask` | Unified Gateway I/O CLIs (`--from-dagu --step NAME` for Dagu provenance) |
 | `local-pim [doctor\|init-templates\|status\|sync\|snapshot\|cal\|mail\|contacts\|recap]` | Strictly read-only local PIM CLI inside `$LIFEOS_CWD/PIM/` |
 | `omp-call --local\|--cloud [--lifeos] [--ephemeral] [--workflow]` | Unified `omp` runner (rejects `--cloud --lifeos`; `--ephemeral` caps MCP to `token:limited`) |
 | `agy-call [--probe] [--ephemeral] [--workflow]` | Unified headless `agy` runner inside `profiles.headless-agy` (`AGY_EPHEMERAL=1`) |
 | `llm-call --local\|--cloud [--json-schema]` / `local-media` | Stateless single-turn LLM wrapper and local STT/TTS/embed/image/`xberg` CLI |
-| `board-stage` / `render-diff-html` / `lifeos-signal-harvest` | Work Board stage CLI, offline `Diff2HtmlUI` renderer, nightly signal harvester |
-| `mypai-capture` / `mypai-feedback` / `mypai-hotkey-setup` / `mypai-ui-open` | Portal screen capture, `FB-` visual wish queue, 9-key QWERTZ hotkeys, browser launcher |
+| `board-stage` / `render-diff-html` / `lifeos-signal-harvest` | Work Board stage CLI (incl. `wake`, `verify-all`), offline `Diff2HtmlUI` renderer, nightly signal harvester |
+| `mypai-capture` / `mypai-feedback` / `mypai-hotkey-setup` / `mypai-ui-open` | Portal screen capture, `FB-` visual wish queue, 7 locked QWERTZ hotkeys, browser launcher |
 
 ```bash
 systemctl --user status mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target
@@ -126,12 +127,12 @@ curl -sf http://127.0.0.1:21080/health | jq
 ## Testing & CI
 
 ```bash
-make all           # format + lint + typecheck + ts-typecheck + web-check + web-test + pytest + bridge-test
+make all           # format + lint + typecheck + ts-typecheck + web-check + web-test + pytest (-n auto, ~10s) + bridge-test
 make test-pg       # isolated Postgres live_db tests (tools/test-pg.sh -> mypai_gateway_test)
 make web-build     # build Svelte 5 SPA via Vite 8 Rolldown into ~/.local/share/mypai/web-dist/
 make bridge-test   # hermetic OmpHooksBridge, PrincipalIoExtension & LoopGuard bun tests
 make bridge-smoke  # live headless hook audit probe
-make docs          # Mermaid <= 9-block + link CI gate + strict MkDocs build (--strict, 0 warnings)
+make docs          # Mermaid <= 9-block + link CI gate + strict MkDocs build (--strict, 0 warnings, <5s)
 ```
 
 ---
@@ -139,18 +140,18 @@ make docs          # Mermaid <= 9-block + link CI gate + strict MkDocs build (--
 ## Documentation Map
 
 - **[docs/index.md](docs/index.md)** — Platform overview, install quickstart, and site map.
-- **[docs/user-guide.md](docs/user-guide.md)** — Daily user guide: Whole-WebUI 50/50 (`#/chat`, `#/board`, `#/pim`, `#/sessions`, `Host & Presence`), GNOME 51 Quake Dropdown (`Super+Shift+Y`), 9-key QWERTZ map, **dedicated Signal Companion guide** (all 4 FigCraft mockup boards), unified `/` commands, voice/dictation, and PIM + Bio-Feedback.
-- **[docs/architecture.md](docs/architecture.md)** — Whole-system design pillars, 6 role-bound tokens & secret birth-to-erasure lifecycle, security boundary matrix, local-vs-cloud firewall, and compact Mermaid schematics (`<= 9` blocks each).
-- **[docs/gateway-and-board.md](docs/gateway-and-board.md)** — Principal Gateway (`:22085`), `RoleBearerAuthMiddleware`, `/pulse/*` & `/dagu/*` cookie-only proxies, formal Session Lifecycle & Stall Watchdog, `DecisionEngine`, `HitlBridge`, unified slash commands, 2-year ISO-week rollups, Work Board (`OpenLoops`/`WorkRedact`), HTTP/SSE/WS API, and Postgres `001`–`017` schema.
+- **[docs/user-guide.md](docs/user-guide.md)** — Daily user guide: 2D Spatial Console & Half/Full Svelte 5 WebUI, unified `mypai@mypai` GNOME Shell 51 top bar + Quake Console (`Super+Shift+<`), 7 locked German ISO QWERTZ hotkeys + searchable `/hotkeys` modal, **Zero-Wait Signal Companion guide**, 20 unified `/` commands, voice/dictation, and PIM + `0`-LLM BioFeedback + Bodyscale.
+- **[docs/architecture.md](docs/architecture.md)** — Whole-system design pillars, isolated non-private `mypai-agy-ops` sandbox, zero-PII `mypai@mypai` extension, zero-polling architecture, 6 role-bound tokens & secret lifecycle, security boundary matrix, and compact Mermaid schematics (`<= 9` blocks each).
+- **[docs/gateway-and-board.md](docs/gateway-and-board.md)** — Principal Gateway (`:22085`), `RoleBearerAuthMiddleware`, `/pulse/*` & `/dagu/*` cookie-only proxies, Zero-Polling internal wake routes & min-heap lifecycle, Auto-Decision Work Board (`Verify Still Applicable`, `Replan Fresh`/`Extend`, `Merge` swap, `_cleanup_card_resources()`), recursive Call-Tree & ROI telemetry, 20 slash commands, durable Signal UX state, `0`-LLM BioFeedback (`body.jsonl`), and Postgres `001`–`018` schema.
 - **[docs/mcp-and-tiers.md](docs/mcp-and-tiers.md)** — Single role-gated `mypai` MCP (`bin/mypai-mcp`, 35/33/27/9 tools), 6 role-bound tokens, Tier A/B/C execution contract, and `X-Client-Id` / `CL-` call-tree telemetry.
-- **[docs/inference.md](docs/inference.md)** — Local Inference Stack (`local-router` `:21080`, Strata `v0.2.44` `:20080`, iGPU `:20081–:20083`, CPU voice `:20090/:20095`, 2-year weekly rollups, `504`/`499`/FIM fast-shed, VRAM budget, SSOT `config/pricing.yml`).
-- **[docs/runtime-and-lifeos.md](docs/runtime-and-lifeos.md)** — `omp v19.8.15` runtime, extensions (`OmpHooksBridge.ts`, `SkillCatalogExtension.ts`, `PrincipalIoExtension.ts`), `TranscriptSource` + direct `local-router` `Inference.ts` overlay, `codex-shim`, guards, and LifeOS upgrade runbook.
-- **[docs/sandbox-and-topology.md](docs/sandbox-and-topology.md)** — `sandbox-ctl` v2 engine (incl. `run --secret` ephemeral privileged workers), 4 manifests, systemd 3-layer split, Dagu `v2.32.1` 7-queue / 25-DAG workflows, host ports, upgrade flow & [Installed-Files SSOT Map](docs/sandbox-and-topology.md#installed-files-single-source-of-truth-map).
-- **[docs/operations.md](docs/operations.md)** — Cumulative live E2E regression battery (`Milestones 0 → 21`), PIM activation/doctor guide, and troubleshooting runbook.
+- **[docs/inference.md](docs/inference.md)** — Local Inference Stack (`local-router` `:21080`, Strata `v0.2.48` + `python-llguidance 1.11.0` `:20080`, iGPU `:20081–:20083`, CPU voice `:20090/:20095`, zero-polling D-Bus/ASGI watcher, SQLite retention, VRAM budget, SSOT `config/pricing.yml`).
+- **[docs/runtime-and-lifeos.md](docs/runtime-and-lifeos.md)** — `omp v19.9.1` runtime & hooks, extensions (`OmpHooksBridge.ts`, `SkillCatalogExtension.ts`, `PrincipalIoExtension.ts`), `TranscriptSource.ts` (incl. `MemoryReviewer.ts`) + zero-polling LifeOS overlay, `codex-shim`, guards, and LifeOS upgrade runbook.
+- **[docs/sandbox-and-topology.md](docs/sandbox-and-topology.md)** — `sandbox-ctl` v2 engine (incl. `run --secret` privileged workers), 4 manifests, systemd 3-layer split (incl. `mypai-agy-ops.service`), `mypai@mypai` `host_install`, Dagu `v2.32.1` 7-queue / 25-DAG workflows (`board-stage wake`/`verify-all`), host ports, upgrade flow & [Installed-Files SSOT Map](docs/sandbox-and-topology.md#installed-files-single-source-of-truth-map).
+- **[docs/operations.md](docs/operations.md)** — Cumulative live E2E regression battery (`Milestones 0 → 22`), PIM activation/doctor guide, and troubleshooting runbook.
 - **[docs/core-technologies.md](docs/core-technologies.md)** — Master index of pinned core technology versions, ABI/major-version holds, and current/next unlocked capabilities.
-- **[docs/naming-and-contracts.md](docs/naming-and-contracts.md)** — Authoritative SSOT contract table (units, binaries, unified MCP surface, HTTP parity, logical model aliases, env vars).
+- **[docs/naming-and-contracts.md](docs/naming-and-contracts.md)** — Authoritative SSOT contract table (units, binaries, Polling Exception Register, unified MCP surface, HTTP parity, 20 slash commands, QWERTZ keymap, logical model aliases, env vars).
 - **[docs/milestone-playbook.md](docs/milestone-playbook.md)** — Reusable `/grill-me` → `M0` → `/swarm` milestone lifecycle and Tier 1/2 gates.
-- **[docs/history.md](docs/history.md)** / **[docs/todo.md](docs/todo.md)** — Condensed milestone history (`Milestones 0–21`) & Milestone 22+ backlog.
+- **[docs/history.md](docs/history.md)** / **[docs/todo.md](docs/todo.md)** — Condensed milestone history (`Milestones 0–22`) & Milestone 23–24 roadmap.
 - **NotebookLM Video Packs (Zero-Secret, Public-Safe):**
 
   - **[docs/notebooklm/README.md](docs/notebooklm/README.md)** — **Intro Video Pack (Round 2):** upload guide, Video Overview prompt, and 3 curated narrative sources introducing MyPAI as of Milestone 21.
