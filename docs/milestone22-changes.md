@@ -30,3 +30,29 @@
 - **Approved Visual Reference Mockups (`docs/images/phase22/`):**
 
     - Archived all 4 dark & light Milestone 22 FigCraft boards (`01-m22-console-2d-full-gnome`, `02-m22-console-half-modals-hotkeys`, `03-m22-signal-choreography-steer`, `04-m22-biofeedback-signal-webui`) updated to the locked German ISO QWERTZ keymap (`Super+Shift+<` central Console key, `Alt+Shift+F`/`Alt+Shift+H`, unified `a` Approve/Promote/Ship).
+
+---
+
+## Wave 1 (Core Reconsolidation)
+
+- **Zero-Polling Event-Driven Runtime & Internal Wake Routes (`W1-A`):**
+
+    - Added `POST /internal/workflows/hitl/wake` and `POST /internal/board/wake` (authenticated via `/internal/*` `token:dagu-internal` / `token:desktop-bridge`), plus fail-soft `handler_on.{success,failure,exit}` callbacks in `workflows/dagu/base.yaml`, pre-gate wake in `hitl-smoke.yaml`, and `handler_on.{success,exit}` Board wake callbacks across all 8 Work Board stage DAGs.
+    - Eliminated steady-state polling loops across `hitl_bridge.py`, `board_dispatcher.py`, `sessions.py`, `approvals.py`, `asks.py`, `mesh_client.py`, `lifecycle.py`, `inference/router.py`, and `inference/strata_launcher.py` (replaced with Dagu callbacks, PG `LISTEN`, `watchfiles`, systemd D-Bus unit signals, ASGI `http.disconnect`, min-heap `loop.call_at`, and resettable timers).
+    - Landed inline lifecycle cleanup: fixed inline UI session expiry revoke, unlinked RPC `_turn_context_file` on turn end/`close_session`, purged `principal_message_refs` on terminal approval/ask states, added startup-only crash-safety sweep (`mypai-rpc-turns/*`, `.tts-tmp`/`*.tmp`, `agy-hook/*.json >24h`, orphaned chat summaries), and bounded retention TTL pruning for Gateway dedup/informs/Signal UX state plus `local-router` SQLite (`request_events` 30d, `daily_aggregates` 90d, `LROUT_SAVE_DEBOUNCE_SECONDS` 30s).
+
+- **Unified Call-Tree Telemetry, `omp v19.9.1` Hooks & LifeOS Overlay Zero-Polling (`W1-B`):**
+
+    - Added cookie-only `GET /ui/telemetry/tree/{call_id}` + Bearer parity `GET /v1/telemetry/tree/{call_id}` (recursive PG `WITH RECURSIVE` Call-Tree joined fail-soft with `local-router` `/v1/usage/requests`), `GET /ui/telemetry/roi` + `GET /v1/telemetry/roi` (Hook & Guard Cost-vs-Catch ROI + `omp v19.9.1` `get_context_breakdown`), `?root_session_class=` filter on `/v1/telemetry/turns`, and weekly `anomalies` / `by_root_session_class` summaries.
+    - Deleted duplicate `OmpRpcProcess.recent_turns` and `overview.py` `±5s` merge fuzz; propagated `parent_call_id` (`X-MyPAI-Parent-Call-Id` / body `parent_call_id`) into `BaseRpcSession`; updated `agy-hook` to emit session root `CL-<cid>` + per-turn child spans `CL-<cid>-t<N>` (`root_session_class="interactive-terminal"`).
+    - Adopted `omp v19.9.1` hooks (`tool_approval_requested` `input`/`source`/`masked`, `ctx.resolveToolApproval(..., { reason })`, `tool_call_final` veto, real `edit` `path`/`paths`, event-driven `SessionTree` sweep, transcript-mirror unlinking); unified `MemoryReviewer.ts` onto `TranscriptSource.ts`; eliminated `observability.ts` `100ms` poll when `fs.watch` is active, `voice.ts` `40ms` mic poll, and `pulse.ts` `30s` legacy macOS tick; added `hook_roi` reporting to `tools/benchmarks/bench_pipeline_cost.py`.
+
+- **Auto-Decision-First Work Board & Inline Cleanup (`W1-C`):**
+
+    - Added `POST /v1/board/cards/{card_id}/verify-applicable`, `POST /ui/board/cards/{card_id}/verify-applicable`, `POST /v1/board/verify-all`, `POST /ui/board/verify-all`, plus canonical prompt `omp/agent/prompts/board-verify-applicable.md` and `llguidance` `json_schema` `response_format` support for local Strata in `DecisionEngine` (preserving hard `risk_level == "high"` non-delegation floor).
+    - Extended `POST /{v1,ui}/board/cards/{card_id}/replan` (`{mode: "fresh"|"extend", note?}`) and `request-changes` to accept `approved_to_ship` (cancelling pending `ship-serial` dispatch); added `swap: bool` to `POST /v1/board/cards/{card_id}/merge`, real `board:dedup` ask merge callback with Target↔Source swap & rationale payload, Verify-Before-Merge ordering in `board-dedup-triage.yaml`, and synchronous `_cleanup_card_resources()` on delete/merge/scope-change/replan-fresh/ship.
+
+- **Isolated Non-Private `session:agy-ops` Sandbox, `llguidance` & `open_loops` (`W1-D`):**
+
+    - Added `mypai-agy-ops.service` (under `mypai-core.slice` / `mypai-core.target`, 1:1 with `bin/mypai-agy-ops`) with zero `mounts.private`, `mypai-dbus-secrets-proxy`, `token:peer`, and pre-bound `0600` UDS socket `$XDG_RUNTIME_DIR/mypai/agy-ops/agy-ops.sock`; added `sessions[].socket_path` in `config/gateway.yml` / `NamedSessionConfig` and enabled `session:agy-ops` via `RemoteSocketSession`.
+    - Enabled `compat.supportsArgumentGrammars: true` on local Strata `llama.cpp/chat` in `omp/agent/models.yml`, wired mtime-cached `open_loops` into `PimSnapshotReader` & `ritual_context()`, and moved `workflows/dagu/dags/lifeos-cost-aggregation.yaml` from `*/15` to nightly `15 3 * * *` (callable on-demand / `SessionEnd`).

@@ -19,11 +19,13 @@ handler_on:
   success:
     run: |
       set -euo pipefail
-      curl -fsS --max-time 3 -X POST \
-        -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN:-}" \
-        -H "Content-Type: application/json" \
-        -d "{\"card_id\":\"${CARD_ID:-}\",\"dag_name\":\"${DAG_NAME:-ship-serial}\",\"dag_run_id\":\"${DAG_RUN_ID:-}\",\"event\":\"success\"}" \
-        "${consts.PRINCIPAL_GATEWAY}/internal/board/wake" >/dev/null 2>&1 || true
+      board-stage wake \
+        --target board \
+        --event success \
+        --card-id "${CARD_ID:-}" \
+        --dag "${DAG_NAME:-ship-serial}" \
+        --run-id "${DAG_RUN_ID:-}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
   failure:
     run: |
       set -euo pipefail
@@ -62,11 +64,13 @@ handler_on:
   exit:
     run: |
       set -euo pipefail
-      curl -fsS --max-time 3 -X POST \
-        -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN:-}" \
-        -H "Content-Type: application/json" \
-        -d "{\"card_id\":\"${CARD_ID:-}\",\"dag_name\":\"${DAG_NAME:-ship-serial}\",\"dag_run_id\":\"${DAG_RUN_ID:-}\",\"event\":\"exit\"}" \
-        "${consts.PRINCIPAL_GATEWAY}/internal/board/wake" >/dev/null 2>&1 || true
+      board-stage wake \
+        --target board \
+        --event exit \
+        --card-id "${CARD_ID:-}" \
+        --dag "${DAG_NAME:-ship-serial}" \
+        --run-id "${DAG_RUN_ID:-}" \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
 
 steps:
   - name: guard_ready

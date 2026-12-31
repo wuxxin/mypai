@@ -724,9 +724,14 @@ def test_cli_wrappers_propagate_headers_and_rich_telemetry_fields(
             post_fn=lambda _u, payload, _t, _to: captured_hook.append(dict(payload)) or True,
         )
         assert rc_hook == 0
-        assert len(captured_hook) == 1
+        assert len(captured_hook) == 2
         hook_payload = captured_hook[0]
-        assert "PRIVATE_TEXT_MUST_NEVER_LEAK" not in json.dumps(hook_payload)
+        child_payload = captured_hook[1]
+        assert hook_payload["parent_call_id"] is None
+        assert hook_payload["root_session_class"] == "interactive-terminal"
+        assert child_payload["parent_call_id"] == hook_payload["call_id"]
+        assert child_payload["call_id"] == f"{hook_payload['call_id']}-t1"
+        assert "PRIVATE_TEXT_MUST_NEVER_LEAK" not in json.dumps(captured_hook)
         v_hook = TurnTelemetryUpsertRequest.model_validate(hook_payload)
         assert v_hook.resolved_model == "gemini-4-neon-high"
         assert v_hook.harness_call == "agy:interactive"

@@ -267,13 +267,14 @@ def test_dagu_yamls_wire_fail_soft_wake_callbacks() -> None:
     base = yaml.safe_load((DAGU_ROOT / "base.yaml").read_text(encoding="utf-8"))
     for hook in ("success", "failure", "exit"):
         script = str(base["handler_on"][hook]["run"])
-        assert "/internal/workflows/hitl/wake" in script
-        assert "MYPAI_GATEWAY_TOKEN" in script
+        assert "board-stage wake" in script
+        assert "--target hitl" in script
         assert "|| true" in script
 
     hitl = yaml.safe_load((DAGU_ROOT / "dags" / "hitl-smoke.yaml").read_text(encoding="utf-8"))
     prep_run = str(hitl["steps"][0]["run"])
-    assert "/internal/workflows/hitl/wake" in prep_run
+    assert "board-stage wake" in prep_run
+    assert "--target hitl" in prep_run
     assert "pre_gate" in prep_run
     assert "|| true" in prep_run
 
@@ -290,8 +291,8 @@ def test_dagu_yamls_wire_fail_soft_wake_callbacks() -> None:
         doc = yaml.safe_load((DAGU_ROOT / "dags" / stage_dag).read_text(encoding="utf-8"))
         for hook in ("success", "exit"):
             script = str(doc["handler_on"][hook]["run"])
-            assert "/internal/board/wake" in script, f"{stage_dag} missing board wake in {hook}"
-            assert "MYPAI_GATEWAY_TOKEN" in script
+            assert "board-stage wake" in script, f"{stage_dag} missing board-stage wake in {hook}"
+            assert "--target board" in script
             assert "|| true" in script
 
 

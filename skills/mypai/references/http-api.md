@@ -148,10 +148,12 @@ curl -sf -X POST http://127.0.0.1:22085/v1/board/cards \
 
 - `PATCH /v1/board/cards/{card_id}` (`BoardCardPatchRequest`): optional `title` (`1..240`), `description` (`1..20000`), `priority` (`0..10000`), `risk_level` (`low | high`), `repo_path` (`<= 1024`), `metadata` (`object`).
 - `POST /v1/board/cards/{card_id}/promote` (`BoardPromoteRequest`, empty body allowed): optional `privacy_scope` (`non_private | private_required`), `stage_routes`, `priority` (`0..10000`), `confirm_downgrade` (`bool`, default `false`).
-- `POST /v1/board/cards/{card_id}/request-changes` (`BoardRequestChangesRequest`): **required** non-blank `feedback` (`1..10000` chars), `kind` (`adjust | extend | replan`, default `adjust`), `skip_replan` (`bool`, default `false`).
-- `POST /v1/board/cards/{card_id}/park` (`BoardParkRequest`, empty body allowed): `reason` (`someday | blocked | paused-in-review`, default `someday`), optional `note` (`<= 2000` chars).
+- `POST /v1/board/cards/{card_id}/request-changes` (`BoardRequestChangesRequest`): **required** non-blank `feedback` (`1..10000` chars), `kind` (`adjust | extend | replan`, default `adjust`), `skip_replan` (`bool`, default `false`), `mode` (`fresh | extend`, default `fresh`, used when `kind="replan"`).
+- `POST /v1/board/cards/{card_id}/replan` (`BoardReplanRequest`, empty body allowed): `mode` (`fresh | extend`, default `fresh`), optional `note` (`<= 4000` chars); accepted from `planned`, `review`, and `approved_to_ship`.
+- `POST /v1/board/cards/{card_id}/verify-applicable` (`BoardVerifyApplicableRequest`, empty body allowed) & `POST /v1/board/verify-all` (`BoardVerifyAllRequest`, empty body allowed): deterministic pre-check + read-only `policy-judge` applicability gate (`valid | partially_valid | obsolete`).
+- `POST /v1/board/cards/{card_id}/park` (`BoardParkRequest`, empty body allowed): `reason` (`someday | blocked | paused-in-review | obsolete`, default `someday`), optional `note` (`<= 2000` chars).
 - `POST /v1/board/cards/{card_id}/privacy-scope` (`BoardPrivacyScopeUpdateRequest`): **required** `privacy_scope` (`non_private | private_required`), optional `stage_routes`, `confirm_downgrade` (`bool`, default `false`).
-- `POST /v1/board/cards/{card_id}/merge` (`BoardMergeRequest`): **required** non-blank `source_id` (`1..128` chars; merges `source_id` into path `{card_id}` in the same non-active lane; `409` on `private_required -> non_private`).
+- `POST /v1/board/cards/{card_id}/merge` (`BoardMergeRequest`): **required** non-blank `source_id` (`1..128` chars; merges `source_id` into path `{card_id}` in the same non-active lane; optional `swap` `bool`, default `false`, swaps target/source before merging; `409` on `private_required -> non_private`).
 - `POST /v1/board/reorder` (`BoardReorderRequest`): **required** `ordered_ids` (`list[str]`, `1..200` items).
 
 ### Turn Telemetry, Sessions, Unified Chat & Cookie-Only WebUI / Proxies

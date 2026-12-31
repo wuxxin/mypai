@@ -2578,6 +2578,80 @@ def cmd_list_ideas(
             http_client.close()
 
 
+def cmd_verify_all(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str],
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Call ``POST /v1/board/verify-all`` on Principal Gateway."""
+    gateway_url = _resolve_gateway_url(args.gateway_url, env)
+    token = _require_gateway_token(env)
+    statuses = [s.strip() for s in str(args.statuses or "").split(",") if s.strip()]
+    payload: dict[str, Any] = {
+        "statuses": statuses or ["ideas", "backlog"],
+        "limit": max(1, int(args.limit)),
+        "dry_run": bool(args.dry_run),
+    }
+    owned = client is None
+    http = client or httpx.Client(timeout=180.0)
+    try:
+        try:
+            resp = http.post(
+                f"{gateway_url}/v1/board/verify-all",
+                json=payload,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=180.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise BoardStageError(f"Failed to verify open cards: {exc}") from exc
+        return data if isinstance(data, dict) else {"ok": True, "result": data}
+    finally:
+        if owned:
+            http.close()
+
+
+def cmd_wake(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str],
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Send a fail-soft internal wake callback to Gateway (never fails a Dagu step)."""
+    gateway_url = _resolve_gateway_url(args.gateway_url, env)
+    token = (env.get("MYPAI_GATEWAY_TOKEN") or "").strip()
+    if not token:
+        return {"ok": False, "skipped": True, "reason": "missing MYPAI_GATEWAY_TOKEN"}
+    path = "/internal/board/wake" if args.target == "board" else "/internal/workflows/hitl/wake"
+    payload: dict[str, Any] = {"event": str(args.event or "exit")}
+    if args.dag:
+        payload["dag_name"] = str(args.dag)
+    if args.run_id:
+        payload["dag_run_id"] = str(args.run_id)
+    if args.card_id:
+        payload["card_id"] = str(args.card_id)
+    if args.step_id:
+        payload["step_id"] = str(args.step_id)
+    timeout = max(0.5, float(getattr(args, "timeout", 3.0) or 3.0))
+    owned = client is None
+    http = client or httpx.Client(timeout=timeout)
+    try:
+        resp = http.post(
+            f"{gateway_url}{path}",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=timeout,
+        )
+        return {"ok": 200 <= resp.status_code < 300, "status_code": resp.status_code}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if owned:
+            http.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="board-stage",
@@ -2744,6 +2818,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_dedup.add_argument("--router-url", default=None)
     p_dedup.add_argument("--json", action="store_true")
 
+    p_vall = sub.add_parser(
+        "verify-all",
+        help="Invoke POST /v1/board/verify-all on Principal Gateway and print JSON report",
+    )
+    p_vall.add_argument("--statuses", default="ideas,backlog")
+    p_vall.add_argument("--limit", type=int, default=100)
+    p_vall.add_argument("--dry-run", action="store_true")
+    p_vall.add_argument("--gateway-url", default=None)
+
+    p_wake = sub.add_parser(
+        "wake",
+        help="Send fail-soft internal wake callback to Principal Gateway (HITL or Work Board)",
+    )
+    p_wake.add_argument("--target", required=True, choices=["board", "hitl"])
+    p_wake.add_argument("--event", default="exit")
+    p_wake.add_argument("--dag", default="")
+    p_wake.add_argument("--run-id", default="")
+    p_wake.add_argument("--card-id", default="")
+    p_wake.add_argument("--step-id", default="")
+    p_wake.add_argument("--gateway-url", default=None)
+    p_wake.add_argument("--timeout", type=float, default=3.0)
+
     return parser
 
 
@@ -2798,6 +2894,13 @@ def main(
         elif args.subcommand == "dedup-ideas":
             res = cmd_dedup_ideas(args, env=effective_env, client=client)
             print(json.dumps(res, ensure_ascii=False))
+        elif args.subcommand == "verify-all":
+            res = cmd_verify_all(args, env=effective_env, client=client)
+            print(json.dumps(res, ensure_ascii=False))
+        elif args.subcommand == "wake":
+            res = cmd_wake(args, env=effective_env, client=client)
+            if res.get("ok"):
+                print(json.dumps(res, ensure_ascii=False))
         else:
             raise BoardStageError(f"Unknown subcommand: {args.subcommand}")
     except BoardStageError as exc:

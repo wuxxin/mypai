@@ -29,6 +29,7 @@ from mypai.gateway.board_schemas import (
     BoardPrivacyScopeUpdateRequest,
     BoardPromoteRequest,
     BoardReorderRequest,
+    BoardReplanRequest,
     BoardRequestChangesRequest,
 )
 from mypai.gateway.context import UI_SPA_CSP, GatewayContext
@@ -2071,15 +2072,23 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         board, b_err = _board_service()
         if b_err is not None:
             return b_err
+        try:
+            body = await read_json_dict(request, allow_empty=True)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            req = BoardReplanRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
         card_id = str(request.path_params["card_id"])
         try:
-            card = await board.replan_card(card_id, actor="principal")
+            card = await board.replan_card(card_id, req, actor="principal")
         except Exception as exc:
             return _board_error_response(exc)
         await _after_board_mutation(
             "board_replan",
-            f"sent board card {card.get('id', card_id)} back for replan",
-            {"card_id": card.get("id", card_id)},
+            f"sent board card {card.get('id', card_id)} back for replan ({req.mode})",
+            {"card_id": card.get("id", card_id), "mode": req.mode},
         )
         return JSONResponse({"ok": True, "card": card})
 

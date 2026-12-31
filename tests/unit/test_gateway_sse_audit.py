@@ -466,7 +466,7 @@ async def test_all_state_mutating_gateway_routes_publish_sse_events() -> None:
         async def request_changes(self, cid: str, _req: Any, **_kwargs: Any) -> dict[str, Any]:
             return {"id": cid, "status": "building"}
 
-        async def replan_card(self, cid: str, **_kwargs: Any) -> dict[str, Any]:
+        async def replan_card(self, cid: str, _req: Any = None, **_kwargs: Any) -> dict[str, Any]:
             return {"id": cid, "status": "planning"}
 
         async def park_card(self, cid: str, _req: Any, **_kwargs: Any) -> dict[str, Any]:

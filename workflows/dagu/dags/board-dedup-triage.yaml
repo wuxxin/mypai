@@ -20,15 +20,16 @@ steps:
     timeout_sec: 240
     run: |
       set -euo pipefail
-      DRY_FLAG="false"
+      ARGS=(
+        verify-all
+        --statuses "ideas,backlog"
+        --limit "${LIMIT}"
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}"
+      )
       if [[ "${DRY_RUN}" == "true" ]]; then
-        DRY_FLAG="true"
+        ARGS+=(--dry-run)
       fi
-      PAYLOAD=$(printf '{"statuses":["ideas","backlog"],"limit":%s,"dry_run":%s}' "${LIMIT}" "${DRY_FLAG}")
-      curl -fsS -X POST "${consts.PRINCIPAL_GATEWAY}/v1/board/verify-all" \
-        -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
-        -H "Content-Type: application/json" \
-        -d "${PAYLOAD}"
+      board-stage "${ARGS[@]}"
     output: VERIFY_REPORT
 
   - name: triage_duplicate_ideas

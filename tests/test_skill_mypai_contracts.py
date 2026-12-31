@@ -377,7 +377,7 @@ def test_http_api_work_board_mutations_match_schemas() -> None:
 
     # BoardParkRequest
     reason_vals = _literal_values(BoardParkRequest.model_fields["reason"].annotation)
-    assert set(reason_vals) == {"someday", "blocked", "paused-in-review"}
+    assert set(reason_vals) == {"someday", "blocked", "paused-in-review", "obsolete"}
     assert BoardParkRequest.model_fields["reason"].default == "someday"
     for field_name in BoardParkRequest.model_fields:
         assert f"`{field_name}`" in mutations

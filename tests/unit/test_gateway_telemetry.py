@@ -418,12 +418,13 @@ async def test_lifecycle_engine_prunes_turn_telemetry_hourly() -> None:
     cfg = GatewayConfig(lifecycle_reaper_interval_seconds=600.0)
     engine = LifecycleEngine(cfg, cast(Any, db))
 
-    # ticks_per_hour = 3600 / 600 = 6
-    for _ in range(5):
+    # Non-housekeeping ticks never trigger hourly retention pruning
+    for _ in range(3):
         await engine.tick()
     assert db.pruned_calls == 0
 
-    await engine.tick()
+    # Min-heap deadline scheduler triggers housekeeping when prune_housekeeping=True
+    await engine.tick(prune_housekeeping=True)
     assert db.pruned_calls == 1
 
     await engine.tick(prune_housekeeping=True)

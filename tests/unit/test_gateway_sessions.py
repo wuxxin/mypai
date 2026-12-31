@@ -161,7 +161,8 @@ def test_load_named_sessions_from_repo_gateway_yml(
 
     agy_ops = next(s for s in sessions if s.name == "agy-ops")
     assert agy_ops.kind == "agent"
-    assert agy_ops.enabled is False
+    assert agy_ops.enabled is True
+    assert str(agy_ops.socket_path).endswith("mypai/agy-ops/agy-ops.sock")
     assert agy_ops.bin == "headless-agy"
     assert agy_ops.lane == "cloud"
     assert agy_ops.start == "on_demand"
@@ -556,8 +557,18 @@ for line in sys.stdin:
 
 @pytest.mark.asyncio
 async def test_turn_telemetry_rows_carry_turn_id_and_duration(tmp_path: Path) -> None:
-    """The UI turn columns read `turn_id` and `duration_ms`; the RPC collector must emit both."""
+    """Completed RPC turns persist directly to canonical DB telemetry with call_id & duration_ms (no recent_turns duplicate)."""
     mock_script = _write_mock_agent_script(tmp_path)
+    recorded: dict[str, dict[str, Any]] = {}
+
+    class _StubDb:
+        async def upsert_turn_telemetry(self, **kwargs: Any) -> dict[str, Any]:
+            cid = str(kwargs["call_id"])
+            row = dict(recorded.get(cid, {}))
+            row.update({k: v for k, v in kwargs.items() if v is not None})
+            recorded[cid] = row
+            return row
+
     spec = NamedSessionConfig(
         name="telemetry-agent",
         kind="agent",
@@ -568,7 +579,7 @@ async def test_turn_telemetry_rows_carry_turn_id_and_duration(tmp_path: Path) ->
     )
     mgr = NamedSessionManager(
         GatewayConfig(),
-        None,
+        cast(Any, _StubDb()),
         cast(Any, _FakeChannel()),
         [spec],
         cmd_overrides={"telemetry-agent": [sys.executable, "-u", str(mock_script)]},
@@ -581,15 +592,17 @@ async def test_turn_telemetry_rows_carry_turn_id_and_duration(tmp_path: Path) ->
                 timeout=10.0,
             )
             assert res["status"] == "completed"
-            rows = [
-                row for row in mgr.telemetry(limit=10) if row.get("session") == "telemetry-agent"
+            done_rows = [
+                row
+                for row in recorded.values()
+                if row.get("source") == "session:telemetry-agent" and row.get("status") == "done"
             ]
-            assert len(rows) == expected_turn
-            # mgr.telemetry() sorts newest-first.
-            assert [row["turn_id"] for row in rows] == list(range(expected_turn, 0, -1))
-            latest = rows[0]
-            assert isinstance(latest["duration_ms"], int) and latest["duration_ms"] >= 0
-            assert latest["status"] == "completed"
+            assert len(done_rows) == expected_turn
+            latest = done_rows[-1]
+            assert str(latest["call_id"]).startswith("CL-")
+            assert isinstance(latest.get("duration_ms"), int) and latest["duration_ms"] >= 0
+        # Retired OmpRpcProcess.recent_turns must stay gone (idle telemetry_snapshot is empty).
+        assert mgr.telemetry(limit=10) == []
     finally:
         await mgr.stop()
 

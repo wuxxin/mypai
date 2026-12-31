@@ -152,6 +152,7 @@ def test_per_service_and_per_profile_capability_matrix() -> None:
     _, mypai_cfg = _load_manifest("mypai.yml")
     expected_mypai_services: dict[str, dict[str, bool]] = {
         "mypai-gateway": dict(all_false_except_net),
+        "mypai-agy-ops": dict(all_false_except_net),
         "mypai-pulse": {**all_false_except_net, "audio": True},
         "mypai-dagu": dict(all_false_except_net),
         "mypai-dagu-local": dict(all_false_except_net),
@@ -164,8 +165,14 @@ def test_per_service_and_per_profile_capability_matrix() -> None:
             f"mypai.yml services.{svc_name} capability mismatch: {prof.capabilities}"
         )
 
-    # Explicitly confirm zero audio/hardware/pid_share on gateway and all dagu services
-    for svc_name in ("mypai-gateway", "mypai-dagu", "mypai-dagu-local", "mypai-dagu-cron"):
+    # Explicitly confirm zero audio/hardware/pid_share on gateway, agy-ops, and all dagu services
+    for svc_name in (
+        "mypai-gateway",
+        "mypai-agy-ops",
+        "mypai-dagu",
+        "mypai-dagu-local",
+        "mypai-dagu-cron",
+    ):
         prof = sctl.build_effective_profile(mypai_cfg, service_name=svc_name)
         assert prof.capabilities["audio"] is False
         assert prof.capabilities["hardware"] is False

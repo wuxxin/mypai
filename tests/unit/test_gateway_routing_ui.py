@@ -285,6 +285,22 @@ class _FakeDb:
             }
         ]
 
+    async def list_turn_telemetry(self, *, limit: int = 50, **_kwargs: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "call_id": "CL-019b0000-0000-7000-8000-000000000007",
+                "source": "session:principal-chat",
+                "caller_type": "session",
+                "client_id": "lifeos",
+                "lane": "local",
+                "runner": "omp",
+                "status": "done",
+                "duration_ms": 3200,
+                "metadata": {"ttft_ms": 1850, "turn_id": 7},
+                "started_at": "2026-12-07T18:01:00Z",
+            }
+        ]
+
 
 def test_presence_silent_hours_and_desktop_messenger_resolution() -> None:
     cfg = PresenceConfig(
@@ -537,10 +553,10 @@ def test_control_plane_ui_and_overview_auth() -> None:
     body = r_api.json()
     assert "daemons" in body and "presence" in body and "agents" in body and "telemetry" in body
     assert len(body["agents"]) == 2
-    # The Sessions tab binds these exact producer keys (idle countdown, turn ordinal).
+    # The Sessions tab binds canonical DB telemetry & idle countdown.
     assert body["agents"][0]["idle_remaining_s"] == 1234.5
-    assert body["telemetry"][0]["ttft_ms"] == 1850
-    assert body["telemetry"][0]["turn_id"] == 7
+    assert body["telemetry"][0]["call_id"] == "CL-019b0000-0000-7000-8000-000000000007"
+    assert body["telemetry"][0]["duration_ms"] == 3200
 
     # /ui and /ui/overview reject unauthenticated requests (and Bearer tokens)
     assert client.get("/ui").status_code == 401

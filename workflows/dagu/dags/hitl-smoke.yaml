@@ -17,11 +17,13 @@ steps:
         printf '# HITL Smoke Draft\n\n- **Subject:** %s\n- **Iteration:** %s\n- **Prior Feedback:** %s\n' \
           "${SUBJECT}" "${ITER}" "${FEEDBACK}" > "${DAG_RUN_ARTIFACTS_DIR}/draft.md"
       fi
-      curl -fsS --max-time 3 -X POST \
-        -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN:-}" \
-        -H "Content-Type: application/json" \
-        -d "{\"dag_name\":\"${DAG_NAME:-hitl-smoke}\",\"dag_run_id\":\"${DAG_RUN_ID:-}\",\"step_id\":\"review_gate\",\"event\":\"pre_gate\"}" \
-        "${consts.PRINCIPAL_GATEWAY}/internal/workflows/hitl/wake" >/dev/null 2>&1 || true
+      board-stage wake \
+        --target hitl \
+        --event pre_gate \
+        --dag "${DAG_NAME:-hitl-smoke}" \
+        --run-id "${DAG_RUN_ID:-}" \
+        --step-id review_gate \
+        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
       printf '%s\n' "${SUMMARY}"
     output: DRAFT_SUMMARY
 
