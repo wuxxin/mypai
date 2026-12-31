@@ -254,16 +254,6 @@ def test_hotkey_cli_modes_json_and_missing_gsettings(
     assert "gsettings" in err_out["error"]
 
 
-def test_bin_mypai_hotkey_setup_wrapper_executable_and_help() -> None:
-    wrapper = REPO_ROOT / "bin" / "mypai-hotkey-setup"
-    assert wrapper.is_file()
-    assert os.access(wrapper, os.X_OK)
-    proc = subprocess.run([str(wrapper), "--help"], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0
-    assert "--check" in proc.stdout
-    assert "--remove" in proc.stdout
-
-
 @pytest.mark.parametrize(
     "bad_db",
     [

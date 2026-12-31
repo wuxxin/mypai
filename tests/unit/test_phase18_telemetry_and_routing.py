@@ -759,6 +759,9 @@ async def test_overview_unified_turns_finished_agents_and_models_hierarchy_passt
     presence = PrincipalPresenceState(cfg.presence)
     presence.set_routing_mode("mobile")
 
+    async def fake_agy_probe() -> dict[str, Any]:
+        return {"ok": True, "skipped": False, "latency_ms": 1, "detail": "stub"}
+
     snap = await build_overview(
         config=cfg,
         db=cast(Any, db),
@@ -768,6 +771,7 @@ async def test_overview_unified_turns_finished_agents_and_models_hierarchy_passt
         started_at=datetime.now(timezone.utc),
         probe_external=True,
         include_host=True,
+        agy_probe_fn=fake_agy_probe,
     )
     assert "rpc_turns" not in snap
     assert len(snap["turns"]) == 2
@@ -1057,11 +1061,11 @@ async def test_presence_routing_routes_cookie_csrf_and_dual_token_auth() -> None
         ).status_code == 401
 
         # Cookie without CSRF -> 403
+        client.cookies.set(cfg.ui.cookie_name, raw_cookie)
         assert (
             await client.post(
                 "/ui/presence/routing",
                 json={"mode": "mobile"},
-                cookies={cfg.ui.cookie_name: raw_cookie},
                 headers={"Sec-Fetch-Site": "same-origin"},
             )
         ).status_code == 403
@@ -1074,7 +1078,6 @@ async def test_presence_routing_routes_cookie_csrf_and_dual_token_auth() -> None
         r_ui = await client.post(
             "/ui/presence/routing",
             json={"mode": "mobile"},
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers=ui_hdrs,
         )
         assert r_ui.status_code == 200
@@ -1086,7 +1089,6 @@ async def test_presence_routing_routes_cookie_csrf_and_dual_token_auth() -> None
         r_ui_dnd = await client.post(
             "/ui/presence/dnd",
             json={"enabled": True},
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers=ui_hdrs,
         )
         assert r_ui_dnd.status_code == 200
@@ -1095,7 +1097,6 @@ async def test_presence_routing_routes_cookie_csrf_and_dual_token_auth() -> None
         r_ui_dnd_off = await client.post(
             "/ui/presence/dnd",
             json={"enabled": False},
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers=ui_hdrs,
         )
         assert r_ui_dnd_off.status_code == 200
@@ -1106,7 +1107,6 @@ async def test_presence_routing_routes_cookie_csrf_and_dual_token_auth() -> None
             await client.post(
                 "/ui/presence/routing",
                 json={"mode": "invalid-mode"},
-                cookies={cfg.ui.cookie_name: raw_cookie},
                 headers=ui_hdrs,
             )
         ).status_code == 422
@@ -1153,23 +1153,17 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
         ).status_code == 401
 
         # Same-origin enforced: missing origin, cross-site, or foreign Origin -> 403
+        client.cookies.set(cfg.ui.cookie_name, raw_cookie)
+        assert (await client.get("/ui/telemetry/turns/CL-abc/requests")).status_code == 403
         assert (
             await client.get(
                 "/ui/telemetry/turns/CL-abc/requests",
-                cookies={cfg.ui.cookie_name: raw_cookie},
-            )
-        ).status_code == 403
-        assert (
-            await client.get(
-                "/ui/telemetry/turns/CL-abc/requests",
-                cookies={cfg.ui.cookie_name: raw_cookie},
                 headers={"Sec-Fetch-Site": "cross-site"},
             )
         ).status_code == 403
         assert (
             await client.get(
                 "/ui/telemetry/turns/CL-abc/requests",
-                cookies={cfg.ui.cookie_name: raw_cookie},
                 headers={"Origin": "https://evil.example"},
             )
         ).status_code == 403
@@ -1180,7 +1174,6 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
         assert (
             await client.get(
                 "/ui/telemetry/turns/bad$id!/requests",
-                cookies={cfg.ui.cookie_name: raw_cookie},
                 headers=same_origin,
             )
         ).status_code == 422
@@ -1202,7 +1195,6 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
         monkeypatch.setattr(ui_routes_mod, "_fetch_router_turn_requests", _ok_proxy)
         r_ok = await client.get(
             "/ui/telemetry/turns/CL-abc-123/requests?limit=25",
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers=same_origin,
         )
         assert r_ok.status_code == 200
@@ -1221,7 +1213,6 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
         monkeypatch.setattr(ui_routes_mod, "_fetch_router_turn_requests", _down_proxy)
         r_down = await client.get(
             "/ui/telemetry/turns/CL-abc-123/requests",
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers=same_origin,
         )
         assert r_down.status_code == 200
@@ -1354,24 +1345,21 @@ async def test_strictly_cookie_only_read_only_live_session_views_security_invari
             ).status_code == 401
 
         # 3. Same-origin enforced: cross-site or missing origin headers -> 403
+        client.cookies.set(cfg.ui.cookie_name, raw_cookie)
         for path in (
             "/ui/sessions/live/rpc/lifeos-ops",
             "/ui/sessions/live/dagu/board-build/run-1",
         ):
-            assert (
-                await client.get(path, cookies={cfg.ui.cookie_name: raw_cookie})
-            ).status_code == 403
+            assert (await client.get(path)).status_code == 403
             assert (
                 await client.get(
                     path,
-                    cookies={cfg.ui.cookie_name: raw_cookie},
                     headers={"Sec-Fetch-Site": "cross-site"},
                 )
             ).status_code == 403
             assert (
                 await client.get(
                     path,
-                    cookies={cfg.ui.cookie_name: raw_cookie},
                     headers={"Origin": "https://evil.example"},
                 )
             ).status_code == 403
@@ -1380,7 +1368,6 @@ async def test_strictly_cookie_only_read_only_live_session_views_security_invari
         assert (
             await client.post(
                 "/ui/sessions/live/rpc/lifeos-ops",
-                cookies={cfg.ui.cookie_name: raw_cookie},
                 headers={"Sec-Fetch-Site": "same-origin"},
             )
         ).status_code == 405
@@ -1388,7 +1375,6 @@ async def test_strictly_cookie_only_read_only_live_session_views_security_invari
         # 5. Authenticated UI cookie + same-origin succeeds with read_only=True & redaction
         r_dagu = await client.get(
             "/ui/sessions/live/dagu/board-build/run-1?tail=50",
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers={"Sec-Fetch-Site": "same-origin"},
         )
         assert r_dagu.status_code == 200
@@ -1406,14 +1392,12 @@ async def test_strictly_cookie_only_read_only_live_session_views_security_invari
 
         r_dagu_404 = await client.get(
             "/ui/sessions/live/dagu/board-build/missing",
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers={"Sec-Fetch-Site": "same-origin"},
         )
         assert r_dagu_404.status_code == 404
 
         r_rpc = await client.get(
             "/ui/sessions/live/rpc/lifeos-ops",
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers={"Sec-Fetch-Site": "same-origin"},
         )
         assert r_rpc.status_code == 200
@@ -1428,7 +1412,6 @@ async def test_strictly_cookie_only_read_only_live_session_views_security_invari
 
         r_rpc_404 = await client.get(
             "/ui/sessions/live/rpc/unknown-session",
-            cookies={cfg.ui.cookie_name: raw_cookie},
             headers={"Sec-Fetch-Site": "same-origin"},
         )
         assert r_rpc_404.status_code == 404

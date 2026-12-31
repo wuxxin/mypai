@@ -1,4 +1,4 @@
-"""Phase 18 Wave 1 Track T4 unit & regression tests: GNOME formatting, SNI tray, GlobalShortcuts, QWERTZ hotkeys, Dictation & GTK4 Attention."""
+"""Phase 18 Wave 1 Track T4 unit & regression tests: GNOME formatting, GlobalShortcuts, QWERTZ hotkeys, and Dictation."""
 
 from __future__ import annotations
 

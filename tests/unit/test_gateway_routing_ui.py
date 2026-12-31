@@ -489,9 +489,11 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe(tmp_path
     assert any("Judge denied" in n["title"] for n in desktop.notifications)
 
     # 4. Judge timeout fails closed to interactive escalation (never fail-open)
-    async def _slow_runner(_cmd: list[str], _sla: float) -> str:
-        await asyncio.sleep(2.5)
-        return json.dumps({"decision": "approve", "confidence": "high", "reason": "late"})
+    seen_sla: list[float] = []
+
+    async def _slow_runner(_cmd: list[str], sla: float) -> str:
+        seen_sla.append(sla)
+        raise TimeoutError(f"simulated judge timeout after {sla}s")
 
     engine_slow = PrincipalRoutingEngine(
         cfg,
@@ -506,6 +508,7 @@ async def test_routing_engine_delegation_high_risk_and_timeout_failsafe(tmp_path
     ap_esc = await engine_slow.route_approval(
         source="session:lifeos-ops", title="Slow review", summary="check", risk="normal"
     )
+    assert seen_sla == [1.0]
     assert ap_esc["status"] == "pending"
 
     # 5. Manual DND keeps approval + ask pending quietly in Attention Queue (no parked state)
@@ -725,8 +728,8 @@ async def test_stateless_oneshot_policy_judge_and_sla_failsafe(tmp_path: Path) -
                 }
             )
         if mode_state["behavior"] == "timeout":
-            await asyncio.sleep(sla + 2.0)
-            return "{}"
+            assert sla == 1.0
+            raise TimeoutError(f"simulated policy-judge SLA timeout after {sla}s")
         return "not-json"
 
     routing = PrincipalRoutingEngine(

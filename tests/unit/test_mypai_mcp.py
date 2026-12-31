@@ -41,25 +41,12 @@ def test_bin_mypai_mcp_executable_and_cli_help(tmp_path: Path) -> None:
     mode = bin_path.stat().st_mode
     assert bool(mode & stat.S_IXUSR), "bin/mypai-mcp must be executable"
 
-    base_env = dict(os.environ)
-    base_env["XDG_DATA_HOME"] = str(tmp_path / "empty-xdg")
-    base_env["PYTHONPATH"] = str(REPO_ROOT / "src")
-
-    proc = subprocess.run(
-        [sys.executable, str(bin_path), "--help"],
-        capture_output=True,
-        text=True,
-        env=base_env,
-        timeout=10,
-        check=False,
-    )
-    assert proc.returncode == 0
-    assert "mypai" in proc.stdout.lower()
-
-    # Must NOT reject AGY_EPHEMERAL=1 on CLI launch
-    env = dict(base_env)
+    # Must launch cleanly AND NOT reject AGY_EPHEMERAL=1 on CLI launch
+    env = dict(os.environ)
+    env["XDG_DATA_HOME"] = str(tmp_path / "empty-xdg")
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
     env["AGY_EPHEMERAL"] = "1"
-    proc_eph = subprocess.run(
+    proc = subprocess.run(
         [sys.executable, str(bin_path), "--help"],
         capture_output=True,
         text=True,
@@ -67,7 +54,8 @@ def test_bin_mypai_mcp_executable_and_cli_help(tmp_path: Path) -> None:
         timeout=10,
         check=False,
     )
-    assert proc_eph.returncode == 0
+    assert proc.returncode == 0
+    assert "mypai" in proc.stdout.lower()
 
     parsed = parse_args(
         ["--gateway-url", "http://127.0.0.1:22085", "--ephemeral", "--caller-id", "c1"]

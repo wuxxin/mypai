@@ -9,6 +9,9 @@ VENV ?= .venv
 VENV_BIN = $(VENV)/bin
 PYTHON = $(if $(wildcard $(VENV_BIN)/python),$(VENV_BIN)/python,python3)
 PYTEST = $(if $(wildcard $(VENV_BIN)/pytest),$(VENV_BIN)/pytest,pytest)
+PYTEST_ENV := PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+PYTEST_ASYNC_PLUGINS := -p pytest_asyncio.plugin
+PYTEST_XDIST_PLUGINS := $(PYTEST_ASYNC_PLUGINS) -p xdist.plugin
 RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
 TY = $(if $(wildcard $(VENV_BIN)/ty),$(VENV_BIN)/ty,ty)
 TSC ?= $(if $(wildcard node_modules/.bin/tsc),node_modules/.bin/tsc,tsc)
@@ -40,14 +43,14 @@ buildenv: ## Provision local virtual environment with uv and install test and do
 	@echo "==> Environment ready: $(VENV_BIN)/python"
 
 ## Testing Targets
-test: ## Run Python unit test suite
+test: ## Run Python unit test suite in parallel (pytest-xdist)
 	@echo "==> Running Python unit test suite..."
-	@$(PYTEST) tests -v
+	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_XDIST_PLUGINS) -n auto -q tests
 
 test-pg: ## Run isolated Postgres live_db tests against mypai_gateway_test
 	@echo "==> Running isolated Postgres live_db tests..."
 	@if [ -x tools/test-pg.sh ]; then \
-		tools/test-pg.sh $(PYTEST); \
+		$(PYTEST_ENV) tools/test-pg.sh $(PYTEST) $(PYTEST_ASYNC_PLUGINS); \
 	else \
 		echo "tools/test-pg.sh not installed yet"; \
 		exit 1; \
@@ -61,13 +64,13 @@ ts-typecheck: ## Run TypeScript compiler type checks (tsc --noEmit)
 	@echo "==> Running TypeScript type checks..."
 	@$(TSC) --noEmit
 
-web-build: ## Install frozen deps and build Svelte 5 + Tailwind v4 SPA into web/dist
+web-build: ## Install frozen deps (when missing/stale) and build Svelte 5 + Tailwind v4 SPA into web/dist
 	@echo "==> Building Svelte 5 SPA (web/)..."
-	@cd web && bun install --frozen-lockfile && bun run build
+	@cd web && { [ -d node_modules ] && [ ! bun.lock -nt node_modules ] || bun install --frozen-lockfile; } && bun run build
 
 web-check: ## Run svelte-check + production Vite build check for web/
 	@echo "==> Type-checking & building Svelte 5 SPA (web/)..."
-	@cd web && bun install --frozen-lockfile && bun run check && bun run build
+	@cd web && { [ -d node_modules ] && [ ! bun.lock -nt node_modules ] || bun install --frozen-lockfile; } && bun run check && bun run build
 
 web-test: ## Run Svelte 5 SPA unit tests (bun test)
 	@echo "==> Running Svelte 5 SPA unit tests..."
@@ -109,24 +112,27 @@ typecheck: ## Run ty type checker across codebase
 	@PYTHONPATH= $(TY) check $(if $(wildcard $(VENV_BIN)/python),--python $(VENV),) bin/ src/mypai/ tests/
 
 ## Documentation Targets (MkDocs)
-docs: buildenv ## Verify Mermaid <=9-block & link gate, then build docs strictly for local file:// browsing
+docs: ## Verify Mermaid <=9-block & link gate, then build docs strictly for local file:// browsing
+	@if [ ! -x "$(VENV_BIN)/mkdocs" ]; then $(MAKE) buildenv; fi
 	@echo "==> Running Mermaid <=9-block & internal link gate..."
-	@$(PYTEST) tests/test_docs_mermaid.py -q
+	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_ASYNC_PLUGINS) tests/test_docs_mermaid.py -q
 	@echo "==> Building MkDocs site strictly for local usage..."
 	@mkdir -p build/docs
-	@$(VENV_BIN)/mkdocs build --strict --no-directory-urls -d build/docs -f mkdocs.yml
+	@NO_MKDOCS_2_WARNING=1 $(VENV_BIN)/mkdocs build --strict --no-directory-urls -d build/docs -f mkdocs.yml
 	@echo "Finished. Browse at file://$(CURDIR)/build/docs/index.html"
 
-docs-online-build: buildenv ## Verify Mermaid <=9-block & link gate, then build docs strictly for HTTP serving
+docs-online-build: ## Verify Mermaid <=9-block & link gate, then build docs strictly for HTTP serving
+	@if [ ! -x "$(VENV_BIN)/mkdocs" ]; then $(MAKE) buildenv; fi
 	@echo "==> Running Mermaid <=9-block & internal link gate..."
-	@$(PYTEST) tests/test_docs_mermaid.py -q
+	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_ASYNC_PLUGINS) tests/test_docs_mermaid.py -q
 	@echo "==> Building MkDocs site strictly for HTTP serving..."
 	@mkdir -p build/docs-online
-	@$(VENV_BIN)/mkdocs build --strict -d build/docs-online -f mkdocs.yml
+	@NO_MKDOCS_2_WARNING=1 $(VENV_BIN)/mkdocs build --strict -d build/docs-online -f mkdocs.yml
 	@echo "Finished. Serve with: $(PYTHON) -m http.server --directory build/docs-online"
 
-docs-serve: buildenv ## Rebuild and serve docs with autoreload
-	@$(VENV_BIN)/mkdocs serve -f mkdocs.yml
+docs-serve: ## Rebuild and serve docs with autoreload
+	@if [ ! -x "$(VENV_BIN)/mkdocs" ]; then $(MAKE) buildenv; fi
+	@NO_MKDOCS_2_WARNING=1 $(VENV_BIN)/mkdocs serve -f mkdocs.yml
 
 docs-clean: ## Remove generated MkDocs output
 	@rm -rf build/docs build/docs-online

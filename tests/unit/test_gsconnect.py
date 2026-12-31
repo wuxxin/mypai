@@ -754,6 +754,9 @@ async def test_overview_exposes_host_mobile_devices(monkeypatch: pytest.MonkeyPa
     routing = SimpleNamespace(desktop_bridge=bridge)
     cfg = GatewayConfig()
 
+    async def _fake_agy_probe() -> dict[str, Any]:
+        return {"ok": True, "skipped": False, "latency_ms": 1, "detail": "stub"}
+
     snap = await build_overview(
         config=cfg,
         db=cast(Any, _FakeDb()),
@@ -763,6 +766,7 @@ async def test_overview_exposes_host_mobile_devices(monkeypatch: pytest.MonkeyPa
         started_at=datetime.now(timezone.utc),
         probe_external=True,
         include_host=True,
+        agy_probe_fn=_fake_agy_probe,
     )
     assert "devices" in bridge.calls
     md = snap["host"]["mobile_devices"]
@@ -783,6 +787,7 @@ async def test_overview_exposes_host_mobile_devices(monkeypatch: pytest.MonkeyPa
         started_at=datetime.now(timezone.utc),
         probe_external=True,
         include_host=False,
+        agy_probe_fn=_fake_agy_probe,
     )
     assert bridge.calls == []
     assert snap_no_host["host"]["mobile_devices"] is None

@@ -17,7 +17,8 @@ from mypai.cli import local_pim
 def _make_fake_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
     lifeos = tmp_path / "lifeos"
     (lifeos / "PIM" / "config").mkdir(parents=True)
-    return {"HOME": str(tmp_path / "home"), "LIFEOS_CWD": str(lifeos)}, lifeos
+    # Mark hermetic test sandbox so resolve_gateway_token() never shells out to host KeePassXC.
+    return {"HOME": str(tmp_path / "home"), "LIFEOS_CWD": str(lifeos), "SANDBOX": "test"}, lifeos
 
 
 def _fake_which(available: dict[str, str | None]) -> Any:
