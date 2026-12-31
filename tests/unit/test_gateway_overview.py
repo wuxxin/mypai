@@ -224,6 +224,14 @@ async def test_overview_routes_expose_active_runs_without_extra_db_queries() -> 
         oneoff_turns=[
             {"call_id": "CL-01", "source": "llm-call", "status": "running"},
             {"call_id": "CL-02", "source": "llm-judge", "status": "done"},
+            {
+                "call_id": "CL-03",
+                "source": "session:principal-chat",
+                "caller_type": "session",
+                "root_session_class": "chat",
+                "status": "running",
+                "started_at": "2026-12-21T21:00:00Z",
+            },
         ],
     )
     sessions = _StubSessions(
@@ -243,13 +251,7 @@ async def test_overview_routes_expose_active_runs_without_extra_db_queries() -> 
                 "busy": False,
             },
         ],
-        telemetry_items=[
-            {
-                "session": "principal-chat",
-                "status": "running",
-                "started_at": "2026-12-21T21:00:00Z",
-            },
-        ],
+        telemetry_items=[],
     )
 
     # Direct build_overview check + single-query-per-table assertion

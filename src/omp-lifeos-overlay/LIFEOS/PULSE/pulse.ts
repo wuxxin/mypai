@@ -1744,20 +1744,9 @@ async function main() {
     )
   }
 
-  // public issue #2064, @0bsolescence: Heartbeat, independent of the run loop. state.json
-  // used to be written only after a job ran, so any quiet stretch over two minutes read as
-  // "tick stale" on every menu bar (2026-09-04). A write inside the loop was not enough: the
-  // loop blocks on a running job, and memory-consolidation is allowed 600s (codex review,
-  // same day). This timer keeps writing while a job runs, so the file's age means what
-  // readers assume: how long since the daemon last proved itself alive. writeState gives each
-  // write its own tmp file and chains writes to the same path, so this timer firing mid-persist
-  // cannot race the loop's own write (lib.ts writeState).
-  const heartbeat = setInterval(() => {
-    state.lastTick = Date.now()
-    writeState(STATE_PATH, state).catch((err) =>
-      log("error", "Failed to persist heartbeat", { error: String(err) })
-    )
-  }, 30_000)
+  // Legacy 30s macOS menubar heartbeat tick deleted (M22 Seam 1 zero-polling):
+  // state.lastTick is updated naturally on boot, job completion, and shutdown.
+  state.lastTick = Date.now()
 
   while (!shuttingDown) {
     const tickStart = Date.now()
@@ -1838,6 +1827,7 @@ async function main() {
         })
       }
 
+      state.lastTick = Date.now()
       await writeState(STATE_PATH, state).catch((err) =>
         log("error", "Failed to persist state", { error: String(err) })
       )
@@ -1856,7 +1846,6 @@ async function main() {
   }
 
   // ── Cleanup ──
-  clearInterval(heartbeat)
   server.stop()
   // public issue #2101, @bowlax: await module stops then explicit process.exit(0)
   // on the success path. Otherwise module-side polling loops hold the event loop open.

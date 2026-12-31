@@ -298,70 +298,47 @@ def test_http_ui_telemetry_summary_cookie_only_and_allowlisted_ranges() -> None:
         assert body["buckets"] == []
 
 
-def test_merge_unified_turns_never_emits_duplicate_call_ids_across_session_restarts() -> None:
-    """Regression: restarted RPC sessions reset turn_id=1 and must not produce duplicate call_ids."""
-    from mypai.gateway.overview import _merge_unified_turns
+def test_overview_uses_canonical_call_id_dedup_without_legacy_fuzz() -> None:
+    """M22 Seam 2: overview.py deletes ±5s merge fuzz and deduplicates strictly by exact call_id."""
+    import mypai.gateway.overview as overview_mod
+
+    assert not hasattr(overview_mod, "_merge_unified_turns")
+    assert not hasattr(overview_mod, "_normalize_unpersisted_rpc_turn")
 
     db_turns = [
         {
             "call_id": "CL-01a2a9f2-8516-77ef-adcb-bcf705bd36ee",
             "source": "session:principal-chat",
             "caller_type": "session",
+            "root_session_class": "chat",
             "session_id": "1fd5b551-352e-4d8a-b17d-59b99521b00e",
             "status": "done",
             "started_at": "2026-12-24T21:26:13.014819Z",
             "input_tokens": 20753,
             "output_tokens": 212,
-        }
-    ]
-    rpc_telemetry = [
-        # Same turn as DB row (5 ms later, no call_id) -> deduplicated by (source, session_id, ~started_at)
-        {
-            "session": "principal-chat",
-            "session_id": "1fd5b551-352e-4d8a-b17d-59b99521b00e",
-            "turn_id": 1,
-            "status": "done",
-            "started_at": "2026-12-24T21:26:13.019643Z",
-            "input_tokens": 20753,
-            "output_tokens": 212,
         },
-        # Earlier session before restart, also turn_id=1 -> distinct synthetic call_id incorporating session_id
         {
-            "session": "principal-chat",
-            "session_id": "0d30cd52-1fb1-4aaa-9ca7-ac52e5035f81",
-            "turn_id": 1,
-            "status": "done",
-            "started_at": "2026-12-24T21:14:15.421216Z",
-            "input_tokens": 20646,
-            "output_tokens": 433,
-        },
-        # Duplicate in-memory entry with identical session_id & turn_id -> deduplicated
-        {
-            "session": "principal-chat",
-            "session_id": "0d30cd52-1fb1-4aaa-9ca7-ac52e5035f81",
-            "turn_id": 1,
-            "status": "done",
-            "started_at": "2026-12-24T21:14:15.421216Z",
-            "input_tokens": 20646,
-            "output_tokens": 433,
-        },
-        # Explicit call_id matching DB row -> deduplicated
-        {
-            "session": "principal-chat",
-            "session_id": "1fd5b551-352e-4d8a-b17d-59b99521b00e",
             "call_id": "CL-01a2a9f2-8516-77ef-adcb-bcf705bd36ee",
-            "turn_id": 1,
+            "source": "session:principal-chat",
+            "caller_type": "session",
+            "root_session_class": "chat",
             "status": "done",
-            "started_at": "2026-12-24T21:26:25.000000Z",
+            "started_at": "2026-12-24T21:26:13.014819Z",
+        },
+        {
+            "call_id": "CL-01a2a9f2-8516-77ef-adcb-bcf705bd36ff",
+            "source": "session:principal-chat",
+            "caller_type": "session",
+            "root_session_class": "chat",
+            "status": "done",
+            "started_at": "2026-12-24T21:26:14.000000Z",
         },
     ]
 
-    merged = _merge_unified_turns(db_turns, rpc_telemetry)
-    call_ids = [r["call_id"] for r in merged]
-    assert len(call_ids) == len(set(call_ids))
-    assert call_ids == [
+    canonical = overview_mod._dedupe_canonical_turns(db_turns)
+    assert [r["call_id"] for r in canonical] == [
+        "CL-01a2a9f2-8516-77ef-adcb-bcf705bd36ff",
         "CL-01a2a9f2-8516-77ef-adcb-bcf705bd36ee",
-        "rpc:principal-chat:0d30cd52:1",
     ]
 
 

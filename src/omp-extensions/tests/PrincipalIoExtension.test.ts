@@ -1224,4 +1224,65 @@ describe("PrincipalIoExtension", () => {
       srv.stop(true);
     }
   });
+
+  test("omp v19.9.1: tool_approval_requested forwards redacted input, edit paths, trigger, and resolves with { reason }", async () => {
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        calls.push({ path: url.pathname, body: (await req.json()) as Record<string, unknown> });
+        return Response.json({ id: "AP-99", status: "denied", note: "Too broad — scope to single file" });
+      },
+    });
+    try {
+      await withEnv(
+        {
+          PRINCIPAL_GATEWAY_URL: `http://127.0.0.1:${srv.port}`,
+          MYPAI_GATEWAY_TOKEN: "tok-123",
+          MYPAI_PRINCIPAL_ROUTING: "1",
+          MYPAI_PRINCIPAL_MODE: "headless",
+          OMP_EPHEMERAL: undefined,
+        },
+        async () => {
+          const mock = createMockPi();
+          const resolved: Array<[string, string, { reason?: string } | undefined]> = [];
+          await mock.fire(
+            "tool_approval_requested",
+            {
+              approvalId: "ap-v1991-1",
+              toolName: "edit",
+              answerable: true,
+              source: "restriction",
+              masked: true,
+              input: {
+                paths: ["src/foo.ts", "src/bar.ts"],
+                note: "Authorization: Bearer super-secret-token-value",
+              },
+            },
+            {
+              hasUI: false,
+              resolveToolApproval: (id: string, answer: string, input?: { reason?: string }) => {
+                resolved.push([id, answer, input]);
+                return true;
+              },
+            },
+          );
+          await Bun.sleep(40);
+          expect(calls).toHaveLength(1);
+          const meta = calls[0].body.metadata as Record<string, unknown>;
+          expect(meta.approval_trigger).toBe("restriction");
+          expect(meta.masked).toBe(true);
+          expect(meta.paths).toEqual(["src/foo.ts", "src/bar.ts"]);
+          expect(String(meta.tool_input_preview)).not.toContain("super-secret-token-value");
+          expect(String(meta.tool_input_preview)).toContain("[REDACTED]");
+          expect(resolved).toEqual([
+            ["ap-v1991-1", "deny", { reason: "Too broad — scope to single file" }],
+          ]);
+        },
+      );
+    } finally {
+      srv.stop(true);
+    }
+  });
 });

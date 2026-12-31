@@ -497,7 +497,6 @@ class OmpRpcProcess:
         self.session_title: str | None = None
         self.started_at: datetime | None = None
         self.last_activity_at: datetime | None = None
-        self.recent_turns: deque[dict[str, Any]] = deque(maxlen=20)
         self._active_turn: dict[str, Any] | None = None
 
         self._transport = OmpRpcTransport(
@@ -643,16 +642,7 @@ class OmpRpcProcess:
         }
 
     def _finish_turn_telemetry(self, status: str) -> None:
-        turn = self._active_turn
-        if turn is None:
-            return
-        now_ts = datetime.now(timezone.utc).timestamp()
-        start_ts = float(turn.pop("_start_ts", now_ts))
-        turn.pop("_saw_activity", None)
-        turn.pop("_req_id", None)
-        turn["duration_ms"] = int(round(max(0.0, (now_ts - start_ts) * 1000.0)))
-        turn["status"] = status.lower()
-        self.recent_turns.append(turn)
+        del status
         self._active_turn = None
 
     def _record_frame_telemetry(self, frame: dict[str, Any]) -> None:
@@ -709,11 +699,10 @@ class OmpRpcProcess:
             self._finish_turn_telemetry("completed")
 
     def telemetry_snapshot(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        items = list(self.recent_turns)[-limit:]
-        if self._active_turn is not None:
-            active = {k: v for k, v in self._active_turn.items() if not k.startswith("_")}
-            items.append(active)
-        return items
+        if limit <= 0 or self._active_turn is None:
+            return []
+        active = {k: v for k, v in self._active_turn.items() if not k.startswith("_")}
+        return [active]
 
     def _handle_frame(self, frame: dict[str, Any]) -> None:
         raw_sfile = frame.get("sessionFile")

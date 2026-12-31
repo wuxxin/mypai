@@ -3,19 +3,22 @@
 Strictly Python stdlib only so bare ``python3`` startup is instant with zero
 third-party imports. Replaces the retired Stop-only ``agy_telemetry`` hook:
 
-- ``SessionStart``: idempotently UPSERTs ``CL-<conversation_id>`` with
-  ``status: "running"``, ``harness_call: "agy:interactive"``, short non-secret
-  title, and resolved model.
-- ``PreInvocation``: refreshes ``CL-<conversation_id>`` to ``status: "running"``
-  at turn start (gated on ``invocationNum == 0`` when provided so multi-tool
-  turns stay fast) and records turn-start timing for AFK long-turn detection.
+- ``SessionStart``: idempotently UPSERTs session root ``CL-<conversation_id>`` with
+  ``root_session_class: "interactive-terminal"``, ``status: "running"``,
+  ``harness_call: "agy:interactive"``, short non-secret title, and resolved model.
+- ``PreInvocation``: refreshes root ``CL-<conversation_id>`` and emits per-turn child
+  span ``CL-<conversation_id>-t<N>`` (``parent_call_id="CL-<conversation_id>"``,
+  ``root_session_class="interactive-terminal"``) at turn start (gated on
+  ``invocationNum == 0`` when provided so multi-tool turns stay fast) while
+  recording numeric baseline counters and turn-start timing.
 - ``Stop``: aggregates strictly numeric/metadata ``PLANNER_RESPONSE`` counters
   from ``transcriptPath`` (NEVER reading or transmitting prompt text,
   ``lastUserInput``, thinking, tool calls, or file paths), UPSERTs terminal
-  status (``"done"`` / ``"error"`` / ``"cancelled"``), and optionally emits a
-  ``low``-urgency ``/v1/informs`` notification when a turn exceeded the
-  configurable threshold (default ``>= 60 s``) while the Principal is AFK or
-  mobile.
+  status (``"done"`` / ``"error"`` / ``"cancelled"``) on both session root
+  ``CL-<conversation_id>`` and per-turn child span ``CL-<conversation_id>-t<N>``,
+  and optionally emits a ``low``-urgency ``/v1/informs`` notification when a turn
+  exceeded the configurable threshold (default ``>= 60 s``) while the Principal
+  is AFK or mobile.
 
 Always fails silent (returns ``0``) when ``AGY_EPHEMERAL=1`` or Gateway is
 unreachable.
@@ -40,6 +43,7 @@ from mypai.defaults import DEFAULT_GATEWAY_URL
 
 DEFAULT_TIMEOUT_SECONDS = 2.0
 DEFAULT_LONG_TURN_SECONDS = 60.0
+AGY_ROOT_SESSION_CLASS = "interactive-terminal"
 
 HookEvent = Literal["SessionStart", "PreInvocation", "Stop"]
 
@@ -461,7 +465,22 @@ def _turn_state_path(conversation_id: str, environ: Mapping[str, str]) -> Path |
     return Path(runtime_dir) / "mypai" / "agy-hook" / f"{conversation_id.lower()}.json"
 
 
-def _record_turn_start(conversation_id: str, environ: Mapping[str, str], now_epoch: float) -> None:
+def _read_turn_state(conversation_id: str, environ: Mapping[str, str]) -> dict[str, Any]:
+    path = _turn_state_path(conversation_id, environ)
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _write_turn_state(
+    conversation_id: str,
+    environ: Mapping[str, str],
+    state: Mapping[str, Any],
+) -> None:
     path = _turn_state_path(conversation_id, environ)
     if path is None:
         return
@@ -470,34 +489,138 @@ def _record_turn_start(conversation_id: str, environ: Mapping[str, str], now_epo
         tmp = path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"turn_started_at": now_epoch}, fh, separators=(",", ":"))
+            json.dump(dict(state), fh, separators=(",", ":"))
         os.replace(tmp, path)
     except OSError:
         return
 
 
-def _consume_turn_elapsed_ms(
+def _begin_turn_state(
     conversation_id: str,
     environ: Mapping[str, str],
     now_epoch: float,
-) -> int | None:
-    path = _turn_state_path(conversation_id, environ)
-    if path is None or not path.is_file():
-        return None
-    started_at: float | None = None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            started_at = _non_neg_float(data.get("turn_started_at"))
-    except (OSError, ValueError, TypeError):
-        started_at = None
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
-    if started_at is None:
-        return None
-    return max(0, int((now_epoch - started_at) * 1000))
+    baseline_summary: Mapping[str, Any] | None = None,
+) -> int:
+    prev = _read_turn_state(conversation_id, environ)
+    prev_index = _non_neg_int(prev.get("turn_index"))
+    turn_index = prev_index + 1
+    base = baseline_summary or {}
+    state: dict[str, Any] = {
+        "turn_index": turn_index,
+        "turn_started_at": now_epoch,
+        "active": True,
+        "baseline_planner_turns": _non_neg_int(
+            base.get("planner_turns", prev.get("last_planner_turns", 0))
+        ),
+        "baseline_input_tokens": _non_neg_int(
+            base.get("input_tokens", prev.get("last_input_tokens", 0))
+        ),
+        "baseline_cached_input_tokens": _non_neg_int(
+            base.get("cached_input_tokens", prev.get("last_cached_input_tokens", 0))
+        ),
+        "baseline_output_tokens": _non_neg_int(
+            base.get("output_tokens", prev.get("last_output_tokens", 0))
+        ),
+        "baseline_cost_usd": _non_neg_float(base.get("cost_usd", prev.get("last_cost_usd"))),
+        "last_planner_turns": _non_neg_int(
+            base.get("planner_turns", prev.get("last_planner_turns", 0))
+        ),
+        "last_input_tokens": _non_neg_int(
+            base.get("input_tokens", prev.get("last_input_tokens", 0))
+        ),
+        "last_cached_input_tokens": _non_neg_int(
+            base.get("cached_input_tokens", prev.get("last_cached_input_tokens", 0))
+        ),
+        "last_output_tokens": _non_neg_int(
+            base.get("output_tokens", prev.get("last_output_tokens", 0))
+        ),
+        "last_cost_usd": _non_neg_float(base.get("cost_usd", prev.get("last_cost_usd"))),
+    }
+    _write_turn_state(conversation_id, environ, state)
+    return turn_index
+
+
+def _finish_turn_state(
+    conversation_id: str,
+    environ: Mapping[str, str],
+    now_epoch: float,
+    summary: Mapping[str, Any] | None,
+) -> tuple[int, int | None, float | None, dict[str, Any]]:
+    """Advance per-conversation turn state on Stop and compute per-turn numeric deltas."""
+    prev = _read_turn_state(conversation_id, environ)
+    was_active = bool(prev.get("active"))
+    prev_index = _non_neg_int(prev.get("turn_index"))
+    turn_index = prev_index if (was_active and prev_index > 0) else (prev_index + 1)
+
+    started_at_epoch = _non_neg_float(prev.get("turn_started_at")) if was_active else None
+    elapsed_ms = (
+        max(0, int((now_epoch - started_at_epoch) * 1000)) if started_at_epoch is not None else None
+    )
+
+    base_turns = _non_neg_int(
+        prev.get("baseline_planner_turns" if was_active else "last_planner_turns", 0)
+    )
+    base_in = _non_neg_int(
+        prev.get("baseline_input_tokens" if was_active else "last_input_tokens", 0)
+    )
+    base_cached = _non_neg_int(
+        prev.get("baseline_cached_input_tokens" if was_active else "last_cached_input_tokens", 0)
+    )
+    base_out = _non_neg_int(
+        prev.get("baseline_output_tokens" if was_active else "last_output_tokens", 0)
+    )
+    base_cost = _non_neg_float(prev.get("baseline_cost_usd" if was_active else "last_cost_usd"))
+
+    cur = summary or {}
+    cur_turns = _non_neg_int(cur.get("planner_turns"))
+    cur_in = _non_neg_int(cur.get("input_tokens"))
+    cur_cached = _non_neg_int(cur.get("cached_input_tokens"))
+    cur_out = _non_neg_int(cur.get("output_tokens"))
+    cur_cost = _non_neg_float(cur.get("cost_usd"))
+
+    delta_cost: float | None = None
+    if cur_cost is not None:
+        delta_cost = round(max(0.0, cur_cost - (base_cost or 0.0)), 6)
+
+    delta_summary: dict[str, Any] = {
+        "planner_turns": max(0, cur_turns - base_turns),
+        "input_tokens": max(0, cur_in - base_in),
+        "cached_input_tokens": max(0, cur_cached - base_cached),
+        "output_tokens": max(0, cur_out - base_out),
+        "cost_usd": delta_cost,
+        "session_size_bytes": cur.get("session_size_bytes"),
+        "model": cur.get("model"),
+        "started_at": (
+            _format_utc(datetime.fromtimestamp(started_at_epoch, tz=timezone.utc))
+            if started_at_epoch is not None
+            else cur.get("started_at")
+        ),
+        "finished_at": cur.get("finished_at"),
+        "duration_ms": elapsed_ms if elapsed_ms is not None else cur.get("duration_ms"),
+    }
+
+    next_state: dict[str, Any] = {
+        "turn_index": turn_index,
+        "turn_started_at": None,
+        "active": False,
+        "last_planner_turns": cur_turns if cur else base_turns,
+        "last_input_tokens": cur_in if cur else base_in,
+        "last_cached_input_tokens": cur_cached if cur else base_cached,
+        "last_output_tokens": cur_out if cur else base_out,
+        "last_cost_usd": cur_cost if cur_cost is not None else base_cost,
+    }
+    _write_turn_state(conversation_id, environ, next_state)
+    return turn_index, elapsed_ms, started_at_epoch, delta_summary
+
+
+def root_call_id_for(conversation_id: str) -> str:
+    """Return canonical session root call ID ``CL-<conversation_id>``."""
+    return f"CL-{conversation_id.lower()}"
+
+
+def turn_child_call_id_for(conversation_id: str, turn_index: int) -> str:
+    """Return canonical per-turn child span call ID ``CL-<conversation_id>-t<N>``."""
+    return f"CL-{conversation_id.lower()}-t{max(1, int(turn_index))}"
 
 
 def _resolve_stop_status(termination_reason: str | None) -> Literal["done", "error", "cancelled"]:
@@ -531,16 +654,25 @@ def build_running_payload(
     model: str | None = None,
     title: str | None = None,
     invocation_num: int | None = None,
+    turn_index: int | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Build a ``TurnTelemetryUpsertRequest``-compatible payload for ``SessionStart`` / ``PreInvocation``."""
     ts = _format_utc(now_utc or datetime.now(timezone.utc))
     clean_model = _non_empty_str(model)
+    root_cid = root_call_id_for(conversation_id)
+    is_child = turn_index is not None and turn_index > 0
     metadata: dict[str, Any] = {"hook": event}
     if invocation_num is not None:
         metadata["invocation_num"] = invocation_num
+    if is_child and turn_index is not None:
+        metadata["turn_index"] = turn_index
     payload: dict[str, Any] = {
-        "call_id": f"CL-{conversation_id.lower()}",
+        "call_id": turn_child_call_id_for(conversation_id, turn_index)
+        if is_child and turn_index is not None
+        else root_cid,
+        "parent_call_id": root_cid if is_child else None,
+        "root_session_class": AGY_ROOT_SESSION_CLASS,
         "source": "agy:interactive",
         "caller_type": "interactive-gui",
         "client_id": "agy",
@@ -554,7 +686,7 @@ def build_running_payload(
         "status": "running",
         "metadata": metadata,
     }
-    if event == "SessionStart":
+    if event == "SessionStart" or is_child:
         payload["started_at"] = ts
     return payload
 
@@ -567,22 +699,34 @@ def build_stop_payload(
     title: str | None = None,
     termination_reason: str | None = None,
     turn_duration_ms: int | None = None,
+    turn_index: int | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Build a ``TurnTelemetryUpsertRequest``-compatible JSON payload for ``Stop``."""
     summary_map = summary or {}
     model_val = _non_empty_str(summary_map.get("model")) or _non_empty_str(fallback_model)
     status = _resolve_stop_status(termination_reason)
+    root_cid = root_call_id_for(conversation_id)
+    is_child = turn_index is not None and turn_index > 0
     summary_duration = summary_map.get("duration_ms")
-    effective_duration_ms = (
-        summary_duration
-        if isinstance(summary_duration, int) and summary_duration > 0
-        else (turn_duration_ms if turn_duration_ms is not None else summary_duration)
-    )
+    if is_child:
+        effective_duration_ms = (
+            turn_duration_ms
+            if turn_duration_ms is not None
+            else (summary_duration if isinstance(summary_duration, int) else None)
+        )
+    else:
+        effective_duration_ms = (
+            summary_duration
+            if isinstance(summary_duration, int) and summary_duration > 0
+            else (turn_duration_ms if turn_duration_ms is not None else summary_duration)
+        )
     metadata: dict[str, Any] = {
         "hook": "Stop",
         "planner_turns": int(summary_map.get("planner_turns") or 0),
     }
+    if is_child and turn_index is not None:
+        metadata["turn_index"] = turn_index
     if termination_reason:
         metadata["termination_reason"] = termination_reason
     if turn_duration_ms is not None:
@@ -593,7 +737,11 @@ def build_stop_payload(
     )
 
     return {
-        "call_id": f"CL-{conversation_id.lower()}",
+        "call_id": turn_child_call_id_for(conversation_id, turn_index)
+        if is_child and turn_index is not None
+        else root_cid,
+        "parent_call_id": root_cid if is_child else None,
+        "root_session_class": AGY_ROOT_SESSION_CLASS,
         "source": "agy:interactive",
         "caller_type": "interactive-gui",
         "client_id": "agy",
@@ -782,8 +930,9 @@ def run_hook(
         # PreInvocation fires before every model call in a turn; only refresh at turn start (0).
         if inv_num is not None and inv_num > 0:
             return 0
-        _record_turn_start(conversation_id, env, cur_epoch)
-        payload = build_running_payload(
+        baseline_summary = aggregate_planner_responses(ctx["transcript_path"])
+        turn_index = _begin_turn_state(conversation_id, env, cur_epoch, baseline_summary)
+        root_payload = build_running_payload(
             event="PreInvocation",
             conversation_id=conversation_id,
             model=ctx["model"],
@@ -791,21 +940,33 @@ def run_hook(
             invocation_num=inv_num,
             now_utc=cur_utc,
         )
+        child_payload = build_running_payload(
+            event="PreInvocation",
+            conversation_id=conversation_id,
+            model=ctx["model"],
+            title=ctx["title"],
+            invocation_num=inv_num,
+            turn_index=turn_index,
+            now_utc=cur_utc,
+        )
         try:
-            sender(telemetry_endpoint, payload, token, timeout)
+            sender(telemetry_endpoint, root_payload, token, timeout)
+            sender(telemetry_endpoint, child_payload, token, timeout)
         except Exception:
             pass
         return 0
 
     # Stop event
     summary = aggregate_planner_responses(ctx["transcript_path"])
-    turn_elapsed_ms = _consume_turn_elapsed_ms(conversation_id, env, cur_epoch)
-    if turn_elapsed_ms is None and ctx["hook_duration_ms"] is not None:
-        turn_elapsed_ms = int(ctx["hook_duration_ms"])
-
     stop_status = _resolve_stop_status(ctx["termination_reason"])
     if summary is None and stop_status == "done":
         return 0
+
+    turn_index, turn_elapsed_ms, _turn_started_epoch, delta_summary = _finish_turn_state(
+        conversation_id, env, cur_epoch, summary
+    )
+    if turn_elapsed_ms is None and ctx["hook_duration_ms"] is not None:
+        turn_elapsed_ms = int(ctx["hook_duration_ms"])
 
     payload = build_stop_payload(
         conversation_id=conversation_id,
@@ -816,8 +977,19 @@ def run_hook(
         turn_duration_ms=turn_elapsed_ms,
         now_utc=cur_utc,
     )
+    child_payload = build_stop_payload(
+        conversation_id=conversation_id,
+        summary=delta_summary,
+        fallback_model=ctx["model"],
+        title=ctx["title"],
+        termination_reason=ctx["termination_reason"],
+        turn_duration_ms=turn_elapsed_ms,
+        turn_index=turn_index,
+        now_utc=cur_utc,
+    )
     try:
         sender(telemetry_endpoint, payload, token, timeout)
+        sender(telemetry_endpoint, child_payload, token, timeout)
     except Exception:
         pass
 

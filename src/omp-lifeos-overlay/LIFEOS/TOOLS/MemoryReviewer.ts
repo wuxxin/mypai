@@ -69,6 +69,11 @@ import { replayParked } from "./ParkedReplay";
 import { atomicWrite } from "./lib/Boundary";
 import { redactSecretValues } from "../../hooks/lib/egress-shapes";
 import {
+  findMostRecentTranscript as discoverMostRecentTranscript,
+  parseTranscriptFile,
+  type TranscriptFormat,
+} from "./lib/TranscriptSource";
+import {
   applyProposalEdit,
   markProposal,
   pendingProposals,
@@ -84,7 +89,6 @@ import {
 process.env.LIFEOS_BRIDGE = "1";
 
 const CLAUDE_ROOT = getClaudeDir();
-const HARNESS_PROJECTS_DIR = pathResolve(getClaudeDir(), "projects");
 const RUNS_LOG_PATH = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/OBSERVABILITY/reviewer-runs.jsonl");
 const RUNS_DEBUG_DIR = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/OBSERVABILITY/reviewer-runs");
 const REVIEW_STATE_PATH = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/OBSERVABILITY/review-state.json");
@@ -228,37 +232,11 @@ export function nonPrincipalSource(text: string): string | null {
 }
 
 /**
- * Find the most recently-modified .jsonl in any harness project subdir.
- * Returns null if no transcripts exist.
+ * Find the most recently-modified transcript across all harnesses (omp primary, claude/agy fallback)
+ * through the unified `TranscriptSource.ts` adapter.
  */
 function findMostRecentTranscript(): string | null {
-  if (!existsSync(HARNESS_PROJECTS_DIR)) return null;
-
-  let newest: { path: string; mtime: number } | null = null;
-  try {
-    const projects = readdirSync(HARNESS_PROJECTS_DIR);
-    for (const project of projects) {
-      const projectDir = pathJoin(HARNESS_PROJECTS_DIR, project);
-      let stat: ReturnType<typeof statSync> | null = null;
-      try { stat = statSync(projectDir); } catch { continue; }
-      if (!stat) continue;
-      if (!stat.isDirectory()) continue;
-
-      const files = readdirSync(projectDir);
-      for (const file of files) {
-        if (!file.endsWith(".jsonl")) continue;
-        const full = pathJoin(projectDir, file);
-        try {
-          const s = statSync(full);
-          if (!newest || s.mtimeMs > newest.mtime) {
-            newest = { path: full, mtime: s.mtimeMs };
-          }
-        } catch { /* skip */ }
-      }
-    }
-  } catch { return null; }
-
-  return newest?.path ?? null;
+  return discoverMostRecentTranscript();
 }
 
 /**
@@ -266,10 +244,15 @@ function findMostRecentTranscript(): string | null {
  * capture crosses the source-neutral envelope, which strips private spans and
  * binds provenance (source, channel, session, captured_at) to the content.
  */
-export function transcriptCaptureEnvelope(transcriptPath: string, ts: string, content: string): CaptureEnvelope {
+export function transcriptCaptureEnvelope(
+  transcriptPath: string,
+  ts: string,
+  content: string,
+  source: TranscriptFormat = "omp",
+): CaptureEnvelope {
   return ingestCaptureEnvelope(
     {
-      source: "claude",
+      source,
       channel: "transcript",
       timestamps: { captured_at: ts },
       session_id: pathBasename(transcriptPath, ".jsonl"),
@@ -280,48 +263,31 @@ export function transcriptCaptureEnvelope(transcriptPath: string, ts: string, co
 }
 
 /**
- * Parse a harness session JSONL and return the last N user/assistant exchanges.
- * Each line in the transcript is one event; we collapse to user→assistant pairs.
- * Tool-use blocks and system messages are filtered out — the reviewer only
- * needs the conversational surface.
+ * Parse a harness session JSONL (omp, claude, or agy) via `TranscriptSource.ts` and return the
+ * last N user/assistant exchanges. Tool-use blocks and system messages are filtered out — the
+ * reviewer only needs the conversational surface.
  */
 export function extractRecentExchanges(transcriptPath: string, maxExchanges: number): Exchange[] {
   if (!existsSync(transcriptPath)) return [];
 
-  const lines = readFileSync(transcriptPath, "utf8").split("\n").filter((l) => l.trim().length > 0);
+  const parsed = parseTranscriptFile(transcriptPath, { excludeSynthetic: true });
   const events: Array<{ ts: string; role: string; text: string; source: string | null }> = [];
 
-  for (const line of lines) {
-    let event: any;
-    try { event = JSON.parse(line); } catch { continue; }
+  for (const msg of parsed.messages) {
+    if (msg.role !== "user" && msg.role !== "assistant") continue;
 
-    const role = event?.message?.role ?? event?.role ?? null;
-    if (role !== "user" && role !== "assistant") continue;
+    const ts = msg.timestamp ?? new Date().toISOString();
+    let text = msg.text;
 
-    const ts = event?.timestamp ?? event?.message?.created_at ?? new Date().toISOString();
-    const content = event?.message?.content;
-    let text = "";
-
-    if (typeof content === "string") {
-      text = content;
-    } else if (Array.isArray(content)) {
-      // Extract only text blocks; skip tool_use, tool_result, image, etc.
-      text = content
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n")
-        .trim();
-    }
-
-    if (role === "user") text = stripDeliveredContext(text);
-    const source = role === "user" ? nonPrincipalSource(text) : null;
+    if (msg.role === "user") text = stripDeliveredContext(text);
+    const source = msg.role === "user" ? nonPrincipalSource(text) : null;
 
     // The transcript is harness-owned and remains byte-untouched. Only the
     // Cortex-controlled copy crosses the privacy boundary — via the capture
     // envelope, so sanitization and provenance are structural, not a bare call.
-    text = transcriptCaptureEnvelope(transcriptPath, ts, text).content;
+    text = transcriptCaptureEnvelope(transcriptPath, ts, text, parsed.format).content;
     if (text.trim().length > 0) {
-      events.push({ ts, role, text, source });
+      events.push({ ts, role: msg.role, text, source });
     }
   }
 

@@ -34,6 +34,7 @@ interface ExtensionAPI {
 }
 
 export type OmpApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo";
+export type OmpApprovalTrigger = "mode" | "tool" | "user" | "restriction";
 
 const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set([
   "always-ask",
@@ -41,6 +42,101 @@ const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set([
   "write",
   "yolo",
 ]);
+
+const VALID_APPROVAL_TRIGGERS: ReadonlySet<string> = new Set([
+  "mode",
+  "tool",
+  "user",
+  "restriction",
+]);
+
+const REDACTED = "[REDACTED]";
+/** Canonical secret-redaction regex table shared across MyPAI omp extensions. */
+export const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; repl: string }> = [
+  { re: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/g, repl: REDACTED },
+  { re: /(\??)kpxc:\/\/(?!\[REDACTED\])[^\s'"`,;)}\]]+/gi, repl: `$1kpxc://${REDACTED}` },
+  { re: /([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^:\s/@'"`]{1,128}):([^@\s/'"`]{1,512})@/g, repl: `$1:${REDACTED}@` },
+  { re: /\b(Authorization)(\s*[:=]\s*)(Bearer|Basic|Token|Digest|Bot|ApiKey)\s+(?!\[REDACTED\])([^\s'"`,;)}\]]+)/gi, repl: `$1$2$3 ${REDACTED}` },
+  { re: /\b(Bearer|Basic)\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})/gi, repl: `$1 ${REDACTED}` },
+  { re: /\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, repl: REDACTED },
+  { re: /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|hf_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:glpat|gldt)-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|pypi-[A-Za-z0-9_-]{10,})\b/g, repl: REDACTED },
+  { re: /\b([A-Za-z0-9_.-]{0,48}(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|credential|cookie))(\s*[:=]\s*)(?!\[REDACTED\])(?:"[^"\\]{0,256}"|'[^'\\]{0,256}'|[^\s,;&)}\]"']+)/gi, repl: `$1$2${REDACTED}` },
+  { re: /(--(?:[A-Za-z0-9_-]{0,48}-)?(?:password|passwd|secret|token|api-key|api_key|authorization))(\s+)(?!\[REDACTED\])(?:"[^"\\]{0,256}"|'[^'\\]{0,256}'|[^\s"'-][^\s"']*)/gi, repl: `$1$2${REDACTED}` },
+];
+
+/** Scrub secrets and credentials from text using the canonical shared regex table. */
+export function redactSecretText(raw: string): string {
+  let out = raw.replace(/\r\n/g, "\n").trim();
+  if (!out) return "";
+  for (const { re, repl } of SECRET_PATTERNS) {
+    out = out.replace(re, repl);
+  }
+  return out;
+}
+
+/** Extract real file path(s) from an omp v19.9.1 tool input (`edit` `paths`/`path`, `file_path`). */
+export function extractToolPaths(input: unknown): string[] {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return [];
+  const rec = input as Record<string, unknown>;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (val: unknown) => {
+    if (typeof val !== "string") return;
+    const trimmed = val.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  if (Array.isArray(rec.paths)) {
+    for (const p of rec.paths) add(p);
+  }
+  add(rec.path);
+  add(rec.file_path);
+  return out;
+}
+
+function resolveApprovalTrigger(event: unknown): OmpApprovalTrigger | undefined {
+  if (!event || typeof event !== "object") return undefined;
+  const raw = (event as { source?: unknown; trigger?: unknown }).source ?? (event as { trigger?: unknown }).trigger;
+  if (typeof raw === "string" && VALID_APPROVAL_TRIGGERS.has(raw)) {
+    return raw as OmpApprovalTrigger;
+  }
+  return undefined;
+}
+
+function buildRedactedToolInputPreview(input: unknown, maxChars = 400): string | undefined {
+  if (input === undefined || input === null) return undefined;
+  let raw = "";
+  if (typeof input === "string") {
+    raw = input;
+  } else {
+    try {
+      raw = JSON.stringify(input);
+    } catch {
+      raw = String(input);
+    }
+  }
+  const scrubbed = redactSecretText(raw.slice(0, 4096));
+  if (!scrubbed) return undefined;
+  return scrubbed.length <= maxChars ? scrubbed : `${scrubbed.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function buildApprovalResolveReason(
+  finalRes: { id?: string; status?: string; note?: string; delegated_to?: string | null } | null,
+  approved: boolean,
+): string {
+  const note = typeof finalRes?.note === "string" ? redactSecretText(finalRes.note).slice(0, 300) : "";
+  if (note) return note;
+  const ref = finalRes?.id ? ` (${finalRes.id})` : "";
+  const via = finalRes?.delegated_to ? ` via ${finalRes.delegated_to}` : "";
+  if (approved) {
+    return `Approved by Principal Gateway${ref}${via}`;
+  }
+  if (!finalRes) {
+    return "Principal Gateway unavailable (fail-closed deny)";
+  }
+  return `Denied by Principal Gateway${ref}${via} (status: ${finalRes.status ?? "denied"})`;
+}
 
 /** Safely read effective `omp v19.8.15+` approval mode from `ctx.getApprovalMode()` or event payload. */
 export function resolveApprovalMode(ctx: unknown, event?: unknown): OmpApprovalMode | undefined {
@@ -755,6 +851,7 @@ export default function (pi: ExtensionAPI): void {
         ? ((ctx as Record<string, unknown>).resolveToolApproval as (
             id: string,
             answer: "once" | "deny",
+            input?: { reason?: string },
           ) => boolean)
         : undefined;
 
@@ -773,10 +870,21 @@ export default function (pi: ExtensionAPI): void {
     }
 
     const promptObj = e?.prompt as Record<string, unknown> | undefined;
+    const rawToolInput = e?.input ?? e?.tool_input;
+    const approvalTrigger = resolveApprovalTrigger(e);
+    const masked = e?.masked === true;
+    const targetPaths = extractToolPaths(rawToolInput);
+    const toolInputPreview = buildRedactedToolInputPreview(rawToolInput);
+    const fallbackDetails = [
+      `Approve tool call: ${toolName}`,
+      ...(approvalTrigger ? [`trigger=${approvalTrigger}`] : []),
+      ...(targetPaths.length > 0 ? [`paths=${targetPaths.join(", ")}`] : []),
+      ...(targetPaths.length === 0 && toolInputPreview ? [toolInputPreview] : []),
+    ].join(" · ");
     const summary =
       (typeof promptObj?.full === "string" && promptObj.full.trim()) ||
       (typeof e?.reason === "string" && e.reason.trim()) ||
-      `Approve tool call: ${toolName}`;
+      fallbackDetails;
 
     const risk = e?.risk === "high" ? "high" : "normal";
     const toolCallId =
@@ -823,6 +931,10 @@ export default function (pi: ExtensionAPI): void {
           approval_id: approvalId,
           mode: interactive ? "interactive_escalate" : "headless",
           ...(approvalMode ? { approval_mode: approvalMode } : {}),
+          ...(approvalTrigger ? { approval_trigger: approvalTrigger } : {}),
+          ...(masked ? { masked: true } : {}),
+          ...(targetPaths.length > 0 ? { paths: targetPaths } : {}),
+          ...(toolInputPreview ? { tool_input_preview: toolInputPreview } : {}),
           ...(interactive
             ? { terminal_escalate: true, idle_escalate_seconds: idleSeconds }
             : {}),
@@ -831,7 +943,9 @@ export default function (pi: ExtensionAPI): void {
       }).then((finalRes) => {
         try {
           if (ac.signal.aborted || extSignal?.aborted) return;
-          resolveFn(approvalId, finalRes?.status === "approved" ? "once" : "deny");
+          const approved = finalRes?.status === "approved";
+          const reason = buildApprovalResolveReason(finalRes, approved);
+          resolveFn(approvalId, approved ? "once" : "deny", { reason });
         } finally {
           if (pendingApprovals.get(approvalId) === entry) {
             pendingApprovals.delete(approvalId);
