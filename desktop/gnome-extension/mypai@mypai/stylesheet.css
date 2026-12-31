@@ -57,31 +57,19 @@
 }
 
 .mypai-indicator-box {
-    spacing: 6px;
-    padding: 1px 7px;
-    border-radius: 999px;
-    background-color: rgba(15, 23, 42, 0.45);
-    border: 1px solid rgba(148, 163, 184, 0.22);
+    spacing: 5px;
+    padding: 0 4px;
     font-variant-numeric: tabular-nums;
 }
 
-.mypai-mp-pill {
-    background-color: rgba(56, 189, 248, 0.18);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    border-radius: 999px;
-    padding: 0 6px;
-}
-
-.mypai-mp-label {
-    font-weight: 700;
-    font-size: 0.85em;
-    letter-spacing: 0.03em;
-    color: #e0f2fe;
+.mypai-logo-icon {
+    icon-size: 16px;
+    color: #eeeeee;
 }
 
 .mypai-led-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 999px;
     margin: 0 1px;
 }

@@ -1006,7 +1006,7 @@ class MyInfoTopBarIndicator extends PanelMenu.Button {
 
 const MyPaiTopBarIndicator = GObject.registerClass(
 class MyPaiTopBarIndicator extends PanelMenu.Button {
-    _init(actions) {
+    _init(actions, iconPath = null) {
         super._init(0.5, 'MyPAI', false);
         this._actions = actions;
         this._state = normalizeIndicatorState({});
@@ -1017,17 +1017,17 @@ class MyPaiTopBarIndicator extends PanelMenu.Button {
             y_align: Clutter.ActorAlign.CENTER,
         });
 
-        const mpPill = new St.BoxLayout({
-            style_class: 'mypai-mp-pill',
+        const iconProps = {
+            style_class: 'system-status-icon mypai-logo-icon',
             y_align: Clutter.ActorAlign.CENTER,
-        });
-        this._mpLabel = new St.Label({
-            text: 'MP',
-            style_class: 'mypai-mp-label',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        mpPill.add_child(this._mpLabel);
-        box.add_child(mpPill);
+        };
+        if (iconPath) {
+            iconProps.gicon = Gio.FileIcon.new(Gio.File.new_for_path(iconPath));
+        } else {
+            iconProps.icon_name = 'system-run-symbolic';
+        }
+        this._logoIcon = new St.Icon(iconProps);
+        box.add_child(this._logoIcon);
 
         this._ledDot = new St.Widget({
             style_class: 'mypai-led-dot mypai-led-slate',
@@ -1435,6 +1435,7 @@ export default class MyPaiExtension extends Extension {
             this._mypaiIndicator = null;
         }
         const pos = normalizePanelPosition(this._settings.get_string('mypai-position'), 'right');
+        const logoPath = GLib.build_filenamev([this.path, 'icons', 'mypai-symbolic.svg']);
         this._mypaiIndicator = new MyPaiTopBarIndicator({
             toggleConsole: () => this._toggleConsole(),
             toggleHalfFull: () => this._toggleHalfFull(),
@@ -1447,7 +1448,7 @@ export default class MyPaiExtension extends Extension {
             captureUiWish: () => this._callBridge('CaptureUiWish', null),
             openFullBrowser: route => this._callBridge('OpenFullBrowser', new GLib.Variant('(s)', [route])),
             openPreferences: () => this.openPreferences(),
-        });
+        }, logoPath);
         this._mypaiIndicator.applyState(this._lastIndicatorState);
         const idx = pos === 'left' ? 1 : 0;
         Main.panel.addToStatusArea(`${this.uuid}-status`, this._mypaiIndicator, idx, pos);

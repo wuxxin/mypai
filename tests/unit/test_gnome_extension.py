@@ -29,6 +29,7 @@ def test_gnome_extension_metadata_schema_and_stylesheet() -> None:
     assert js_path.is_file()
     assert prefs_path.is_file()
     assert schema_path.is_file()
+    assert (EXT_DIR / "icons" / "mypai-symbolic.svg").is_file()
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta["uuid"] == "mypai@mypai"
