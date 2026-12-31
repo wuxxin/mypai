@@ -1,4 +1,4 @@
-"""Tests for desktop hotkey setup (Super+Shift+Y -> mypai-dropdown --toggle)."""
+"""Tests for desktop hotkey setup (Super+Shift+< -> mypai-dropdown --toggle)."""
 
 from __future__ import annotations
 
@@ -10,14 +10,12 @@ from typing import Any
 
 from mypai.desktop.hotkey_setup import (
     DEFAULT_BINDING,
-    DEFAULT_BOARD_ENTRY_PATH,
     DEFAULT_CAPTURE_ENTRY_PATH,
-    DEFAULT_CHAT_BROWSER_ENTRY_PATH,
+    DEFAULT_CONSOLE_MODE_ENTRY_PATH,
     DEFAULT_DICTATION_ENTRY_PATH,
     DEFAULT_ENTRY_PATH,
     DEFAULT_INBOX_DROPDOWN_ENTRY_PATH,
     DEFAULT_NAME,
-    DEFAULT_SESSIONS_ENTRY_PATH,
     DEFAULT_VOICE_LIVE_ENTRY_PATH,
     DEFAULT_VOICE_NOTE_ENTRY_PATH,
     EXIT_NOT_CONFIGURED_OR_CONFLICT,
@@ -163,7 +161,7 @@ def test_hotkey_setup_help_mentions_dropdown_and_status(tmp_path: Path) -> None:
     assert "--status" in proc.stdout
     assert "--dry-run" in proc.stdout
     assert "--only" in proc.stdout
-    assert "Super+Shift+Y" in proc.stdout
+    assert "Super+Shift+</A/Y/S/E/C" in proc.stdout
 
 
 def test_hotkey_setup_install_dry_run_status_idempotent_remove(tmp_path: Path) -> None:
@@ -227,10 +225,8 @@ def test_hotkey_setup_install_dry_run_status_idempotent_remove(tmp_path: Path) -
     expected_mypai_paths = [
         DEFAULT_ENTRY_PATH,
         DEFAULT_INBOX_DROPDOWN_ENTRY_PATH,
-        DEFAULT_CHAT_BROWSER_ENTRY_PATH,
-        DEFAULT_BOARD_ENTRY_PATH,
+        DEFAULT_CONSOLE_MODE_ENTRY_PATH,
         DEFAULT_CAPTURE_ENTRY_PATH,
-        DEFAULT_SESSIONS_ENTRY_PATH,
         DEFAULT_DICTATION_ENTRY_PATH,
         DEFAULT_VOICE_NOTE_ENTRY_PATH,
         DEFAULT_VOICE_LIVE_ENTRY_PATH,

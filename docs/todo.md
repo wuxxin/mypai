@@ -82,6 +82,8 @@ All past Milestone 21 unlocks, refreshed `2026-12-31` core-tech upgrades (`oh-my
 
 ### Milestone 24 — Natural Voice Interface, 100% Local Passive Coaching, Read-Only Mobile Signal Companion & Native Swarms
 
+Replan a whole audio interface workflow, for each audio input channel, shortcut, and async incoming audio from the principal, its usability should be equally clear and precise and as much featurefull as the other ui's try to reach, eg. biofeedback (i have a headegg, should be easy, so something beside i have a headegg, ah, biofeedback eg. but the detection should be slightly different depending the input channel, because eg. on a specific hotkey on the desktop we already decide through the key what the target of the audio will be or not)
+
 1. **Multi-Zone Realtime Audio & 100% Local Passive Coaching:**
 
     - Composable realtime voice pipeline (`STT -> [tiny] -> session:lifeos.talk / session:agy.talk -> [tiny] -> TTS`) inside `ChatAudioDock` (`WS /ui/voice/realtime`), persisted into Unified Chat.
@@ -95,6 +97,14 @@ All past Milestone 21 unlocks, refreshed `2026-12-31` core-tech upgrades (`oh-my
 
     - Reusable `agy-swarm` and `omp-swarm` (`omp v19.9.1` Agent Hub + `wait` deadlock detection respecting Strata `concurrency=1`).
     - `40-sandbox-sudo.rules` post-exit-0 cache fix, optional shared `figcraft` CLI skill & `antigravity-gui` confinement note, and upstream `ggml v1.4.0` + `llama-cpp v1.3.0` iGPU adoption once packaged in Arch `extra`.
+
+---
+
+## Known Issues
+
+Live telemetry anomalies, operational quirks, and regressions spotted during start-of-milestone or end-of-milestone health checks (per [Milestone Playbook](milestone-playbook.md)) are tracked here until fixed and verified.
+
+- *(None currently open — populated during Milestone 22 Step 4 live telemetry check.)*
 
 ---
 
