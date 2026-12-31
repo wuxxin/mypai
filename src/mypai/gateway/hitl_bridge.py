@@ -1,14 +1,15 @@
 """Bidirectional Dagu v2.31.1 HITL Bridge for general ``human.task`` & approval workflows.
 
-Polls Dagu for general workflow runs in numeric status ``7`` (``Waiting``) (e.g.
-``hitl-smoke``; Work Board stage DAGs are managed solely by ``BoardDispatcher`` +
-``BoardService``), routes each newly detected waiting step through the unified
-``DecisionEngine`` (``kind="dagu_hitl"``), auto-resolves eligible ``delegate`` verdicts
-directly via Dagu REST API with optimistic concurrency, surfaces ``human_only`` /
-``advisory`` / ``escalate_human`` steps via ``PrincipalRoutingEngine.route_approval(...)``
-(with fallback to ``ApprovalService.create_approval``), forwards Principal resolutions
-back to Dagu with HTTP 409 handling, and reconciles direct Dagu UI resolutions back into
-pending Gateway approvals.
+Event-driven bridge woken by Dagu ``handler_on.{success,failure,exit}`` and pre-gate
+callbacks (``POST /internal/workflows/hitl/wake``) plus per-step ``loop.call_at``
+expiry timers (zero steady-state polling). Routes newly detected waiting steps
+(status ``7`` / ``Waiting``) through ``DecisionEngine`` (``kind="dagu_hitl"``),
+auto-resolves eligible ``delegate`` verdicts via Dagu REST API with optimistic
+concurrency, surfaces ``human_only`` / ``advisory`` / ``escalate_human`` steps via
+``PrincipalRoutingEngine.route_approval(...)`` (falling back to
+``ApprovalService.create_approval``), forwards Principal resolutions back to Dagu
+with HTTP 409 handling, and reconciles direct Dagu UI resolutions back into pending
+Gateway approvals.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.gateway.board import build_decision_request
@@ -257,14 +259,97 @@ class HitlBridge:
         self._stopping = False
         # Track surfaced waiting steps by (dag_name, dag_run_id, step_id, attempt_id)
         self._seen_steps: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self._step_timers: dict[tuple[str, str, str, str], asyncio.TimerHandle] = {}
+        self._delayed_wakes: set[asyncio.TimerHandle] = set()
 
     @property
     def pending_steps(self) -> list[dict[str, Any]]:
         """Snapshot of currently tracked waiting HITL steps."""
         return [dict(v) for v in self._seen_steps.values()]
 
-    def wake(self) -> None:
+    def wake(self, *, delay_seconds: float = 0.0) -> None:
+        """Immediately wake the HITL bridge (with optional one-shot follow-up timer for pre-gate)."""
         self._wake_event.set()
+        if delay_seconds > 0.0 and not self._stopping:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            handle_box: list[asyncio.TimerHandle] = []
+
+            def _fire() -> None:
+                if handle_box:
+                    self._delayed_wakes.discard(handle_box[0])
+                if not self._stopping:
+                    self._wake_event.set()
+
+            handle = loop.call_later(float(delay_seconds), _fire)
+            handle_box.append(handle)
+            self._delayed_wakes.add(handle)
+
+    def _schedule_step_deadline(
+        self,
+        step_key: tuple[str, str, str, str],
+        *,
+        expires_at: Any | None = None,
+    ) -> None:
+        """Arm a per-step ``loop.call_at`` TimerHandle so expiry reconciles without polling."""
+        old = self._step_timers.pop(step_key, None)
+        if old is not None:
+            old.cancel()
+        if self._stopping:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        delay_s: float | None = None
+        if isinstance(expires_at, str) and expires_at.strip():
+            raw = expires_at.strip()
+            if raw.endswith(("Z", "z")):
+                raw = raw[:-1] + "+00:00"
+            try:
+                dt = datetime.fromisoformat(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                delay_s = max(
+                    0.05, (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+                )
+            except ValueError:
+                delay_s = None
+        elif isinstance(expires_at, datetime):
+            dt = (
+                expires_at
+                if expires_at.tzinfo is not None
+                else expires_at.replace(tzinfo=timezone.utc)
+            )
+            delay_s = max(
+                0.05, (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+            )
+
+        if delay_s is None:
+            ttl = getattr(getattr(self._cfg, "routing", None), "default_approval_ttl_seconds", None)
+            if isinstance(ttl, (int, float)) and ttl > 0:
+                delay_s = float(ttl)
+
+        if delay_s is None:
+            return
+
+        def _on_deadline() -> None:
+            self._step_timers.pop(step_key, None)
+            if not self._stopping:
+                self._wake_event.set()
+
+        self._step_timers[step_key] = loop.call_at(loop.time() + delay_s, _on_deadline)
+
+    def _cancel_all_timers(self) -> None:
+        for handle in list(self._step_timers.values()):
+            handle.cancel()
+        self._step_timers.clear()
+        for handle in list(self._delayed_wakes):
+            handle.cancel()
+        self._delayed_wakes.clear()
 
     async def start(self) -> None:
         if not self._cfg.board.enabled:
@@ -277,6 +362,7 @@ class HitlBridge:
 
     async def stop(self) -> None:
         self._stopping = True
+        self._cancel_all_timers()
         self._wake_event.set()
         if self._task is not None and not self._task.done():
             self._task.cancel()
@@ -285,7 +371,7 @@ class HitlBridge:
         self._task = None
 
     async def _run_loop(self) -> None:
-        poll_s = float(self._cfg.board.hitl_poll_seconds)
+        """Pure event-driven loop: one startup reconciliation tick, then wait for wake callbacks."""
         while not self._stopping:
             self._wake_event.clear()
             try:
@@ -294,10 +380,10 @@ class HitlBridge:
                 raise
             except Exception:
                 log.warning("HitlBridge tick failed", exc_info=True)
+            if self._stopping:
+                break
             try:
-                await asyncio.wait_for(self._wake_event.wait(), timeout=poll_s)
-            except asyncio.TimeoutError:
-                pass
+                await self._wake_event.wait()
             except asyncio.CancelledError:
                 raise
 
@@ -360,6 +446,9 @@ class HitlBridge:
             for old_key in list(self._seen_steps.keys()):
                 if old_key not in active_keys:
                     entry = self._seen_steps.pop(old_key, None)
+                    timer = self._step_timers.pop(old_key, None)
+                    if timer is not None:
+                        timer.cancel()
                     if entry is not None:
                         gone_entries.append(entry)
 
@@ -610,6 +699,12 @@ class HitlBridge:
             "approval_id": approval_id,
             "advisory": advisory_note,
         }
+        self._schedule_step_deadline(
+            step.key,
+            expires_at=created_approval.get("expires_at")
+            if isinstance(created_approval, dict)
+            else None,
+        )
 
         if self._event_bus is not None:
             self._event_bus.publish(
@@ -740,6 +835,9 @@ class HitlBridge:
         for key in list(self._seen_steps.keys()):
             if key[0] == dag_name and key[1] == dag_run_id and key[2] == step_id:
                 self._seen_steps.pop(key, None)
+                timer = self._step_timers.pop(key, None)
+                if timer is not None:
+                    timer.cancel()
 
     async def _reconcile_external_resolutions(self, gone_entries: list[dict[str, Any]]) -> int:
         """Reconcile general DAG HITL steps resolved directly in Dagu UI into Gateway approvals."""

@@ -353,7 +353,25 @@ STATIC_ERRORS_TEMPLATE = {
 usage_data_memory: dict[str, dict[str, dict[str, dict[str, dict[str, Any]]]]] = {}
 last_written_total_tokens: int = 0
 usage_lock = threading.Lock()
-save_task: asyncio.Task = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+DEFAULT_SAVE_DEBOUNCE_SECONDS: float = 30.0
+DEFAULT_REQUEST_EVENTS_RETENTION_DAYS: int = 30
+DEFAULT_DAILY_AGGREGATES_RETENTION_DAYS: int = 90
+_save_debounce_timer: threading.Timer | None = None
+_save_debounce_lock = threading.Lock()
+_last_retention_prune_date: str | None = None
+
+SERVICE_SYSTEMD_UNITS: dict[str, str] = {
+    "chat": "local-chat-strata.service",
+    "tiny": "local-tiny.service",
+    "embedding": "local-embedding.service",
+    "fim": "local-fim.service",
+    "rerank": "local-rerank.service",
+    "stt": "local-stt.service",
+    "tts": "local-tts.service",
+    "image": "local-image.service",
+}
+UNIT_TO_SERVICE: dict[str, str] = {unit: svc for svc, unit in SERVICE_SYSTEMD_UNITS.items()}
+_SYSTEMD_HEX_ESCAPE_RE = re.compile(r"_([0-9a-fA-F]{2})")
 
 global_active_calls_post: int = 0
 global_active_calls_stream: int = 0
@@ -1468,15 +1486,188 @@ def _merge_discovered_models(svc_name: str, models: list[dict]):
         model_to_service[m_id] = true_svc
 
 
-async def discover_services_background():
-    """Background task: seed fallback inventory, then discover backends.
+def _systemd_object_path_to_service(object_path: str | None) -> str | None:
+    """Decode a systemd D-Bus unit object path back to a logical router service name."""
+    if not object_path:
+        return None
+    prefix = "/org/freedesktop/systemd1/unit/"
+    if not object_path.startswith(prefix):
+        return None
+    encoded = object_path[len(prefix) :]
+    unit_name = _SYSTEMD_HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), encoded)
+    return UNIT_TO_SERVICE.get(unit_name)
 
-    Starts asynchronously on router start. Probes enabled services every 2s during
-    initial startup phase (up to 120 seconds). If not all expected services are up
-    within 120 seconds, logs a warning, keeps serving in degraded mode, and falls
-    through to the polling loop. Once all expected services are detected, switches to
-    periodic background polling (60s).
+
+def _unwrap_dbus_value(val: Any) -> Any:
+    return getattr(val, "value", val)
+
+
+def _mark_backend_connect_error(service: str | None) -> None:
+    """Passively mark a backend service offline on connection refusal (zero steady-state probes)."""
+    if service and service in _configured_backends():
+        _set_service_availability(service, False)
+
+
+async def _probe_single_service(
+    name: str,
+    *,
+    retries: int = 5,
+    retry_delay_s: float = 0.5,
+) -> bool:
+    """Probe one backend after a systemd unit activation event until its socket responds."""
+    config = resolve_config()
+    url = config.get(name)
+    if not url:
+        return False
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        res = await check_service(name, url)
+        if res is not None:
+            _merge_discovered_models(name, res)
+            return True
+        if attempt + 1 < attempts:
+            await asyncio.sleep(retry_delay_s)
+    _set_service_availability(name, False)
+    return False
+
+
+def handle_systemd_unit_signal(
+    *,
+    member: str,
+    path: str | None,
+    body: list[Any],
+    expected_services: set[str] | None = None,
+) -> tuple[str, str] | None:
+    """Interpret a systemd D-Bus ``PropertiesChanged`` or ``JobRemoved`` signal.
+
+    Returns ``(service_name, 'probe' | 'offline')`` when a known local-inference unit
+    changed state, else ``None``.
     """
+    if member == "PropertiesChanged" and len(body) >= 2:
+        iface = str(_unwrap_dbus_value(body[0]) or "")
+        if iface != "org.freedesktop.systemd1.Unit":
+            return None
+        svc = _systemd_object_path_to_service(path)
+        if svc is None or (expected_services is not None and svc not in expected_services):
+            return None
+        changed = body[1]
+        if not isinstance(changed, dict) or "ActiveState" not in changed:
+            return None
+        active_state = str(_unwrap_dbus_value(changed["ActiveState"]) or "").strip().lower()
+        if active_state == "active":
+            return (svc, "probe")
+        if active_state in ("inactive", "failed", "deactivating"):
+            return (svc, "offline")
+        return None
+
+    if member == "JobRemoved" and len(body) >= 4:
+        unit_name = str(_unwrap_dbus_value(body[2]) or "").strip()
+        result = str(_unwrap_dbus_value(body[3]) or "").strip().lower()
+        svc = UNIT_TO_SERVICE.get(unit_name)
+        if svc is None or (expected_services is not None and svc not in expected_services):
+            return None
+        if result == "done":
+            return (svc, "probe")
+        if result in ("failed", "canceled", "timeout"):
+            return (svc, "offline")
+    return None
+
+
+async def _watch_systemd_backend_units(expected_services: list[str]) -> None:
+    """Subscribe to user systemd D-Bus unit signals instead of running 60s backend probe polls."""
+    try:
+        from dbus_fast import BusType, Message, MessageType
+        from dbus_fast.aio import MessageBus
+    except ImportError:
+        log.debug("dbus_fast unavailable; backend availability stays passive (zero polling)")
+        return
+
+    expected_set = set(expected_services)
+    probe_tasks: dict[str, asyncio.Task[bool]] = {}
+    bus: Any = None
+    try:
+        bus = await MessageBus(bus_type=BusType.SESSION).connect()
+        # Ask systemd user manager to emit unit lifecycle signals.
+        sub_msg = Message(
+            destination="org.freedesktop.systemd1",
+            path="/org/freedesktop/systemd1",
+            interface="org.freedesktop.systemd1.Manager",
+            member="Subscribe",
+        )
+        await bus.call(sub_msg)
+
+        for rule in (
+            "type='signal',sender='org.freedesktop.systemd1',"
+            "interface='org.freedesktop.systemd1.Manager',member='JobRemoved'",
+            "type='signal',sender='org.freedesktop.systemd1',"
+            "interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
+            "arg0='org.freedesktop.systemd1.Unit'",
+        ):
+            await bus.call(
+                Message(
+                    destination="org.freedesktop.DBus",
+                    path="/org/freedesktop/DBus",
+                    interface="org.freedesktop.DBus",
+                    member="AddMatch",
+                    signature="s",
+                    body=[rule],
+                )
+            )
+
+        def _on_message(msg: Any) -> bool | None:
+            if getattr(msg, "message_type", None) != MessageType.SIGNAL:
+                return None
+            action = handle_systemd_unit_signal(
+                member=str(getattr(msg, "member", "") or ""),
+                path=getattr(msg, "path", None),
+                body=list(getattr(msg, "body", None) or ()),
+                expected_services=expected_set,
+            )
+            if action is None:
+                return None
+            svc, kind = action
+            if kind == "offline":
+                prev = probe_tasks.pop(svc, None)
+                if prev is not None and not prev.done():
+                    prev.cancel()
+                _set_service_availability(svc, False)
+            elif kind == "probe":
+                prev = probe_tasks.get(svc)
+                if prev is not None and not prev.done():
+                    prev.cancel()
+                task = asyncio.create_task(_probe_single_service(svc), name=f"probe-{svc}")
+                probe_tasks[svc] = task
+                task.add_done_callback(
+                    lambda t, s=svc: probe_tasks.pop(s, None) if probe_tasks.get(s) is t else None
+                )
+            return None
+
+        bus.add_message_handler(_on_message)
+        log.debug("Subscribed to systemd D-Bus unit signals for %s", expected_services)
+        await bus.wait_for_disconnect()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.debug(
+            "systemd D-Bus unit watcher unavailable (%s); using passive ECONNREFUSED offline mode",
+            exc,
+        )
+    finally:
+        for task in list(probe_tasks.values()):
+            if not task.done():
+                task.cancel()
+        if probe_tasks:
+            await asyncio.gather(*list(probe_tasks.values()), return_exceptions=True)
+        probe_tasks.clear()
+        if bus is not None:
+            try:
+                bus.disconnect()
+            except Exception:
+                pass
+
+
+async def discover_services_background():
+    """Startup discovery followed by event-driven systemd D-Bus unit watching (zero 60s poll)."""
     global model_inventory_list, model_to_service, available_services
 
     if LROUT_MOCK_BACKENDS:
@@ -1497,8 +1688,8 @@ async def discover_services_background():
     ]
     log.debug("Async startup service detection (timeout 120s): %s", expected_services)
 
-    # Phase 1: Async startup synchronization (up to 120s timeout)
-    start_time = asyncio.get_event_loop().time()
+    # Phase 1: Bounded startup convergence (up to 120s timeout while services boot in parallel)
+    start_time = asyncio.get_running_loop().time()
     timeout = 120.0
     poll_interval = 2.0
 
@@ -1519,7 +1710,7 @@ async def discover_services_background():
                 )
                 break
 
-            elapsed = asyncio.get_event_loop().time() - start_time
+            elapsed = asyncio.get_running_loop().time() - start_time
             if elapsed >= timeout:
                 log.warning(
                     "Not all expected inference services came online within %ds. "
@@ -1537,26 +1728,8 @@ async def discover_services_background():
             log.warning("Startup discovery probe error: %s", exc)
             await asyncio.sleep(poll_interval)
 
-    # Phase 2: Ongoing background polling loop (default 60s; configurable via LROUT_DISCOVERY_INTERVAL)
-    try:
-        steady_interval = max(5.0, float(os.environ.get("LROUT_DISCOVERY_INTERVAL", "60.0")))
-    except ValueError:
-        steady_interval = 60.0
-    log.debug("Transitioning to periodic background polling every %gs", steady_interval)
-    while True:
-        try:
-            config = resolve_config()
-            for name in expected_services:
-                res = await check_service(name, config[name])
-                if res is not None:
-                    _merge_discovered_models(name, res)
-                else:
-                    _set_service_availability(name, False)
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            log.warning("Background discovery error: %s", exc)
-        await asyncio.sleep(steady_interval)
+    # Phase 2: Pure event-driven systemd D-Bus watcher (zero 60s steady-state probe polling)
+    await _watch_systemd_backend_units(expected_services)
 
 
 def _is_tiny_model_name(model_name: str) -> bool:
@@ -2741,6 +2914,7 @@ def add_usage_record(
             )
             conn.commit()
             _db_dirty = True
+            schedule_debounced_save()
         except Exception as exc:
             print(f"Error persisting usage to SQLite: {exc}", file=sys.stderr)
 
@@ -2818,8 +2992,118 @@ def get_total_tokens_for_day(day: str) -> int:
     return total
 
 
+def _resolve_save_debounce_seconds() -> float:
+    raw = os.environ.get("LROUT_SAVE_DEBOUNCE_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(0.05, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_SAVE_DEBOUNCE_SECONDS
+
+
+def _resolve_request_events_retention_days() -> int:
+    raw = os.environ.get("LROUT_REQUEST_EVENTS_RETENTION_DAYS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_REQUEST_EVENTS_RETENTION_DAYS
+
+
+def _resolve_daily_aggregates_retention_days() -> int:
+    raw = os.environ.get("LROUT_DAILY_AGGREGATES_RETENTION_DAYS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_DAILY_AGGREGATES_RETENTION_DAYS
+
+
+def prune_usage_retention(
+    conn: sqlite3.Connection | None = None,
+    *,
+    request_events_days: int | None = None,
+    daily_aggregates_days: int | None = None,
+    today: datetime.date | None = None,
+) -> dict[str, int]:
+    """Prune expired SQLite ``request_events`` and ``daily_aggregates`` after rolling up weeks."""
+    req_days = (
+        max(1, int(request_events_days))
+        if request_events_days is not None
+        else _resolve_request_events_retention_days()
+    )
+    daily_days = (
+        max(1, int(daily_aggregates_days))
+        if daily_aggregates_days is not None
+        else _resolve_daily_aggregates_retention_days()
+    )
+    ref_day = today if today is not None else datetime.date.today()
+    req_cutoff = (ref_day - datetime.timedelta(days=req_days)).isoformat()
+    daily_cutoff = (ref_day - datetime.timedelta(days=daily_days)).isoformat()
+
+    def _run(c: sqlite3.Connection) -> dict[str, int]:
+        # Roll up weekly aggregates first so 2-year weekly rollups never lose pruned rows.
+        ref_dt = datetime.datetime(
+            ref_day.year, ref_day.month, ref_day.day, 12, 0, tzinfo=datetime.timezone.utc
+        )
+        rollup_weekly_aggregates(c, now=ref_dt)
+        req_cur = c.execute("DELETE FROM request_events WHERE date < ?;", (req_cutoff,))
+        daily_cur = c.execute("DELETE FROM daily_aggregates WHERE date < ?;", (daily_cutoff,))
+        c.commit()
+        return {
+            "request_events_pruned": max(0, int(req_cur.rowcount or 0)),
+            "daily_aggregates_pruned": max(0, int(daily_cur.rowcount or 0)),
+        }
+
+    if conn is None:
+        db_conn = get_db_connection()
+        with _db_lock:
+            return _run(db_conn)
+    return _run(conn)
+
+
+def cancel_debounced_save() -> None:
+    """Cancel any pending dirty-flag debounced save timer."""
+    global _save_debounce_timer
+    with _save_debounce_lock:
+        if _save_debounce_timer is not None:
+            _save_debounce_timer.cancel()
+            _save_debounce_timer = None
+
+
+def schedule_debounced_save(delay_seconds: float | None = None) -> None:
+    """Arm a single resettable dirty-flag debounced save timer (zero 10m polling loop)."""
+    global _save_debounce_timer
+    delay = (
+        max(0.01, float(delay_seconds))
+        if delay_seconds is not None
+        else _resolve_save_debounce_seconds()
+    )
+
+    def _flush() -> None:
+        global _save_debounce_timer
+        with _save_debounce_lock:
+            _save_debounce_timer = None
+        try:
+            check_and_save_usage()
+        except Exception as exc:
+            log.warning("Debounced usage flush failed: %s", exc)
+
+    with _save_debounce_lock:
+        if _save_debounce_timer is not None:
+            _save_debounce_timer.cancel()
+        timer = threading.Timer(delay, _flush)
+        timer.daemon = True
+        timer.name = "local-router-debounced-save"
+        _save_debounce_timer = timer
+        timer.start()
+
+
 def check_and_save_usage(force=False):
-    global last_written_total_tokens, _db_dirty
+    global last_written_total_tokens, _db_dirty, _last_retention_prune_date
     if not force and not _db_dirty:
         return
     today = datetime.date.today().isoformat()
@@ -2828,20 +3112,14 @@ def check_and_save_usage(force=False):
     with _db_lock:
         try:
             rollup_weekly_aggregates(conn, iso_week=iso_week_for_datetime().iso_week)
+            if _last_retention_prune_date != today:
+                prune_usage_retention(conn)
+                _last_retention_prune_date = today
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
             _db_dirty = False
         except Exception as e:
             print(f"Error checking usage db: {e}")
-
-
-async def periodic_save_task():
-    while True:
-        await asyncio.sleep(600)  # 10 minutes
-        try:
-            check_and_save_usage()
-        except Exception as e:
-            print(f"Error in periodic save: {e}")
 
 
 def compute_req_stats(vals: list[int]) -> dict[str, int]:
@@ -3724,18 +4002,22 @@ except Exception:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global client, save_task
+    global client, _last_retention_prune_date
     load_usage_data()
+    try:
+        prune_usage_retention()
+        _last_retention_prune_date = datetime.date.today().isoformat()
+    except Exception as exc:
+        log.warning("Startup SQLite retention prune skipped: %s", exc)
     # Global client timeout: 900s total, 5s connect
     client = httpx.AsyncClient(timeout=httpx.Timeout(900.0, connect=5.0))
-    # Background discovery — non-blocking, starts fallback inventory immediately
+    # Startup discovery + event-driven systemd D-Bus watcher (zero 60s probe poll, zero 10m save poll)
     discovery_task = asyncio.create_task(discover_services_background())
-    save_task = asyncio.create_task(periodic_save_task())
     yield
     # --- shutdown ---
     discovery_task.cancel()
-    save_task.cancel()
-    await asyncio.gather(discovery_task, save_task, return_exceptions=True)
+    await asyncio.gather(discovery_task, return_exceptions=True)
+    cancel_debounced_save()
     save_on_exit()
     if client:
         try:
@@ -4276,25 +4558,34 @@ def _decrement_active_call(agent_id: str, service_id: str, model_id: str, is_str
                 )
 
 
+async def _wait_for_http_disconnect(request: Request) -> bool:
+    """Await ASGI ``http.disconnect`` event directly without any polling sleep."""
+    receive = getattr(request, "receive", None)
+    if not callable(receive):
+        await asyncio.Future()
+        return False
+    while True:
+        msg = await receive()
+        if not isinstance(msg, dict):
+            return False
+        if msg.get("type") == "http.disconnect":
+            try:
+                setattr(request, "_is_disconnected", True)
+            except Exception:
+                pass
+            return True
+
+
 async def _send_with_disconnect_watch(
     req: httpx.Request,
     request: Request,
-    *,
-    poll_interval: float = 0.05,
 ) -> httpx.Response:
-    """Send upstream request while polling ``request.is_disconnected()`` to abort early on client drop."""
+    """Send upstream request while racing ASGI ``http.disconnect`` (zero 50ms polling)."""
     if await request.is_disconnected():
         raise ClientDisconnect()
 
     send_task: asyncio.Task[httpx.Response] = asyncio.create_task(client.send(req, stream=True))
-
-    async def _watch() -> bool:
-        while True:
-            await asyncio.sleep(poll_interval)
-            if await request.is_disconnected():
-                return True
-
-    watch_task: asyncio.Task[bool] = asyncio.create_task(_watch())
+    watch_task: asyncio.Task[bool] = asyncio.create_task(_wait_for_http_disconnect(request))
     try:
         done, _pending = await asyncio.wait(
             {send_task, watch_task},
@@ -4829,6 +5120,7 @@ async def proxy_request(
                 },
             )
         except httpx.ConnectError as exc:
+            _mark_backend_connect_error(service)
             print(f"ConnectionError proxying to {target_url}: {exc}", file=sys.stderr)
             if track_usage:
                 elapsed = time.perf_counter() - start_time
@@ -5901,6 +6193,7 @@ async def route_tts(request: Request):
             headers={RESOLVED_MODEL_HEADER: tts_physical},
         )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        _mark_backend_connect_error("tts")
         elapsed = time.perf_counter() - start_time
         await process_response_usage(
             agent=agent,

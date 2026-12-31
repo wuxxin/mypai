@@ -1,15 +1,25 @@
-"""Unified lifecycle engine: shared reaper & Postgres LISTEN/NOTIFY coordinator."""
+"""Unified event-driven lifecycle engine: min-heap next-deadline scheduler, PIM watcher & startup cleanup."""
 
 from __future__ import annotations
 
 import asyncio
+import heapq
 import logging
+import os
+import re
+import tempfile
+import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import httpx
+
+from mypai.defaults import default_xdg_state_home
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
 from mypai.gateway.attachments import AttachmentStore
+from mypai.gateway.chat_memory import reconcile_orphaned_sessions
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.informs import InformService
@@ -27,10 +37,46 @@ log = logging.getLogger(__name__)
 
 STATE_KEY_PIM_REMINDED = "pim_reminded_events"
 PIM_REMINDER_DEDUP_RETENTION = timedelta(hours=48)
+DEFAULT_RETENTION_INTERVAL_SECONDS = 3600.0
+DEFAULT_AGY_HOOK_MAX_AGE_SECONDS = 86400.0
+DEFAULT_STARTUP_TMP_MAX_AGE_SECONDS = 60.0
+_RPC_TURN_PID_RE = re.compile(r"-(\d+)-\d+\.json(?:\.tmp)?$")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if *pid* currently exists in the host/container process table."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _parse_utc_iso(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 class LifecycleEngine:
-    """Single shared lifecycle reaper & LISTEN/NOTIFY hub for approvals, asks, and informs."""
+    """Min-heap ``loop.call_at`` deadline scheduler, PIM watchfiles monitor & startup cleanup."""
 
     def __init__(
         self,
@@ -44,6 +90,7 @@ class LifecycleEngine:
         presence: PrincipalPresenceState | None = None,
         event_bus: UiEventBus | None = None,
         pim: Any = None,
+        retention_interval_seconds: float = DEFAULT_RETENTION_INTERVAL_SECONDS,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -56,11 +103,21 @@ class LifecycleEngine:
         self._pim = pim
         self._reminded_fallback: dict[str, str] = {}
         self._task: asyncio.Task[None] | None = None
+        self._pim_watch_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._tick_count: int = 0
+        self._retention_interval_s = max(60.0, float(retention_interval_seconds))
+        self._next_retention_at: datetime | None = None
+        self._deadline_heap: list[tuple[float, int, str]] = []
+        self._deadline_seq: int = 0
+        self._timer_handle: asyncio.TimerHandle | None = None
+        self._armed_deadline_ts: float | None = None
+        self._bus_listener_attached: bool = False
 
     def set_pim(self, pim: Any) -> None:
         self._pim = pim
+        self.reschedule()
 
     def build_ritual_pim_context(
         self,
@@ -98,21 +155,250 @@ class LifecycleEngine:
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    @property
+    def armed_deadline(self) -> datetime | None:
+        if self._armed_deadline_ts is None:
+            return None
+        return datetime.fromtimestamp(self._armed_deadline_ts, tz=timezone.utc)
+
+    def _on_bus_event(self, ev: object) -> None:
+        if self._stop_event.is_set() or not self.running:
+            return
+        topic = getattr(ev, "topic", "")
+        if topic in ("approvals", "asks", "informs", "presence"):
+            self.reschedule()
+
+    def schedule_deadline(self, when: datetime, kind: str = "custom") -> None:
+        """Push an exact UTC deadline onto the min-heap and re-arm ``loop.call_at`` if earlier."""
+        utc_dt = when.astimezone(timezone.utc) if when.tzinfo else when.replace(tzinfo=timezone.utc)
+        ts = utc_dt.timestamp()
+        self._deadline_seq += 1
+        heapq.heappush(self._deadline_heap, (ts, self._deadline_seq, kind))
+        if self._armed_deadline_ts is None or ts < self._armed_deadline_ts:
+            self._arm_next_timer()
+
+    def reschedule(self) -> None:
+        """Wake the scheduler to recompute exact min-heap deadlines after state mutations."""
+        self._wake_event.set()
+
+    def _cancel_timer(self) -> None:
+        if self._timer_handle is not None:
+            self._timer_handle.cancel()
+            self._timer_handle = None
+        self._armed_deadline_ts = None
+
+    def _on_timer_fired(self) -> None:
+        self._timer_handle = None
+        self._armed_deadline_ts = None
+        if not self._stop_event.is_set():
+            self._wake_event.set()
+
+    def _arm_next_timer(self, *, now: datetime | None = None) -> datetime | None:
+        """Arm a single ``loop.call_at`` handle for the earliest deadline in the min-heap."""
+        self._cancel_timer()
+        if self._stop_event.is_set() or not self._deadline_heap:
+            return None
+        cur = now if now is not None else datetime.now(timezone.utc)
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=timezone.utc)
+        else:
+            cur = cur.astimezone(timezone.utc)
+        earliest_ts = self._deadline_heap[0][0]
+        delay_s = max(0.0, earliest_ts - cur.timestamp())
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return datetime.fromtimestamp(earliest_ts, tz=timezone.utc)
+        self._armed_deadline_ts = earliest_ts
+        self._timer_handle = loop.call_at(loop.time() + delay_s, self._on_timer_fired)
+        return datetime.fromtimestamp(earliest_ts, tz=timezone.utc)
+
     async def start(self) -> None:
         if self.running:
             return
         self._stop_event.clear()
-        self._task = asyncio.create_task(self._reaper_loop(), name="gateway-lifecycle-reaper")
+        self._wake_event.clear()
+        if (
+            self._event_bus is not None
+            and not self._bus_listener_attached
+            and hasattr(self._event_bus, "add_listener")
+        ):
+            self._event_bus.add_listener(self._on_bus_event)
+            self._bus_listener_attached = True
+        await self.run_startup_cleanup()
+        self._task = asyncio.create_task(self._scheduler_loop(), name="gateway-lifecycle-scheduler")
+        if self._pim is not None and self._cfg.pim.enabled:
+            snap_path = getattr(self._pim, "snapshot_path", None)
+            if isinstance(snap_path, Path):
+                self._pim_watch_task = asyncio.create_task(
+                    self._pim_watch_loop(snap_path),
+                    name="gateway-pim-snapshot-watcher",
+                )
 
     async def stop(self) -> None:
         self._stop_event.set()
-        if self._task is not None:
-            self._task.cancel()
+        self._wake_event.set()
+        self._cancel_timer()
+        if self._event_bus is not None and self._bus_listener_attached:
+            remove_fn = getattr(self._event_bus, "remove_listener", None)
+            if callable(remove_fn):
+                remove_fn(self._on_bus_event)
+            else:
+                listeners = getattr(self._event_bus, "_listeners", None)
+                if isinstance(listeners, list):
+                    try:
+                        listeners.remove(self._on_bus_event)
+                    except ValueError:
+                        pass
+            self._bus_listener_attached = False
+        for task in (self._pim_watch_task, self._task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._pim_watch_task = None
+        self._task = None
+
+    async def run_startup_cleanup(
+        self,
+        *,
+        rpc_turns_dirs: list[Path] | None = None,
+        tmp_scan_dirs: list[Path] | None = None,
+        agy_hook_dirs: list[Path] | None = None,
+        agy_hook_max_age_seconds: float = DEFAULT_AGY_HOOK_MAX_AGE_SECONDS,
+        tmp_min_age_seconds: float = DEFAULT_STARTUP_TMP_MAX_AGE_SECONDS,
+        reconcile_orphans: bool = True,
+        now_epoch: float | None = None,
+    ) -> dict[str, int]:
+        """Startup-only crash-safety sweep (zero steady-state loop)."""
+        now_ts = time.time() if now_epoch is None else float(now_epoch)
+        summary: dict[str, int] = {
+            "rpc_turn_files_removed": 0,
+            "tmp_files_removed": 0,
+            "agy_hook_files_removed": 0,
+            "orphaned_sessions_recovered": 0,
+        }
+
+        runtime_dir = (
+            Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR") else None
+        )
+        sys_tmp = Path(tempfile.gettempdir())
+        uid = os.getuid()
+
+        if rpc_turns_dirs is None:
+            rpc_turns_dirs = [sys_tmp / f"mypai-rpc-turns-{uid}"]
+            if runtime_dir is not None:
+                rpc_turns_dirs.insert(0, runtime_dir / "mypai-rpc-turns")
+
+        for turn_dir in rpc_turns_dirs:
+            if not turn_dir.is_dir():
+                continue
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+                entries = list(turn_dir.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                remove = False
+                m = _RPC_TURN_PID_RE.search(entry.name)
+                if m:
+                    pid = int(m.group(1))
+                    if not _is_pid_alive(pid):
+                        remove = True
+                elif entry.name.endswith(".tmp"):
+                    try:
+                        if (now_ts - entry.stat().st_mtime) >= tmp_min_age_seconds:
+                            remove = True
+                    except OSError:
+                        pass
+                if remove:
+                    try:
+                        entry.unlink(missing_ok=True)
+                        summary["rpc_turn_files_removed"] += 1
+                    except OSError:
+                        pass
+
+        if tmp_scan_dirs is None:
+            tmp_scan_dirs = []
+            att_dir = getattr(getattr(self._cfg, "attachments", None), "storage_dir", None)
+            if isinstance(att_dir, (str, Path)):
+                tmp_scan_dirs.append(Path(att_dir).expanduser())
+            if runtime_dir is not None:
+                tmp_scan_dirs.append(runtime_dir / "mypai")
+                tmp_scan_dirs.append(runtime_dir / "mypai-gateway")
+
+        for scan_dir in tmp_scan_dirs:
+            if not scan_dir.is_dir():
+                continue
+            try:
+                entries = list(scan_dir.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                is_tmp = (
+                    entry.name.startswith(".tts-tmp")
+                    or ".tts-tmp" in entry.name
+                    or entry.name.endswith(".tmp")
+                )
+                if not is_tmp:
+                    continue
+                try:
+                    if (now_ts - entry.stat().st_mtime) < tmp_min_age_seconds:
+                        continue
+                    entry.unlink(missing_ok=True)
+                    summary["tmp_files_removed"] += 1
+                except OSError:
+                    pass
+
+        if agy_hook_dirs is None:
+            agy_hook_dirs = [
+                default_xdg_state_home() / "mypai" / "agy-hook",
+                sys_tmp / f"agy-hook-{uid}",
+            ]
+            if runtime_dir is not None:
+                agy_hook_dirs.insert(0, runtime_dir / "agy-hook")
+
+        for hook_dir in agy_hook_dirs:
+            if not hook_dir.is_dir():
+                continue
+            try:
+                entries = list(hook_dir.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_file() or not entry.name.endswith(".json"):
+                    continue
+                try:
+                    if (now_ts - entry.stat().st_mtime) > agy_hook_max_age_seconds:
+                        entry.unlink(missing_ok=True)
+                        summary["agy_hook_files_removed"] += 1
+                except OSError:
+                    pass
+
+        if (
+            reconcile_orphans
+            and self._db is not None
+            and hasattr(self._db, "fetch_orphaned_sessions")
+            and hasattr(self._db, "upsert_chat_summary")
+        ):
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as http_client:
+                    summary["orphaned_sessions_recovered"] = await reconcile_orphaned_sessions(
+                        self._cfg,
+                        self._db,
+                        http_client,
+                    )
+            except Exception:
+                log.debug("Startup orphaned chat summary sweep skipped", exc_info=True)
+
+        if any(summary.values()):
+            log.info("Lifecycle startup crash-safety sweep: %s", summary)
+        return summary
 
     def register_waiter(self, kind: str, item_id: str) -> asyncio.Event:
         if self._db is None:
@@ -395,7 +681,7 @@ class LifecycleEngine:
             except Exception:
                 log.warning("Lifecycle PIM sweep failed", exc_info=True)
 
-        if prune_housekeeping or (self._tick_count % 30 == 0):
+        if prune_housekeeping:
             if self._attachments is not None:
                 try:
                     summary["attachments_pruned"] = await self._attachments.prune_expired()
@@ -407,6 +693,22 @@ class LifecycleEngine:
                     await self._db.prune_expired_ui_sessions()
                 except Exception:
                     log.debug("Gateway event/session pruning skipped", exc_info=True)
+                for method_name, summary_key in (
+                    ("prune_inbound_dedup", "inbound_dedup_pruned"),
+                    ("prune_outbound_dedup", "outbound_dedup_pruned"),
+                    ("prune_expired_informs", "informs_pruned"),
+                    ("prune_signal_ux_state", "signal_ux_pruned"),
+                ):
+                    prune_fn = getattr(self._db, method_name, None)
+                    if prune_fn is None and method_name == "prune_signal_ux_state":
+                        prune_fn = getattr(self._db, "prune_expired_signal_ux_state", None)
+                    if callable(prune_fn):
+                        try:
+                            pruned = await prune_fn()
+                            if isinstance(pruned, int) and pruned > 0:
+                                summary[summary_key] = pruned
+                        except Exception:
+                            log.debug("Retention prune %s skipped", method_name, exc_info=True)
 
         if self._db is not None and hasattr(self._db, "reap_stale_running_turn_telemetry"):
             try:
@@ -426,10 +728,7 @@ class LifecycleEngine:
             except Exception:
                 log.debug("Stale running turn telemetry reaping skipped", exc_info=True)
 
-        ticks_per_hour = max(
-            1, round(3600.0 / max(1.0, float(self._cfg.lifecycle_reaper_interval_seconds)))
-        )
-        if prune_housekeeping or (self._tick_count % ticks_per_hour == 0):
+        if prune_housekeeping:
             if self._db is not None and hasattr(self._db, "prune_expired_turn_telemetry"):
                 try:
                     await self._db.prune_expired_turn_telemetry()
@@ -448,16 +747,184 @@ class LifecycleEngine:
 
         return summary
 
-    async def _reaper_loop(self) -> None:
-        while not self._stop_event.is_set():
+    def _collect_pim_deadlines(self, now: datetime) -> list[tuple[datetime, str]]:
+        """Extract exact meeting start/end, reminder fire, and staleness deadlines from PIM."""
+        if self._pim is None or not self._cfg.pim.enabled:
+            return []
+        deadlines: list[tuple[datetime, str]] = []
+        lead = timedelta(minutes=max(0, int(self._cfg.pim.reminder_lead_minutes)))
+
+        compute_fn = getattr(self._pim, "_compute_state", None)
+        if callable(compute_fn):
             try:
-                await self.tick()
+                state = compute_fn(now=now)
             except Exception:
-                log.warning("Lifecycle reaper iteration failed", exc_info=True)
-            try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self._cfg.lifecycle_reaper_interval_seconds,
+                return deadlines
+            if getattr(state, "configured", False) and not getattr(state, "stale", False):
+                gen_dt = _parse_utc_iso(getattr(state, "generated_at", None))
+                if gen_dt is not None:
+                    stale_at = gen_dt + timedelta(minutes=int(self._cfg.pim.stale_after_minutes))
+                    if stale_at > now:
+                        deadlines.append((stale_at, "pim_stale"))
+                active_ev = getattr(state, "active_event", None)
+                if active_ev is not None and getattr(active_ev, "end_dt", None) is not None:
+                    end_dt = _parse_utc_iso(active_ev.end_dt)
+                    if end_dt is not None and end_dt > now:
+                        deadlines.append((end_dt, "pim_meeting_end"))
+                events = list(getattr(state, "today", ()) or ()) + list(
+                    getattr(state, "upcoming", ()) or ()
                 )
-            except TimeoutError:
-                continue
+                for ev in events:
+                    start_dt = _parse_utc_iso(getattr(ev, "start_dt", None))
+                    end_dt = _parse_utc_iso(getattr(ev, "end_dt", None))
+                    if start_dt is not None:
+                        if start_dt > now:
+                            deadlines.append((start_dt, "pim_meeting_start"))
+                        if self._cfg.pim.reminder_enabled:
+                            remind_at = start_dt - lead
+                            if remind_at > now:
+                                deadlines.append((remind_at, "pim_reminder"))
+                    if end_dt is not None and end_dt > now:
+                        deadlines.append((end_dt, "pim_meeting_end"))
+        return deadlines
+
+    async def compute_next_deadlines(
+        self, *, now: datetime | None = None
+    ) -> list[tuple[datetime, str]]:
+        """Collect all exact future deadlines across DB, presence, PIM, and bounded retention."""
+        cur = now if now is not None else datetime.now(timezone.utc)
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=timezone.utc)
+        else:
+            cur = cur.astimezone(timezone.utc)
+
+        deadlines: list[tuple[datetime, str]] = []
+
+        if self._db is not None and hasattr(self._db, "get_next_lifecycle_deadlines"):
+            try:
+                row = await self._db.get_next_lifecycle_deadlines()
+                if isinstance(row, dict):
+                    for key, kind in (
+                        ("next_approval_expiry", "approval_expiry"),
+                        ("next_ask_expiry", "ask_expiry"),
+                        ("next_inform_timeout", "inform_unread_timeout"),
+                    ):
+                        dt = _parse_utc_iso(row.get(key))
+                        if dt is not None:
+                            deadlines.append((dt, kind))
+            except Exception:
+                log.debug("Failed to query DB lifecycle deadlines", exc_info=True)
+
+        if self._presence is not None:
+            for attr, kind in (
+                ("manual_dnd_until", "manual_dnd"),
+                ("burst_dnd_until", "burst_dnd"),
+            ):
+                dt = _parse_utc_iso(getattr(self._presence, attr, None))
+                if dt is not None and dt > cur:
+                    deadlines.append((dt, kind))
+            sh_fn = getattr(self._presence, "silent_hours_status", None)
+            if callable(sh_fn):
+                try:
+                    sh = sh_fn(cur)
+                    next_sh = _parse_utc_iso(getattr(sh, "next_change_at", None))
+                    if next_sh is not None and next_sh > cur:
+                        deadlines.append((next_sh, "silent_hours"))
+                except Exception:
+                    log.debug("Failed to compute silent-hours deadline", exc_info=True)
+
+        deadlines.extend(self._collect_pim_deadlines(cur))
+
+        if self._next_retention_at is None or self._next_retention_at <= cur:
+            self._next_retention_at = cur + timedelta(seconds=self._retention_interval_s)
+        deadlines.append((self._next_retention_at, "retention_prune"))
+        return deadlines
+
+    async def _rebuild_heap_and_arm(self, *, now: datetime | None = None) -> datetime | None:
+        cur = now if now is not None else datetime.now(timezone.utc)
+        if cur.tzinfo is None:
+            cur = cur.replace(tzinfo=timezone.utc)
+        else:
+            cur = cur.astimezone(timezone.utc)
+        cur_ts = cur.timestamp()
+
+        # Keep externally scheduled future custom deadlines
+        preserved = [
+            entry for entry in self._deadline_heap if entry[2] == "custom" and entry[0] > cur_ts
+        ]
+        self._deadline_heap = preserved
+        heapq.heapify(self._deadline_heap)
+
+        for dt, kind in await self.compute_next_deadlines(now=cur):
+            self._deadline_seq += 1
+            heapq.heappush(self._deadline_heap, (dt.timestamp(), self._deadline_seq, kind))
+
+        return self._arm_next_timer(now=cur)
+
+    async def _pim_watch_loop(self, snapshot_path: Path) -> None:
+        """Watch ``PIM/state/latest.json`` via ``watchfiles.awatch`` and resync on change."""
+        try:
+            from watchfiles import awatch
+        except ImportError:
+            log.warning("python-watchfiles not installed; PIM snapshot watcher inactive")
+            return
+
+        target_name = snapshot_path.name
+        while not self._stop_event.is_set():
+            watch_dir = snapshot_path.parent
+            if not watch_dir.is_dir():
+                watch_dir = next((p for p in snapshot_path.parents if p.is_dir()), Path("/"))
+            try:
+                async for changes in awatch(
+                    watch_dir,
+                    stop_event=self._stop_event,
+                    recursive=False,
+                ):
+                    if self._stop_event.is_set():
+                        return
+                    if any(
+                        Path(p).name in (target_name, snapshot_path.parent.name) for _, p in changes
+                    ):
+                        try:
+                            await self._run_pim_tick()
+                        except Exception:
+                            log.warning("PIM watcher sync failed", exc_info=True)
+                        self.reschedule()
+                        if watch_dir != snapshot_path.parent and snapshot_path.parent.is_dir():
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("PIM snapshot watcher error (%s); retrying in 5s", exc)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
+                except TimeoutError:
+                    continue
+
+    async def _scheduler_loop(self) -> None:
+        """Pure event-driven min-heap deadline loop (zero steady-state 10s polling)."""
+        first_pass = True
+        while not self._stop_event.is_set():
+            self._wake_event.clear()
+            now = datetime.now(timezone.utc)
+            due_retention = first_pass or (
+                self._next_retention_at is not None and now >= self._next_retention_at
+            )
+            first_pass = False
+            try:
+                await self.tick(prune_housekeeping=due_retention, now=now)
+                if due_retention:
+                    self._next_retention_at = now + timedelta(seconds=self._retention_interval_s)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("Lifecycle scheduler tick failed", exc_info=True)
+
+            if self._stop_event.is_set():
+                break
+
+            await self._rebuild_heap_and_arm()
+            try:
+                await self._wake_event.wait()
+            except asyncio.CancelledError:
+                raise
