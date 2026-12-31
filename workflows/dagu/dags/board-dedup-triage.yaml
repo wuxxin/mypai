@@ -1,4 +1,4 @@
-description: "Scheduled advisory Work Board duplicate-idea triage proposing non-destructive board_merge consolidations via Principal AK- asks (never auto-merges)"
+description: "Scheduled Work Board Verify-Before-Merge triage: runs /v1/board/verify-all FIRST, then embeds/dedups only surviving ideas via Principal AK- asks"
 schedule: "15 7 * * *"
 catchup_window: "6h"
 overlap_policy: "latest"
@@ -15,8 +15,26 @@ params:
   - MAX_PROPOSALS: "5"
 
 steps:
+  - name: verify_applicable_cards
+    description: "Run Verify Still Applicable across open ideas/backlog FIRST via POST /v1/board/verify-all so obsolete cards are archived before dedup"
+    timeout_sec: 240
+    run: |
+      set -euo pipefail
+      DRY_FLAG="false"
+      if [[ "${DRY_RUN}" == "true" ]]; then
+        DRY_FLAG="true"
+      fi
+      PAYLOAD=$(printf '{"statuses":["ideas","backlog"],"limit":%s,"dry_run":%s}' "${LIMIT}" "${DRY_FLAG}")
+      curl -fsS -X POST "${consts.PRINCIPAL_GATEWAY}/v1/board/verify-all" \
+        -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d "${PAYLOAD}"
+    output: VERIFY_REPORT
+
   - name: triage_duplicate_ideas
-    description: "Run embedding + tiny verifier duplicate-idea scan via board-stage dedup-ideas and emit non-destructive Principal AK- merge proposals"
+    depends:
+      - verify_applicable_cards
+    description: "Run embedding + tiny verifier duplicate-idea scan on surviving ideas via board-stage dedup-ideas and emit Principal AK- merge proposals"
     timeout_sec: 180
     run: |
       set -euo pipefail
@@ -38,13 +56,19 @@ steps:
   - name: summarize_triage_proposals
     depends:
       - triage_duplicate_ideas
-    description: "Log concise summary of proposed duplicate-idea consolidations without performing any destructive merge"
+    description: "Log concise summary of Verify-Before-Merge applicability and duplicate-idea triage results"
     timeout_sec: 30
     run: |
       set -euo pipefail
+      export VERIFY_REPORT_JSON="${VERIFY_REPORT:-{}}"
       export DEDUP_REPORT_JSON="${DEDUP_REPORT:-{}}"
       python3 -c '
       import json, os
+      verify_raw = (os.environ.get("VERIFY_REPORT_JSON") or "").strip() or "{}"
+      verify_data = json.loads(verify_raw)
+      v_checked = int(verify_data.get("checked") or 0)
+      v_counts = verify_data.get("counts") or {}
+      print(f"board-verify-all: checked={v_checked} counts={v_counts}")
       raw = (os.environ.get("DEDUP_REPORT_JSON") or "").strip() or "{}"
       data = json.loads(raw)
       count = int(data.get("count") or 0)

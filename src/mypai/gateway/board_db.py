@@ -193,6 +193,7 @@ class BoardDbProtocol(Protocol):
         priority: int = 100,
         risk_level: str = "low",
         repo_path: str | None = None,
+        plan_base_commit_sha: str | None = None,
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
@@ -305,6 +306,7 @@ class BoardDatabaseMixin:
         priority: int = 100,
         risk_level: str = "low",
         repo_path: str | None = None,
+        plan_base_commit_sha: str | None = None,
         idempotency_key: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -317,9 +319,9 @@ class BoardDatabaseMixin:
             f"""
             INSERT INTO board_cards (
                 id, idempotency_key, title, description, source, privacy_scope, stage_routes,
-                status, priority, risk_level, repo_path, metadata
+                status, priority, risk_level, repo_path, plan_base_commit_sha, metadata
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12::jsonb)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13::jsonb)
             RETURNING {_BOARD_CARD_COLS}
             """,
             card_id,
@@ -333,6 +335,7 @@ class BoardDatabaseMixin:
             int(priority),
             risk_level,
             repo_path,
+            plan_base_commit_sha,
             metadata or {},
         )
         assert row is not None

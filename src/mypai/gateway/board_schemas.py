@@ -53,8 +53,17 @@ BoardStatus = Literal[
     "done",
     "parked",
 ]
-BoardParkReason = Literal["someday", "blocked", "paused-in-review"]
-BoardResumeStatus = Literal["ideas", "backlog", "planned", "review"]
+BoardParkReason = Literal["someday", "blocked", "paused-in-review", "obsolete"]
+BoardResumeStatus = Literal["ideas", "backlog", "planned", "review", "approved_to_ship"]
+BoardReplanMode = Literal["fresh", "extend"]
+ApplicabilityStatus = Literal["valid", "partially_valid", "obsolete"]
+ApplicabilityOutcome = Literal[
+    "kept_valid",
+    "auto_archived_obsolete",
+    "auto_rewritten_partial",
+    "parked_needs_principal",
+    "skipped_precheck_unchanged",
+]
 BoardStage = Literal["intake", "plan", "build", "verify", "ship"]
 GoalStatus = Literal["pass", "partial", "fail"]
 TestStatus = Literal["pass", "fail", "none"]
@@ -436,11 +445,12 @@ class BoardPrivacyScopeUpdateRequest(BaseModel):
 
 
 class BoardRequestChangesRequest(BaseModel):
-    """Payload for POST /v1/board/cards/{id}/request-changes (needs_plan_approval, planned, review)."""
+    """Payload for POST /v1/board/cards/{id}/request-changes (planned, review, approved_to_ship)."""
 
     kind: BoardRevisionKind = "adjust"
     feedback: str = Field(min_length=1, max_length=10000)
     skip_replan: bool = False
+    mode: BoardReplanMode | None = None
 
     @field_validator("feedback")
     @classmethod
@@ -451,10 +461,66 @@ class BoardRequestChangesRequest(BaseModel):
         return cleaned
 
 
+class BoardReplanRequest(BaseModel):
+    """Payload for POST /{v1,ui}/board/cards/{id}/replan (planned, review, approved_to_ship)."""
+
+    mode: BoardReplanMode = "fresh"
+    note: str | None = Field(default=None, max_length=10000)
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _strip_note(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+
+class BoardVerifyApplicableRequest(BaseModel):
+    """Payload for POST /{v1,ui}/board/cards/{id}/verify-applicable."""
+
+    force_llm: bool = False
+    dry_run: bool = False
+
+
+BoardVerifyStatus = Literal["ideas", "backlog", "planned"]
+
+
+def _default_verify_statuses() -> list[BoardVerifyStatus]:
+    return ["ideas", "backlog"]
+
+
+class BoardVerifyAllRequest(BaseModel):
+    """Payload for POST /{v1,ui}/board/verify-all."""
+
+    statuses: list[BoardVerifyStatus] = Field(default_factory=_default_verify_statuses)
+    privacy_scope: BoardPrivacyScope | None = None
+    limit: int = Field(default=100, ge=1, le=500)
+    force_llm: bool = False
+    dry_run: bool = False
+
+
+class ApplicabilityVerdict(BaseModel):
+    """Structured applicability verification result stored on board_cards.applicability_json."""
+
+    status: ApplicabilityStatus
+    confidence: ValidityConfidence
+    still_valid_summary: str = ""
+    evidence_refs: list[str] = Field(default_factory=list)
+    reasoning: str = ""
+    model: str = ""
+    duration_ms: int = Field(default=0, ge=0)
+    checked_at: str | None = None
+    head_commit_sha: str | None = None
+    precheck: dict[str, Any] = Field(default_factory=dict)
+    outcome: ApplicabilityOutcome | None = None
+
+
 class BoardMergeRequest(BaseModel):
     """Payload for POST /{v1,ui}/board/cards/{target_id}/merge (same-lane y -> x)."""
 
     source_id: str = Field(min_length=1, max_length=128)
+    swap: bool = False
 
     @field_validator("source_id")
     @classmethod
