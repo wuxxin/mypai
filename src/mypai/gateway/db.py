@@ -369,6 +369,143 @@ class GatewayDatabase(BoardDatabaseMixin):
             float(ttl_seconds),
         )
 
+    async def prune_inbound_dedup(self, *, max_age_seconds: int = 7 * 86400) -> int:
+        """Delete ``principal_inbound_dedup`` rows older than ``max_age_seconds``."""
+        bounded = max(60, int(max_age_seconds))
+        res = await self.pool.execute(
+            """
+            DELETE FROM principal_inbound_dedup
+            WHERE received_at <= now() - make_interval(secs => $1::double precision)
+            """,
+            float(bounded),
+        )
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0
+
+    async def prune_outbound_dedup(self) -> int:
+        """Delete expired rows from ``principal_outbound_dedup``."""
+        res = await self.pool.execute(
+            "DELETE FROM principal_outbound_dedup WHERE expires_at <= now()"
+        )
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0
+
+    async def prune_expired_informs(self, *, max_age_days: int = 30) -> int:
+        """Delete expired informs or read/suppressed informs older than ``max_age_days``."""
+        bounded_days = max(1, int(max_age_days))
+        res = await self.pool.execute(
+            """
+            DELETE FROM principal_informs
+            WHERE (expires_at IS NOT NULL AND expires_at <= now())
+               OR (
+                   created_at <= now() - make_interval(days => $1)
+                   AND (read_at IS NOT NULL OR delivery_status IN ('delivered', 'suppressed', 'failed'))
+               )
+            """,
+            bounded_days,
+        )
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0
+
+    async def upsert_signal_ux_state(
+        self,
+        state_key: str,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        expires_at: Any | None = None,
+    ) -> dict[str, Any]:
+        """Persist or refresh durable Signal UX state (stepper, deny_note, edit_window, pending_notice)."""
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO principal_signal_ux_state (state_key, kind, payload, updated_at, expires_at)
+            VALUES ($1, $2, $3::jsonb, now(), $4::timestamptz)
+            ON CONFLICT (state_key) DO UPDATE
+                SET kind = EXCLUDED.kind,
+                    payload = EXCLUDED.payload,
+                    updated_at = now(),
+                    expires_at = EXCLUDED.expires_at
+            RETURNING state_key, kind, payload, created_at, updated_at, expires_at
+            """,
+            state_key,
+            kind,
+            payload,
+            expires_at,
+        )
+        assert row is not None
+        return dict(row)
+
+    async def get_signal_ux_state(
+        self,
+        state_key: str,
+        *,
+        include_expired: bool = False,
+    ) -> dict[str, Any] | None:
+        """Fetch one durable Signal UX state row by key (skipping expired rows by default)."""
+        expiry_clause = "" if include_expired else "AND (expires_at IS NULL OR expires_at > now())"
+        row = await self.pool.fetchrow(
+            f"""
+            SELECT state_key, kind, payload, created_at, updated_at, expires_at
+            FROM principal_signal_ux_state
+            WHERE state_key = $1 {expiry_clause}
+            """,
+            state_key,
+        )
+        return dict(row) if row is not None else None
+
+    async def list_signal_ux_state(
+        self,
+        *,
+        kind: str | None = None,
+        include_expired: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List durable Signal UX state rows optionally filtered by ``kind``."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind is not None:
+            params.append(kind)
+            clauses.append(f"kind = ${len(params)}")
+        if not include_expired:
+            clauses.append("(expires_at IS NULL OR expires_at > now())")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = await self.pool.fetch(
+            f"""
+            SELECT state_key, kind, payload, created_at, updated_at, expires_at
+            FROM principal_signal_ux_state
+            {where}
+            ORDER BY updated_at DESC
+            """,
+            *params,
+        )
+        return [dict(r) for r in rows]
+
+    async def delete_signal_ux_state(self, state_key: str) -> bool:
+        """Delete one Signal UX state row by key; returns True if a row was removed."""
+        res = await self.pool.execute(
+            "DELETE FROM principal_signal_ux_state WHERE state_key = $1",
+            state_key,
+        )
+        try:
+            return int(res.split()[-1]) > 0
+        except Exception:
+            return False
+
+    async def prune_expired_signal_ux_state(self) -> int:
+        """Delete expired rows from ``principal_signal_ux_state``."""
+        res = await self.pool.execute(
+            "DELETE FROM principal_signal_ux_state WHERE expires_at IS NOT NULL AND expires_at <= now()"
+        )
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0
+
     async def ping(self) -> bool:
         try:
             val = await self.pool.fetchval("SELECT 1")
@@ -964,6 +1101,7 @@ class GatewayDatabase(BoardDatabaseMixin):
         source: str,
         status: str = "running",
         parent_call_id: str | None = None,
+        root_session_class: str | None = None,
         caller_type: str | None = None,
         client_id: str | None = None,
         lane: str | None = None,
@@ -989,26 +1127,29 @@ class GatewayDatabase(BoardDatabaseMixin):
         row = await self.pool.fetchrow(
             """
             INSERT INTO principal_turn_telemetry (
-                call_id, parent_call_id, source, caller_type, client_id, lane, runner,
-                model, resolved_model, session_id, title, harness_call, session_size_bytes,
+                call_id, parent_call_id, root_session_class, source, caller_type, client_id, lane,
+                runner, model, resolved_model, session_id, title, harness_call, session_size_bytes,
                 status, input_tokens, cached_input_tokens, output_tokens, cost_usd,
                 duration_ms, error_summary, metadata, started_at, finished_at, expires_at
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
-                $8, $9, $10, $11, $12, $13,
-                $14, $15, $16, $17, $18,
-                $19, $20, $21::jsonb,
-                COALESCE($22::timestamptz, now()),
+                $8, $9, $10, $11, $12, $13, $14,
+                $15, $16, $17, $18, $19,
+                $20, $21, $22::jsonb,
+                COALESCE($23::timestamptz, now()),
                 CASE
-                    WHEN $23::timestamptz IS NOT NULL THEN $23::timestamptz
-                    WHEN $14 IN ('done', 'error', 'cancelled') THEN now()
+                    WHEN $24::timestamptz IS NOT NULL THEN $24::timestamptz
+                    WHEN $15 IN ('done', 'error', 'cancelled') THEN now()
                     ELSE NULL
                 END,
-                now() + make_interval(days => $24)
+                now() + make_interval(days => $25)
             )
             ON CONFLICT (call_id) DO UPDATE SET
                 parent_call_id = COALESCE(EXCLUDED.parent_call_id, principal_turn_telemetry.parent_call_id),
+                root_session_class = COALESCE(
+                    EXCLUDED.root_session_class, principal_turn_telemetry.root_session_class
+                ),
                 source = CASE
                     WHEN EXCLUDED.source <> '' THEN EXCLUDED.source
                     ELSE principal_turn_telemetry.source
@@ -1066,13 +1207,15 @@ class GatewayDatabase(BoardDatabaseMixin):
                     ELSE COALESCE(principal_turn_telemetry.finished_at, EXCLUDED.finished_at)
                 END,
                 expires_at = GREATEST(principal_turn_telemetry.expires_at, EXCLUDED.expires_at)
-            RETURNING call_id, parent_call_id, source, caller_type, client_id, lane, runner,
-                      model, resolved_model, session_id, title, harness_call, session_size_bytes,
-                      status, input_tokens, cached_input_tokens, output_tokens, cost_usd,
-                      duration_ms, error_summary, metadata, started_at, finished_at, expires_at
+            RETURNING call_id, parent_call_id, root_session_class, source, caller_type, client_id,
+                      lane, runner, model, resolved_model, session_id, title, harness_call,
+                      session_size_bytes, status, input_tokens, cached_input_tokens, output_tokens,
+                      cost_usd, duration_ms, error_summary, metadata, started_at, finished_at,
+                      expires_at
             """,
             call_id,
             parent_call_id,
+            root_session_class,
             source,
             caller_type,
             client_id,
@@ -1102,10 +1245,11 @@ class GatewayDatabase(BoardDatabaseMixin):
     async def get_turn_telemetry(self, call_id: str) -> dict[str, Any] | None:
         row = await self.pool.fetchrow(
             """
-            SELECT call_id, parent_call_id, source, caller_type, client_id, lane, runner,
-                   model, resolved_model, session_id, title, harness_call, session_size_bytes,
-                   status, input_tokens, cached_input_tokens, output_tokens, cost_usd,
-                   duration_ms, error_summary, metadata, started_at, finished_at, expires_at
+            SELECT call_id, parent_call_id, root_session_class, source, caller_type, client_id,
+                   lane, runner, model, resolved_model, session_id, title, harness_call,
+                   session_size_bytes, status, input_tokens, cached_input_tokens, output_tokens,
+                   cost_usd, duration_ms, error_summary, metadata, started_at, finished_at,
+                   expires_at
             FROM principal_turn_telemetry
             WHERE call_id = $1 AND expires_at > now()
             """,
@@ -1113,12 +1257,60 @@ class GatewayDatabase(BoardDatabaseMixin):
         )
         return dict(row) if row is not None else None
 
+    async def get_turn_telemetry_tree(
+        self,
+        root_call_id: str,
+        *,
+        max_depth: int = 16,
+    ) -> list[dict[str, Any]]:
+        """Fetch a turn and all recursive descendant spans using PostgreSQL ``WITH RECURSIVE``."""
+        bounded_depth = max(1, min(int(max_depth), 64))
+        rows = await self.pool.fetch(
+            """
+            WITH RECURSIVE call_tree AS (
+                SELECT call_id, parent_call_id, root_session_class, source, caller_type, client_id,
+                       lane, runner, model, resolved_model, session_id, title, harness_call,
+                       session_size_bytes, status, input_tokens, cached_input_tokens, output_tokens,
+                       cost_usd, duration_ms, error_summary, metadata, started_at, finished_at,
+                       expires_at,
+                       0 AS depth,
+                       ARRAY[call_id]::text[] AS path
+                FROM principal_turn_telemetry
+                WHERE call_id = $1 AND expires_at > now()
+                UNION ALL
+                SELECT t.call_id, t.parent_call_id, t.root_session_class, t.source, t.caller_type,
+                       t.client_id, t.lane, t.runner, t.model, t.resolved_model, t.session_id,
+                       t.title, t.harness_call, t.session_size_bytes, t.status, t.input_tokens,
+                       t.cached_input_tokens, t.output_tokens, t.cost_usd, t.duration_ms,
+                       t.error_summary, t.metadata, t.started_at, t.finished_at, t.expires_at,
+                       ct.depth + 1 AS depth,
+                       ct.path || t.call_id AS path
+                FROM principal_turn_telemetry t
+                JOIN call_tree ct ON t.parent_call_id = ct.call_id
+                WHERE t.expires_at > now()
+                  AND ct.depth < $2
+                  AND NOT (t.call_id = ANY(ct.path))
+            )
+            SELECT call_id, parent_call_id, root_session_class, source, caller_type, client_id,
+                   lane, runner, model, resolved_model, session_id, title, harness_call,
+                   session_size_bytes, status, input_tokens, cached_input_tokens, output_tokens,
+                   cost_usd, duration_ms, error_summary, metadata, started_at, finished_at,
+                   expires_at, depth
+            FROM call_tree
+            ORDER BY depth ASC, started_at ASC, call_id ASC
+            """,
+            root_call_id,
+            bounded_depth,
+        )
+        return [dict(r) for r in rows]
+
     async def list_turn_telemetry(
         self,
         *,
         limit: int = 50,
         source: str | None = None,
         parent_call_id: str | None = None,
+        root_session_class: str | None = None,
         since: Any | None = None,
     ) -> list[dict[str, Any]]:
         """List non-expired turn telemetry rows ordered newest-first."""
@@ -1130,6 +1322,9 @@ class GatewayDatabase(BoardDatabaseMixin):
         if parent_call_id:
             params.append(parent_call_id)
             clauses.append(f"parent_call_id = ${len(params)}")
+        if root_session_class:
+            params.append(root_session_class)
+            clauses.append(f"root_session_class = ${len(params)}")
         if since is not None:
             params.append(since)
             clauses.append(f"started_at >= ${len(params)}::timestamptz")
@@ -1138,10 +1333,11 @@ class GatewayDatabase(BoardDatabaseMixin):
         where = " AND ".join(clauses)
         rows = await self.pool.fetch(
             f"""
-            SELECT call_id, parent_call_id, source, caller_type, client_id, lane, runner,
-                   model, resolved_model, session_id, title, harness_call, session_size_bytes,
-                   status, input_tokens, cached_input_tokens, output_tokens, cost_usd,
-                   duration_ms, error_summary, metadata, started_at, finished_at, expires_at
+            SELECT call_id, parent_call_id, root_session_class, source, caller_type, client_id,
+                   lane, runner, model, resolved_model, session_id, title, harness_call,
+                   session_size_bytes, status, input_tokens, cached_input_tokens, output_tokens,
+                   cost_usd, duration_ms, error_summary, metadata, started_at, finished_at,
+                   expires_at
             FROM principal_turn_telemetry
             WHERE {where}
             ORDER BY (status = 'running') DESC, COALESCE(finished_at, started_at) DESC, started_at DESC

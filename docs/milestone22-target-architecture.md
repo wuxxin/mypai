@@ -190,12 +190,15 @@ Curated status summaries refreshed in `submodules/aur-packages/research/*-status
 | **`W2-B`: 2D Spatial Console, Keyboard-First WebUI, Zero-Flat-Input Modals, Searchable `/hotkeys` Modal & `#/bio` 1-Keystroke Ramp** | Helium High / Flash | `web/src/**`, `web/tests/**` (2D slide engine, right-docked Half/Full toggle, Focus Halo, remembered Board sub-tab, modal confirm-with-optional-note, Replan Fresh/Extend modal, Merge Target vs. Source modal, always-available searchable `/hotkeys` (`?`) modal filtering chords & usage text, `#/bio` 1-keystroke ramp + Bodyscale quick-log, `#/sessions` Call-Tree + ROI breakdown) | `src/mypai/*`, `desktop/*`, `docs/*` |
 | **`W2-C`: Zero-Wait Signal Choreography, Steer Edit-In-Place, Quiet Pending Notice & `0`-LLM Signal BioFeedback** | Neon High | `src/mypai/gateway/{inbound,chat,biofeedback,delivery}.py`, `src/mypai/gateway/channels/{base,signal}.py`, `src/mypai/gateway/routes/{chat,principal_io}.py`, `src/mypai/gateway/slash_commands.py`, matching tests | `web/*`, `desktop/*`, `board.py`, `telemetry.py` |
 
-### Wave 3 — Closing Gate, Tier 2 Security-Arch Audit & Deep Docs Sync (Coordinator Only)
+### Wave 3 — Closing Gate, Test Quality & Gate-Speed Audit, Tier 2 Security-Arch Audit & Deep Docs Sync (Coordinator Only)
 
 1. Coordinator merges Waves 1–2, updates `docs/milestone22-changes.md`, verifies **zero legacy residue** (below), runs `make all && make docs`.
-2. **Tier 2 Read-Only `security-arch-auditor` Gate:** Audits isolated `session:agy-ops` sandbox (zero private mounts), zero-PII `mypai@mypai` GNOME extension & notification call check, Auto-Decision `high`-risk floor, Zero-Polling Exception Register compliance, clean naming & file placement, and full legacy deletion.
-3. Live upgrade via Principal Gateway `POST /v1/system/upgrade` (`target="all"`), live field verification of `Super+Shift+<`, `myinfo` toggle, 2D Console, Signal `⏳` choreography, and cumulative **`Milestones 0 → 22`** regression gate.
-4. Deep Documentation Update & Restructure Run consuming & deleting `docs/milestone22-changes.md`, archiving this spec to `docs/archive/`, updating [History](history.md) & [Backlog & TODO](todo.md), and verifying remote GitHub Actions CI green.
+2. **Test Quality & Gate-Speed Audit (`make all` & `make docs`):**
+   - Audit `tests/` & `web/tests/` to prune obsolete/duplicate/mock-only tests that no longer test real behavior, and eliminate real-wall-clock sleeps/timeouts in unit tests (M0 `--durations=25` baseline culprits: `test_hotkey_setup_install_dry_run_status_idempotent_remove` `28.2s`, `test_local_pim.py` doctor tests `15.0s` + `5.0s`, `test_chat_turn_timeout_surfaces_actionable_delegation_message` `10.1s`, and `2.0s` timeout tests).
+   - Speed up the CI/local gate in `Makefile`: enable parallel `pytest -n auto` (`115.6s` → `46.1s` out of the box, `<15s` target after fixing slow tests), disable unused system-site-packages pytest plugins on startup, and skip redundant `buildenv` reinstalls inside `make docs` when `.venv/bin/mkdocs` already exists (`~17s` → `~4.4s`).
+3. **Tier 2 Read-Only `security-arch-auditor` Gate:** Audits isolated `session:agy-ops` sandbox (zero private mounts), zero-PII `mypai@mypai` GNOME extension & notification call check, Auto-Decision `high`-risk floor, Zero-Polling Exception Register compliance, clean naming & file placement, and full legacy deletion.
+4. Live upgrade via Principal Gateway `POST /v1/system/upgrade` (`target="all"`), live field verification of `Super+Shift+<`, `myinfo` toggle, 2D Console, Signal `⏳` choreography, and cumulative **`Milestones 0 → 22`** regression gate.
+5. Deep Documentation Update & Restructure Run consuming & deleting `docs/milestone22-changes.md`, archiving this spec to `docs/archive/`, updating [History](history.md) & [Backlog & TODO](todo.md), and verifying remote GitHub Actions CI green.
 
 ---
 

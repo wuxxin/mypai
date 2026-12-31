@@ -41,10 +41,10 @@ All past Milestone 21 unlocks, refreshed `2026-12-31` core-tech upgrades (`oh-my
 
 ### Milestone 22 — Core Reconsolidation, Auto-Decision Work Board, 2D Spatial Console, Unified `mypai@mypai` GNOME 51 Extension & Signal Polish (Spec Locked)
 
-1. **Wave 0 (`M0` Baseline & Core-Tech Upgrades):**
+1. **Wave 0 (`M0` Baseline & Core-Tech Upgrades — Done):**
 
-    - Built & verified `oh-my-pi-git` `19.9.1` & `strata-engine-git-hip` `0.2.48` (ready for `pacman -U` + Gateway upgrade); `omp v19.9.0` `media` config migration applied; 4 live quick-fixes verified (`/commands` in `steer`/`follow_up`, GSConnect false `ringing`, event-driven MPRIS + Tauon priority, Quake dropdown focus/retract).
-    - Decide Arch-native `python-llguidance` packaging for Strata `v0.2.48` constrained JSON/tool masks; land `018_phase22_m0.sql`, archive approved FigCraft PNGs in `docs/images/phase22/`, and start `docs/milestone22-changes.md`.
+    - Installed & verified live: `oh-my-pi-git` `19.9.1`, `strata-engine-git-hip` `0.2.48`, `python-llguidance` `1.11.0-1` (verified live JSON schema constrained decode), `ggml 1.3.0-1` / `llama-cpp 1.2.0-1`, `omp v19.9.0` `media` config migration, and all 4 Wave 0 live quick-fixes (`/commands` in `steer`/`follow_up`, GSConnect false `ringing`, event-driven MPRIS + Tauon priority, Quake dropdown focus/retract).
+    - Updated [Core Technologies](core-technologies.md) pins, landed `018_phase22_m0.sql` (+ `db.py` / `board_db.py` / `telemetry.py` wiring & live-PG verified tests), archived updated FigCraft PNGs in `docs/images/phase22/`, and started [Milestone 22 Change Log](milestone22-changes.md).
 
 2. **Wave 1 — Core Reconsolidation, Call-Tree Telemetry, Auto-Decision Work Board & Isolated `session:agy-ops`:**
 
@@ -58,6 +58,10 @@ All past Milestone 21 unlocks, refreshed `2026-12-31` core-tech upgrades (`oh-my
     - **2D Spatial Console & Keyboard-First WebUI:** 5 vertical rows (`Sessions` ↑ `Chat` ↓ `Board` ↓ `PIM+Bio` ↓ `Host`) × horizontal depth slides, right-docked `50%` Half-GUI ↔ `100%` Full-GUI toggle, zero stray flat inputs (`/` search, modal confirm-with-optional-note `Enter`=OK / `Esc`=cancel), remembered card detail sub-tab, configurable Focus Halo, always-available searchable `/hotkeys` (`?`) modal filtering shortcut chords & usage text, and conflict-free German ISO QWERTZ keymap (**`Super+Shift+<`** central key, 7 global hotkeys, unified `a` Approve/Promote/Ship).
     - **Unified `mypai@mypai` GNOME 51 Extension:** Retire SNI `tray.py` and `mypai-dropdown@mypai`; swallow & redo `myinfo` (configurable on/off: reclaimable-free RAM incl. ZFS ARC + iGPU/dGPU remaining GiB with inverse remaining-% color ramp + live tok/s + active agents + `AP`/`AK` badges), native Mutter/Clutter animations, and non-PII `Main.messageTray` GSConnect call detection.
     - **Zero-Wait Signal Choreography & Decoupled `0`-LLM BioFeedback:** Instant `0ms` `✓✓` + typing (zero text coalescer lag) → `3s` minimal `⏳` → `8s` `⏳ Thinking…` → tool step → edit-in-place `(edited)` final reply (`0 DELETED`, steer `👀`), quiet `noUrgent` post-reply pending-decisions micro-notice (count-change / `15m` throttle), durable Signal UX state + inbound `editMessage`, and decoupled `0`-LLM BioFeedback + Bodyscale (`USER/STATE/body.jsonl`) across Signal polls/shorthand & WebUI `#/bio`.
+
+4. **Wave 3 — Test Quality & Gate-Speed Audit, Tier 2 Security-Arch Audit & Closing Gate:**
+
+    - Prune stale/duplicate/mock-only tests, eliminate real-wall-clock sleeps/timeouts (`test_hotkey_setup` `28.2s`, `test_local_pim` `20s`, `test_gateway_chat` `10.1s`, `2s` timeout tests), and speed up `make all` (`pytest -n auto`, trim unused system-site plugins) & `make docs` (skip redundant `buildenv` reinstall when `.venv/bin/mkdocs` exists).
 
 ### Milestone 23 — Universal Personal Signal Harvesting, Unified Learning/Memory & Personal Workflows
 

@@ -72,6 +72,7 @@ class _StubTelemetryDb:
         source: str,
         status: str = "running",
         parent_call_id: str | None = None,
+        root_session_class: str | None = None,
         caller_type: str | None = None,
         client_id: str | None = None,
         lane: str | None = None,
@@ -100,6 +101,7 @@ class _StubTelemetryDb:
             row: dict[str, Any] = {
                 "call_id": call_id,
                 "parent_call_id": parent_call_id,
+                "root_session_class": root_session_class,
                 "source": source,
                 "caller_type": caller_type,
                 "client_id": client_id,

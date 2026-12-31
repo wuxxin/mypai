@@ -41,6 +41,13 @@ log = logging.getLogger(__name__)
 
 TurnTelemetryLane = Literal["local", "cloud"]
 TurnTelemetryStatus = Literal["running", "done", "error", "cancelled"]
+RootSessionClass = Literal["interactive-terminal", "workflow", "chat", "realtime-audio"]
+ROOT_SESSION_CLASSES: tuple[RootSessionClass, ...] = (
+    "interactive-terminal",
+    "workflow",
+    "chat",
+    "realtime-audio",
+)
 TelemetryCallerType = Literal[
     "workflow", "interactive-terminal", "headless-harness", "interactive-gui", "session", "hook"
 ]
@@ -69,6 +76,7 @@ _MAX_METADATA_TEXT_LEN = 256
 
 _TURN_TELEMETRY_OPTIONAL_KEYS: tuple[str, ...] = (
     "parent_call_id",
+    "root_session_class",
     "caller_type",
     "client_id",
     "lane",
@@ -120,6 +128,7 @@ class TurnTelemetryUpsertRequest(BaseModel):
 
     call_id: str | None = None
     parent_call_id: str | None = None
+    root_session_class: RootSessionClass | None = None
     source: str = Field(min_length=1)
     caller_type: TelemetryCallerType | None = None
     client_id: str | None = None
@@ -146,6 +155,7 @@ class TurnTelemetryUpsertRequest(BaseModel):
     @field_validator(
         "call_id",
         "parent_call_id",
+        "root_session_class",
         "caller_type",
         "client_id",
         "runner",
@@ -1501,6 +1511,7 @@ class TurnTelemetryService:
         row = await self._db.upsert_turn_telemetry(
             call_id=call_id,
             parent_call_id=req.parent_call_id,
+            root_session_class=req.root_session_class,
             source=req.source,
             caller_type=req.caller_type,
             client_id=req.client_id,

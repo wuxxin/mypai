@@ -109,12 +109,12 @@ def validate_and_compute_board_merge(
 _BOARD_CARD_COLS = (
     "id, idempotency_key, title, description, source, privacy_scope, stage_routes, status, "
     "park_reason, resume_status, priority, risk_level, repo_path, plan_id, "
-    "plan_approved, worktree_path, branch_name, base_commit_sha, build_commit_sha, "
-    "latest_evidence_id, approval_id, active_dagu_run_id, active_dagu_dag, "
+    "plan_approved, worktree_path, branch_name, base_commit_sha, plan_base_commit_sha, "
+    "build_commit_sha, latest_evidence_id, approval_id, active_dagu_run_id, active_dagu_dag, "
     "attempt_count, infra_retry_count, backoff_until, stage_started_at, "
     "dagu_pipeline_run_id, dagu_hitl_step, dagu_hitl_attempt_id, merged_from_ids, "
-    "revision_count, revisions_json, last_error, error_class, error_detail, metadata, "
-    "created_at, updated_at"
+    "revision_count, revisions_json, applicability_json, applicability_checked_at, "
+    "last_error, error_class, error_detail, metadata, created_at, updated_at"
 )
 
 _BOARD_CARD_UPDATABLE_COLS: frozenset[str] = frozenset(
@@ -134,6 +134,7 @@ _BOARD_CARD_UPDATABLE_COLS: frozenset[str] = frozenset(
         "worktree_path",
         "branch_name",
         "base_commit_sha",
+        "plan_base_commit_sha",
         "build_commit_sha",
         "latest_evidence_id",
         "approval_id",
@@ -149,6 +150,8 @@ _BOARD_CARD_UPDATABLE_COLS: frozenset[str] = frozenset(
         "merged_from_ids",
         "revision_count",
         "revisions_json",
+        "applicability_json",
+        "applicability_checked_at",
         "last_error",
         "error_class",
         "error_detail",
@@ -161,6 +164,7 @@ _BOARD_CARD_JSONB_COLS: frozenset[str] = frozenset(
         "stage_routes",
         "revisions_json",
         "merged_from_ids",
+        "applicability_json",
         "metadata",
     }
 )

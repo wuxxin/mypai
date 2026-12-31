@@ -50,6 +50,7 @@ nav:
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
       - "Milestone 22–24 Target Architecture": milestone22-target-architecture.md
+      - "Milestone 22 Change Log (Active)": milestone22-changes.md
   - NotebookLM Packs:
       - Intro Pack (Round 2):
           - Pack Guide: notebooklm/README.md
