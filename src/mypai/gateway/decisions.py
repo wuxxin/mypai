@@ -16,9 +16,10 @@ import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -98,6 +99,90 @@ POLICY_JUDGE_JSON_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+# Strict closed schema for Work Board Verify Still Applicable verifier (Seam 3).
+APPLICABILITY_STATUSES: frozenset[str] = frozenset({"valid", "partially_valid", "obsolete"})
+_APPLICABILITY_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"status", "confidence", "still_valid_summary", "evidence_refs"}
+)
+APPLICABILITY_VERDICT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "status": {
+            "type": "string",
+            "enum": ["valid", "partially_valid", "obsolete"],
+        },
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "still_valid_summary": {"type": "string"},
+        "evidence_refs": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["status", "confidence", "still_valid_summary", "evidence_refs"],
+    "additionalProperties": False,
+}
+
+_LOCAL_STRATA_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_READ_ONLY_VERIFIER_TOOLS: tuple[str, ...] = ("read", "grep", "glob")
+_FORBIDDEN_VERIFIER_TOOLS: frozenset[str] = frozenset(
+    {"bash", "write", "edit", "delete", "exec", "shell", "rm"}
+)
+
+
+def is_local_strata_route(router_base_url: str, model: str) -> bool:
+    """Return True when routing to local Strata/local-router eligible for llguidance JSON schemas."""
+    parsed = urlparse((router_base_url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if host not in _LOCAL_STRATA_HOSTS:
+        return False
+    clean_model = (model or "").strip().lower()
+    if not clean_model:
+        return True
+    cloud_prefixes = ("gemini", "claude", "gpt-", "o1", "o3", "o4", "anthropic/", "openai/")
+    return not clean_model.startswith(cloud_prefixes)
+
+
+def build_llguidance_response_format(
+    name: str,
+    schema: dict[str, Any],
+    *,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Build OpenAI/Strata llguidance-compatible ``response_format`` JSON schema payload."""
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": name,
+            "strict": bool(strict),
+            "schema": schema,
+        },
+    }
+
+
+def _assert_read_only_tool_agent_command(cmd: list[str]) -> None:
+    """Fail-closed guard ensuring tool_agent applicability checks allow ONLY read/grep/glob."""
+    for idx, arg in enumerate(cmd):
+        lower = arg.strip().lower()
+        if lower == "--tools" and idx + 1 < len(cmd):
+            tools = {t.strip().lower() for t in cmd[idx + 1].split(",") if t.strip()}
+            disallowed = sorted(tools - set(_READ_ONLY_VERIFIER_TOOLS))
+            if disallowed:
+                raise ValueError(
+                    f"Applicability verifier forbids non-read-only tools: {disallowed!r}"
+                )
+        elif lower.startswith("--tools="):
+            tools = {t.strip().lower() for t in lower.split("=", 1)[1].split(",") if t.strip()}
+            disallowed = sorted(tools - set(_READ_ONLY_VERIFIER_TOOLS))
+            if disallowed:
+                raise ValueError(
+                    f"Applicability verifier forbids non-read-only tools: {disallowed!r}"
+                )
+        elif lower in ("--dangerously-skip-permissions", "--allow-write"):
+            raise ValueError(f"Applicability verifier forbids flag: {arg!r}")
+        elif lower in _FORBIDDEN_VERIFIER_TOOLS:
+            raise ValueError(f"Applicability verifier forbids tool argument: {arg!r}")
+
+
 ToolAgentRunner = Callable[[list[str], float], Awaitable[str]]
 
 
@@ -150,6 +235,148 @@ class DecisionEvaluation(BaseModel):
     verdict: DecisionVerdict | None = None
     auto_resolved: bool = False
     audit_id: str | None = None
+
+
+class ApplicabilityVerdictResult(BaseModel):
+    """Strict parsed verdict emitted by the Work Board applicability verifier."""
+
+    status: Literal["valid", "partially_valid", "obsolete"]
+    confidence: DecisionConfidence = "low"
+    still_valid_summary: str = ""
+    evidence_refs: list[str] = Field(default_factory=list)
+    reasoning: str = ""
+    model: str = ""
+    duration_ms: int = 0
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+def _fail_closed_applicability_verdict(
+    reason: str,
+    *,
+    model: str = "",
+    duration_ms: int = 0,
+) -> ApplicabilityVerdictResult:
+    return ApplicabilityVerdictResult(
+        status="valid",
+        confidence="low",
+        still_valid_summary="",
+        evidence_refs=[],
+        reasoning=reason[:MAX_REASON_CHARS],
+        model=model,
+        duration_ms=max(0, int(duration_ms)),
+    )
+
+
+def parse_applicability_verdict(
+    raw: str,
+    *,
+    strict_schema: bool = False,
+    model: str = "",
+    duration_ms: int = 0,
+) -> ApplicabilityVerdictResult:
+    """Parse strict applicability JSON verdict; fails closed to low-confidence on any defect."""
+    cleaned = _extract_verdict_json_candidate(raw)
+    if not cleaned:
+        return _fail_closed_applicability_verdict(
+            "Applicability verifier returned empty output (fail-closed).",
+            model=model,
+            duration_ms=duration_ms,
+        )
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        return _fail_closed_applicability_verdict(
+            f"Applicability verifier returned non-JSON output ({exc.msg}; fail-closed).",
+            model=model,
+            duration_ms=duration_ms,
+        )
+    if not isinstance(parsed, dict):
+        return _fail_closed_applicability_verdict(
+            f"Applicability verifier returned non-object JSON ({type(parsed).__name__}).",
+            model=model,
+            duration_ms=duration_ms,
+        )
+    if strict_schema:
+        extra_keys = sorted(set(parsed.keys()) - _APPLICABILITY_ALLOWED_KEYS)
+        if extra_keys:
+            return _fail_closed_applicability_verdict(
+                f"Applicability verdict contained unexpected key(s): {extra_keys!r}.",
+                model=model,
+                duration_ms=duration_ms,
+            )
+
+    raw_status = parsed.get("status")
+    status_str = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+    if status_str not in APPLICABILITY_STATUSES:
+        return _fail_closed_applicability_verdict(
+            f"Applicability verdict missing valid status ({raw_status!r}).",
+            model=model,
+            duration_ms=duration_ms,
+        )
+
+    raw_conf = parsed.get("confidence")
+    conf_str = raw_conf.strip().lower() if isinstance(raw_conf, str) else ""
+    if conf_str not in DECISION_CONFIDENCES:
+        return _fail_closed_applicability_verdict(
+            f"Applicability verdict missing valid confidence ({raw_conf!r}).",
+            model=model,
+            duration_ms=duration_ms,
+        )
+
+    raw_summary = parsed.get("still_valid_summary")
+    if raw_summary is None:
+        summary_str = ""
+    elif isinstance(raw_summary, str):
+        summary_str = raw_summary.strip()[:8000]
+    else:
+        return _fail_closed_applicability_verdict(
+            "Applicability verdict 'still_valid_summary' must be a string.",
+            model=model,
+            duration_ms=duration_ms,
+        )
+
+    raw_refs = parsed.get("evidence_refs")
+    if not isinstance(raw_refs, list):
+        return _fail_closed_applicability_verdict(
+            "Applicability verdict 'evidence_refs' must be a list of strings.",
+            model=model,
+            duration_ms=duration_ms,
+        )
+    refs: list[str] = []
+    for item in raw_refs[:30]:
+        if strict_schema and not isinstance(item, str):
+            return _fail_closed_applicability_verdict(
+                "Applicability verdict 'evidence_refs' items must be strings.",
+                model=model,
+                duration_ms=duration_ms,
+            )
+        text = str(item).strip()
+        if text:
+            refs.append(text[:300])
+
+    # Fail closed if claiming high-confidence obsolete without any concrete evidence_refs.
+    if status_str == "obsolete" and conf_str == "high" and not refs:
+        return ApplicabilityVerdictResult(
+            status="obsolete",
+            confidence="low",
+            still_valid_summary="",
+            evidence_refs=[],
+            reasoning="Verifier marked obsolete with high confidence but omitted evidence_refs (downgraded to low).",
+            model=model,
+            duration_ms=max(0, int(duration_ms)),
+        )
+
+    return ApplicabilityVerdictResult(
+        status=cast(Literal["valid", "partially_valid", "obsolete"], status_str),
+        confidence=cast(DecisionConfidence, conf_str),
+        still_valid_summary=summary_str,
+        evidence_refs=refs,
+        reasoning=summary_str or f"Verified as {status_str} ({conf_str} confidence).",
+        model=model,
+        duration_ms=max(0, int(duration_ms)),
+    )
 
 
 def derive_presence_state(presence: Any | None) -> DecisionPresenceValue:
@@ -763,6 +990,7 @@ class DecisionEngine:
             ),
         )
         base_max_tokens = min(int(judge_cfg.max_tokens), MAX_JUDGE_OUTPUT_TOKENS)
+        use_llguidance_strict = is_local_strata_route(self._cfg.router_base_url, model_name)
         body: dict[str, Any] = {
             "model": model_name,
             "messages": [
@@ -771,14 +999,11 @@ class DecisionEngine:
             ],
             "temperature": 0.1,
             "max_tokens": base_max_tokens,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "DecisionVerdict",
-                    "strict": False,
-                    "schema": REVIEW_JUDGE_JSON_SCHEMA,
-                },
-            },
+            "response_format": build_llguidance_response_format(
+                "DecisionVerdict",
+                REVIEW_JUDGE_JSON_SCHEMA,
+                strict=use_llguidance_strict,
+            ),
         }
         if judge_cfg.reasoning_effort is not None:
             body["reasoning_effort"] = judge_cfg.reasoning_effort
@@ -1222,6 +1447,235 @@ class DecisionEngine:
             audit_id=audit_id,
         )
 
+    async def evaluate_applicability(
+        self,
+        card: Mapping[str, Any],
+        *,
+        precheck: Mapping[str, Any],
+        repo_path: Path | None = None,
+        judge_name: str = "policy-judge",
+    ) -> ApplicabilityVerdictResult:
+        """Run read-only Work Board applicability verification (policy-judge or local Strata llguidance).
+
+        Hard Python safety floor: ``risk_level == "high"`` is never auto-delegated or auto-archived;
+        callers still inspect the returned verdict & confidence and park high-risk findings for the
+        Principal.
+        """
+        t0 = time.monotonic()
+        prompt_rel = "board-verify-applicable.md"
+        card_id = str(card.get("id") or "")
+        risk_raw = str(card.get("risk_level") or "low").strip().lower()
+        risk_level: DecisionRiskLevel = "high" if risk_raw == "high" else "low"
+
+        user_prompt = (
+            "Verify whether this Work Board card is still applicable against the current repository.\n"
+            "Return ONLY the strict JSON verdict matching the schema.\n\n"
+            f"Card ID: {card_id}\n"
+            f"Status: {card.get('status', '')}\n"
+            f"Risk Level: {risk_level}\n"
+            f"Repo Path: {str(repo_path) if repo_path else (card.get('repo_path') or 'none')}\n"
+            f"Title: {str(card.get('title') or '')[:300]}\n"
+            f"Description:\n{str(card.get('description') or '')[:4000]}\n\n"
+            f"Deterministic Pre-Check Summary:\n"
+            f"{json.dumps(dict(precheck), indent=2, ensure_ascii=False, default=str)[:8000]}"
+        )
+
+        judge_cfg = self._cfg.decisions.judges.get(judge_name)
+        verdict: ApplicabilityVerdictResult
+
+        if judge_cfg is not None and judge_cfg.runner == "tool_agent":
+            sla = float(judge_cfg.timeout_seconds)
+            try:
+                prompt_path = resolve_prompt_path(prompt_rel, prompts_dir=self._prompts_dir)
+                if not prompt_path.is_file():
+                    raise FileNotFoundError(f"Applicability prompt file not found: {prompt_path}")
+                cmd = list(judge_cfg.command)
+                _assert_read_only_tool_agent_command(cmd)
+                cmd.extend(["--append-prompt-file", str(prompt_path)])
+                effective_cwd = (
+                    repo_path if (repo_path is not None and repo_path.is_dir()) else judge_cfg.cwd
+                )
+                if effective_cwd is not None:
+                    cmd.extend(["--cwd", str(effective_cwd)])
+                cmd.extend(
+                    [
+                        "--output-schema",
+                        json.dumps(APPLICABILITY_VERDICT_JSON_SCHEMA, separators=(",", ":")),
+                    ]
+                )
+                cmd.extend(judge_cfg.extra_args)
+                cmd.extend(["-p", user_prompt])
+
+                if self._tool_runner is not None:
+                    raw_text = str(
+                        await asyncio.wait_for(self._tool_runner(cmd, sla), timeout=sla + 1.0)
+                    )
+                else:
+                    from mypai.gateway.role_auth import sanitize_child_gateway_env
+
+                    child_env = sanitize_child_gateway_env(os.environ, role="limited")
+                    child_env["MYPAI_ROUTER_CLIENT_ID"] = "mypai"
+                    cwd_str = (
+                        str(effective_cwd)
+                        if (effective_cwd is not None and effective_cwd.is_dir())
+                        else None
+                    )
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=cwd_str,
+                        env=child_env,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    try:
+                        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
+                    except TimeoutError:
+                        proc.kill()
+                        try:
+                            await proc.wait()
+                        except Exception:
+                            pass
+                        raise
+                    if proc.returncode != 0:
+                        err_tail = stderr.decode("utf-8", errors="replace").strip()[-300:]
+                        raise RuntimeError(
+                            f"policy-judge exited with code {proc.returncode}: {err_tail}"
+                        )
+                    raw_text = stdout.decode("utf-8", errors="replace")
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                verdict = parse_applicability_verdict(
+                    raw_text,
+                    strict_schema=True,
+                    model=judge_name,
+                    duration_ms=ms,
+                )
+            except TimeoutError:
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                verdict = _fail_closed_applicability_verdict(
+                    f"Applicability verifier {judge_name} timed out after {sla:.1f}s.",
+                    model=judge_name,
+                    duration_ms=ms,
+                )
+            except Exception as exc:
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                log.warning("Applicability tool_agent %s failed: %s", judge_name, exc)
+                verdict = _fail_closed_applicability_verdict(
+                    f"Applicability verifier failed ({type(exc).__name__}): {exc}",
+                    model=judge_name,
+                    duration_ms=ms,
+                )
+        else:
+            # Direct LLM path via local Strata with llguidance strict JSON schema response_format
+            fallback_cfg = judge_cfg or self._cfg.decisions.judges.get("review-judge")
+            model_name = (fallback_cfg.model if fallback_cfg is not None else None) or "chat"
+            timeout_s = float(fallback_cfg.timeout_seconds) if fallback_cfg is not None else 60.0
+            max_tokens = (
+                min(int(fallback_cfg.max_tokens), MAX_JUDGE_OUTPUT_TOKENS)
+                if fallback_cfg is not None
+                else 2048
+            )
+            try:
+                system_prompt = load_prompt_asset(prompt_rel, prompts_dir=self._prompts_dir)
+                use_strict = is_local_strata_route(self._cfg.router_base_url, model_name)
+                body: dict[str, Any] = {
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": 0.1,
+                    "max_tokens": max_tokens,
+                    "response_format": build_llguidance_response_format(
+                        "BoardApplicabilityVerdict",
+                        APPLICABILITY_VERDICT_JSON_SCHEMA,
+                        strict=use_strict,
+                    ),
+                }
+                async with RouterClient(
+                    base_url=self._cfg.router_base_url,
+                    client_id="gateway-decision-board-applicability",
+                    timeout=timeout_s,
+                    client=self._http_client,
+                ) as router:
+                    try:
+                        payload, resolved_header = await asyncio.wait_for(
+                            router.chat_completions(body, timeout=timeout_s),
+                            timeout=timeout_s,
+                        )
+                    except httpx.HTTPStatusError as exc:
+                        if _is_schema_relax_retryable_http_error(exc):
+                            relaxed = {k: v for k, v in body.items() if k != "response_format"}
+                            remaining = max(0.5, timeout_s - (time.monotonic() - t0))
+                            payload, resolved_header = await asyncio.wait_for(
+                                router.chat_completions(relaxed, timeout=remaining),
+                                timeout=remaining,
+                            )
+                        else:
+                            raise
+                raw_text = extract_openai_choice_text(payload)
+                resolved_model = (
+                    resolved_header or str(payload.get("model") or model_name).strip() or model_name
+                )
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                verdict = parse_applicability_verdict(
+                    raw_text,
+                    strict_schema=False,
+                    model=resolved_model,
+                    duration_ms=ms,
+                )
+            except (TimeoutError, httpx.TimeoutException):
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                verdict = _fail_closed_applicability_verdict(
+                    f"Applicability verifier timed out after {timeout_s:.1f}s.",
+                    model=model_name,
+                    duration_ms=ms,
+                )
+            except Exception as exc:
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                log.warning("Applicability direct_llm verifier failed: %s", exc)
+                verdict = _fail_closed_applicability_verdict(
+                    f"Applicability verifier error ({type(exc).__name__}): {exc}",
+                    model=model_name,
+                    duration_ms=ms,
+                )
+
+        # Audit into decision_audit with hard high-risk safety floor preserved
+        auto_eligible = (
+            risk_level != "high"
+            and verdict.confidence == "high"
+            and verdict.status in ("obsolete", "partially_valid")
+        )
+        audit_req = DecisionRequest(
+            kind="board_triage",
+            source="board:verify-applicable",
+            origin_type="board",
+            risk_level=risk_level,
+            title=str(card.get("title") or card_id),
+            summary=verdict.reasoning[:500],
+            step_name="verify_applicable",
+            target_entity_id=card_id or None,
+        )
+        audit_action: DecisionAction = (
+            "approve"
+            if auto_eligible
+            else ("escalate_high_risk" if risk_level == "high" else "escalate_human")
+        )
+        await self._persist_audit(
+            audit_req,
+            policy_mode="advisory" if risk_level == "high" else "delegate",
+            judge_name=judge_name if judge_cfg is not None else "direct_llm",
+            verdict=DecisionVerdict(
+                decision=audit_action,
+                confidence=verdict.confidence,
+                reason=verdict.reasoning or f"status={verdict.status}",
+                checks=[f"status:{verdict.status}", *verdict.evidence_refs[:5]],
+                model=verdict.model,
+                duration_ms=verdict.duration_ms,
+            ),
+            auto_resolved=auto_eligible,
+        )
+        return verdict
+
     def to_validity_dict(self, evaluation: DecisionEvaluation) -> dict[str, Any]:
         """Map a ``DecisionEvaluation`` to a ``ValidityGateResult``-compatible dict."""
         v = evaluation.verdict
@@ -1257,6 +1711,9 @@ class DecisionEngine:
 
 
 __all__ = [
+    "APPLICABILITY_STATUSES",
+    "APPLICABILITY_VERDICT_JSON_SCHEMA",
+    "ApplicabilityVerdictResult",
     "DECISION_VERDICT_JSON_SCHEMA",
     "DecisionEngine",
     "DecisionEvaluation",
@@ -1265,6 +1722,9 @@ __all__ = [
     "MAX_JUDGE_OUTPUT_TOKENS",
     "POLICY_JUDGE_JSON_SCHEMA",
     "REVIEW_JUDGE_JSON_SCHEMA",
+    "build_llguidance_response_format",
     "derive_presence_state",
+    "is_local_strata_route",
+    "parse_applicability_verdict",
     "parse_decision_verdict",
 ]

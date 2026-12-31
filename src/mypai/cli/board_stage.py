@@ -984,6 +984,12 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
     if str(card.get("risk_level") or "").lower() == "high":
         risk_level = "high"
 
+    plan_base_commit_sha: str | None = None
+    if plan_cwd is not None and _is_git_dir(plan_cwd, env):
+        head_proc = _run_git(plan_cwd, ["rev-parse", "HEAD"], env=env, check=False)
+        if head_proc.returncode == 0 and head_proc.stdout.strip():
+            plan_base_commit_sha = head_proc.stdout.strip()
+
     plan_id = new_plan_id()
     plan_doc = {
         "plan_id": plan_id,
@@ -992,6 +998,7 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
         "stage_lane": stage_lane,
         "runner": runner,
         "plan_llm_lane": effective_llm_lane,
+        "plan_base_commit_sha": plan_base_commit_sha,
         "goal": goal,
         "acceptance_criteria": criteria,
         "test_commands": test_commands,
@@ -1002,11 +1009,13 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
     plan_path = work_root / "plans" / f"{plan_id}.json"
     _write_json_file(plan_path, plan_doc)
 
-    payload = {
+    payload: dict[str, Any] = {
         "plan_id": plan_id,
         "risk_level": risk_level,
         "plan_path": str(plan_path),
     }
+    if plan_base_commit_sha:
+        payload["plan_base_commit_sha"] = plan_base_commit_sha
     if args.output_payload:
         _write_json_file(Path(args.output_payload), payload)
     return payload
@@ -2017,11 +2026,6 @@ def cmd_ship(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
                 )
         merged = True
 
-        wt_path = Path(worktree_raw)
-        if wt_path.exists():
-            _run_git(repo_dir, ["worktree", "remove", "--force", str(wt_path)], env=env)
-        _run_git(repo_dir, ["branch", "-d", branch_name], env=env, check=False)
-
     memory_note_path: str | None = None
     lifeos_raw = (env.get("LIFEOS_CWD") or "").strip()
     if privacy_scope == "private_required" or lifeos_raw:
@@ -2050,11 +2054,74 @@ def cmd_ship(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
         note_path.write_text("\n".join(note_lines).rstrip() + "\n", encoding="utf-8")
         memory_note_path = str(note_path)
 
+    # Inline Seam 1 resource cleanup after merge & memory note: remove worktree, force-delete
+    # card branch (-D), and purge work_root (preserving .runs/ only if output_payload lives there).
+    from mypai.gateway.board import cleanup_card_filesystem_resources
+
+    local_root_base, cloud_root_base = _default_work_roots(env)
+    preserve_runs = False
+    if args.output_payload:
+        try:
+            out_resolved = Path(args.output_payload).expanduser().resolve()
+            wr_resolved = work_root.expanduser().resolve()
+            if out_resolved.is_relative_to(wr_resolved / ".runs"):
+                preserve_runs = True
+        except OSError:
+            pass
+    cleanup_summary = cleanup_card_filesystem_resources(
+        card_id=args.card_id,
+        privacy_scope=privacy_scope,
+        local_work_root=local_root_base,
+        cloud_work_root=cloud_root_base,
+        repo_path=repo_raw or None,
+        worktree_path=worktree_raw or None,
+        branch_name=branch_name,
+        remove_work_root=True,
+        preserve_runs_subdir=preserve_runs,
+    )
+    # Also ensure explicit work_root passed via CLI is cleaned if outside default roots (e.g. tmp_path in tests)
+    if work_root.exists() and not work_root.is_symlink():
+        if repo_raw:
+            wt_explicit = Path(worktree_raw)
+            if wt_explicit.exists():
+                _run_git(
+                    Path(repo_raw).expanduser().resolve(),
+                    ["worktree", "remove", "--force", str(wt_explicit)],
+                    env=env,
+                    check=False,
+                )
+                if wt_explicit.is_dir() and not wt_explicit.is_symlink():
+                    shutil.rmtree(wt_explicit, ignore_errors=True)
+            _run_git(
+                Path(repo_raw).expanduser().resolve(),
+                ["worktree", "prune"],
+                env=env,
+                check=False,
+            )
+            if branch_name:
+                _run_git(
+                    Path(repo_raw).expanduser().resolve(),
+                    ["branch", "-D", branch_name],
+                    env=env,
+                    check=False,
+                )
+        if preserve_runs:
+            for child in list(work_root.iterdir()):
+                if child.name == ".runs":
+                    continue
+                if child.is_symlink() or child.is_file():
+                    child.unlink(missing_ok=True)
+                elif child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+        else:
+            shutil.rmtree(work_root, ignore_errors=True)
+
     payload: dict[str, Any] = {
         "merged": merged,
         "branch_name": branch_name,
         "build_commit_sha": build_sha,
         "memory_note_path": memory_note_path,
+        "cleanup": cleanup_summary,
     }
     if args.output_payload:
         _write_json_file(Path(args.output_payload), payload)
@@ -2346,13 +2413,27 @@ def cmd_dedup_ideas(
 
                 if not dry_run:
                     pair_lo, pair_hi = sorted((source_id, target_id))
+                    src_scope = _card_privacy_scope(source_card)
+                    tgt_scope = _card_privacy_scope(target_card)
+                    src_title = str(source_card.get("title") or "").strip()
+                    tgt_title = str(target_card.get("title") or "").strip()
+                    src_desc = str(source_card.get("description") or "").strip()[:1000]
+                    tgt_desc = str(target_card.get("description") or "").strip()[:1000]
+                    src_prio = int(source_card.get("priority", 100))
+                    tgt_prio = int(target_card.get("priority", 100))
+                    swappable = src_scope == tgt_scope
+                    ask_options = (
+                        ["Approve Merge", "Swap & Merge", "Dismiss / Keep Both"]
+                        if swappable
+                        else ["Approve Merge", "Dismiss / Keep Both"]
+                    )
                     ask_payload: dict[str, Any] = {
                         "source": "board:dedup",
                         "question": (
                             f"Merge duplicate idea {source_short} into {target_short}? "
                             f"({int(round(sim * 100))}% match)"
                         ),
-                        "options": ["Approve Merge", "Dismiss / Keep Both"],
+                        "options": ask_options,
                         "urgency": "low",
                         "mode": "async",
                         "idempotency_key": f"board:dedup:{pair_lo}:{pair_hi}",
@@ -2361,15 +2442,44 @@ def cmd_dedup_ideas(
                             "target_id": proposal.target_id,
                             "source_short_id": source_short,
                             "target_short_id": target_short,
-                            "source_title": str(source_card.get("title") or "").strip(),
-                            "target_title": str(target_card.get("title") or "").strip(),
-                            "source_privacy_scope": _card_privacy_scope(source_card),
-                            "target_privacy_scope": _card_privacy_scope(target_card),
+                            "source_title": src_title,
+                            "target_title": tgt_title,
+                            "source_description": src_desc,
+                            "target_description": tgt_desc,
+                            "source_priority": src_prio,
+                            "target_priority": tgt_prio,
+                            "source_privacy_scope": src_scope,
+                            "target_privacy_scope": tgt_scope,
                             "similarity": proposal.similarity,
                             "reason": proposal.reason,
                             "lane": proposal.lane,
                             "confidence": proposal.confidence,
                             "recommended_target_id": proposal.recommended_target_id,
+                            "merge_rationale": {
+                                "recommendation": (
+                                    f"Keep {target_short} as Target and merge {source_short} into it"
+                                ),
+                                "reason": proposal.reason,
+                                "similarity": proposal.similarity,
+                                "confidence": proposal.confidence,
+                                "swappable": swappable,
+                                "target": {
+                                    "id": target_id,
+                                    "short_id": target_short,
+                                    "title": tgt_title,
+                                    "description": tgt_desc,
+                                    "priority": tgt_prio,
+                                    "privacy_scope": tgt_scope,
+                                },
+                                "source": {
+                                    "id": source_id,
+                                    "short_id": source_short,
+                                    "title": src_title,
+                                    "description": src_desc,
+                                    "priority": src_prio,
+                                    "privacy_scope": src_scope,
+                                },
+                            },
                         },
                     }
                     try:

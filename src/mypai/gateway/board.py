@@ -7,6 +7,9 @@ import importlib
 import json
 import logging
 import mimetypes
+import re
+import shutil
+import subprocess
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +27,8 @@ from mypai.gateway.board_schemas import (
     DEFAULT_RUNNER_BY_LANE,
     ERROR_CLASSES,
     STAGE_EXPECTED_STATUS,
+    ApplicabilityOutcome,
+    ApplicabilityVerdict,
     BoardAuthorizeStageRequest,
     BoardCardCreateRequest,
     BoardCardPatchRequest,
@@ -32,6 +37,7 @@ from mypai.gateway.board_schemas import (
     BoardPrivacyScope,
     BoardPrivacyScopeUpdateRequest,
     BoardPromoteRequest,
+    BoardReplanRequest,
     BoardRequestChangesRequest,
     BoardResumeStatus,
     BoardRevisionEntry,
@@ -39,6 +45,8 @@ from mypai.gateway.board_schemas import (
     BoardStage,
     BoardStageCompleteRequest,
     BoardStageRoutes,
+    BoardVerifyAllRequest,
+    BoardVerifyApplicableRequest,
     ErrorClass,
     ValidityCalibrationEntry,
     ValidityCalibrationLowRiskStats,
@@ -241,7 +249,7 @@ _RESUME_STATUS_MAP: dict[str, BoardResumeStatus] = {
     "building": "planned",
     "verifying": "planned",
     "review": "review",
-    "approved_to_ship": "review",
+    "approved_to_ship": "approved_to_ship",
     "shipping": "review",
 }
 
@@ -301,6 +309,14 @@ class BoardForbiddenError(BoardError):
 
 def _iso_utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _iso_val(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
 
 
 def _walk_no_symlinks(base_dir: Path, raw_path: Path, *, label: str) -> Path:
@@ -418,9 +434,392 @@ def validate_board_artifact_dir(
 def _resume_status_for(
     current_status: str, existing_resume: str | None = None
 ) -> BoardResumeStatus:
-    if current_status == "parked" and existing_resume in ("ideas", "backlog", "planned", "review"):
+    if current_status == "parked" and existing_resume in (
+        "ideas",
+        "backlog",
+        "planned",
+        "review",
+        "approved_to_ship",
+    ):
         return existing_resume
     return _RESUME_STATUS_MAP.get(current_status, "backlog")
+
+
+_PROTECTED_GIT_BRANCHES: frozenset[str] = frozenset({"main", "master", "develop", "HEAD"})
+_REF_PATH_RE = re.compile(
+    r"(?:`|\b)((?:src|web|desktop|workflows|omp|config|docs|tests|bin|skills|plugins|tools|gemini|submodules)/[A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,8})(?:`|\b)"
+)
+_GENERIC_REL_PATH_RE = re.compile(
+    r"`([A-Za-z0-9._\-]+/[A-Za-z0-9._/\-]+\.(?:py|ts|tsx|js|svelte|md|yml|yaml|sql|json|sh|css|html))`"
+)
+_OVERLAP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "when",
+        "only",
+        "card",
+        "board",
+        "work",
+        "add",
+        "fix",
+        "update",
+        "make",
+        "use",
+        "run",
+        "all",
+    }
+)
+
+
+def _run_git_sync(repo_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+
+
+def _is_git_repo_sync(path: Path) -> bool:
+    if not path.is_dir() or path.is_symlink():
+        return False
+    proc = _run_git_sync(path, ["rev-parse", "--is-inside-work-tree"])
+    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+
+def _resolve_git_head_sha_sync(repo_path: str | None) -> str | None:
+    raw = (repo_path or "").strip()
+    if not raw:
+        return None
+    repo_dir = Path(raw).expanduser()
+    if not _is_git_repo_sync(repo_dir):
+        return None
+    proc = _run_git_sync(repo_dir.resolve(), ["rev-parse", "HEAD"])
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def _is_safe_removable_dir(target: Path, allowed_bases: tuple[Path, ...]) -> bool:
+    if target.is_symlink():
+        return False
+    try:
+        resolved_target = target.resolve()
+    except OSError:
+        return False
+    for base in allowed_bases:
+        if base.is_symlink():
+            continue
+        try:
+            resolved_base = base.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved_target != resolved_base and resolved_target.is_relative_to(resolved_base):
+            return True
+    return False
+
+
+def cleanup_card_filesystem_resources(
+    *,
+    card_id: str,
+    privacy_scope: BoardPrivacyScope,
+    local_work_root: Path,
+    cloud_work_root: Path,
+    repo_path: str | None = None,
+    worktree_path: str | None = None,
+    branch_name: str | None = None,
+    scope_override: BoardPrivacyScope | None = None,
+    remove_work_root: bool = True,
+    preserve_runs_subdir: bool = False,
+) -> dict[str, Any]:
+    """Synchronously remove git worktrees, card branches, and scoped work_root directories.
+
+    Strictly symlink-free and contained within ``local_work_root`` / ``cloud_work_root``.
+    """
+    short_id = short_handle(card_id)
+    allowed_bases = (local_work_root.expanduser(), cloud_work_root.expanduser())
+    scopes_to_clean: tuple[BoardPrivacyScope, ...] = (
+        (scope_override,) if scope_override is not None else ("private_required", "non_private")
+    )
+    target_roots: list[Path] = []
+    for sc in scopes_to_clean:
+        root = resolve_card_work_root_for_scope(
+            sc,
+            card_id,
+            local_work_root=local_work_root,
+            cloud_work_root=cloud_work_root,
+        )
+        if root not in target_roots:
+            target_roots.append(root)
+
+    candidate_branches: list[str] = []
+    for cand in (
+        (branch_name or "").strip(),
+        f"mypai/board/{short_id}",
+        f"board/{short_id}",
+        f"board/{card_id}",
+    ):
+        if cand and cand not in _PROTECTED_GIT_BRANCHES and cand not in candidate_branches:
+            candidate_branches.append(cand)
+
+    removed_worktrees: list[str] = []
+    removed_branches: list[str] = []
+    removed_dirs: list[str] = []
+
+    repo_raw = (repo_path or "").strip()
+    repo_dir = Path(repo_raw).expanduser() if repo_raw else None
+    has_git_repo = repo_dir is not None and _is_git_repo_sync(repo_dir)
+    resolved_repo = repo_dir.resolve() if (has_git_repo and repo_dir is not None) else None
+
+    if resolved_repo is not None:
+        wt_candidates: list[Path] = []
+        if worktree_path and worktree_path.strip():
+            wt_candidates.append(Path(worktree_path.strip()).expanduser())
+        for root in target_roots:
+            wt_candidates.append(root / "worktree")
+
+        wt_list_proc = _run_git_sync(resolved_repo, ["worktree", "list", "--porcelain"])
+        if wt_list_proc.returncode == 0:
+            cur_wt: Path | None = None
+            for line in wt_list_proc.stdout.splitlines():
+                if line.startswith("worktree "):
+                    cur_wt = Path(line[len("worktree ") :].strip())
+                elif line.startswith("branch refs/heads/") and cur_wt is not None:
+                    br = line[len("branch refs/heads/") :].strip()
+                    if br in candidate_branches and _is_safe_removable_dir(cur_wt, allowed_bases):
+                        wt_candidates.append(cur_wt)
+
+        seen_wt: set[str] = set()
+        for wt in wt_candidates:
+            if not _is_safe_removable_dir(wt, allowed_bases):
+                continue
+            key = str(wt.resolve())
+            if key in seen_wt:
+                continue
+            seen_wt.add(key)
+            existed_or_registered = wt.exists()
+            rm_proc = _run_git_sync(resolved_repo, ["worktree", "remove", "--force", str(wt)])
+            if rm_proc.returncode == 0:
+                removed_worktrees.append(key)
+            elif existed_or_registered and wt.is_dir() and not wt.is_symlink():
+                shutil.rmtree(wt, ignore_errors=True)
+                removed_worktrees.append(key)
+
+        _run_git_sync(resolved_repo, ["worktree", "prune"])
+
+        for br in candidate_branches:
+            ref_proc = _run_git_sync(
+                resolved_repo, ["show-ref", "--verify", "--quiet", f"refs/heads/{br}"]
+            )
+            if ref_proc.returncode == 0:
+                del_proc = _run_git_sync(resolved_repo, ["branch", "-D", br])
+                if del_proc.returncode == 0:
+                    removed_branches.append(br)
+
+    if remove_work_root:
+        for root in target_roots:
+            if not root.exists():
+                continue
+            if not _is_safe_removable_dir(root, allowed_bases):
+                continue
+            if preserve_runs_subdir:
+                for child in list(root.iterdir()):
+                    if child.name == ".runs":
+                        continue
+                    if child.is_symlink() or child.is_file():
+                        child.unlink(missing_ok=True)
+                    elif child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                removed_dirs.append(f"{root} (preserved .runs)")
+            else:
+                shutil.rmtree(root, ignore_errors=True)
+                removed_dirs.append(str(root))
+
+    return {
+        "removed_worktrees": removed_worktrees,
+        "removed_branches": removed_branches,
+        "removed_dirs": removed_dirs,
+    }
+
+
+def _extract_referenced_paths(
+    title: str,
+    description: str,
+    plan_doc: dict[str, Any] | None = None,
+) -> list[str]:
+    text = f"{title}\n{description}"
+    found: list[str] = []
+    seen: set[str] = set()
+    for pat in (_REF_PATH_RE, _GENERIC_REL_PATH_RE):
+        for match in pat.findall(text):
+            cleaned = str(match).strip().lstrip("./")
+            if cleaned and ".." not in cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                found.append(cleaned)
+    if isinstance(plan_doc, dict):
+        raw_files = plan_doc.get("files_to_touch")
+        if isinstance(raw_files, list):
+            for item in raw_files:
+                cleaned = str(item).strip().lstrip("./")
+                if cleaned and ".." not in cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    found.append(cleaned)
+    return found[:30]
+
+
+def _tokenize_for_overlap(text: str) -> set[str]:
+    tokens = re.findall(r"[a-z0-9_]{3,}", (text or "").lower())
+    return {t for t in tokens if t not in _OVERLAP_STOPWORDS}
+
+
+def _run_deterministic_applicability_precheck_sync(
+    card: dict[str, Any],
+    *,
+    recent_done_cards: list[dict[str, Any]],
+    plan_doc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Step 1 (0-LLM) deterministic pre-check against target repo HEAD, paths, and done cards."""
+    card_id = str(card.get("id") or "")
+    title = str(card.get("title") or "")
+    description = str(card.get("description") or "")
+    repo_raw = str(card.get("repo_path") or "").strip()
+    base_sha = (
+        str(card.get("plan_base_commit_sha") or card.get("base_commit_sha") or "").strip() or None
+    )
+    created_at = _iso_val(card.get("created_at"))
+    referenced_paths = _extract_referenced_paths(title, description, plan_doc=plan_doc)
+
+    head_sha: str | None = None
+    has_git_repo = False
+    commits_since_base: int | None = None
+    recent_commits: list[str] = []
+    changed_files_since_base: list[str] = []
+    existing_paths: list[str] = []
+    missing_paths: list[str] = []
+    modified_referenced_paths: list[str] = []
+
+    if repo_raw:
+        repo_dir = Path(repo_raw).expanduser()
+        if _is_git_repo_sync(repo_dir):
+            has_git_repo = True
+            resolved_repo = repo_dir.resolve()
+            head_proc = _run_git_sync(resolved_repo, ["rev-parse", "HEAD"])
+            if head_proc.returncode == 0:
+                head_sha = head_proc.stdout.strip() or None
+
+            for rel in referenced_paths:
+                cand = (resolved_repo / rel).resolve()
+                if cand.is_relative_to(resolved_repo) and cand.exists():
+                    existing_paths.append(rel)
+                else:
+                    missing_paths.append(rel)
+
+            if base_sha and head_sha:
+                if base_sha == head_sha:
+                    commits_since_base = 0
+                else:
+                    cnt_proc = _run_git_sync(
+                        resolved_repo, ["rev-list", "--count", f"{base_sha}..HEAD"]
+                    )
+                    if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit():
+                        commits_since_base = int(cnt_proc.stdout.strip())
+                    log_proc = _run_git_sync(
+                        resolved_repo, ["log", "--oneline", "-n", "20", f"{base_sha}..HEAD"]
+                    )
+                    if log_proc.returncode == 0:
+                        recent_commits = [
+                            ln.strip() for ln in log_proc.stdout.splitlines() if ln.strip()
+                        ]
+                    diff_proc = _run_git_sync(
+                        resolved_repo, ["diff", "--name-only", f"{base_sha}..HEAD"]
+                    )
+                    if diff_proc.returncode == 0:
+                        changed_files_since_base = [
+                            ln.strip() for ln in diff_proc.stdout.splitlines() if ln.strip()
+                        ][:100]
+            elif created_at and head_sha:
+                log_proc = _run_git_sync(
+                    resolved_repo,
+                    ["log", f"--since={created_at}", "--oneline", "-n", "20"],
+                )
+                if log_proc.returncode == 0:
+                    recent_commits = [
+                        ln.strip() for ln in log_proc.stdout.splitlines() if ln.strip()
+                    ]
+                    commits_since_base = len(recent_commits)
+                files_proc = _run_git_sync(
+                    resolved_repo,
+                    ["log", f"--since={created_at}", "--name-only", "--pretty=format:", "-n", "20"],
+                )
+                if files_proc.returncode == 0:
+                    changed_files_since_base = sorted(
+                        {ln.strip() for ln in files_proc.stdout.splitlines() if ln.strip()}
+                    )[:100]
+
+            changed_set = set(changed_files_since_base)
+            modified_referenced_paths = [p for p in referenced_paths if p in changed_set]
+
+    card_tokens = _tokenize_for_overlap(f"{title} {description[:500]}")
+    ref_set = set(referenced_paths)
+    related_done: list[dict[str, Any]] = []
+    for done_card in recent_done_cards:
+        done_id = str(done_card.get("id") or "")
+        if not done_id or done_id == card_id:
+            continue
+        done_repo = str(done_card.get("repo_path") or "").strip()
+        if repo_raw and done_repo and done_repo != repo_raw:
+            continue
+        done_title = str(done_card.get("title") or "")
+        done_desc = str(done_card.get("description") or "")
+        done_paths = set(_extract_referenced_paths(done_title, done_desc))
+        shared_paths = sorted(ref_set & done_paths)
+        done_tokens = _tokenize_for_overlap(f"{done_title} {done_desc[:500]}")
+        shared_tokens = sorted(card_tokens & done_tokens)
+        if shared_paths or len(shared_tokens) >= 2:
+            related_done.append(
+                {
+                    "id": done_id,
+                    "short_id": short_handle(done_id),
+                    "title": done_title[:160],
+                    "build_commit_sha": done_card.get("build_commit_sha"),
+                    "updated_at": _iso_val(done_card.get("updated_at")),
+                    "shared_paths": shared_paths[:10],
+                    "shared_tokens": shared_tokens[:10],
+                }
+            )
+            if len(related_done) >= 10:
+                break
+
+    unchanged_fast_path = bool(
+        has_git_repo
+        and head_sha
+        and commits_since_base == 0
+        and not missing_paths
+        and not modified_referenced_paths
+        and not related_done
+    )
+    return {
+        "has_git_repo": has_git_repo,
+        "head_commit_sha": head_sha,
+        "plan_base_commit_sha": base_sha,
+        "commits_since_base": commits_since_base,
+        "recent_commits": recent_commits[:15],
+        "referenced_paths": referenced_paths,
+        "existing_paths": existing_paths,
+        "missing_paths": missing_paths,
+        "modified_referenced_paths": modified_referenced_paths,
+        "related_done_cards": related_done,
+        "needs_llm_verify": not unchanged_fast_path,
+    }
 
 
 def _card_privacy_scope(row: dict[str, Any]) -> BoardPrivacyScope:
@@ -565,17 +964,122 @@ class BoardService:
         on_wake_dispatcher: Callable[[], Any] | None = None,
         decision_engine: Any | None = None,
         presence: Any | None = None,
+        asks: Any | None = None,
     ) -> None:
         self._cfg = config
         self._db: BoardDbProtocol = db
         self._informs = informs
         self._channel = channel
         self._workflows = workflows
-        self._event_bus = event_bus
         self._on_wake_dispatcher = on_wake_dispatcher
         self._decision_engine = decision_engine
         self._presence = presence
+        self._asks = asks
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._handled_dedup_asks: set[str] = set()
+        self._subscribed_bus_ids: set[int] = set()
+        self._event_bus_ref: UiEventBus | None = None
+        self._event_bus = event_bus
+
+    @property
+    def _event_bus(self) -> UiEventBus | None:
+        return self._event_bus_ref
+
+    @_event_bus.setter
+    def _event_bus(self, bus: UiEventBus | None) -> None:
+        self._event_bus_ref = bus
+        if bus is not None and id(bus) not in self._subscribed_bus_ids:
+            add_listener = getattr(bus, "add_listener", None)
+            if callable(add_listener):
+                add_listener(self._on_event_bus_event)
+                self._subscribed_bus_ids.add(id(bus))
+
+    def _on_event_bus_event(self, ev: object) -> None:
+        topic = getattr(ev, "topic", "")
+        data = getattr(ev, "data", None)
+        if not isinstance(data, dict):
+            return
+        ask_id: str | None = None
+        if topic == "asks" and data.get("status") == "answered" and data.get("request_id"):
+            ask_id = str(data["request_id"]).strip()
+        elif (
+            topic == "chat"
+            and data.get("kind") == "action_resolution"
+            and isinstance(data.get("meta"), dict)
+            and data["meta"].get("entity_kind") == "ask"
+            and data["meta"].get("status") == "answered"
+            and data.get("ref_entity_id")
+        ):
+            ask_id = str(data["ref_entity_id"]).strip()
+        if ask_id and ask_id.startswith("AK-"):
+            self.schedule_dedup_ask_resolution(ask_id)
+
+    async def _cleanup_card_resources(
+        self,
+        card: dict[str, Any],
+        *,
+        scope_override: BoardPrivacyScope | None = None,
+        remove_work_root: bool = True,
+        purge_message_refs: bool = True,
+    ) -> dict[str, Any]:
+        """Synchronously clean up git worktrees, card branches, work_root dirs, and message_refs."""
+        card_id = str(card["id"])
+        scope = _card_privacy_scope(card)
+        fs_result = await asyncio.to_thread(
+            cleanup_card_filesystem_resources,
+            card_id=card_id,
+            privacy_scope=scope,
+            local_work_root=self._cfg.board.local_work_root,
+            cloud_work_root=self._cfg.board.cloud_work_root,
+            repo_path=card.get("repo_path"),
+            worktree_path=card.get("worktree_path"),
+            branch_name=card.get("branch_name"),
+            scope_override=scope_override,
+            remove_work_root=remove_work_root,
+        )
+        purged_refs = 0
+        if purge_message_refs:
+            del_refs = getattr(self._db, "delete_message_refs", None)
+            if callable(del_refs):
+                try:
+                    res = await del_refs("board_card", card_id)
+                    if isinstance(res, int):
+                        purged_refs = res
+                except Exception:
+                    log.warning(
+                        "Failed to purge principal_message_refs for board card %s",
+                        card_id,
+                        exc_info=True,
+                    )
+        return {**fs_result, "purged_message_refs": purged_refs}
+
+    async def _stop_active_dagu_run(
+        self,
+        row: dict[str, Any],
+        *,
+        card_short: str,
+        context_label: str,
+    ) -> tuple[str | None, str | None, bool, str | None]:
+        prev_dag = str(row.get("active_dagu_dag") or "").strip() or None
+        prev_run_id = str(row.get("active_dagu_run_id") or "").strip() or None
+        aborted = False
+        abort_error: str | None = None
+        if prev_dag and prev_run_id and self._workflows is not None:
+            stop_fn = getattr(self._workflows, "stop_dag_run", None)
+            if callable(stop_fn):
+                try:
+                    aborted = bool(await stop_fn(prev_dag, prev_run_id))
+                except Exception as exc:
+                    abort_error = str(exc)[:300]
+                    log.warning(
+                        "Failed to stop active Dagu run %s/%s during %s on %s: %s",
+                        prev_dag,
+                        prev_run_id,
+                        context_label,
+                        card_short,
+                        exc,
+                    )
+        return prev_dag, prev_run_id, aborted, abort_error
 
     def _current_presence_state(self) -> str:
         return derive_presence_state(self._presence)
@@ -1151,6 +1655,7 @@ class BoardService:
             )
         deleted = await self._db.delete_board_card(card_id)
         if deleted:
+            await self._cleanup_card_resources(row)
             await self._settle_board_gate_informs(card_id, actor=actor)
             self._publish({"action": "deleted", "card_id": card_id, "actor": actor})
         return deleted
@@ -1433,16 +1938,22 @@ class BoardService:
         *,
         actor: str = "principal",
     ) -> dict[str, Any]:
-        """Structured Principal revision/extension loop on ``planned`` or ``review`` cards."""
+        """Structured Principal revision/extension/rewind loop on ``planned``, ``review``, or ``approved_to_ship``."""
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
         current_status = str(row["status"])
-        if current_status not in ("review", "planned"):
+        if current_status not in ("review", "planned", "approved_to_ship"):
             raise BoardConflictError(
-                f"Card {card_short} must be in 'planned' or 'review' to request changes "
-                f"(currently {current_status!r})"
+                f"Card {card_short} must be in 'planned', 'review', or 'approved_to_ship' "
+                f"to request changes (currently {current_status!r})"
             )
+
+        prev_dag, prev_run_id, aborted_run, abort_err = await self._stop_active_dagu_run(
+            row,
+            card_short=card_short,
+            context_label="request_changes",
+        )
 
         revisions = parse_revisions_json(row.get("revisions_json"))
         next_revision_no = max(int(row.get("revision_count") or 0), len(revisions)) + 1
@@ -1450,16 +1961,20 @@ class BoardService:
         target_stage: Literal["plan", "build"]
         next_status: str
         next_plan_approved: bool
+        replan_mode: Literal["fresh", "extend"] | None = None
 
         if current_status == "planned":
             target_stage = "plan"
             next_status = "backlog"
             next_plan_approved = False
+            if req.kind == "replan":
+                replan_mode = req.mode or "fresh"
         elif req.kind == "adjust":
             target_stage = "build"
             next_status = "planned"
             next_plan_approved = True
         elif req.kind == "extend":
+            replan_mode = "extend"
             if req.skip_replan:
                 target_stage = "build"
                 next_status = "planned"
@@ -1473,6 +1988,15 @@ class BoardService:
             target_stage = "plan"
             next_status = "backlog"
             next_plan_approved = False
+            replan_mode = req.mode or "fresh"
+
+        cleanup_info: dict[str, Any] | None = None
+        if replan_mode == "fresh":
+            cleanup_info = await self._cleanup_card_resources(
+                row,
+                remove_work_root=True,
+                purge_message_refs=False,
+            )
 
         effective_feedback = req.feedback
         card_scope = _card_privacy_scope(row)
@@ -1488,7 +2012,11 @@ class BoardService:
             feedback=effective_feedback,
             target_stage=target_stage,
             requested_by=actor,
-            base_commit_sha=row.get("build_commit_sha") or row.get("base_commit_sha"),
+            base_commit_sha=(
+                None
+                if replan_mode == "fresh"
+                else (row.get("build_commit_sha") or row.get("base_commit_sha"))
+            ),
             created_at=_iso_utc_now(),
         )
         entry_dict = entry.model_dump(mode="json")
@@ -1500,6 +2028,7 @@ class BoardService:
             {
                 "actor": actor,
                 "kind": req.kind,
+                "mode": replan_mode,
                 "revision_no": next_revision_no,
                 "feedback": effective_feedback,
                 "from_status": current_status,
@@ -1508,11 +2037,16 @@ class BoardService:
         meta["latest_feedback"] = effective_feedback
         meta["latest_revision"] = entry_dict
         meta["feedback_history"] = history[-20:]
+        if replan_mode is not None:
+            meta["replan_mode"] = replan_mode
 
         updates: dict[str, Any] = {
             "status": next_status,
             "plan_approved": next_plan_approved,
             "approval_id": None,
+            "active_dagu_run_id": None,
+            "active_dagu_dag": None,
+            "stage_started_at": None,
             "attempt_count": 0,
             "infra_retry_count": 0,
             "backoff_until": None,
@@ -1523,6 +2057,18 @@ class BoardService:
             "error_detail": "",
             "metadata": meta,
         }
+        if replan_mode == "fresh":
+            updates.update(
+                {
+                    "plan_id": None,
+                    "worktree_path": None,
+                    "branch_name": None,
+                    "base_commit_sha": None,
+                    "plan_base_commit_sha": None,
+                    "build_commit_sha": None,
+                    "latest_evidence_id": None,
+                }
+            )
 
         updated = await self._db.update_board_card(card_id, updates)
         if updated is None:
@@ -1536,20 +2082,31 @@ class BoardService:
             }
             await self._stamp_review_outcome(row, outcome_map[req.kind])
 
+        event_payload: dict[str, Any] = {
+            "kind": req.kind,
+            "mode": replan_mode,
+            "from_status": current_status,
+            "revision_no": next_revision_no,
+            "target_stage": target_stage,
+            "skip_replan": bool(req.skip_replan),
+            "to_status": next_status,
+            "feedback": effective_feedback,
+        }
+        if prev_dag and prev_run_id:
+            event_payload["cancelled_dagu_dag"] = prev_dag
+            event_payload["cancelled_dagu_run_id"] = prev_run_id
+            event_payload["aborted_dagu_run"] = aborted_run
+            if abort_err:
+                event_payload["abort_error"] = abort_err
+        if cleanup_info is not None:
+            event_payload["cleanup"] = cleanup_info
+
         await self._record_event(
             card_id,
             actor=actor,
             event_type="changes_requested",
             stage=target_stage,
-            payload={
-                "kind": req.kind,
-                "from_status": current_status,
-                "revision_no": next_revision_no,
-                "target_stage": target_stage,
-                "skip_replan": bool(req.skip_replan),
-                "to_status": next_status,
-                "feedback": effective_feedback,
-            },
+            payload=event_payload,
         )
         await self._settle_board_gate_informs(
             card_id, gates=("plan_approval", "review_ship"), actor=actor
@@ -1559,6 +2116,7 @@ class BoardService:
                 "action": "changes_requested",
                 "card_id": card_id,
                 "kind": req.kind,
+                "mode": replan_mode,
                 "revision_count": next_revision_no,
                 "status": next_status,
                 "privacy_scope": updated["privacy_scope"],
@@ -1579,6 +2137,7 @@ class BoardService:
                 "entity_kind": entity_kind,
                 "action": "request_changes",
                 "revision_kind": req.kind,
+                "replan_mode": replan_mode,
                 "card_id": card_id,
                 "short_id": card_short,
                 "title": updated.get("title", ""),
@@ -1592,38 +2151,149 @@ class BoardService:
     async def replan_card(
         self,
         handle_or_id: str,
+        req: BoardReplanRequest | None = None,
         *,
         actor: str = "principal",
     ) -> dict[str, Any]:
+        """Rewind a ``planned``, ``review``, or ``approved_to_ship`` card back to planning.
+
+        Supports explicit ``mode="fresh"`` (synchronously runs ``_cleanup_card_resources()``,
+        deleting old worktree & ``board/<id>`` branch and restarting cleanly from ``main``)
+        vs. ``mode="extend"`` (preserves existing diff/worktree as base and plans additions on top)
+        plus an optional ``note``.
+        """
         row = await self._resolve_card_row(handle_or_id)
         card_id = str(row["id"])
         card_short = short_handle(card_id)
-        if row["status"] not in ("review", "planned"):
+        current_status = str(row["status"])
+        if current_status not in ("review", "planned", "approved_to_ship"):
             raise BoardConflictError(
-                f"Card {card_short} must be in 'review' or 'planned' to replan "
-                f"(currently {row['status']!r})"
+                f"Card {card_short} must be in 'review', 'planned', or 'approved_to_ship' "
+                f"to replan (currently {current_status!r})"
             )
 
-        updated = await self._db.update_board_card(
-            card_id,
-            {
-                "status": "backlog",
-                "plan_approved": False,
-                "approval_id": None,
-                "attempt_count": 0,
-                "last_error": None,
-            },
+        eff_req = req or BoardReplanRequest(mode="fresh")
+        mode = eff_req.mode
+        prev_dag, prev_run_id, aborted_run, abort_err = await self._stop_active_dagu_run(
+            row,
+            card_short=card_short,
+            context_label=f"replan:{mode}",
         )
+
+        cleanup_info: dict[str, Any] | None = None
+        if mode == "fresh":
+            cleanup_info = await self._cleanup_card_resources(
+                row,
+                remove_work_root=True,
+                purge_message_refs=False,
+            )
+
+        card_scope = _card_privacy_scope(row)
+        card_routes = _card_stage_routes(
+            row, default_cloud_runner=self._cfg.board.default_cloud_runner
+        )
+        effective_note = eff_req.note
+        if effective_note and should_redact_card(card_scope, card_routes):
+            effective_note = redact_text(effective_note).text
+
+        meta = dict(row.get("metadata") or {})
+        meta["replan_mode"] = mode
+        revisions = parse_revisions_json(row.get("revisions_json"))
+        next_revision_no = max(int(row.get("revision_count") or 0), len(revisions))
+        rev_updates: dict[str, Any] = {}
+
+        if effective_note or mode == "extend":
+            next_revision_no += 1
+            rev_kind: Literal["extend", "replan"] = "extend" if mode == "extend" else "replan"
+            rev_feedback = effective_note or "Extend on existing branch"
+            entry = BoardRevisionEntry(
+                revision_no=next_revision_no,
+                kind=rev_kind,
+                feedback=rev_feedback,
+                target_stage="plan",
+                requested_by=actor,
+                base_commit_sha=(
+                    None
+                    if mode == "fresh"
+                    else (row.get("build_commit_sha") or row.get("base_commit_sha"))
+                ),
+                created_at=_iso_utc_now(),
+            )
+            entry_dict = entry.model_dump(mode="json")
+            revisions.append(entry_dict)
+            history = list(meta.get("feedback_history") or [])
+            history.append(
+                {
+                    "actor": actor,
+                    "kind": rev_kind,
+                    "mode": mode,
+                    "revision_no": next_revision_no,
+                    "feedback": rev_feedback,
+                    "from_status": current_status,
+                }
+            )
+            meta["latest_feedback"] = rev_feedback
+            meta["latest_revision"] = entry_dict
+            meta["feedback_history"] = history[-20:]
+            rev_updates["revision_count"] = next_revision_no
+            rev_updates["revisions_json"] = revisions
+
+        updates: dict[str, Any] = {
+            "status": "backlog",
+            "plan_approved": False,
+            "approval_id": None,
+            "active_dagu_run_id": None,
+            "active_dagu_dag": None,
+            "stage_started_at": None,
+            "attempt_count": 0,
+            "infra_retry_count": 0,
+            "backoff_until": None,
+            "last_error": None,
+            "error_class": None,
+            "error_detail": "",
+            "metadata": meta,
+            **rev_updates,
+        }
+        if mode == "fresh":
+            updates.update(
+                {
+                    "plan_id": None,
+                    "worktree_path": None,
+                    "branch_name": None,
+                    "base_commit_sha": None,
+                    "plan_base_commit_sha": None,
+                    "build_commit_sha": None,
+                    "latest_evidence_id": None,
+                }
+            )
+
+        updated = await self._db.update_board_card(card_id, updates)
         if updated is None:
             raise BoardNotFoundError(f"Work Board card not found: {card_id}")
 
-        await self._stamp_review_outcome(row, "replanned")
+        await self._stamp_review_outcome(row, "extended" if mode == "extend" else "replanned")
+
+        event_payload: dict[str, Any] = {
+            "from_status": current_status,
+            "mode": mode,
+        }
+        if effective_note:
+            event_payload["note"] = effective_note
+        if prev_dag and prev_run_id:
+            event_payload["cancelled_dagu_dag"] = prev_dag
+            event_payload["cancelled_dagu_run_id"] = prev_run_id
+            event_payload["aborted_dagu_run"] = aborted_run
+            if abort_err:
+                event_payload["abort_error"] = abort_err
+        if cleanup_info is not None:
+            event_payload["cleanup"] = cleanup_info
 
         await self._record_event(
             card_id,
             actor=actor,
             event_type="replan_requested",
-            payload={"from_status": row["status"]},
+            stage="plan",
+            payload=event_payload,
         )
         await self._settle_board_gate_informs(
             card_id, gates=("plan_approval", "review_ship", "blocked"), actor=actor
@@ -1631,6 +2301,7 @@ class BoardService:
         self._publish(
             {
                 "action": "replan",
+                "mode": mode,
                 "card_id": card_id,
                 "status": "backlog",
                 "privacy_scope": updated["privacy_scope"],
@@ -1853,8 +2524,15 @@ class BoardService:
                 to_scope=new_scope,
                 stage_routes=new_routes,
             )
-            # Clear worktree path tied to the previous sandbox mount namespace
+            await self._cleanup_card_resources(
+                row,
+                scope_override=old_scope,
+                remove_work_root=True,
+                purge_message_refs=False,
+            )
+            # Clear worktree/branch tied to the previous sandbox mount namespace
             updates["worktree_path"] = None
+            updates["branch_name"] = None
 
         updated = await self._db.update_board_card(card_id, updates)
         if updated is None:
@@ -1989,6 +2667,7 @@ class BoardService:
                         },
                     )
 
+        await self._cleanup_card_resources(source)
         await self._settle_board_gate_informs(source_id, actor=actor)
         self._publish(
             {
@@ -2000,6 +2679,508 @@ class BoardService:
             }
         )
         return serialize_board_card(updated)
+
+    async def verify_card_applicable(
+        self,
+        handle_or_id: str,
+        req: BoardVerifyApplicableRequest | None = None,
+        *,
+        actor: str = "principal",
+        recent_done_cards: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Run Seam 3 Verify Still Applicable gate (0-LLM pre-check -> read-only verifier -> locked auto-decision)."""
+        eff_req = req or BoardVerifyApplicableRequest()
+        row = await self._resolve_card_row(handle_or_id)
+        card_id = str(row["id"])
+        card_short = short_handle(card_id)
+        current_status = str(row["status"])
+        if row.get("active_dagu_run_id"):
+            raise BoardConflictError(
+                f"Cannot verify applicability of {card_short} while run "
+                f"{row['active_dagu_run_id']} is active"
+            )
+        if current_status in ("done", "shipping"):
+            raise BoardConflictError(
+                f"Card {card_short} is in terminal/shipping status {current_status!r}"
+            )
+
+        scope = _card_privacy_scope(row)
+        routes = _card_stage_routes(row, default_cloud_runner=self._cfg.board.default_cloud_runner)
+        work_root = self.resolve_work_root(scope, card_id)
+        meta = dict(row.get("metadata") or {})
+
+        plan_doc: dict[str, Any] | None = None
+        if row.get("plan_id") or meta.get("plan_path"):
+            try:
+                _, plan_doc = _load_plan_artifact(
+                    work_root,
+                    raw_plan_path=str(meta.get("plan_path") or "").strip() or None,
+                    plan_id=str(row.get("plan_id") or "").strip() or None,
+                )
+            except BoardError:
+                plan_doc = None
+
+        done_cards = (
+            recent_done_cards
+            if recent_done_cards is not None
+            else await self._db.list_board_cards(status="done", limit=50)
+        )
+
+        # Step 1: Deterministic 0-LLM pre-check
+        precheck = await asyncio.to_thread(
+            _run_deterministic_applicability_precheck_sync,
+            row,
+            recent_done_cards=done_cards,
+            plan_doc=plan_doc,
+        )
+        head_sha = precheck.get("head_commit_sha")
+        checked_at_dt = datetime.now(timezone.utc)
+        checked_at_iso = checked_at_dt.isoformat().replace("+00:00", "Z")
+
+        # Step 2: Read-only verifier (skipped on 0-LLM unchanged fast-path unless force_llm=True)
+        llm_invoked = False
+        if not eff_req.force_llm and not precheck.get("needs_llm_verify", True):
+            verdict_status: Literal["valid", "partially_valid", "obsolete"] = "valid"
+            verdict_conf: ValidityConfidence = "high"
+            still_valid_summary = ""
+            evidence_refs = (
+                [f"HEAD:{head_sha[:12]}"] if isinstance(head_sha, str) and head_sha else []
+            )
+            reasoning = "Deterministic 0-LLM pre-check: repository HEAD unchanged, referenced paths intact, no overlapping done cards."
+            verdict_model = "deterministic-precheck"
+            verdict_duration_ms = 0
+            outcome: ApplicabilityOutcome = "skipped_precheck_unchanged"
+        else:
+            llm_invoked = True
+            repo_raw = str(row.get("repo_path") or "").strip()
+            repo_dir = Path(repo_raw).expanduser() if repo_raw else None
+            if self._decision_engine is not None and callable(
+                getattr(self._decision_engine, "evaluate_applicability", None)
+            ):
+                eval_res = await self._decision_engine.evaluate_applicability(
+                    row,
+                    precheck=precheck,
+                    repo_path=repo_dir,
+                )
+                verdict_status = eval_res.status
+                verdict_conf = eval_res.confidence
+                still_valid_summary = str(eval_res.still_valid_summary or "").strip()
+                evidence_refs = [str(r) for r in (eval_res.evidence_refs or [])]
+                reasoning = str(eval_res.reasoning or "").strip()
+                verdict_model = str(eval_res.model or "")
+                verdict_duration_ms = int(eval_res.duration_ms or 0)
+            else:
+                verdict_status = "valid"
+                verdict_conf = "low"
+                still_valid_summary = ""
+                evidence_refs = []
+                reasoning = (
+                    "DecisionEngine not configured for applicability verification (fail-closed)."
+                )
+                verdict_model = "unconfigured"
+                verdict_duration_ms = 0
+
+            # Step 3: Locked auto-decision outcomes with hard high-risk safety floor
+            risk_level = str(row.get("risk_level") or "low").strip().lower()
+            if verdict_status == "valid" and verdict_conf == "high":
+                outcome = "kept_valid"
+            elif verdict_status == "obsolete" and verdict_conf == "high" and risk_level != "high":
+                outcome = "auto_archived_obsolete"
+            elif (
+                verdict_status == "partially_valid"
+                and verdict_conf == "high"
+                and risk_level != "high"
+                and bool(still_valid_summary)
+            ):
+                outcome = "auto_rewritten_partial"
+            else:
+                outcome = "parked_needs_principal"
+
+        applicability_model = ApplicabilityVerdict(
+            status=verdict_status,
+            confidence=verdict_conf,
+            still_valid_summary=still_valid_summary,
+            evidence_refs=evidence_refs,
+            reasoning=reasoning,
+            model=verdict_model,
+            duration_ms=verdict_duration_ms,
+            checked_at=checked_at_iso,
+            head_commit_sha=str(head_sha) if head_sha else None,
+            precheck=precheck,
+            outcome=outcome,
+        )
+        applicability_dict = applicability_model.model_dump(mode="json")
+
+        if eff_req.dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "llm_invoked": llm_invoked,
+                "outcome": outcome,
+                "applicability": applicability_dict,
+                "card": serialize_board_card(row),
+            }
+
+        evidence_summary = ", ".join(evidence_refs[:8]) if evidence_refs else "none cited"
+        updates: dict[str, Any] = {
+            "applicability_json": applicability_dict,
+            "applicability_checked_at": checked_at_dt,
+        }
+        if head_sha and not row.get("plan_base_commit_sha"):
+            updates["plan_base_commit_sha"] = str(head_sha)
+
+        if outcome == "auto_archived_obsolete":
+            resume_st = _resume_status_for(current_status, row.get("resume_status"))
+            meta["applicability_note"] = (
+                f"Auto-archived obsolete ({checked_at_iso}, high confidence): "
+                f"{reasoning or 'Superseded by current codebase.'} [evidence: {evidence_summary}]"
+            )
+            updates["status"] = "parked"
+            updates["park_reason"] = "obsolete"
+            updates["resume_status"] = resume_st
+            updates["metadata"] = meta
+        elif outcome == "auto_rewritten_partial":
+            meta["previous_description"] = str(row.get("description") or "")
+            verification_note = (
+                f"\n\n### Applicability Verification ({checked_at_iso})\n"
+                f"- Status: `partially_valid` (`high` confidence)\n"
+                f"- Evidence: {evidence_summary}"
+            )
+            rewritten_desc = f"{still_valid_summary}{verification_note}".strip()
+            if should_redact_card(scope, routes):
+                rewritten_desc = redact_text(rewritten_desc).text.strip()
+            meta["applicability_note"] = (
+                f"Auto-rewritten partial scope ({checked_at_iso}): evidence={evidence_summary}"
+            )
+            updates["description"] = rewritten_desc
+            updates["metadata"] = meta
+        elif outcome == "parked_needs_principal":
+            resume_st = _resume_status_for(current_status, row.get("resume_status"))
+            risk_note = (
+                " (high-risk safety floor)"
+                if str(row.get("risk_level") or "low").strip().lower() == "high"
+                else ""
+            )
+            meta["applicability_note"] = (
+                f"Applicability check requires Principal decision ({checked_at_iso}{risk_note}): "
+                f"status={verdict_status}, confidence={verdict_conf}. "
+                f"{reasoning} [evidence: {evidence_summary}]"
+            ).strip()
+            updates["status"] = "parked"
+            updates["park_reason"] = "paused-in-review"
+            updates["resume_status"] = resume_st
+            updates["metadata"] = meta
+        else:
+            meta["applicability_note"] = (
+                f"Verified still valid ({checked_at_iso}, {outcome}): {reasoning}"
+            )
+            updates["metadata"] = meta
+
+        updated = await self._db.update_board_card(card_id, updates)
+        if updated is None:
+            raise BoardNotFoundError(f"Work Board card not found: {card_id}")
+
+        await self._record_event(
+            card_id,
+            actor=actor,
+            event_type="card_applicability_verified",
+            payload={
+                "status": verdict_status,
+                "confidence": verdict_conf,
+                "outcome": outcome,
+                "llm_invoked": llm_invoked,
+                "evidence_refs": evidence_refs[:10],
+                "head_commit_sha": head_sha,
+            },
+        )
+        self._publish(
+            {
+                "action": "applicability_verified",
+                "card_id": card_id,
+                "status": updated["status"],
+                "park_reason": updated.get("park_reason"),
+                "outcome": outcome,
+                "applicability_status": verdict_status,
+            }
+        )
+        return {
+            "ok": True,
+            "dry_run": False,
+            "llm_invoked": llm_invoked,
+            "outcome": outcome,
+            "applicability": applicability_dict,
+            "card": serialize_board_card(updated),
+        }
+
+    async def verify_all_cards(
+        self,
+        req: BoardVerifyAllRequest | None = None,
+        *,
+        actor: str = "principal",
+    ) -> dict[str, Any]:
+        """Run Verify Still Applicable across open cards (default: ideas & backlog)."""
+        eff_req = req or BoardVerifyAllRequest()
+        done_cards = await self._db.list_board_cards(status="done", limit=50)
+        targets: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for status_name in eff_req.statuses:
+            rows = await self._db.list_board_cards(
+                status=status_name,
+                privacy_scope=eff_req.privacy_scope,
+                limit=eff_req.limit,
+            )
+            for r in rows:
+                cid = str(r["id"])
+                if cid in seen_ids or r.get("active_dagu_run_id") is not None:
+                    continue
+                seen_ids.add(cid)
+                targets.append(r)
+                if len(targets) >= eff_req.limit:
+                    break
+            if len(targets) >= eff_req.limit:
+                break
+
+        counts: dict[str, int] = {
+            "kept_valid": 0,
+            "skipped_precheck_unchanged": 0,
+            "auto_rewritten_partial": 0,
+            "auto_archived_obsolete": 0,
+            "parked_needs_principal": 0,
+        }
+        surviving_ids: list[str] = []
+        archived_ids: list[str] = []
+        parked_ids: list[str] = []
+        results: list[dict[str, Any]] = []
+
+        single_req = BoardVerifyApplicableRequest(
+            force_llm=eff_req.force_llm,
+            dry_run=eff_req.dry_run,
+        )
+        for card_row in targets:
+            cid = str(card_row["id"])
+            res = await self.verify_card_applicable(
+                cid,
+                single_req,
+                actor=actor,
+                recent_done_cards=done_cards,
+            )
+            outcome = str(res["outcome"])
+            counts[outcome] = counts.get(outcome, 0) + 1
+            if outcome == "auto_archived_obsolete":
+                archived_ids.append(cid)
+            elif outcome == "parked_needs_principal":
+                parked_ids.append(cid)
+            else:
+                surviving_ids.append(cid)
+            results.append(
+                {
+                    "card_id": cid,
+                    "short_id": short_handle(cid),
+                    "outcome": outcome,
+                    "llm_invoked": res["llm_invoked"],
+                    "applicability": res["applicability"],
+                    "status": res["card"]["status"],
+                    "park_reason": res["card"].get("park_reason"),
+                }
+            )
+
+        return {
+            "ok": True,
+            "dry_run": eff_req.dry_run,
+            "checked": len(results),
+            "counts": counts,
+            "surviving_card_ids": surviving_ids,
+            "archived_card_ids": archived_ids,
+            "parked_card_ids": parked_ids,
+            "results": results,
+        }
+
+    async def handle_dedup_ask_resolved(
+        self,
+        ask: dict[str, Any],
+        *,
+        actor: str = "principal",
+    ) -> dict[str, Any] | None:
+        """Execute atomic board merge when a ``source == 'board:dedup'`` ask is answered."""
+        if str(ask.get("source") or "").strip() != "board:dedup":
+            return None
+        if str(ask.get("status") or "").strip().lower() != "answered":
+            return None
+
+        ask_id = str(ask.get("id") or "").strip()
+        raw_meta = ask.get("metadata")
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                raw_meta = json.loads(raw_meta)
+            except json.JSONDecodeError:
+                raw_meta = {}
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        source_id = str(meta.get("source_id") or "").strip()
+        target_id = str(meta.get("target_id") or "").strip()
+        if not source_id or not target_id:
+            return {
+                "ok": False,
+                "action": "skipped",
+                "ask_id": ask_id,
+                "error": "Missing source_id/target_id",
+            }
+
+        raw_sel = ask.get("selected_options")
+        if isinstance(raw_sel, str) and raw_sel.strip():
+            try:
+                raw_sel = json.loads(raw_sel)
+            except json.JSONDecodeError:
+                raw_sel = []
+        selected = [
+            str(o).strip().lower()
+            for o in (raw_sel if isinstance(raw_sel, list) else [])
+            if str(o).strip()
+        ]
+        answer_str = str(ask.get("answer") or "").strip().lower()
+        raw_form = ask.get("form_answers")
+        if isinstance(raw_form, str) and raw_form.strip():
+            try:
+                raw_form = json.loads(raw_form)
+            except json.JSONDecodeError:
+                raw_form = {}
+        form_answers: dict[str, Any] = raw_form if isinstance(raw_form, dict) else {}
+        combined = " ".join([*selected, answer_str]).strip()
+
+        if any(tok in combined for tok in ("dismiss", "keep both", "cancel", "reject", "no")):
+            return {
+                "ok": True,
+                "action": "dismissed",
+                "ask_id": ask_id,
+                "source_id": source_id,
+                "target_id": target_id,
+            }
+
+        swapped = bool(form_answers.get("swap")) or ("swap" in combined)
+        approved = swapped or any(tok in combined for tok in ("approve", "merge", "yes"))
+        if not approved:
+            return {
+                "ok": True,
+                "action": "ignored",
+                "ask_id": ask_id,
+                "source_id": source_id,
+                "target_id": target_id,
+            }
+
+        effective_source = target_id if swapped else source_id
+        effective_target = source_id if swapped else target_id
+
+        try:
+            merged_card = await self.merge_cards(
+                effective_source,
+                effective_target,
+                actor=actor,
+            )
+        except BoardError as exc:
+            log.warning(
+                "board:dedup merge callback skipped for ask %s (%s -> %s, swap=%s): %s",
+                ask_id,
+                effective_source,
+                effective_target,
+                swapped,
+                exc,
+            )
+            return {
+                "ok": False,
+                "action": "skipped",
+                "ask_id": ask_id,
+                "swapped": swapped,
+                "source_id": effective_source,
+                "target_id": effective_target,
+                "error": str(exc),
+            }
+
+        await self._record_event(
+            str(merged_card["id"]),
+            actor=actor,
+            event_type="dedup_ask_merged",
+            payload={
+                "ask_id": ask_id,
+                "source_id": effective_source,
+                "target_id": effective_target,
+                "swapped": swapped,
+            },
+        )
+        return {
+            "ok": True,
+            "action": "merged",
+            "ask_id": ask_id,
+            "swapped": swapped,
+            "source_id": effective_source,
+            "target_id": effective_target,
+            "card": merged_card,
+        }
+
+    async def _load_ask_row(self, ask_id: str) -> dict[str, Any] | None:
+        if self._asks is not None and callable(getattr(self._asks, "get_ask", None)):
+            row = await self._asks.get_ask(ask_id)
+            if isinstance(row, dict):
+                return row
+        get_ask_fn = getattr(self._db, "get_ask", None)
+        if callable(get_ask_fn):
+            row = await get_ask_fn(ask_id)
+            if isinstance(row, dict):
+                return row
+        pool = getattr(self._db, "pool", None)
+        if pool is not None and callable(getattr(pool, "fetchrow", None)):
+            row = await pool.fetchrow("SELECT * FROM principal_asks WHERE id = $1", ask_id)
+            if row is not None:
+                return dict(row)
+        return None
+
+    def schedule_dedup_ask_resolution(self, ask_id: str) -> None:
+        """Schedule background execution of a resolved ``board:dedup`` ask (idempotent per ask_id)."""
+        clean_id = ask_id.strip()
+        if not clean_id or clean_id in self._handled_dedup_asks:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._handled_dedup_asks.add(clean_id)
+        if len(self._handled_dedup_asks) > 512:
+            self._handled_dedup_asks.clear()
+            self._handled_dedup_asks.add(clean_id)
+
+        async def _run() -> None:
+            ask = await self._load_ask_row(clean_id)
+            if ask is None or str(ask.get("source") or "").strip() != "board:dedup":
+                return
+            resolved_by = str(ask.get("resolved_by") or "principal").strip()
+            actor = "principal" if resolved_by else "principal"
+            res = await self.handle_dedup_ask_resolved(ask, actor=actor)
+            if (
+                isinstance(res, dict)
+                and res.get("action") == "merged"
+                and resolved_by.lower().startswith(("messenger", "signal"))
+                and self._channel is not None
+            ):
+                src_short = short_handle(str(res["source_id"]))
+                tgt_short = short_handle(str(res["target_id"]))
+                swap_tag = " (swapped)" if res.get("swapped") else ""
+                try:
+                    await self._channel.send_message(
+                        f"🔀 **Merged**{swap_tag} · `{src_short}` → `{tgt_short}`",
+                        text_mode="styled",
+                    )
+                except Exception:
+                    log.debug("Failed to send Signal confirmation for dedup merge", exc_info=True)
+
+        task = loop.create_task(_run(), name=f"board-dedup-{clean_id[:12]}")
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    log.warning("Board dedup ask callback task failed: %s", exc)
+
+        task.add_done_callback(_done)
 
     async def get_card_plan(self, handle_or_id: str) -> dict[str, Any]:
         """Read the structured ``PL-*.json`` plan artifact with strict symlink-free containment."""
@@ -3177,6 +4358,14 @@ class BoardService:
             updates["plan_id"] = plan_id
             updates["risk_level"] = risk_level
             updates["plan_approved"] = auto_approve
+            raw_plan_base_sha = str(artifacts.get("plan_base_commit_sha") or "").strip()
+            if not raw_plan_base_sha:
+                resolved_head = await asyncio.to_thread(
+                    _resolve_git_head_sha_sync, row.get("repo_path")
+                )
+                raw_plan_base_sha = resolved_head or ""
+            if raw_plan_base_sha:
+                updates["plan_base_commit_sha"] = raw_plan_base_sha
             updates["metadata"] = meta
 
         elif req.stage == "build":
@@ -3383,6 +4572,7 @@ class BoardService:
             if ship_meta:
                 meta["ship_result"] = ship_meta
             updates["metadata"] = meta
+            await self._cleanup_card_resources(row)
 
         updated = await self._db.update_board_card(card_id, updates)
         if updated is None:
@@ -3599,6 +4789,7 @@ __all__ = [
     "BoardService",
     "DEFAULT_RUNNER_BY_LANE",
     "build_decision_request",
+    "cleanup_card_filesystem_resources",
     "evaluation_to_validity_dict",
     "validate_board_artifact_dir",
 ]
