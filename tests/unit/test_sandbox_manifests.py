@@ -70,6 +70,8 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
         "mypai-gateway-secrets.service",
         "mypai-pulse.service",
         "mypai-pulse-secrets.service",
+        "mypai-agy-ops.service",
+        "mypai-agy-ops-secrets.service",
         "mypai-dagu.service",
         "mypai-dagu-secrets.service",
         "mypai-dagu-local.service",
@@ -82,13 +84,20 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     # Least-privilege helper socket directory check (per-helper subdir avoids socket-file startup/restart inode races)
     gw_text = (u_dir / "mypai-gateway.service").read_text(encoding="utf-8")
     pulse_text = (u_dir / "mypai-pulse.service").read_text(encoding="utf-8")
+    agy_ops_text = (u_dir / "mypai-agy-ops.service").read_text(encoding="utf-8")
     dagu_text = (u_dir / "mypai-dagu.service").read_text(encoding="utf-8")
     dagu_local_text = (u_dir / "mypai-dagu-local.service").read_text(encoding="utf-8")
     dagu_cron_text = (u_dir / "mypai-dagu-cron.service").read_text(encoding="utf-8")
     assert "mypai/desktop-bridge" in gw_text
+    assert "mypai/agy-ops" in gw_text
     assert "mypai/dbus-secrets" not in gw_text
     assert "mypai/dbus-secrets" not in pulse_text
     assert "mypai/desktop-bridge" not in pulse_text
+    assert "mypai/dbus-secrets" in agy_ops_text
+    assert "mypai/agy-ops" in agy_ops_text
+    assert "mypai/desktop-bridge" not in agy_ops_text
+    assert "DBUS_SESSION_BUS_ADDRESS=unix:path=" in agy_ops_text
+    assert "MYPAI_ROUTER_CLIENT_ID=agy" in agy_ops_text
     assert "mypai/dbus-secrets" in dagu_text
     assert "DBUS_SESSION_BUS_ADDRESS=unix:path=" in dagu_text
     assert "--coordinator.host 127.0.0.1" in dagu_text
@@ -115,6 +124,8 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert lifeos_bind in dagu_cron_text
     assert lifeos_bind not in dagu_text
     assert "LIFEOS_CWD=" not in dagu_text
+    assert lifeos_bind not in agy_ops_text
+    assert "LIFEOS_CWD=" not in agy_ops_text
 
     # Default & cloud profiles must NOT get lifeos or dbus-secrets (except headless-agy gets dbus-secrets)
     prof_default = sctl.build_effective_profile(mypai_cfg)
@@ -205,7 +216,7 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     }
 
     # 5. D4-6, D4-9 & Phase 10 M2 uniform hardening assertions across generated units
-    for svc_text in (gw_text, pulse_text, dagu_text, dagu_local_text, dagu_cron_text):
+    for svc_text in (gw_text, pulse_text, agy_ops_text, dagu_text, dagu_local_text, dagu_cron_text):
         assert "ProtectProc=invisible" in svc_text
         assert "RestrictNamespaces=yes" in svc_text
         assert "RestrictSUIDSGID=yes" in svc_text

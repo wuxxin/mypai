@@ -205,7 +205,8 @@ def test_repo_gateway_yml_wave1b_schema() -> None:
 
     agy = by_name["agy-ops"]
     assert agy.kind == "agent"
-    assert agy.enabled is False
+    assert agy.enabled is True
+    assert agy.socket_path.endswith("mypai/agy-ops/agy-ops.sock")
     assert agy.bin == "headless-agy"
     assert agy.lane == "cloud"
     assert agy.peers_role == "peer"
@@ -261,6 +262,7 @@ def test_repo_mypai_yml_and_mcp_configs_cutover_invariants() -> None:
         ("profiles", "antigravity-gui"): "gateway-token-admin.localhost",
         ("profiles", "local-lifeos"): "gateway-token-admin.localhost",
         ("profiles", "headless-agy"): "gateway-token-peer.localhost",
+        ("services", "mypai-agy-ops"): "gateway-token-peer.localhost",
         ("services", "mypai-dagu"): "gateway-token-dagu-internal.localhost",
         ("services", "mypai-dagu-local"): "gateway-token-dagu-internal.localhost",
         ("services", "mypai-dagu-cron"): "gateway-token-dagu-internal.localhost",

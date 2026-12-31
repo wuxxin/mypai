@@ -20,6 +20,7 @@ providers:
         maxTokens: 65536
         compat:
           alwaysSendMaxTokens: true
+          supportsArgumentGrammars: true
         thinking:
           mode: effort
           efforts: ["low", "medium", "xhigh"]

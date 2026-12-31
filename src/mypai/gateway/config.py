@@ -513,6 +513,7 @@ class NamedSessionConfig(BaseModel):
     unload_on_idle: float | None = DEFAULT_SESSION_UNLOAD_IDLE_SECONDS
     bin: str = "lifeos"
     lane: Literal["local", "cloud"] | None = None
+    socket_path: str = ""
     config_overlay: Path | None = None
     cwd: Path = Field(default_factory=default_lifeos_cwd)
     peers_role: Literal["limited", "peer", "coordinator", "admin"] = "peer"
@@ -528,6 +529,16 @@ class NamedSessionConfig(BaseModel):
     hard_turn_timeout_seconds: float | None = None
     max_context_tokens: int | None = None
     auto_reset_on_caller_change: bool | None = None
+
+    @field_validator("socket_path", mode="before")
+    @classmethod
+    def _validate_socket_path(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        text = str(v).strip()
+        if not text:
+            return ""
+        return str(_expand_path(text))
 
     @field_validator("unload_on_idle", mode="before")
     @classmethod

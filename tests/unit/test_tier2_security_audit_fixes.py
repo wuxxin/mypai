@@ -414,10 +414,11 @@ async def test_p0_2_agy_ops_refuses_launch_when_lifeos_mounted_and_disabled_in_g
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. config/gateway.yml keeps session:agy-ops disabled inside lifeos-mounted gateway
+    # 1. config/gateway.yml routes session:agy-ops strictly over isolated UDS socket (M22 P0-2 resolution)
     file_cfg = load_gateway_file(REPO_ROOT / "config" / "gateway.yml")
     agy_cfg = next(s for s in file_cfg.sessions if s.name == "agy-ops")
-    assert agy_cfg.enabled is False
+    assert agy_cfg.enabled is True
+    assert agy_cfg.socket_path.endswith("mypai/agy-ops/agy-ops.sock")
 
     # 2. When ~/agent-private/lifeos exists in current mount namespace -> fail-closed PermissionError
     mounted_home = tmp_path / "mounted-home"
