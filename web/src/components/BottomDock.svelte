@@ -22,6 +22,8 @@
     hostFailingCount?: number;
     hostOpen?: boolean;
     sseStatus?: string;
+    consoleMode?: 'half' | 'full';
+    focusHaloEnabled?: boolean;
   }
 
   let {
@@ -44,6 +46,8 @@
     hostFailingCount,
     hostOpen,
     sseStatus,
+    consoleMode,
+    focusHaloEnabled,
   }: Props = $props();
 
   const routingOptions: Array<{ key: RoutingMode; label: string; desc: string }> = [
@@ -81,6 +85,8 @@
   const failingDaemons = $derived<number>(hostFailingCount ?? appStore.hostHealth.failingCount);
   const isHostOpen = $derived<boolean>(hostOpen ?? appStore.drawerOpen);
   const curSseStatus = $derived<string>(sseStatus ?? appStore.sseStatus);
+  const curConsoleMode = $derived<'half' | 'full'>(consoleMode ?? appStore.consoleMode);
+  const curFocusHalo = $derived<boolean>(focusHaloEnabled ?? appStore.focusHaloEnabled);
 
   const effectiveAutoShort = $derived(curPreferredChannel === 'messenger' ? 'Mob' : 'Desk');
 
@@ -262,7 +268,34 @@
       ></span>
     </a>
 
-    <nav aria-label="Primary views" class="flex items-center gap-0.5">
+    <nav aria-label="Primary spatial rows" class="flex items-center gap-0.5">
+      <a
+        href="#/sessions"
+        aria-current={curView === 'sessions' ? 'page' : undefined}
+        onclick={(e) => {
+          e.preventDefault();
+          appStore.navigate('sessions');
+        }}
+        class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium transition {navBtnClass('sessions')}"
+      >
+        <span>Sess{#if curView === 'chat'} <span class="opacity-60">↑</span>{/if}</span>
+        {#if stalledCount > 0}
+          <span
+            data-badge="sessions-stalled"
+            class="rounded-full bg-rose-500/20 px-1 font-mono text-[9px] font-semibold text-rose-700 dark:text-rose-200"
+          >
+            {stalledCount}
+          </span>
+        {:else if runningCount > 0}
+          <span
+            data-badge="sessions-running"
+            class="rounded-full bg-emerald-500/20 px-1 font-mono text-[9px] font-semibold text-emerald-700 dark:text-emerald-200"
+          >
+            {runningCount}
+          </span>
+        {/if}
+      </a>
+
       <a
         href="#/chat"
         aria-current={curView === 'chat' ? 'page' : undefined}
@@ -316,30 +349,15 @@
       </a>
 
       <a
-        href="#/sessions"
-        aria-current={curView === 'sessions' ? 'page' : undefined}
+        href="#/host"
+        aria-current={curView === 'host' ? 'page' : undefined}
         onclick={(e) => {
           e.preventDefault();
-          appStore.navigate('sessions');
+          appStore.navigate('host');
         }}
-        class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium transition {navBtnClass('sessions')}"
+        class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium transition {navBtnClass('host')}"
       >
-        <span>Sess</span>
-        {#if stalledCount > 0}
-          <span
-            data-badge="sessions-stalled"
-            class="rounded-full bg-rose-500/20 px-1 font-mono text-[9px] font-semibold text-rose-700 dark:text-rose-200"
-          >
-            {stalledCount}
-          </span>
-        {:else if runningCount > 0}
-          <span
-            data-badge="sessions-running"
-            class="rounded-full bg-emerald-500/20 px-1 font-mono text-[9px] font-semibold text-emerald-700 dark:text-emerald-200"
-          >
-            {runningCount}
-          </span>
-        {/if}
+        <span>Host{#if curView === 'chat' || curView === 'board' || curView === 'pim'} <span class="opacity-60">↓</span>{/if}</span>
       </a>
     </nav>
   </div>
@@ -364,7 +382,7 @@
         type="button"
         data-counter="ap"
         onclick={() => appStore.focusChatInboxBox('approvals')}
-        title="Jump to Approvals & Board Reviews (Alt+1)"
+        title="Jump to Approvals & Board Reviews"
         class="inline-flex items-center gap-0.5 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
       >
         <span>AP</span>
@@ -377,7 +395,7 @@
         type="button"
         data-counter="ak"
         onclick={() => appStore.focusChatInboxBox('questions')}
-        title="Jump to Questions (Alt+2)"
+        title="Jump to Questions"
         class="inline-flex items-center gap-0.5 rounded border border-sky-500/45 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-800 hover:bg-sky-500/25 dark:text-sky-200"
       >
         <span>AK</span>
@@ -390,13 +408,50 @@
         type="button"
         data-counter="in"
         onclick={() => appStore.focusChatInboxBox('notices')}
-        title="Jump to Unread Notices & Media (Alt+3)"
+        title="Jump to Unread Notices & Media"
         class="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 hover:bg-slate-200/80 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
       >
         <span>IN</span>
         <span>{inCount}</span>
       </button>
     {/if}
+
+    <!-- Half (50%) <-> Full (100%) Mode Toggle -->
+    <button
+      type="button"
+      data-testid="dock-mode-toggle"
+      onclick={() => appStore.toggleConsoleMode()}
+      aria-pressed={curConsoleMode === 'full'}
+      title="Toggle Half (50%) / Full (100%) Console (Alt+Shift+F or f)"
+      class="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+    >
+      <span>{curConsoleMode === 'full' ? 'Full' : 'Half'}</span>
+    </button>
+
+    <!-- Focus Halo Toggle -->
+    <button
+      type="button"
+      data-testid="dock-halo-toggle"
+      onclick={() => appStore.toggleFocusHalo()}
+      aria-pressed={curFocusHalo}
+      title="Toggle Focus Halo (Alt+Shift+H)"
+      class="hidden items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-medium transition md:inline-flex {curFocusHalo
+        ? 'border-sky-500/45 bg-sky-500/15 text-sky-700 dark:text-sky-200'
+        : 'border-slate-300 bg-white text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'}"
+    >
+      <span>Halo {curFocusHalo ? 'ON' : 'OFF'}</span>
+    </button>
+
+    <!-- Always-available searchable /hotkeys (?) button -->
+    <button
+      type="button"
+      data-testid="dock-hotkeys-btn"
+      onclick={() => appStore.toggleHotkeysModal()}
+      title="Searchable Hotkeys Reference (?)"
+      class="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+    >
+      <span>? Hotkeys</span>
+    </button>
 
     <!-- 4-Mode Routing Popover (opens upward) -->
     <div class="relative" bind:this={routingWrapEl}>
@@ -460,27 +515,21 @@
       {/if}
     </div>
 
-    <!-- Host & Presence Toggle (Alt+R) -->
+    <!-- Host & Presence Status Indicator (jumps to Host row or toggles drawer) -->
     <button
       type="button"
-      onclick={() => appStore.toggleHostPanel('presence')}
-      aria-expanded={isHostOpen}
-      aria-controls="host-panel"
-      title={appStore.hostHealth.summaryTooltip || 'Host & Presence (Alt+R)'}
-      class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold transition {isHostOpen
+      onclick={() => appStore.navigate('host')}
+      aria-expanded={curView === 'host' || isHostOpen}
+      aria-controls="host-spatial-panel"
+      title={appStore.hostHealth.summaryTooltip || 'Host & Presence'}
+      class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold transition {curView === 'host' || isHostOpen
         ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:bg-sky-500/20 dark:text-sky-200'
         : isHostHealthy
           ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-200'
           : 'border-rose-500/60 bg-rose-500/15 text-rose-700 hover:bg-rose-500/25 dark:text-rose-200'}"
     >
-      <span>Host</span>
-      {#if isHostHealthy}
-        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-      {:else}
-        <span class="rounded-full bg-rose-600 px-1 font-mono text-[9px] font-bold text-white">
-          {failingDaemons}
-        </span>
-      {/if}
+      <span class="h-1.5 w-1.5 rounded-full {isHostHealthy ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
+      <span>{isHostHealthy ? 'OK' : failingDaemons}</span>
     </button>
 
     {#if dropdown}

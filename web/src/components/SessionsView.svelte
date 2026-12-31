@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { ApiError, fetchTurnRouterRequests } from '../lib/api';
+  import { ApiError, fetchCallTree, fetchTurnRouterRequests } from '../lib/api';
   import { clockStore } from '../lib/clock.svelte';
   import {
     fmtCompactNumber,
@@ -10,28 +10,37 @@
   } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import {
+    ROOT_SESSION_CLASS_FILTERS,
     buildCallTree,
     extractSessionContextMeta,
     getUnifiedTurns,
+    matchesRootSessionClass,
     matchesSessionFilter,
+    normalizeApiCallTree,
     resolveFormalLifecycleState,
     resolveLiveTarget,
     resolveSessionAbortTarget,
     resolveSessionSteerability,
+    roiGradeMeta,
     turnElapsedSeconds,
     type CallTreeNode,
     type FormalLifecycleState,
+    type NormalizedApiCallTree,
+    type RootSessionClassFilter,
   } from '../lib/telemetry';
   import type {
     AgentSession,
+    CallTreeApiResponse,
     NormalizedTurn,
     RouterSubRequest,
     SessionLiveDaguResponse,
     SessionLiveRpcResponse,
     SessionLiveTarget,
+    TelemetryRoiResponse,
     TelemetrySummaryResponse,
   } from '../lib/types';
   import { abortLiveSession, type WeeklyRollupsResponse } from '../lib/weekly';
+  import CallTreeBranch from './CallTreeBranch.svelte';
   import SessionLivePane from './SessionLivePane.svelte';
   import SessionsUsageStrip from './SessionsUsageStrip.svelte';
   import WeeklyRollupsPanel from './WeeklyRollupsPanel.svelte';
@@ -54,6 +63,8 @@
     initialLiveRpc?: SessionLiveRpcResponse | null;
     initialLiveDagu?: SessionLiveDaguResponse | null;
     initialWeekly?: WeeklyRollupsResponse | null;
+    initialRoi?: TelemetryRoiResponse | null;
+    initialCallTree?: CallTreeApiResponse | null;
   }
 
   let {
@@ -72,6 +83,8 @@
     initialLiveRpc = null,
     initialLiveDagu = null,
     initialWeekly = null,
+    initialRoi = null,
+    initialCallTree = null,
   }: Props = $props();
 
   let rightTab = $state<SessionsRightTab>(untrack(() => initialRightTab));
@@ -80,11 +93,17 @@
 
   let selectedSessionFilter = $state<string | null>(null);
   let kindFilter = $state<'all' | 'sessions' | 'hooks' | 'oneoffs'>('all');
+  let rootClassFilter = $state<RootSessionClassFilter>('all');
   let expandedCallId = $state<string | null>(null);
   let collapsedTreeIds = $state<Set<string>>(new Set());
   let requestsByCallId = $state<Record<string, RouterSubRequest[]>>({});
   let loadingCallId = $state<string | null>(null);
   let requestErrorByCallId = $state<Record<string, string>>({});
+  let apiCallTree = $state<NormalizedApiCallTree | null>(
+    untrack(() => (initialCallTree ? normalizeApiCallTree(initialCallTree) : null)),
+  );
+  let callTreeLoading = $state<boolean>(false);
+  let callTreeError = $state<string | null>(null);
 
   let liveTarget = $state<SessionLiveTarget | null>(untrack(() => initialLiveTarget));
   let abortingId = $state<string | null>(null);
@@ -152,6 +171,13 @@
     return `eq $${val.toFixed(2)}`;
   }
 
+  const activeRoi = $derived<TelemetryRoiResponse | null>(initialRoi ?? appStore.telemetryRoi);
+  const roiHookRows = $derived(
+    (activeRoi?.hooks ?? []).slice(0, 6).map((hk) => ({
+      hk,
+      gm: roiGradeMeta(hk.roi_grade),
+    })),
+  );
   const filteredTurns = $derived.by(() => {
     return allUnifiedTurns
       .filter((row) => {
@@ -162,6 +188,7 @@
         }
         return true;
       })
+      .filter((row) => matchesRootSessionClass(row, rootClassFilter))
       .filter((row) => matchesSessionFilter(row, selectedSessionFilter))
       .sort((a, b) => String(b.started_at ?? '').localeCompare(String(a.started_at ?? '')));
   });
@@ -365,8 +392,39 @@
     return 'text-slate-500 dark:text-slate-400';
   }
 
+  async function loadCallTreeForId(callId: string): Promise<void> {
+    if (!callId) return;
+    callTreeLoading = true;
+    callTreeError = null;
+    try {
+      const payload = await fetchCallTree(callId);
+      const normalized = normalizeApiCallTree(payload);
+      apiCallTree = normalized;
+      requestsByCallId = { ...requestsByCallId, ...normalized.requestsByCallId };
+      appStore.sessionsTelemetryView = 'tree';
+      appStore.highlightCallId = callId;
+    } catch (err) {
+      callTreeError =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Failed to load recursive call tree';
+    } finally {
+      callTreeLoading = false;
+    }
+  }
+
   function handleWindowKeydown(ev: KeyboardEvent): void {
+    if (appStore.hotkeysModalOpen) return;
+    if (typeof window !== 'undefined' && appStore.activeView !== 'sessions' && !initialAgents) {
+      return;
+    }
     if (ev.key === 'Escape') {
+      if (apiCallTree && !initialCallTree) {
+        apiCallTree = null;
+        return;
+      }
       if (isFullscreen) {
         setFullscreen(false);
         return;
@@ -376,26 +434,26 @@
       }
       return;
     }
-    if (ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-      const k = ev.key.toLowerCase();
-      if (k === '1') {
+    const target = ev.target as HTMLElement | null;
+    const editable =
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable);
+    if (!editable && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+      if (ev.key === '1') {
         ev.preventDefault();
         rightTab = 'telemetry';
         if (!wide) setHalfPane('right');
-      } else if (k === '2') {
+      } else if (ev.key === '2') {
         ev.preventDefault();
         rightTab = 'weekly';
         if (!wide) setHalfPane('right');
-      } else if (k === '3') {
+      } else if (ev.key === '3') {
         ev.preventDefault();
         rightTab = 'live';
         if (!wide) setHalfPane('right');
-      } else if (k === 'f' && (rightTab === 'live' || rightTab === 'weekly')) {
-        ev.preventDefault();
-        setFullscreen(!isFullscreen);
-      } else if (k === 's' && !wide) {
-        ev.preventDefault();
-        setHalfPane(activeHalfPane === 'left' ? 'right' : 'left');
       }
     }
   }
@@ -743,8 +801,53 @@
           {/if}
         </div>
 
-        <!-- Tab 1: Responsive Turn Telemetry (Flat | Call Tree, zero 960px overflow) -->
+        <!-- Tab 1: Responsive Turn Telemetry (Flat | Call Tree + ROI + root_session_class) -->
         {#if rightTab === 'telemetry'}
+          {#if activeRoi}
+            <div
+              data-testid="sessions-roi-strip"
+              class="shrink-0 space-y-1.5 border-b border-slate-200/80 bg-slate-50/75 px-3 py-2 text-[10px] dark:border-slate-800 dark:bg-slate-950/60"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+                    Hook &amp; Guard ROI ({activeRoi.range})
+                  </span>
+                  <span class="font-mono text-slate-600 dark:text-slate-300">
+                    {activeRoi.hook_turns} hooks · {activeRoi.total_catches} catches
+                  </span>
+                  <span class="rounded border border-slate-300 bg-white px-1.5 py-0.2 font-mono text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                    {activeRoi.hook_overhead_pct.toFixed(1)}% time
+                  </span>
+                  <span class="rounded border border-slate-300 bg-white px-1.5 py-0.2 font-mono text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                    {activeRoi.hook_token_share_pct.toFixed(1)}% tok
+                  </span>
+                </div>
+                {#if activeRoi.context_breakdown?.avg_occupancy_pct !== null && activeRoi.context_breakdown?.avg_occupancy_pct !== undefined}
+                  <span class="font-mono text-slate-500 dark:text-slate-400">
+                    ctx avg {activeRoi.context_breakdown.avg_occupancy_pct.toFixed(0)}% ({activeRoi.context_breakdown.samples} samples)
+                  </span>
+                {/if}
+              </div>
+
+              {#if roiHookRows.length > 0}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#each roiHookRows as { hk, gm } (hk.key)}
+                    <span
+                      data-roi-hook={hk.key}
+                      title={`${hk.invocations} runs · ${hk.catches} catches · ${hk.total_tokens} tok`}
+                      class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] {gm.badgeClass}"
+                    >
+                      <span class="font-semibold">{hk.label}</span>
+                      <span>{hk.catches}/{hk.invocations}</span>
+                      <span class="opacity-80">{gm.label}</span>
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
           <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 bg-slate-50/60 px-3 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-950/50">
             <div class="flex flex-wrap items-center gap-1.5">
               <div class="inline-flex rounded border border-slate-200 bg-white p-0.5 dark:border-slate-800 dark:bg-slate-900">
@@ -766,6 +869,28 @@
                 {/each}
               </div>
 
+              <!-- root_session_class Filter Chips (All | Terminal | Workflow | Chat | Audio) -->
+              <div
+                role="group"
+                aria-label="Filter by root session class"
+                data-testid="sessions-class-filters"
+                class="inline-flex rounded border border-slate-200 bg-white p-0.5 dark:border-slate-800 dark:bg-slate-900"
+              >
+                {#each ROOT_SESSION_CLASS_FILTERS as cls (cls.key)}
+                  <button
+                    type="button"
+                    data-class-filter={cls.key}
+                    aria-pressed={rootClassFilter === cls.key}
+                    onclick={() => (rootClassFilter = cls.key)}
+                    class="rounded px-1.5 py-0.2 font-medium {rootClassFilter === cls.key
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-600 dark:text-slate-400'}"
+                  >
+                    {cls.label}
+                  </button>
+                {/each}
+              </div>
+
               {#if selectedSessionFilter}
                 <button
                   type="button"
@@ -778,7 +903,10 @@
               {#if appStore.highlightCallId}
                 <button
                   type="button"
-                  onclick={() => (appStore.highlightCallId = null)}
+                  onclick={() => {
+                    appStore.highlightCallId = null;
+                    apiCallTree = null;
+                  }}
                   class="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.2 font-mono text-[10px] text-sky-700 dark:text-sky-200"
                 >
                   {appStore.highlightCallId} ✕
@@ -787,6 +915,53 @@
             </div>
             <span class="font-mono text-[10px] text-slate-500">{filteredTurns.length} turns</span>
           </div>
+
+          {#if callTreeLoading}
+            <div class="shrink-0 border-b border-sky-500/30 bg-sky-500/5 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-200">
+              Loading recursive Call-Tree…
+            </div>
+          {:else if callTreeError}
+            <div class="shrink-0 border-b border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
+              {callTreeError}
+            </div>
+          {:else if apiCallTree}
+            <div
+              data-testid="sessions-api-call-tree"
+              class="shrink-0 border-b border-sky-500/35 bg-sky-500/[0.04] dark:bg-sky-950/20"
+            >
+              <div class="flex items-center justify-between gap-2 px-3 py-1.5 text-[10px]">
+                <div class="flex items-center gap-2">
+                  <span class="font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+                    Recursive Call-Tree
+                  </span>
+                  <code class="font-mono text-slate-600 dark:text-slate-300">
+                    {apiCallTree.root.turn.call_id}
+                  </code>
+                  <span class="font-mono text-slate-500">
+                    {apiCallTree.nodeCount} nodes · depth {apiCallTree.maxDepth} · {apiCallTree.routerRequestsTotal} router reqs
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onclick={() => (apiCallTree = null)}
+                  class="rounded border border-slate-300 bg-white px-1.5 py-0.2 text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                >
+                  Close Tree
+                </button>
+              </div>
+              <div class="thin-scroll max-h-60 overflow-auto">
+                <CallTreeBranch
+                  node={apiCallTree.root}
+                  highlightCallId={appStore.highlightCallId}
+                  {expandedCallId}
+                  {requestsByCallId}
+                  {loadingCallId}
+                  {requestErrorByCallId}
+                  onToggleExpand={(cid) => void toggleExpandTurn(cid)}
+                />
+              </div>
+            </div>
+          {/if}
 
           <div class="thin-scroll min-h-0 flex-1 overflow-y-auto">
             <!-- Responsive Header (Zero min-w-[960px] horizontal overflow!) -->
@@ -830,6 +1005,15 @@
                       title={r.title || r.call_id}
                     >
                       {r.source || r.session_name || r.runner}
+                    </button>
+                    <button
+                      type="button"
+                      data-load-tree={r.call_id}
+                      onclick={() => void loadCallTreeForId(r.call_id)}
+                      title="Load full recursive Call-Tree from Gateway"
+                      class="shrink-0 rounded border border-sky-500/35 bg-sky-500/10 px-1 py-0 text-[9px] font-medium text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                    >
+                      Tree
                     </button>
                   </div>
 

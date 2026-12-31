@@ -848,3 +848,50 @@ export function formatCompactWip(wip: Record<string, number> | null | undefined)
   );
   return `L ${localActive}/${localCap} · C ${cloudActive}/${cloudCap}`;
 }
+
+export interface BoardApplicabilityBadge {
+  status: 'valid' | 'partially_valid' | 'obsolete';
+  confidence: 'high' | 'medium' | 'low';
+  label: string;
+  tone: 'emerald' | 'amber' | 'rose';
+  summary: string;
+  evidenceRefs: string[];
+  checkedAt: string | null;
+}
+
+export function getCardApplicabilityBadge(
+  card: Pick<BoardCard, 'applicability_json' | 'applicability_checked_at'>,
+): BoardApplicabilityBadge | null {
+  const app = card.applicability_json;
+  if (!app || !app.status) return null;
+  const st = app.status;
+  const conf = app.confidence ?? 'medium';
+  const label =
+    st === 'valid'
+      ? `Valid (${conf})`
+      : st === 'partially_valid'
+        ? `Partial (${conf})`
+        : `Obsolete (${conf})`;
+  const tone = st === 'valid' ? 'emerald' : st === 'partially_valid' ? 'amber' : 'rose';
+  return {
+    status: st,
+    confidence: conf,
+    label,
+    tone,
+    summary: String(app.still_valid_summary ?? app.reasoning ?? '').trim(),
+    evidenceRefs: Array.isArray(app.evidence_refs) ? app.evidence_refs.map(String) : [],
+    checkedAt: app.checked_at ?? card.applicability_checked_at ?? null,
+  };
+}
+
+export function canReplanCard(card: Pick<BoardCard, 'status'>): boolean {
+  const st = String(card.status ?? '').toLowerCase();
+  return st === 'planned' || st === 'needs_plan_approval' || st === 'review' || st === 'approved_to_ship';
+}
+
+export function isObsoleteParkedCard(card: Pick<BoardCard, 'status' | 'park_reason'>): boolean {
+  return (
+    String(card.status ?? '').toLowerCase() === 'parked' &&
+    String(card.park_reason ?? '').toLowerCase() === 'obsolete'
+  );
+}

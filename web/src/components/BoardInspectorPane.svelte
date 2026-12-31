@@ -14,22 +14,21 @@
   import {
     BOARD_INSPECTOR_TABS,
     BOARD_STAGES,
-    canSubmitBoardDecision,
+    canReplanCard,
     defaultInspectorTabForCard,
     defaultStageRoutesForScope,
     formatArtifactSize,
     formatPlanJson,
     formatTimelineRow,
     getBoardDecisionOptions,
+    getCardApplicabilityBadge,
     getCardFailureBadge,
     getEligibleMergeTargets,
     isDiffHtmlArtifact,
+    isObsoleteParkedCard,
     isPlanStageStatus,
     isSafeExternalUrl,
-    resolveBoardDecisionOption,
     resolveMergeLane,
-    type BoardDecisionActionId,
-    type BoardDecisionTone,
     type BoardInspectorTab,
   } from '../lib/board';
   import { clockStore } from '../lib/clock.svelte';
@@ -43,12 +42,12 @@
     BoardEvidencePack,
     BoardPlanResponse,
     BoardPrivacyScope,
-    BoardRevisionKind,
     BoardRiskLevel,
     BoardRunResponse,
     BoardStage,
     BoardStageRoutes,
   } from '../lib/types';
+  import BoardActionModal, { type BoardActionModalKind } from './BoardActionModal.svelte';
   import UiSurfaceRenderer from './UiSurfaceRenderer.svelte';
 
   interface Props {
@@ -94,14 +93,14 @@
   }: Props = $props();
 
   let internalTab = $state<BoardInspectorTab>('overview');
-  const currentTab = $derived<BoardInspectorTab>(activeTabProp ?? internalTab);
+  const currentTab = $derived<BoardInspectorTab>(
+    activeTabProp ?? appStore.rememberedBoardTab ?? internalTab,
+  );
 
-  // Decision bar state
-  let selectedDecisionId = $state<BoardDecisionActionId>('ship');
-  let revisionKind = $state<BoardRevisionKind>('adjust');
-  let decisionNote = $state<string>('');
-  let skipReplan = $state<boolean>(false);
+  // Modal-driven action state (zero stray flat inputs!)
+  let activeModalKind = $state<BoardActionModalKind>(null);
   let submittingDecision = $state<boolean>(false);
+  let verifyingApplicable = $state<boolean>(false);
   let lastDecisionKey = $state<string>('');
   let lastCardTabKey = $state<string>('');
   let actionFeedback = $state<string | null>(null);
@@ -194,24 +193,18 @@
     ),
   );
   const failureBadge = $derived(card ? getCardFailureBadge(card, { nowMs: clockStore.nowMs }) : null);
-  const decisionOptions = $derived(card ? getBoardDecisionOptions(card) : []);
-  const activeDecision = $derived(resolveBoardDecisionOption(decisionOptions, selectedDecisionId));
+  const applicabilityBadge = $derived(card ? getCardApplicabilityBadge(card) : null);
+  const isObsoleteParked = $derived(card ? isObsoleteParkedCard(card) : false);
+  const replanAllowed = $derived(card ? canReplanCard(card) : false);
   const isPlanStage = $derived(card ? isPlanStageStatus(card.status) : false);
   const isReviewStage = $derived(String(card?.status ?? '').toLowerCase() === 'review');
+  const isApprovedToShipStage = $derived(
+    String(card?.status ?? '').toLowerCase() === 'approved_to_ship',
+  );
   const isIdeasStage = $derived(String(card?.status ?? '').toLowerCase() === 'ideas');
   const isParkedStage = $derived(String(card?.status ?? '').toLowerCase() === 'parked');
   const isShippedStage = $derived(
     ['done', 'shipped'].includes(String(card?.status ?? '').toLowerCase()),
-  );
-  const canRequestChanges = $derived(isReviewStage || isPlanStage);
-  const showSkipReplanControl = $derived(
-    Boolean(card && canRequestChanges && revisionKind === 'adjust' && !isPlanStage),
-  );
-  const canSubmitRevision = $derived(
-    canRequestChanges && decisionNote.trim().length > 0 && !submittingDecision,
-  );
-  const canSubmitPrimary = $derived(
-    Boolean(card && activeDecision && canSubmitBoardDecision(activeDecision, decisionNote) && !submittingDecision),
   );
 
   const activeReasoningPreview = $derived(
@@ -255,7 +248,12 @@
 
   function setTab(next: BoardInspectorTab): void {
     internalTab = next;
+    appStore.setRememberedBoardTab(next);
     onTabChange?.(next);
+  }
+
+  export function openActionModal(kind: BoardActionModalKind): void {
+    activeModalKind = kind;
   }
 
   function findEvidencePackForDiffArtifact(
@@ -418,7 +416,8 @@
     const tabKey = `${card.id}`;
     if (tabKey !== untrack(() => lastCardTabKey)) {
       lastCardTabKey = tabKey;
-      if (!activeTabProp) {
+      // Preserve Principal's remembered sub-tab across cards; only pick default if none remembered.
+      if (!activeTabProp && !untrack(() => appStore.rememberedBoardTab)) {
         internalTab = defaultInspectorTabForCard(card);
       }
       actionFeedback = null;
@@ -427,10 +426,7 @@
     const nextKey = `${card.id}:${card.status}:${card.plan_approved}:${card.needs_plan_approval}`;
     if (nextKey !== untrack(() => lastDecisionKey)) {
       lastDecisionKey = nextKey;
-      const opts = getBoardDecisionOptions(card);
-      selectedDecisionId = opts[0]?.id ?? 'ship';
-      decisionNote = '';
-      skipReplan = false;
+      void getBoardDecisionOptions(card);
       mergeError = null;
     }
 
@@ -573,44 +569,123 @@
         actionFeedback = 'Promoted to backlog.';
       } else if (isParkedStage) {
         await appStore.resumeCard(card.id);
-        actionFeedback = 'Card resumed.';
+        actionFeedback = isObsoleteParked ? 'Obsolete card restored.' : 'Card resumed.';
       }
-      decisionNote = '';
     } finally {
       submittingDecision = false;
     }
   }
 
-  async function executeRequestChanges(): Promise<void> {
-    if (!card || !canSubmitRevision) return;
+  async function executeVerifyApplicable(): Promise<void> {
+    if (!card || verifyingApplicable) return;
+    verifyingApplicable = true;
+    try {
+      await appStore.verifyCardApplicable(card.id);
+      actionFeedback = 'Applicability verified against HEAD.';
+    } finally {
+      verifyingApplicable = false;
+    }
+  }
+
+  async function handleModalReplan(mode: 'fresh' | 'extend', note: string): Promise<void> {
+    if (!card || submittingDecision) return;
     submittingDecision = true;
     try {
-      const ok = await appStore.requestCardChanges(card.id, {
-        kind: revisionKind,
-        feedback: decisionNote.trim(),
-        skip_replan: showSkipReplanControl ? skipReplan : false,
-      });
+      const ok = await appStore.replanCard(card.id, mode, note || undefined);
       if (ok) {
-        actionFeedback = `Revision (${revisionKind}) requested.`;
-        decisionNote = '';
-        skipReplan = false;
+        activeModalKind = null;
+        actionFeedback =
+          mode === 'extend' ? 'Extend replan queued on branch.' : 'Fresh replan queued from main.';
       }
     } finally {
       submittingDecision = false;
     }
   }
 
-  async function executePark(): Promise<void> {
+  async function handleModalPark(
+    reason: 'someday' | 'blocked' | 'paused-in-review' | 'obsolete',
+    note: string,
+  ): Promise<void> {
+    if (!card || submittingDecision) return;
+    submittingDecision = true;
+    try {
+      await appStore.parkCard(card.id, reason, note || undefined);
+      activeModalKind = null;
+      actionFeedback = `Card parked (${reason}).`;
+    } finally {
+      submittingDecision = false;
+    }
+  }
+
+  async function handleModalShip(_note: string): Promise<void> {
+    if (!card || submittingDecision) return;
+    submittingDecision = true;
+    try {
+      await appStore.shipCard(card.id);
+      activeModalKind = null;
+      actionFeedback = 'Ship approved — merge queued.';
+    } finally {
+      submittingDecision = false;
+    }
+  }
+
+  async function handleModalDeny(note: string): Promise<void> {
     if (!card || submittingDecision) return;
     submittingDecision = true;
     try {
       const reason = isReviewStage ? 'paused-in-review' : isIdeasStage ? 'someday' : 'blocked';
-      await appStore.parkCard(card.id, reason, decisionNote.trim() || undefined);
-      actionFeedback = `Card parked (${reason}).`;
-      decisionNote = '';
+      await appStore.parkCard(card.id, reason, note || undefined);
+      activeModalKind = null;
+      actionFeedback = `Card dismissed (${reason}).`;
     } finally {
       submittingDecision = false;
     }
+  }
+
+  async function handleModalMerge(
+    targetId: string,
+    sourceId: string,
+    swap: boolean,
+  ): Promise<void> {
+    if (submittingDecision) return;
+    submittingDecision = true;
+    try {
+      const res = await appStore.mergeCard(targetId, sourceId, swap);
+      if (res.ok) {
+        activeModalKind = null;
+        actionFeedback = 'Cards merged cleanly.';
+      }
+    } finally {
+      submittingDecision = false;
+    }
+  }
+
+  async function handleModalEdit(payload: {
+    title: string;
+    description: string;
+    repo_path: string | null;
+    priority: number;
+    risk_level: BoardRiskLevel;
+  }): Promise<void> {
+    if (!card || submittingDecision) return;
+    submittingDecision = true;
+    try {
+      await appStore.patchCard(card.id, payload);
+      activeModalKind = null;
+      actionFeedback = 'Card updated.';
+    } finally {
+      submittingDecision = false;
+    }
+  }
+
+  function applicabilityBadgeClasses(tone: 'emerald' | 'amber' | 'rose'): string {
+    if (tone === 'emerald') {
+      return 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200';
+    }
+    if (tone === 'amber') {
+      return 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-200';
+    }
+    return 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-200';
   }
 
   function statusPillClasses(status: string): string {
@@ -661,13 +736,6 @@
       return 'border-amber-500/45 bg-amber-500/10 text-amber-800 dark:text-amber-200';
     }
     return 'border-rose-500/45 bg-rose-500/10 text-rose-800 dark:text-rose-200';
-  }
-
-  function decisionToneClass(tone: BoardDecisionTone): string {
-    if (tone === 'emerald') return 'bg-emerald-600 text-white hover:bg-emerald-500';
-    if (tone === 'amber') return 'bg-amber-600 text-white hover:bg-amber-500';
-    if (tone === 'sky') return 'bg-sky-600 text-white hover:bg-sky-500';
-    return 'bg-slate-700 text-white hover:bg-slate-600';
   }
 </script>
 
@@ -802,6 +870,45 @@
     <div class="thin-scroll min-h-0 flex-1 overflow-y-auto p-3">
       {#if currentTab === 'overview'}
         <div class="space-y-3">
+          {#if applicabilityBadge}
+            <div
+              data-testid="board-applicability-banner"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs {applicabilityBadgeClasses(applicabilityBadge.tone)}"
+            >
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex flex-wrap items-center gap-1.5 font-semibold">
+                  <span>Applicability: {applicabilityBadge.label}</span>
+                  {#if applicabilityBadge.checkedAt}
+                    <span class="font-mono text-[10px] opacity-75">
+                      {fmtRelativeTime(applicabilityBadge.checkedAt, clockStore.nowMs)}
+                    </span>
+                  {/if}
+                </div>
+                {#if applicabilityBadge.summary}
+                  <p class="text-[11px] opacity-90">{applicabilityBadge.summary}</p>
+                {/if}
+                {#if applicabilityBadge.evidenceRefs.length > 0}
+                  <div class="flex flex-wrap gap-1 pt-0.5 font-mono text-[10px] opacity-80">
+                    {#each applicabilityBadge.evidenceRefs as ref (ref)}
+                      <span class="rounded bg-black/5 px-1 py-0.2 dark:bg-white/10">{ref}</span>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+              {#if isObsoleteParked}
+                <button
+                  type="button"
+                  data-testid="board-restore-obsolete-btn"
+                  disabled={submittingDecision}
+                  onclick={() => void executePrimaryApprove()}
+                  class="shrink-0 rounded-md border border-current/40 bg-white/80 px-2.5 py-1 text-[11px] font-semibold hover:bg-white dark:bg-slate-900/70"
+                >
+                  ↺ Restore
+                </button>
+              {/if}
+            </div>
+          {/if}
+
           {#if failureBadge}
             <div class="space-y-1.5 rounded-lg border p-3 text-xs {failureBannerClasses(failureBadge.tone)}">
               <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1597,112 +1704,131 @@
       {/if}
     </div>
 
-    <!-- Sticky Bottom Decision Bar (Lower = Interactive per §2.3) -->
+    <!-- Sticky Bottom Action Bar (Zero Flat Inputs — Clustered Modal Triggers!) -->
     {#if !isShippedStage}
       <div
         data-testid="board-decision-bar"
         class="shrink-0 border-t border-slate-200 bg-slate-50/90 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/85"
       >
-        <div class="flex flex-wrap items-center gap-1.5">
-          {#if canRequestChanges}
-            <select
-              aria-label="Revision kind"
-              bind:value={revisionKind}
-              class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <!-- Left Cluster: Edit (e), Verify (v), Merge (m) -->
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              data-action-btn="edit"
+              onclick={() => (activeModalKind = 'edit')}
+              class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
-              <option value="adjust">adjust</option>
-              <option value="extend">extend</option>
-              <option value="replan">replan</option>
-            </select>
-          {/if}
+              Edit (e)
+            </button>
+            <button
+              type="button"
+              data-action-btn="verify"
+              disabled={verifyingApplicable}
+              onclick={() => void executeVerifyApplicable()}
+              class="rounded-md border border-sky-500/50 bg-sky-500/15 px-2.5 py-1 text-xs font-semibold text-sky-700 hover:bg-sky-500/25 disabled:opacity-45 dark:text-sky-200"
+            >
+              {verifyingApplicable ? 'Verifying…' : 'Verify (v)'}
+            </button>
+            <button
+              type="button"
+              data-action-btn="merge"
+              onclick={() => (activeModalKind = 'merge')}
+              class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              Merge (m)
+            </button>
+          </div>
 
-          <input
-            type="text"
-            aria-label="Decision note"
-            bind:value={decisionNote}
-            placeholder={canRequestChanges
-              ? 'Optional revision note (adjust / extend / replan)…'
-              : 'Optional note…'}
-            class="min-w-[140px] flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder-slate-500"
-          />
+          <!-- Right Cluster: Park (p), Replan (r), Primary Approve/Ship/Restore (a) -->
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#if !isParkedStage}
+              <button
+                type="button"
+                data-action-btn="park"
+                disabled={submittingDecision}
+                onclick={() => (activeModalKind = 'park')}
+                class="rounded-md border border-amber-500/55 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-800 hover:bg-amber-500/25 disabled:opacity-45 dark:text-amber-200"
+              >
+                Park (p)
+              </button>
+            {/if}
 
-          {#if !isParkedStage}
-            <button
-              type="button"
-              disabled={submittingDecision}
-              onclick={() => void executePark()}
-              class="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              Park
-            </button>
-          {/if}
+            {#if replanAllowed}
+              <button
+                type="button"
+                data-action-btn="replan"
+                disabled={submittingDecision}
+                onclick={() => (activeModalKind = 'replan')}
+                class="rounded-md border border-rose-500/55 bg-rose-500/15 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-500/25 disabled:opacity-45 dark:text-rose-200"
+              >
+                Replan (r)
+              </button>
+            {/if}
 
-          {#if canRequestChanges}
-            <button
-              type="button"
-              disabled={!canSubmitRevision}
-              onclick={() => void executeRequestChanges()}
-              class="rounded-md border border-amber-500/60 bg-amber-600/90 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              Request Changes
-            </button>
-          {/if}
-
-          {#if isReviewStage}
-            <button
-              type="button"
-              disabled={submittingDecision}
-              onclick={() => void executePrimaryApprove()}
-              class="rounded-md bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-45"
-            >
-              Approve &amp; Ship (a)
-            </button>
-          {:else if isPlanStage}
-            <button
-              type="button"
-              disabled={submittingDecision}
-              onclick={() => void executePrimaryApprove()}
-              class="rounded-md bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-45"
-            >
-              Approve Plan (a)
-            </button>
-          {:else if isIdeasStage}
-            <button
-              type="button"
-              disabled={submittingDecision}
-              onclick={() => void executePrimaryApprove()}
-              class="rounded-md bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-45"
-            >
-              Promote
-            </button>
-          {:else if isParkedStage}
-            <button
-              type="button"
-              disabled={submittingDecision}
-              onclick={() => void executePrimaryApprove()}
-              class="rounded-md bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-45"
-            >
-              Resume
-            </button>
-          {:else if activeDecision}
-            <button
-              type="button"
-              disabled={!canSubmitPrimary}
-              onclick={() => void executePark()}
-              class="rounded-md px-3 py-1 text-xs font-semibold transition disabled:opacity-45 {decisionToneClass(activeDecision.tone)}"
-            >
-              {activeDecision.submitLabel}
-            </button>
-          {/if}
+            {#if isReviewStage}
+              <button
+                type="button"
+                data-action-btn="ship"
+                disabled={submittingDecision}
+                onclick={() => (activeModalKind = 'ship')}
+                class="rounded-md bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-45"
+              >
+                ✓ Ship (a)
+              </button>
+            {:else if isPlanStage}
+              <button
+                type="button"
+                data-action-btn="approve-plan"
+                disabled={submittingDecision}
+                onclick={() => void executePrimaryApprove()}
+                class="rounded-md bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-45"
+              >
+                ✓ Approve Plan (a)
+              </button>
+            {:else if isIdeasStage}
+              <button
+                type="button"
+                data-action-btn="promote"
+                disabled={submittingDecision}
+                onclick={() => void executePrimaryApprove()}
+                class="rounded-md bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-45"
+              >
+                Promote (a)
+              </button>
+            {:else if isParkedStage}
+              <button
+                type="button"
+                data-action-btn="resume"
+                disabled={submittingDecision}
+                onclick={() => void executePrimaryApprove()}
+                class="rounded-md bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-45"
+              >
+                {isObsoleteParked ? '↺ Restore (a)' : 'Resume (a)'}
+              </button>
+            {:else if isApprovedToShipStage}
+              <span class="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-200">
+                Queued to Ship
+              </span>
+            {/if}
+          </div>
         </div>
-
-        {#if showSkipReplanControl}
-          <label class="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
-            <input type="checkbox" bind:checked={skipReplan} class="accent-amber-500" />
-            <span>Skip replan (go straight to Build)</span>
-          </label>
-        {/if}
       </div>
     {/if}
+
+    <BoardActionModal
+      open={activeModalKind !== null}
+      kind={activeModalKind}
+      {card}
+      {allCards}
+      busy={submittingDecision}
+      onClose={() => (activeModalKind = null)}
+      onConfirmReplan={handleModalReplan}
+      onConfirmPark={handleModalPark}
+      onConfirmShip={handleModalShip}
+      onConfirmDeny={handleModalDeny}
+      onConfirmMerge={handleModalMerge}
+      onConfirmEdit={handleModalEdit}
+    />
   {/if}
 </div>

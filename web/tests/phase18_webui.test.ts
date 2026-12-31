@@ -137,8 +137,8 @@ class FakeVisibilityDoc implements VisibilityDocumentLike {
 }
 
 describe('Phase 18/21 routing, legacy deletions & SSE topics', () => {
-  test('ROUTE_VIEWS has 4 primary views and redirects #/activity & #/attention to chat', () => {
-    expect(ROUTE_VIEWS).toEqual(['chat', 'board', 'pim', 'sessions']);
+  test('ROUTE_VIEWS has 5 M22 spatial rows and redirects #/activity & #/attention to chat', () => {
+    expect(ROUTE_VIEWS).toEqual(['sessions', 'chat', 'board', 'pim', 'host']);
     expect((ROUTE_VIEWS as readonly string[]).includes('activity')).toBe(false);
     expect((ROUTE_VIEWS as readonly string[]).includes('attention')).toBe(false);
 

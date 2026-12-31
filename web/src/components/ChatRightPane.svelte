@@ -251,13 +251,18 @@
     });
   }
 
-  async function handleDedupApprove(item: AttentionItem, sourceId: string, targetId: string): Promise<void> {
+  async function handleDedupApprove(
+    item: AttentionItem,
+    sourceId: string,
+    targetId: string,
+    swap = false,
+  ): Promise<void> {
     dedupBusyIds = { ...dedupBusyIds, [item.id]: true };
     const nextErrs = { ...dedupErrors };
     delete nextErrs[item.id];
     dedupErrors = nextErrs;
     try {
-      const res = await appStore.approveDedupMerge(item.id, targetId, sourceId);
+      const res = await appStore.approveDedupMerge(item.id, targetId, sourceId, swap);
       if (!res.ok) {
         dedupErrors = { ...dedupErrors, [item.id]: res.error || 'Merge failed.' };
       }
@@ -625,7 +630,13 @@
                       targetCard={boardCardsById.get(dedup.target_id) ?? null}
                       busy={Boolean(dedupBusyIds[item.id])}
                       errorMessage={dedupErrors[item.id] ?? null}
-                      onApproveMerge={() => void handleDedupApprove(item, dedup.source_id, dedup.target_id)}
+                      onApproveMerge={(opts) =>
+                        void handleDedupApprove(
+                          item,
+                          opts?.sourceId ?? dedup.source_id,
+                          opts?.targetId ?? dedup.target_id,
+                          Boolean(opts?.swap),
+                        )}
                       onDismiss={() => void appStore.cancelAsk(item.id)}
                     />
                   {:else}

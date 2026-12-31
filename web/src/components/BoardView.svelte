@@ -2,11 +2,14 @@
   import { untrack } from 'svelte';
   import {
     BOARD_INSPECTOR_TABS,
+    canReplanCard,
     formatCompactWip,
     formatStageRouteSummary,
+    getCardApplicabilityBadge,
     getCardFailureBadge,
     getCardWaitBadge,
     groupCardsForPipeline,
+    isObsoleteParkedCard,
     resolveCardColumn,
     type BoardInspectorTab,
     type BoardPipelineGroupKey,
@@ -28,6 +31,7 @@
     BoardPrivacyScope,
     BoardRiskLevel,
   } from '../lib/types';
+  import BoardActionModal, { type BoardActionModalKind } from './BoardActionModal.svelte';
   import BoardInspectorPane from './BoardInspectorPane.svelte';
   import Modal from './Modal.svelte';
 
@@ -84,6 +88,8 @@
   let selectedIdLocal = $state<string | null>(untrack(() => initialSelectedCardId));
   let reordering = $state<boolean>(false);
   let busyCardId = $state<string | null>(null);
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let boardModalKind = $state<BoardActionModalKind>(null);
   let pendingConfirm = $state<{
     cardId: string;
     action: 'ship' | 'park';
@@ -151,6 +157,7 @@
       isSelected: effectiveSelectedId === card.id,
       wait: cardWaitMap[card.id],
       fail: cardFailureMap[card.id],
+      applicability: getCardApplicabilityBadge(card),
     })),
   );
   const inFlightRows = $derived(
@@ -202,9 +209,20 @@
     collapsedGroups = next;
   }
 
+  function handleTabChange(next: BoardInspectorTab): void {
+    inspectorTab = next;
+    appStore.setRememberedBoardTab(next);
+  }
+
   function selectCard(card: BoardCard, tab?: BoardInspectorTab): void {
     selectedIdLocal = card.id;
-    inspectorTab = tab;
+    // Remember Principal's selected sub-tab across cards; only adopt caller tab if none remembered yet.
+    const remembered = appStore.rememberedBoardTab;
+    if (tab && !remembered) {
+      inspectorTab = tab;
+    } else if (remembered) {
+      inspectorTab = remembered;
+    }
     if (!initialCards) {
       void appStore.openBoardCard(card.id);
     }
@@ -342,6 +360,10 @@
   }
 
   function handleWindowKeydown(ev: KeyboardEvent): void {
+    // Only process Board single-key chords when Board row is active (or in standalone test renders)
+    if (appStore.hotkeysModalOpen || boardModalKind !== null) return;
+    if (typeof window !== 'undefined' && appStore.activeView !== 'board' && !initialCards) return;
+
     if (ev.key === 'Escape') {
       if (showNewCardModal) {
         showNewCardModal = false;
@@ -349,6 +371,10 @@
       }
       if (pendingConfirm) {
         pendingConfirm = null;
+        return;
+      }
+      if (searchQuery.trim().length > 0) {
+        searchQuery = '';
         return;
       }
       if (isFullscreen) {
@@ -361,54 +387,88 @@
       return;
     }
 
-    if (ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-      const key = ev.key.toLowerCase();
-      if (key === 'f' && subTab === 'queue' && selectedCard) {
-        ev.preventDefault();
-        setFullscreen(!isFullscreen);
-        return;
-      }
-      if (key === 's' && !wide) {
-        ev.preventDefault();
-        setHalfPane(activeHalfPane === 'left' ? 'right' : 'left');
-        return;
-      }
-      const tabIdx = ['1', '2', '3', '4', '5'].indexOf(key);
-      if (tabIdx >= 0 && subTab === 'queue') {
-        ev.preventDefault();
-        inspectorTab = BOARD_INSPECTOR_TABS[tabIdx].key;
-        return;
-      }
-    }
-
     if (isEditableElement(ev.target) || ev.altKey || ev.ctrlKey || ev.metaKey || subTab !== 'queue') {
       return;
     }
 
+    if (ev.key === '/') {
+      ev.preventDefault();
+      searchInputEl?.focus();
+      searchInputEl?.select();
+      return;
+    }
+
     const key = ev.key.toLowerCase();
-    if (key === 'w' || ev.key === 'ArrowUp') {
+    // Remembered sub-tabs 1..5
+    const tabIdx = ['1', '2', '3', '4', '5'].indexOf(ev.key);
+    if (tabIdx >= 0 && selectedCard) {
+      ev.preventDefault();
+      handleTabChange(BOARD_INSPECTOR_TABS[tabIdx].key);
+      return;
+    }
+
+    // Focus Halo vertical movement: ↑/↓ + w/s + j/k
+    if (key === 'w' || key === 'k' || ev.key === 'ArrowUp') {
       if (visibleOrder.length === 0) return;
       ev.preventDefault();
       const idx = visibleOrder.findIndex((c) => c.id === effectiveSelectedId);
       const next = visibleOrder[Math.max(0, (idx <= 0 ? 1 : idx) - 1)];
       if (next) selectCard(next);
-    } else if (key === 's' || ev.key === 'ArrowDown') {
+    } else if (key === 's' || key === 'j' || ev.key === 'ArrowDown') {
       if (visibleOrder.length === 0) return;
       ev.preventDefault();
       const idx = visibleOrder.findIndex((c) => c.id === effectiveSelectedId);
       const next = visibleOrder[Math.min(visibleOrder.length - 1, idx + 1)];
       if (next) selectCard(next);
-    } else if ((key === 'e' || ev.key === 'Enter') && selectedCard && !wide && activeHalfPane === 'left') {
+    } else if (key === 'v' && ev.shiftKey) {
+      ev.preventDefault();
+      void appStore.verifyAllCards();
+    } else if (key === 'v' && !ev.shiftKey && selectedCard) {
+      ev.preventDefault();
+      void appStore.verifyCardApplicable(selectedCard.id);
+    } else if (key === 'm' && !ev.shiftKey && selectedCard) {
+      ev.preventDefault();
+      boardModalKind = 'merge';
+    } else if (key === 'r' && !ev.shiftKey && selectedCard && canReplanCard(selectedCard)) {
+      ev.preventDefault();
+      boardModalKind = 'replan';
+    } else if (key === 'p' && !ev.shiftKey && selectedCard) {
+      ev.preventDefault();
+      if (selectedCard.status === 'parked') {
+        void runQuickResume(selectedCard.id);
+      } else {
+        boardModalKind = 'park';
+      }
+    } else if (key === 'x' && !ev.shiftKey && selectedCard) {
+      ev.preventDefault();
+      boardModalKind = 'deny';
+    } else if (key === 'd' && !ev.shiftKey && selectedCard) {
+      ev.preventDefault();
+      handleDiscussCard(selectedCard);
+    } else if (key === 'e' && !ev.shiftKey && selectedCard) {
+      ev.preventDefault();
+      if (!wide && activeHalfPane === 'left') {
+        setHalfPane('right');
+      } else {
+        boardModalKind = 'edit';
+      }
+    } else if (ev.key === 'Enter' && selectedCard && !wide && activeHalfPane === 'left') {
       ev.preventDefault();
       setHalfPane('right');
-    } else if (key === 'a' && selectedCard) {
+    } else if (key === 'a' && !ev.shiftKey && selectedCard) {
       const col = resolveCardColumn(selectedCard);
       if (col === 'needs_plan_approval') {
         ev.preventDefault();
         void runQuickApprovePlan(selectedCard.id);
       } else if (col === 'review') {
         ev.preventDefault();
-        requestConfirm(selectedCard.id, 'ship', selectedCard.status);
+        boardModalKind = 'ship';
+      } else if (col === 'ideas') {
+        ev.preventDefault();
+        void runQuickPromote(selectedCard.id);
+      } else if (col === 'parked') {
+        ev.preventDefault();
+        void runQuickResume(selectedCard.id);
       }
     }
   }
@@ -675,10 +735,11 @@
           <div class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-slate-200 px-2.5 py-2 dark:border-slate-800">
             <div class="relative min-w-[130px] flex-1">
               <input
+                bind:this={searchInputEl}
                 type="search"
                 aria-label="Search board cards"
                 bind:value={searchQuery}
-                placeholder="Filter WK- ID, title, summary…"
+                placeholder="Press / to search…"
                 class="w-full rounded-md border border-slate-300 bg-slate-50 py-1 pr-6 pl-2.5 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
               />
               {#if searchQuery}
@@ -739,6 +800,29 @@
 
             <button
               type="button"
+              data-testid="board-verify-all-btn"
+              disabled={appStore.boardVerifyAllBusy}
+              onclick={() => void appStore.verifyAllCards()}
+              title="Verify all backlog & ideas cards against HEAD (Shift+V)"
+              class="rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-200"
+            >
+              {appStore.boardVerifyAllBusy ? 'Verifying…' : '✓ Verify All'}
+            </button>
+
+            <button
+              type="button"
+              data-testid="board-dedup-merge-btn"
+              onclick={() => {
+                if (selectedCard) boardModalKind = 'merge';
+              }}
+              title="Open Target vs Source Merge Modal (m)"
+              class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              ⇄ Merge
+            </button>
+
+            <button
+              type="button"
               onclick={() => {
                 subTab = 'calibration';
                 void appStore.refreshCalibration();
@@ -783,10 +867,11 @@
                     Nothing waiting for your decision.
                   </div>
                 {:else}
-                  {#each needsYouRows as { card, isReview, isSelected, wait, fail } (card.id)}
+                  {#each needsYouRows as { card, isReview, isSelected, wait, fail, applicability } (card.id)}
                     <div
+                      data-focus-halo-item={isSelected ? 'true' : 'false'}
                       class="rounded-lg border px-3 py-2 transition {isSelected
-                        ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500/35 dark:bg-sky-500/15'
+                        ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
                         : wait?.severity === 'rose'
                           ? 'border-rose-500/55 bg-rose-50/50 dark:bg-rose-950/20'
                           : isReview
@@ -825,6 +910,18 @@
                             {#if card.revision_count > 0}
                               <span class="rounded bg-amber-500/15 px-1.5 py-0.2 text-[9px] font-semibold text-amber-800 dark:text-amber-200">
                                 rev {card.revision_count}
+                              </span>
+                            {/if}
+                            {#if applicability}
+                              <span
+                                data-applicability-badge={applicability.status}
+                                class="rounded border px-1.5 py-0.2 text-[9px] font-semibold {applicability.tone === 'emerald'
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200'
+                                  : applicability.tone === 'amber'
+                                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                                    : 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-200'}"
+                              >
+                                {applicability.label}
                               </span>
                             {/if}
                           </div>
@@ -1176,7 +1273,7 @@
                         onclick={() => void runQuickResume(card.id)}
                         class="shrink-0 rounded border border-sky-500/45 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-200"
                       >
-                        Resume
+                        {isObsoleteParkedCard(card) ? '↺ Restore' : 'Resume'}
                       </button>
                     </div>
                   {/each}
@@ -1211,7 +1308,7 @@
           {wide}
           fullscreen={isFullscreen}
           activeTab={inspectorTab}
-          onTabChange={(t) => (inspectorTab = t)}
+          onTabChange={handleTabChange}
           onToggleFullscreen={() => setFullscreen(!isFullscreen)}
           onBack={() => setHalfPane('left')}
           onDiscuss={handleDiscussCard}
@@ -1219,6 +1316,50 @@
       {/if}
     </div>
   {/if}
+
+  <BoardActionModal
+    open={boardModalKind !== null}
+    kind={boardModalKind}
+    card={selectedCard}
+    allCards={cards}
+    busy={busyCardId !== null}
+    onClose={() => (boardModalKind = null)}
+    onConfirmReplan={async (mode, note) => {
+      if (!selectedCard) return;
+      const ok = await appStore.replanCard(selectedCard.id, mode, note || undefined);
+      if (ok) boardModalKind = null;
+    }}
+    onConfirmPark={async (reason, note) => {
+      if (!selectedCard) return;
+      await appStore.parkCard(selectedCard.id, reason, note || undefined);
+      boardModalKind = null;
+    }}
+    onConfirmShip={async () => {
+      if (!selectedCard) return;
+      await appStore.shipCard(selectedCard.id);
+      boardModalKind = null;
+    }}
+    onConfirmDeny={async (note) => {
+      if (!selectedCard) return;
+      const reason: BoardParkReason =
+        selectedCard.status === 'review'
+          ? 'paused-in-review'
+          : selectedCard.status === 'ideas'
+            ? 'someday'
+            : 'blocked';
+      await appStore.parkCard(selectedCard.id, reason, note || undefined);
+      boardModalKind = null;
+    }}
+    onConfirmMerge={async (targetId, sourceId, swap) => {
+      const res = await appStore.mergeCard(targetId, sourceId, swap);
+      if (res.ok) boardModalKind = null;
+    }}
+    onConfirmEdit={async (payload) => {
+      if (!selectedCard) return;
+      await appStore.patchCard(selectedCard.id, payload);
+      boardModalKind = null;
+    }}
+  />
 
   <!-- New Card Modal (reusable Modal primitive) -->
   <Modal
