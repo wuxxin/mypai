@@ -637,7 +637,11 @@
                   type="button"
                   data-mpris-action="play_pause"
                   disabled={appStore.hostMediaBusy}
-                  onclick={() => void appStore.controlHostMedia('play_pause', music.player)}
+                  onclick={() =>
+                    void appStore.controlHostMedia(
+                      'play_pause',
+                      music.status !== 'stopped' ? music.player : undefined,
+                    )}
                   class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[10px] font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
                 >
                   {music.status === 'playing' ? '⏸ Pause' : '▶ Play'}
@@ -646,7 +650,11 @@
                   type="button"
                   data-mpris-action="next"
                   disabled={appStore.hostMediaBusy}
-                  onclick={() => void appStore.controlHostMedia('next', music.player)}
+                  onclick={() =>
+                    void appStore.controlHostMedia(
+                      'next',
+                      music.status !== 'stopped' ? music.player : undefined,
+                    )}
                   class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[10px] font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
                 >
                   ⏭ Next

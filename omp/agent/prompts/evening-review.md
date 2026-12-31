@@ -23,5 +23,6 @@ Pick **1–3 prompts** that best fit today's context (rotate across evenings so 
 ## Optional `(Bio)-Feedback` A2UI Check-In
 
 - If Mind/Mood or Body/Pain hasn't been logged yet today (or changed over the evening), offer to trigger a 1-tap `(Bio)-Feedback` A2UI check-in via `/bio` (or `#/bio` / `bun ~/.claude/LIFEOS/TOOLS/BioFeedback.ts checkin --source evening --review evening`) covering Mind (`-3..+3`, zero excluded) and Body (`0 Pain-Free` or localized `1 Mild`..`5 Excruciating`).
+- **Never ask Sleep Quality (`SC`) in an evening review.** `SC` is asked at the first contact of a day, when the Principal knows how they slept; in the evening that knowledge is gone. If a surface offers `mind_sc` anyway (the A2UI card includes it whenever `--review` is not forwarded), skip that dimension and log the rest — never infer a sleep rating from "no sleep" statements.
 - If the Principal shares ratings or body notes directly in chat, delegate Mind entries strictly to `State.ts log ... --source interview --review evening` and Body entries strictly to `BioFeedback.ts log-body`, acknowledging briefly without over-analyzing.
 - Keep the tone restorative and low-friction so the Principal can answer in one sentence or unwind into a deeper conversation at their own pace.

@@ -268,6 +268,7 @@ class AppStore {
   private refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private toastSeq = 0;
   private hashListener: (() => void) | null = null;
+  private dropdownFocusListener: ((ev: Event) => void) | null = null;
   private visibilityListener: (() => void) | null = null;
 
   pushToast(message: string, tone: ToastItem['tone'] = 'info', durationMs = 4500): void {
@@ -312,14 +313,28 @@ class AppStore {
     if (parsed.view === 'chat') {
       this.chatUnreadCount = 0;
       const paneParam = parsed.params.get('pane');
+      const focusParam = parsed.params.get('focus');
       if (paneParam === 'inbox' || paneParam === 'media' || paneParam === 'decisions') {
         this.chatRightOpen = true;
         this.chatRightTab = paneParam;
       }
-      if (parsed.params.get('voice') === '1') {
+      if (focusParam === 'inbox' || focusParam === 'approvals') {
+        this.chatRightOpen = true;
+        this.chatRightTab = 'inbox';
+        this.focusChatInboxBox('approvals');
+      } else if (focusParam === 'questions') {
+        this.chatRightOpen = true;
+        this.chatRightTab = 'inbox';
+        this.focusChatInboxBox('questions');
+      } else if (focusParam === 'notices') {
+        this.chatRightOpen = true;
+        this.chatRightTab = 'inbox';
+        this.focusChatInboxBox('notices');
+      }
+      if (parsed.params.get('voice') === '1' || parsed.params.get('audio') === 'live') {
         this.chatAudioDockOpen = true;
       }
-      if (parsed.params.get('wish') === '1') {
+      if (parsed.params.get('wish') === '1' || parsed.params.get('modal') === 'wish') {
         this.chatWishModalOpen = true;
       }
     } else if (parsed.view === 'pim') {
@@ -394,6 +409,29 @@ class AppStore {
         }
         this.hashListener = () => this.syncRouteFromLocation();
         window.addEventListener('hashchange', this.hashListener);
+        this.dropdownFocusListener = (ev: Event) => {
+          const target = String((ev as CustomEvent<{ target?: string }>).detail?.target ?? '').toLowerCase();
+          if (target === 'inbox' || target === 'approvals') {
+            this.chatRightOpen = true;
+            this.chatRightTab = 'inbox';
+            this.focusChatInboxBox('approvals');
+          } else if (target === 'questions') {
+            this.chatRightOpen = true;
+            this.chatRightTab = 'inbox';
+            this.focusChatInboxBox('questions');
+          } else if (target === 'notices') {
+            this.chatRightOpen = true;
+            this.chatRightTab = 'inbox';
+            this.focusChatInboxBox('notices');
+          } else if (target === 'wish') {
+            this.chatWishModalOpen = true;
+          } else if (target === 'voice' || target === 'voice_live') {
+            this.chatAudioDockOpen = true;
+          } else {
+            this.chatComposerFocusSeq += 1;
+          }
+        };
+        window.addEventListener('mypai:dropdown-focus', this.dropdownFocusListener);
         this.visibilityListener = () => {
           if (document.visibilityState === 'visible') {
             this.sseHandle?.ensureConnected();
@@ -436,6 +474,10 @@ class AppStore {
     if (typeof window !== 'undefined' && this.hashListener) {
       window.removeEventListener('hashchange', this.hashListener);
       this.hashListener = null;
+    }
+    if (typeof window !== 'undefined' && this.dropdownFocusListener) {
+      window.removeEventListener('mypai:dropdown-focus', this.dropdownFocusListener);
+      this.dropdownFocusListener = null;
     }
     if (typeof document !== 'undefined' && this.visibilityListener) {
       document.removeEventListener('visibilitychange', this.visibilityListener);

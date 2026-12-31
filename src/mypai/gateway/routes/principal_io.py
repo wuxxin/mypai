@@ -1157,6 +1157,8 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             locked=body.locked,
             dnd=body.dnd,
             connected=body.connected,
+            desktop_music=body.desktop_music,
+            mic_recording=body.mic_recording,
         )
         snap = ctx.presence.snapshot()
         snap["returned_from_afk"] = returned

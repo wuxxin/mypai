@@ -199,12 +199,9 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
                 headers={"Cache-Control": "no-store"},
             )
 
-        # Deterministic 0-LLM execution for known leading `/` commands
-        if (
-            body.mode == "prompt"
-            and not body.inform_id
-            and match_slash_command(body.text) is not None
-        ):
+        # Deterministic 0-LLM execution for known leading `/` commands across all dispatch modes
+        # (WebUI/Console composers default to mode='steer', which must still execute slash commands).
+        if not body.inform_id and match_slash_command(body.text) is not None:
             norm_src = normalize_source_channel(body.source_channel)
             surface = "ui" if force_source_channel in ("webui", "gnome-webview") else "tty"
             staged_atts: list[StagedAttachment] = []

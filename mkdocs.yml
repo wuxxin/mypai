@@ -49,6 +49,7 @@ nav:
       - Milestone Design Playbook: milestone-playbook.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
+      - "Milestone 22–24 Target Architecture": milestone22-target-architecture.md
   - NotebookLM Packs:
       - Intro Pack (Round 2):
           - Pack Guide: notebooklm/README.md

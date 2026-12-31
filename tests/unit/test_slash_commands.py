@@ -611,13 +611,28 @@ async def test_all_slash_commands_parity_across_signal_ui_and_v1(
         )
         return "\n".join(ch.sent)
 
-    # 1. /help & /help mode
+    # 1. /help & /help mode (including WebUI default mode='steer' & 'follow_up')
     res_help_ui = _post_ui("/help")
     assert res_help_ui["ok"] is True
     assert res_help_ui["kind"] == "slash_command"
     assert res_help_ui["slash_command"]["command"] == "/help"
     assert res_help_ui["meta"]["kind"] == "slash_command"
     assert "/steer" in res_help_ui["reply"]
+
+    for dispatch_mode in ("steer", "follow_up"):
+        r_mode = client.post(
+            "/ui/chat/turns",
+            json={"text": "/status", "mode": dispatch_mode},
+            headers=ui_hdrs,
+        )
+        assert r_mode.status_code == 200, r_mode.text
+        mode_payload = r_mode.json()
+        assert mode_payload["kind"] == "slash_command"
+        assert mode_payload["slash_command"]["command"] == "/status"
+        assert "`idle`" in mode_payload["reply"]
+    assert chat.handle_turn_calls == []
+    assert chat.steers == []
+    assert chat.follow_ups == []
 
     res_help_v1 = _post_v1("/help mode")
     assert res_help_v1["ok"] is True

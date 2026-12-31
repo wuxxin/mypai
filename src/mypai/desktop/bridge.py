@@ -144,6 +144,27 @@ _MPRIS_ACTION_TO_PLAYERCTL: dict[str, str] = {
     "next": "next",
     "previous": "previous",
 }
+_MPRIS_BROWSER_PLAYERS: frozenset[str] = frozenset(
+    {
+        "firefox",
+        "librewolf",
+        "chromium",
+        "chrome",
+        "google-chrome",
+        "brave",
+        "vivaldi",
+        "opera",
+        "edge",
+        "waterfox",
+        "floorp",
+        "zen",
+        "plasma-browser-integration",
+    }
+)
+_MPRIS_MATCH_RULES: tuple[str, ...] = (
+    f"type='signal',interface='{DBUS_INTERFACE}',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
+    f"type='signal',interface='{PROPERTIES_INTERFACE}',member='PropertiesChanged',path='{MPRIS_OBJECT_PATH}',arg0='{MPRIS_PLAYER_INTERFACE}'",
+)
 _SAFE_PLAYER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES = 50 * 1024 * 1024
 _SAFE_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
@@ -849,6 +870,10 @@ class DesktopBridgeService:
         self._open_dialog_tasks: dict[str, asyncio.Task[None]] = {}
         self._startup_sync_task: asyncio.Task[None] | None = None
         self._presence_refresh_task: asyncio.Task[None] | None = None
+        self._mpris_refresh_task: asyncio.Task[None] | None = None
+        self._mpris_matches: list[str] = []
+        self._mpris_handler_attached: bool = False
+        self._mpris_signals_subscribed: bool = False
         self._bg_presence_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -1151,16 +1176,126 @@ class DesktopBridgeService:
                     match_adder=match_adder,
                     match_remover=match_remover,
                 )
+        if dbus_bus is not None:
+            with contextlib.suppress(Exception):
+                await self._start_mpris_monitor(
+                    bus=dbus_bus,
+                    match_adder=match_adder,
+                    match_remover=match_remover,
+                )
+        with contextlib.suppress(Exception):
+            await self.get_media_status()
+            await self._push_presence()
+            self._dbus_exporter.emit_if_changed()
         if self._last_pushed is None:
             self._startup_sync_task = asyncio.create_task(
                 self._retry_initial_presence_push(),
                 name="desktop-bridge-initial-presence-sync",
             )
-        if self._presence_refresh_interval_seconds > 0:
+        # Only fall back to periodic MPRIS polling when D-Bus MPRIS signal subscription is unavailable.
+        if not self._mpris_signals_subscribed and self._presence_refresh_interval_seconds > 0:
             self._presence_refresh_task = asyncio.create_task(
                 self._periodic_presence_refresh_loop(),
                 name="desktop-bridge-presence-refresh",
             )
+
+    async def _start_mpris_monitor(
+        self,
+        *,
+        bus: Any,
+        match_adder: Callable[[str], Awaitable[bool]] | None = None,
+        match_remover: Callable[[str], Awaitable[None]] | None = None,
+    ) -> bool:
+        """Subscribe to MPRIS player lifecycle and playback/metadata D-Bus signals (zero polling)."""
+        if not hasattr(bus, "add_message_handler") or match_adder is None:
+            return False
+        added_all = True
+        for rule in _MPRIS_MATCH_RULES:
+            ok = await match_adder(rule)
+            if ok:
+                self._mpris_matches.append(rule)
+            else:
+                added_all = False
+        if added_all and self._mpris_matches:
+            bus.add_message_handler(self._handle_mpris_dbus_message)
+            self._mpris_handler_attached = True
+            self._mpris_signals_subscribed = True
+            return True
+        if match_remover is not None:
+            for rule in list(self._mpris_matches):
+                with contextlib.suppress(Exception):
+                    await match_remover(rule)
+        self._mpris_matches.clear()
+        self._mpris_signals_subscribed = False
+        return False
+
+    async def _stop_mpris_monitor(self) -> None:
+        if self._mpris_refresh_task is not None:
+            self._mpris_refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._mpris_refresh_task
+            self._mpris_refresh_task = None
+        dbus_bus = getattr(self._dbus, "bus", None)
+        if (
+            self._mpris_handler_attached
+            and dbus_bus is not None
+            and hasattr(dbus_bus, "remove_message_handler")
+        ):
+            with contextlib.suppress(Exception):
+                dbus_bus.remove_message_handler(self._handle_mpris_dbus_message)
+        self._mpris_handler_attached = False
+        remove_match = getattr(self._dbus, "remove_match", None)
+        if callable(remove_match):
+            for rule in list(self._mpris_matches):
+                with contextlib.suppress(Exception):
+                    await remove_match(rule)
+        self._mpris_matches.clear()
+        self._mpris_signals_subscribed = False
+
+    def _schedule_mpris_refresh(self, delay_s: float = 0.1) -> None:
+        if self._mpris_refresh_task is not None and not self._mpris_refresh_task.done():
+            return
+
+        async def _run() -> None:
+            try:
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                await self.get_media_status()
+                await self._push_presence()
+                self._dbus_exporter.emit_if_changed()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("Event-driven MPRIS refresh failed", exc_info=True)
+
+        self._mpris_refresh_task = asyncio.create_task(_run(), name="desktop-bridge-mpris-refresh")
+
+    def _handle_mpris_dbus_message(self, msg: Any) -> bool | None:
+        try:
+            from dbus_fast import MessageType
+
+            if getattr(msg, "message_type", None) != MessageType.SIGNAL:
+                return None
+            iface = str(getattr(msg, "interface", "") or "")
+            member = str(getattr(msg, "member", "") or "")
+            path = str(getattr(msg, "path", "") or "")
+            body = getattr(msg, "body", None) or []
+
+            if iface == DBUS_INTERFACE and member == "NameOwnerChanged":
+                if body and str(body[0]).startswith(MPRIS_BUS_PREFIX):
+                    self._schedule_mpris_refresh()
+                return None
+            if (
+                iface == PROPERTIES_INTERFACE
+                and member == "PropertiesChanged"
+                and path == MPRIS_OBJECT_PATH
+                and body
+                and str(body[0]) == MPRIS_PLAYER_INTERFACE
+            ):
+                self._schedule_mpris_refresh()
+        except Exception:
+            log.debug("Failed to process MPRIS D-Bus signal", exc_info=True)
+        return None
 
     async def _periodic_presence_refresh_loop(self) -> None:
         """Periodically refresh MPRIS music state and push desktop presence deltas to Gateway."""
@@ -1204,6 +1339,7 @@ class DesktopBridgeService:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._presence_refresh_task
             self._presence_refresh_task = None
+        await self._stop_mpris_monitor()
         for task in list(self._bg_presence_tasks):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -1423,12 +1559,19 @@ class DesktopBridgeService:
                 short = str(info.get("player") or "").lower()
                 if target in (bus_name.lower(), short):
                     return bus_name, info
-            return None
+            # If the previously-shown player closed (e.g. a closed browser tab), fall through
+            # to pick the best active media player instead of failing with no_player.
         priority = {"playing": 0, "paused": 1, "stopped": 2}
-        return min(
-            entries,
-            key=lambda item: priority.get(str(item[1].get("status") or "stopped"), 2),
-        )
+
+        def _rank(item: tuple[str, dict[str, Any]]) -> tuple[int, int, int, str]:
+            info = item[1]
+            status_rank = priority.get(str(info.get("status") or "stopped"), 2)
+            short = str(info.get("player") or "").strip().lower()
+            is_browser = 1 if short in _MPRIS_BROWSER_PLAYERS else 0
+            has_no_title = 0 if str(info.get("title") or "").strip() else 1
+            return (status_rank, is_browser, has_no_title, short)
+
+        return min(entries, key=_rank)
 
     async def get_media_status(self, *, player: str | None = None) -> dict[str, Any]:
         """Return ``{status, player, title, artist}`` cleanly even when no MPRIS player runs."""

@@ -1679,34 +1679,10 @@ class GSConnectMonitor:
                 changed = True
             telephony_handled = True
 
-        # GSConnect muteCall action is enabled while a phone call is ringing and disabled/removed
-        # once the call is answered, missed, or its notification clears.
-        if not telephony_handled:
-            cur_st, _ = self._telephony_by_path.get(path, ("idle", None))
-            if "muteCall" in enabled_map:
-                mute_enabled = bool(_unwrap_variant(enabled_map["muteCall"]))
-                if mute_enabled and cur_st == "idle" and bool(dev.get("connected")):
-                    self._telephony_by_path[path] = ("ringing", None)
-                    changed = True
-                elif not mute_enabled and cur_st == "ringing":
-                    self._telephony_by_path.pop(path, None)
-                    changed = True
-            elif "muteCall" in removals_list and cur_st == "ringing":
-                self._telephony_by_path.pop(path, None)
-                changed = True
-            elif "muteCall" in additions_map:
-                desc = _unwrap_variant(additions_map["muteCall"])
-                mute_enabled = (
-                    bool(_unwrap_variant(desc[0]))
-                    if isinstance(desc, (list, tuple)) and desc
-                    else False
-                )
-                if mute_enabled and cur_st == "idle" and bool(dev.get("connected")):
-                    self._telephony_by_path[path] = ("ringing", None)
-                    changed = True
-                elif not mute_enabled and cur_st == "ringing":
-                    self._telephony_by_path.pop(path, None)
-                    changed = True
+        # Note: GSConnect's telephony plugin enables the ``muteCall`` GAction permanently upon
+        # device connect (``service/plugin.js:connected()``) rather than toggling it per call.
+        # Never infer ``ringing`` from ``muteCall`` additions or enabled state.
+        _ = telephony_handled
 
         if changed:
             self._spawn_task(self._emit_if_changed(force=False))

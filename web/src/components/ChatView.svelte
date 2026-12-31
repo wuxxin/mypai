@@ -537,7 +537,17 @@
         return;
       }
       if (appStore.isDropdownSurface && !draft.trim()) {
-        // Notify host Quake WebView (if bridge listens on title/postMessage)
+        // Notify host Quake WebView via WebKitGTK messageHandler (and CustomEvent for tests)
+        const webkitHandlers = (
+          window as Window & {
+            webkit?: {
+              messageHandlers?: {
+                mypaiDropdown?: { postMessage: (payload: Record<string, string>) => void };
+              };
+            };
+          }
+        ).webkit?.messageHandlers;
+        webkitHandlers?.mypaiDropdown?.postMessage({ action: 'hide' });
         window.dispatchEvent(new CustomEvent('mypai:dropdown-retract'));
       }
       return;

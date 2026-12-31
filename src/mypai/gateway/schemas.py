@@ -393,6 +393,8 @@ class DesktopPresenceUpdateRequest(BaseModel):
     locked: bool = False
     dnd: bool = False
     connected: bool = True
+    desktop_music: dict[str, Any] | None = None
+    mic_recording: dict[str, Any] | None = None
 
 
 class MobilePresenceUpdateRequest(BaseModel):

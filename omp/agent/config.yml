@@ -278,9 +278,7 @@ contextPromotion:
 extendedContext: false
 python:
   kernelMode: session
-generate_image:
-  enabled: true
-speechgen:
+media:
   enabled: true
 defaultThinkingLevel: auto
 display:

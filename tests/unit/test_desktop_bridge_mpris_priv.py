@@ -688,3 +688,83 @@ async def test_desktop_bridge_client_new_methods_contract(tmp_path: Path) -> Non
     assert gets == ["/v1/media/status"]
     assert st == {"status": "playing", "player": "vlc", "title": "Song", "artist": "Band"}
     assert os.fspath(client.socket_path) == str(sock)
+
+
+def test_mpris_picker_prefers_dedicated_player_and_falls_back_on_closed_browser() -> None:
+    """Tauon/dedicated players beat paused browsers, and a closed preferred player falls back cleanly."""
+    entries = [
+        (
+            "org.mpris.MediaPlayer2.librewolf.instance123",
+            {"status": "paused", "player": "librewolf", "title": "Old Video", "artist": ""},
+        ),
+        (
+            "org.mpris.MediaPlayer2.tauon",
+            {"status": "paused", "player": "tauon", "title": "Track 1", "artist": "Artist"},
+        ),
+    ]
+    picked = DesktopBridgeService._pick_best_media_player(entries)
+    assert picked is not None
+    assert picked[1]["player"] == "tauon"
+
+    # Closed browser tab passed as preferred_player falls back to live Tauon instead of None
+    entries_only_tauon = [entries[1]]
+    fallback = DesktopBridgeService._pick_best_media_player(
+        entries_only_tauon, preferred_player="librewolf"
+    )
+    assert fallback is not None
+    assert fallback[1]["player"] == "tauon"
+
+    # Active Playing player always wins over Paused regardless of player type
+    entries_browser_playing = [
+        (
+            "org.mpris.MediaPlayer2.librewolf.instance123",
+            {"status": "playing", "player": "librewolf", "title": "Live Video", "artist": ""},
+        ),
+        entries[1],
+    ]
+    picked_playing = DesktopBridgeService._pick_best_media_player(entries_browser_playing)
+    assert picked_playing is not None
+    assert picked_playing[1]["player"] == "librewolf"
+
+
+def test_desktop_presence_request_preserves_music_and_mic_in_signature() -> None:
+    """DesktopPresenceUpdateRequest retains desktop_music/mic_recording and flips routing_signature."""
+    from mypai.gateway.config import PresenceConfig
+    from mypai.gateway.presence import PrincipalPresenceState
+    from mypai.gateway.schemas import DesktopPresenceUpdateRequest
+
+    req = DesktopPresenceUpdateRequest.model_validate(
+        {
+            "active": True,
+            "idle_ms": 0,
+            "locked": False,
+            "dnd": False,
+            "connected": True,
+            "desktop_music": {
+                "status": "playing",
+                "player": "tauon",
+                "title": "Nocturne",
+                "artist": "Chopin",
+            },
+            "mic_recording": {"active": True, "mode": "dictation"},
+        }
+    )
+    assert req.desktop_music is not None and req.desktop_music["player"] == "tauon"
+    assert req.mic_recording is not None and req.mic_recording["mode"] == "dictation"
+
+    state = PrincipalPresenceState(PresenceConfig())
+    before = state.routing_signature()
+    state.update_desktop_state(
+        active=req.active,
+        idle_ms=req.idle_ms,
+        locked=req.locked,
+        dnd=req.dnd,
+        connected=req.connected,
+        desktop_music=req.desktop_music,
+        mic_recording=req.mic_recording,
+    )
+    after = state.routing_signature()
+    assert after != before
+    assert after["desktop_music"]["player"] == "tauon"
+    assert after["desktop_music"]["status"] == "playing"
+    assert after["mic_recording"]["mode"] == "dictation"

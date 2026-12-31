@@ -1010,7 +1010,7 @@ async def test_gsconnect_monitor_event_driven_signals_and_bridge_push(tmp_path: 
     assert emitted[-1].call_state == "idle"
     assert emitted[-1].call_id is None
 
-    # 3. muteCall action enabled/disabled reflects ringing state cleanly
+    # 3. muteCall action is enabled permanently on GSConnect connect and MUST NOT trigger ringing
     bus.emit_signal(
         SimpleNamespace(
             message_type=MessageType.SIGNAL,
@@ -1021,8 +1021,8 @@ async def test_gsconnect_monitor_event_driven_signals_and_bridge_push(tmp_path: 
         )
     )
     await asyncio.sleep(0.02)
-    assert emitted[-1].phone_call_active is True
-    assert emitted[-1].call_state == "ringing"
+    assert emitted[-1].phone_call_active is False
+    assert emitted[-1].call_state == "idle"
 
     bus.emit_signal(
         SimpleNamespace(
@@ -1030,7 +1030,7 @@ async def test_gsconnect_monitor_event_driven_signals_and_bridge_push(tmp_path: 
             interface=GTK_ACTIONS_INTERFACE,
             member="Changed",
             path=path_phone,
-            body=[[], {"muteCall": False}, {}, {}],
+            body=[[], {}, {}, {"muteCall": (True, "", [])}],
         )
     )
     await asyncio.sleep(0.02)
@@ -1602,7 +1602,7 @@ async def test_gsconnect_in_call_cancel_disconnect_authoritative_idle_and_muteca
     assert monitor.snapshot.phone_call_active is False
     assert monitor.snapshot.call_state == "idle"
 
-    # 5. muteCall action removal & invalidated CallState property both clear stale call state
+    # 5. muteCall additions/enabled changes on connect must NEVER fabricate ringing state
     bus.emit_signal(
         SimpleNamespace(
             message_type=MessageType.SIGNAL,
@@ -1610,19 +1610,6 @@ async def test_gsconnect_in_call_cancel_disconnect_authoritative_idle_and_muteca
             member="Changed",
             path=path_phone,
             body=[[], {"muteCall": True}, {}, {}],
-        )
-    )
-    await asyncio.sleep(0.02)
-    assert monitor.snapshot.phone_call_active is True
-    assert monitor.snapshot.call_state == "ringing"
-
-    bus.emit_signal(
-        SimpleNamespace(
-            message_type=MessageType.SIGNAL,
-            interface=GTK_ACTIONS_INTERFACE,
-            member="Changed",
-            path=path_phone,
-            body=[["muteCall"], {}, {}, {}],
         )
     )
     await asyncio.sleep(0.02)

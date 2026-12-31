@@ -134,6 +134,8 @@ ROUTING_SIGNATURE_KEYS: tuple[str, ...] = (
     "call_state",
     "in_meeting",
     "device_name",
+    "desktop_music",
+    "mic_recording",
     "inform_target",
     "interactive_target",
 )

@@ -335,6 +335,12 @@ def build_app(
                     locked=bool(desktop_snap.get("locked", False)),
                     dnd=bool(desktop_snap.get("dnd", False)),
                     connected=bool(desktop_snap.get("connected", True)),
+                    desktop_music=desktop_snap.get("desktop_music")
+                    if isinstance(desktop_snap.get("desktop_music"), dict)
+                    else None,
+                    mic_recording=desktop_snap.get("mic_recording")
+                    if isinstance(desktop_snap.get("mic_recording"), dict)
+                    else None,
                 )
         except Exception:
             log.debug("Initial desktop-bridge presence pull skipped", exc_info=True)

@@ -22,4 +22,5 @@ Keep questions conversational and brief — never clinical, preachy, or overwhel
 ## Optional `(Bio)-Feedback` A2UI Check-In
 
 - If Mind (`SC`, `E`, `AU`, `SE`) or Body (`body-current.json`) is stale or unlogged today, mention cleanly that they can run `/bio` (or `#/bio` / `bun ~/.claude/LIFEOS/TOOLS/BioFeedback.ts checkin --source morning --review morning`) to pop open a 1-tap `(Bio)-Feedback` check-in card whenever they prefer tapping over typing.
+- **Sleep Quality (`SC`) is asked at the first contact of the day, once.** The morning brief is normally that contact: ask `SC` when it has no entry for today, and never again on a later contact the same day (see `evening-review.md`). A chat check-in started later as the day's first contact asks `SC` too — the rule follows "first contact", not the clock.
 - If the Principal replies with casual ratings or pain descriptions in chat, log Mind ratings strictly through `State.ts log ... --source interview --review morning` (signed `-3..+3`, zero excluded) and Body entries strictly through `BioFeedback.ts log-body` (`0 Pain-Free` or localized `1–5`), then confirm in one short line.
