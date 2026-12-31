@@ -610,64 +610,6 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         _ensure_board_publish("verify_all", {"checked": result.get("checked", 0)})
         return JSONResponse(result, headers=NO_STORE_HEADERS)
 
-    async def ui_verify_card_applicable(request: Request) -> Response:
-        _session, auth_err = await ctx.require_ui_mutation(request)
-        if auth_err is not None:
-            return auth_err
-        err = _require_board()
-        if err is not None:
-            return err
-        assert ctx.board is not None
-        card_id = str(request.path_params["card_id"])
-        try:
-            raw = await read_json_dict(request, allow_empty=True)
-            req = BoardVerifyApplicableRequest.model_validate(raw)
-        except (ValidationError, ValueError) as exc:
-            return JSONResponse(
-                {"ok": False, "error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS
-            )
-        try:
-            result = await ctx.board.verify_card_applicable(card_id, req, actor="principal")
-        except BoardError as exc:
-            return _board_error_response(exc)
-        await ctx.log_ui_mutation(
-            "board_verify_applicable",
-            f"verified applicability of board card {result['card'].get('id', card_id)} ({result['outcome']})",
-            {"card_id": result["card"].get("id", card_id), "outcome": result["outcome"]},
-        )
-        _ensure_board_publish(
-            "applicability_verified",
-            {"card_id": result["card"].get("id", card_id), "outcome": result["outcome"]},
-        )
-        return JSONResponse(result, headers=NO_STORE_HEADERS)
-
-    async def ui_verify_all_cards(request: Request) -> Response:
-        _session, auth_err = await ctx.require_ui_mutation(request)
-        if auth_err is not None:
-            return auth_err
-        err = _require_board()
-        if err is not None:
-            return err
-        assert ctx.board is not None
-        try:
-            raw = await read_json_dict(request, allow_empty=True)
-            req = BoardVerifyAllRequest.model_validate(raw)
-        except (ValidationError, ValueError) as exc:
-            return JSONResponse(
-                {"ok": False, "error": str(exc)}, status_code=422, headers=NO_STORE_HEADERS
-            )
-        try:
-            result = await ctx.board.verify_all_cards(req, actor="principal")
-        except BoardError as exc:
-            return _board_error_response(exc)
-        await ctx.log_ui_mutation(
-            "board_verify_all",
-            f"verified applicability of {result.get('checked', 0)} board card(s)",
-            {"checked": result.get("checked", 0), "counts": result.get("counts", {})},
-        )
-        _ensure_board_publish("verify_all", {"checked": result.get("checked", 0)})
-        return JSONResponse(result, headers=NO_STORE_HEADERS)
-
     async def get_card_plan(request: Request) -> JSONResponse:
         err = _require_board()
         if err is not None:
@@ -823,7 +765,6 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         Route("/v1/board/validity-calibration", validity_calibration, methods=["GET"]),
         Route("/v1/board/reorder", reorder_backlog, methods=["POST"]),
         Route("/v1/board/verify-all", verify_all_cards, methods=["POST"]),
-        Route("/ui/board/verify-all", ui_verify_all_cards, methods=["POST"]),
         Route("/v1/board/cards/{card_id}", get_card, methods=["GET"]),
         Route("/v1/board/cards/{card_id}", patch_card, methods=["PATCH"]),
         Route("/v1/board/cards/{card_id}", delete_card, methods=["DELETE"]),
@@ -843,11 +784,6 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         Route(
             "/v1/board/cards/{card_id}/verify-applicable",
             verify_card_applicable,
-            methods=["POST"],
-        ),
-        Route(
-            "/ui/board/cards/{card_id}/verify-applicable",
-            ui_verify_card_applicable,
             methods=["POST"],
         ),
         Route("/v1/board/cards/{card_id}/plan", get_card_plan, methods=["GET"]),

@@ -56,7 +56,7 @@ from mypai.desktop.voice_note import (
     format_voice_note_receipt,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 EXT_DIR = REPO_ROOT / "desktop" / "gnome-extension" / "mypai@mypai"
 SCHEMA_PATH = EXT_DIR / "schemas" / "org.gnome.shell.extensions.mypai.gschema.xml"
 

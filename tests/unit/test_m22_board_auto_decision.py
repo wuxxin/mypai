@@ -57,13 +57,14 @@ from mypai.gateway.decisions import (
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routes.board import build_board_routes
+from mypai.gateway.routes.ui import build_ui_routes
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.ui_auth import UiAuthManager
 from mypai.ids import short_handle
 from tests.unit.gateway_stubs import StubChatController
 from tests.unit.test_board import InMemoryBoardDb
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 PROMPTS_ROOT = REPO_ROOT / "omp" / "agent" / "prompts"
 
 
@@ -1101,7 +1102,7 @@ def test_board_http_routes_verify_applicable_verify_all_replan_and_merge_swap(
     )
     board, db, bus, cfg = _make_board(tmp_path, decision_engine=stub_engine)
     pres = PrincipalPresenceState(cfg.presence)
-    ui_auth = UiAuthManager(db=cast(Any, db), ui_password=cfg.ui_password)
+    ui_auth = UiAuthManager(db=None, ui_password=cfg.ui_password)
     ctx = GatewayContext(
         config=cfg,
         db=cast(Any, db),
@@ -1126,7 +1127,7 @@ def test_board_http_routes_verify_applicable_verify_all_replan_and_merge_swap(
         probe_external_overview=False,
         board=board,
     )
-    app = Starlette(routes=build_board_routes(ctx))
+    app = Starlette(routes=[*build_board_routes(ctx), *build_ui_routes(ctx)])
     client = TestClient(app)
 
     # Create two cards
@@ -1190,4 +1191,30 @@ def test_board_http_routes_verify_applicable_verify_all_replan_and_merge_swap(
     assert r_m.status_code == 200
     assert r_m.json()["swapped"] is True
     assert r_m.json()["card"]["id"] == c2_id
+
+    # P1-2: POST /ui/board/cards/{id}/merge with swap=True honors swap identically (keeps swapped target)
+    r3 = client.post(
+        "/v1/board/cards",
+        json={
+            "title": "Card Three (UI Swap)",
+            "description": "Will be kept when swapped",
+            "privacy_scope": "non_private",
+            "status": "ideas",
+            "repo_path": str(repo),
+        },
+    )
+    assert r3.status_code == 201
+    c3_id = r3.json()["card"]["id"]
+    raw_cookie, sess = asyncio.run(ui_auth.create_session(auth_method="password"))
+    client.cookies.set(ui_auth.cookie_name, raw_cookie)
+    r_ui_m = client.post(
+        f"/ui/board/cards/{c2_id}/merge",
+        json={"source_id": c3_id, "swap": True},
+        headers={"X-CSRF-Token": sess.csrf_token, "Origin": "http://testserver"},
+    )
+    assert r_ui_m.status_code == 200
+    assert r_ui_m.json()["swapped"] is True
+    assert r_ui_m.json()["card"]["id"] == c3_id
+    assert r_ui_m.json()["merged_source_id"] == c2_id
+    assert c3_id in db.cards and c2_id not in db.cards
     assert r_m.json()["merged_source_id"] == c1_id

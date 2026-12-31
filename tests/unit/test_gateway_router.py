@@ -224,8 +224,6 @@ def _make_router(
         signal_owner_uuid=OWNER,
         inbox_dir=tmp_path / "inbox",
         attachment_grace_seconds=0.06,
-        coalesce_window_seconds=0.05,
-        coalesce_max_seconds=0.14,
     )
     ch = _FakeChannel(blobs=blobs)
     approvals = _FakeApprovals()
@@ -604,8 +602,6 @@ async def test_m3_read_receipt_reaction_disambiguation_quoted_inform_and_command
         inbox_dir=tmp_path / "inbox",
         attachments_dir=tmp_path / "attachments",
         attachment_grace_seconds=0.05,
-        coalesce_window_seconds=0.02,
-        coalesce_max_seconds=0.06,
     )
     db = _InMemoryInformDb()
     ch = _FakeChannel()

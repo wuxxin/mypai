@@ -34,7 +34,7 @@ from mypai.gateway.telemetry import (
 from mypai.gateway.ui_auth import UiAuthManager
 from mypai.rpc.process import OmpRpcProcess
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_CID = "ba576d94-58e8-4dcf-83dd-808dcc700ddb"
 
 

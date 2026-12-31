@@ -886,17 +886,23 @@ def is_private_lifeos_path(path: Path | str | None) -> bool:
     parts_lower = [part.lower() for part in Path(raw).parts]
     if "agent-private" in parts_lower:
         return True
-    lifeos_env = os.environ.get("LIFEOS_CWD", "").strip()
-    if lifeos_env:
-        try:
-            resolved_target = Path(raw).expanduser().resolve()
-            resolved_lifeos = Path(lifeos_env).expanduser().resolve()
-            if resolved_target == resolved_lifeos or resolved_target.is_relative_to(
-                resolved_lifeos
-            ):
-                return True
-        except OSError:
-            pass
+    try:
+        resolved_target = Path(raw).expanduser().resolve()
+    except OSError:
+        resolved_target = None
+    if resolved_target is not None:
+        if any(part.lower() == "agent-private" for part in resolved_target.parts):
+            return True
+        lifeos_env = os.environ.get("LIFEOS_CWD", "").strip()
+        if lifeos_env:
+            try:
+                resolved_lifeos = Path(lifeos_env).expanduser().resolve()
+                if resolved_target == resolved_lifeos or resolved_target.is_relative_to(
+                    resolved_lifeos
+                ):
+                    return True
+            except OSError:
+                pass
     return False
 
 

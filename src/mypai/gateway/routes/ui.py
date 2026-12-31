@@ -31,6 +31,8 @@ from mypai.gateway.board_schemas import (
     BoardReorderRequest,
     BoardReplanRequest,
     BoardRequestChangesRequest,
+    BoardVerifyAllRequest,
+    BoardVerifyApplicableRequest,
 )
 from mypai.gateway.context import UI_SPA_CSP, GatewayContext
 from mypai.gateway.routes.board import serve_evidence_diff_html
@@ -2285,16 +2287,82 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         target_id = str(request.path_params["card_id"])
+        effective_source = target_id if req.swap else req.source_id
+        effective_target = req.source_id if req.swap else target_id
         try:
-            card = await board.merge_cards(req.source_id, target_id, actor="principal")
+            card = await board.merge_cards(effective_source, effective_target, actor="principal")
         except Exception as exc:
             return _board_error_response(exc)
         await _after_board_mutation(
             "board_merge",
-            f"merged board card {req.source_id} into {card.get('id', target_id)}",
-            {"card_id": card.get("id", target_id), "source_id": req.source_id},
+            f"merged board card {effective_source} into {card.get('id', effective_target)}",
+            {
+                "card_id": card.get("id", effective_target),
+                "source_id": effective_source,
+                "swapped": req.swap,
+            },
         )
-        return JSONResponse({"ok": True, "card": card, "merged_source_id": req.source_id})
+        return JSONResponse(
+            {
+                "ok": True,
+                "card": card,
+                "merged_source_id": effective_source,
+                "swapped": req.swap,
+            }
+        )
+
+    async def ui_board_verify_card_applicable(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        board, b_err = _board_service()
+        if b_err is not None:
+            return b_err
+        card_id = str(request.path_params["card_id"])
+        try:
+            body = await read_json_dict(request, allow_empty=True)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            req = BoardVerifyApplicableRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        try:
+            result = await board.verify_card_applicable(card_id, req, actor="principal")
+        except Exception as exc:
+            return _board_error_response(exc)
+        await _after_board_mutation(
+            "board_verify_applicable",
+            f"verified applicability of board card {result['card'].get('id', card_id)} ({result['outcome']})",
+            {"card_id": result["card"].get("id", card_id), "outcome": result["outcome"]},
+        )
+        return JSONResponse(result, headers=NO_STORE_HEADERS)
+
+    async def ui_board_verify_all_cards(request: Request) -> Response:
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        board, b_err = _board_service()
+        if b_err is not None:
+            return b_err
+        try:
+            body = await read_json_dict(request, allow_empty=True)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            req = BoardVerifyAllRequest.model_validate(body)
+        except (ValidationError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=422)
+        try:
+            result = await board.verify_all_cards(req, actor="principal")
+        except Exception as exc:
+            return _board_error_response(exc)
+        await _after_board_mutation(
+            "board_verify_all",
+            f"verified applicability of {result.get('checked', 0)} board card(s)",
+            {"checked": result.get("checked", 0), "counts": result.get("counts", {})},
+        )
+        return JSONResponse(result, headers=NO_STORE_HEADERS)
 
     async def ui_board_get_plan(request: Request) -> Response:
         _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
@@ -2432,6 +2500,7 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/board/cards", ui_board_list_cards, methods=["GET"]),
         Route("/ui/board/cards", ui_board_create_card, methods=["POST"]),
         Route("/ui/board/reorder", ui_board_reorder, methods=["POST"]),
+        Route("/ui/board/verify-all", ui_board_verify_all_cards, methods=["POST"]),
         Route(
             "/ui/board/validity-calibration",
             ui_board_validity_calibration,
@@ -2457,6 +2526,11 @@ def build_ui_routes(ctx: GatewayContext) -> list[Route]:
             methods=["POST"],
         ),
         Route("/ui/board/cards/{card_id}/merge", ui_board_merge_card, methods=["POST"]),
+        Route(
+            "/ui/board/cards/{card_id}/verify-applicable",
+            ui_board_verify_card_applicable,
+            methods=["POST"],
+        ),
         Route("/ui/board/cards/{card_id}/plan", ui_board_get_plan, methods=["GET"]),
         Route("/ui/board/cards/{card_id}/artifacts", ui_board_list_artifacts, methods=["GET"]),
         Route(

@@ -1153,7 +1153,7 @@ export default class MyPaiExtension extends Extension {
 
         this._traySourceAddedId = 0;
         this._trackedSources = new Map();
-        this._activeCallNotifications = new Set();
+        this._activeCallNotifications = new Map();
         this._lastReportedCallActive = null;
 
         this._applyActivitiesButtonVisibility();
@@ -1815,6 +1815,15 @@ export default class MyPaiExtension extends Extension {
             }
         }
         this._trackedSources.clear();
+        for (const [notif, sid] of this._activeCallNotifications.entries()) {
+            if (sid) {
+                try {
+                    notif.disconnect(sid);
+                } catch (_err) {
+                    // Ignore
+                }
+            }
+        }
         this._activeCallNotifications.clear();
         this._lastReportedCallActive = null;
     }
@@ -1852,12 +1861,13 @@ export default class MyPaiExtension extends Extension {
         if (!isGsConnectCallNotification(sourceId, actionIds))
             return;
 
-        this._activeCallNotifications.add(notification);
+        this._activeCallNotifications.set(notification, 0);
         try {
-            notification.connect('destroy', () => {
+            const sid = notification.connect('destroy', () => {
                 this._activeCallNotifications.delete(notification);
                 this._emitPhoneCallState(false);
             });
+            this._activeCallNotifications.set(notification, sid);
         } catch (_err) {
             // Ignore
         }

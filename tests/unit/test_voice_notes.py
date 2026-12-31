@@ -620,8 +620,6 @@ async def test_inbound_syncthing_processes_all_voice_attachments_and_signal_cue_
                 )
             ],
         )
-        cfg.coalesce_window_seconds = 0.01
-        cfg.coalesce_max_seconds = 0.02
         await router.handle_event(sig_event)
         await asyncio.sleep(0.05)
 

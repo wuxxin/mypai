@@ -417,8 +417,6 @@ def test_post_reactions_remove_true_calls_remove_reaction(tmp_path: Path) -> Non
 async def test_router_vision_adds_and_removes_eyes_for_signal_and_syncthing(tmp_path: Path) -> None:
     cfg = GatewayConfig()
     cfg.inbox_dir = tmp_path / "inbox"
-    cfg.coalesce_window_seconds = 0.01
-    cfg.coalesce_max_seconds = 0.05
 
     ch = _FakeChannel()
     chat = _FakeChat()

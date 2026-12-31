@@ -619,7 +619,6 @@ class BoardConfig(BaseModel):
     enabled: bool = True
     local_work_root: Path = Field(default_factory=_default_local_work_root)
     cloud_work_root: Path = Field(default_factory=_default_cloud_work_root)
-    dispatcher_poll_seconds: float = Field(default=10.0, ge=1.0, le=300.0)
     wip_local_planning: int = Field(default=1, ge=1, le=4)
     wip_local_building: int = Field(default=1, ge=1, le=4)
     wip_cloud_planning: int = Field(default=3, ge=1, le=10)
@@ -628,7 +627,6 @@ class BoardConfig(BaseModel):
     high_priority_threshold: int = Field(default=200, ge=1, le=10000)
     default_cloud_runner: Literal["agy", "omp-cloud"] = "agy"
     max_attempts: int = Field(default=3, ge=1, le=20)
-    hitl_poll_seconds: float = Field(default=10.0, ge=1.0, le=300.0)
     infra_retry_max: int = Field(default=3, ge=0, le=10)
     infra_backoff_seconds: list[int] = Field(default_factory=lambda: [60, 180, 600])
     stage_timeouts: BoardStageTimeoutsConfig = Field(default_factory=BoardStageTimeoutsConfig)
@@ -789,8 +787,6 @@ class GatewayConfig(BaseSettings):
     outbound_chunk_chars: int = DEFAULT_OUTBOUND_CHUNK_CHARS
     outbound_idempotency_ttl_seconds: int = 600  # 10 min
     attachment_grace_seconds: float = 5.0
-    coalesce_window_seconds: float = 2.5
-    coalesce_max_seconds: float = 8.0
     lifecycle_reaper_interval_seconds: float = DEFAULT_LIFECYCLE_REAPER_INTERVAL_SECONDS
     bare_approval_max_age_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS
     gateway_event_ttl_seconds: int = DEFAULT_GATEWAY_EVENT_TTL_SECONDS  # 14 d

@@ -19,7 +19,7 @@ from mypai.gateway.config import GatewayConfig, NamedSessionConfig, load_gateway
 from mypai.gateway.remote_session import RemoteSocketSession
 from mypai.rpc.agy_ops_daemon import AgyOpsDaemon
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SANDBOX_CTL_PATH = REPO_ROOT / "bin" / "sandbox-ctl"
 
 
@@ -467,3 +467,18 @@ async def test_agy_ops_daemon_refuses_lifeos_namespace_and_unloads_on_idle(
         assert daemon_idle.status()["state"] == "idle"
     finally:
         await daemon_idle.stop()
+
+
+def test_is_private_lifeos_path_resolves_symlinks_when_lifeos_cwd_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-2: symlinks resolving into agent-private/ are blocked even when LIFEOS_CWD is unset."""
+    from mypai.gateway.rpc_session_base import is_private_lifeos_path
+
+    monkeypatch.delenv("LIFEOS_CWD", raising=False)
+    private_dir = tmp_path / "agent-private" / "lifeos"
+    private_dir.mkdir(parents=True)
+    alias_link = tmp_path / "benign-link"
+    alias_link.symlink_to(private_dir)
+    assert is_private_lifeos_path(alias_link) is True
+    assert is_private_lifeos_path(tmp_path / "benign-dir") is False

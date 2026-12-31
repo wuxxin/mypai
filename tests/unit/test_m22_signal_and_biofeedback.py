@@ -1295,7 +1295,9 @@ def test_biofeedback_http_log_and_trend_14d_contract(tmp_path: Path) -> None:
     v1_body = r_v1_admin.json()
     assert v1_body["ok"] is True
     assert v1_body["entry"]["weight_kg"] == 78.1
-    assert v1_body["snapshot"]["latest_scale"]["weight_kg"] == 78.1
+    # P1-1: Bearer /v1/biofeedback/log returns strictly non-PII summary (never 14-day private snapshot)
+    assert "snapshot" not in v1_body
+    assert "summary" in v1_body and isinstance(v1_body["summary"], dict)
 
 
 # 6. New Slash Commands (/board verify [card_id] & /hotkeys)

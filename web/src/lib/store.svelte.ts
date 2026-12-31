@@ -1194,13 +1194,16 @@ class AppStore {
       return { ok: false, status, error: msg };
     }
 
+    const effectiveSource = swap ? targetId : sourceId;
+    const effectiveTarget = swap ? sourceId : targetId;
+
     // Resolve the advisory ask cleanly after the atomic merge succeeds
     try {
       await postUiAction({
         action: 'answer_ask',
         request_id: askId,
-        selected_options: ['Approve Merge'],
-        answer: `Merged ${sourceId} into ${targetId}`,
+        selected_options: [swap ? 'Swap & Merge' : 'Approve Merge'],
+        answer: `Merged ${effectiveSource} into ${effectiveTarget}`,
       });
     } catch (err) {
       // If the backend already closed the ask during merge, treat merge as succeeded
@@ -1212,7 +1215,7 @@ class AppStore {
       }
     }
 
-    this.pushToast(`Merged ${sourceId} into ${targetId}`, 'ok');
+    this.pushToast(`Merged ${effectiveSource} into ${effectiveTarget}`, 'ok');
     await Promise.all([this.refreshAttention(), this.refreshOverview(false)]);
     return { ok: true };
   }

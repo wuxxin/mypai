@@ -1131,7 +1131,7 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         if reader is None or not hasattr(reader, "log_entry"):
             reader = BioFeedbackSnapshotReader(ctx.config.biofeedback)
         try:
-            entry, snapshot = reader.log_entry(req)
+            entry, _snapshot = reader.log_entry(req)
         except PermissionError as exc:
             return JSONResponse(
                 {"ok": False, "error": str(exc)},
@@ -1148,11 +1148,13 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             "biofeedback",
             {"action": "logged", "date": entry.get("date"), "kind": entry.get("kind")},
         )
+        # Strict Bearer non-PII boundary: return only BioFeedbackSummaryResponse (never 14-day private snapshot)
+        summary = reader.summary()
         return JSONResponse(
             {
                 "ok": True,
                 "entry": entry,
-                "snapshot": snapshot.model_dump(mode="json"),
+                "summary": summary.model_dump(mode="json"),
             },
             status_code=201,
             headers={"Cache-Control": "no-store"},

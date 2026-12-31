@@ -229,7 +229,6 @@ board:
   enabled: true
   local_work_root: $LIFEOS_CWD/WORK
   cloud_work_root: ~/.local/state/mypai/work
-  dispatcher_poll_seconds: 10.0
   wip_local_planning: 1
   wip_local_building: 1
   wip_cloud_planning: 3
@@ -238,7 +237,6 @@ board:
   high_priority_threshold: 200
   default_cloud_runner: agy
   max_attempts: 3
-  hitl_poll_seconds: 10.0
   infra_retry_max: 3
   infra_backoff_seconds: [60, 180, 600]
   stage_timeouts:

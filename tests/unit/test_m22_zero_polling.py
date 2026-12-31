@@ -45,7 +45,7 @@ from mypai.http_clients import DAGU_STATUS_RUNNING, DAGU_STATUS_WAITING
 from mypai.inference import router as router_mod
 from mypai.inference import strata_launcher
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DAGU_ROOT = REPO_ROOT / "workflows" / "dagu"
 
 
@@ -109,7 +109,6 @@ async def test_hitl_bridge_event_driven_wake_and_step_deadline_timers(tmp_path: 
     cfg = GatewayConfig(
         board=BoardConfig(
             enabled=True,
-            hitl_poll_seconds=1,
             local_work_root=tmp_path / "local",
             cloud_work_root=tmp_path / "cloud",
         )
@@ -172,7 +171,6 @@ async def test_board_dispatcher_event_driven_wake_and_stage_timeout_timer(tmp_pa
     cfg = GatewayConfig(
         board=BoardConfig(
             enabled=True,
-            dispatcher_poll_seconds=1,
             local_work_root=tmp_path / "local",
             cloud_work_root=tmp_path / "cloud",
         )

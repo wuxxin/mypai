@@ -133,7 +133,7 @@ _BRIDGE_ONLY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _DEVICE_ACTION_RULE = ("POST", re.compile(r"^/v1/devices/[^/]+/action$"))
 _SESSION_MANAGE_RULE = ("POST", re.compile(r"^/v1/sessions/[^/]+/(?:start|stop|abort)$"))
 _PRESENCE_MUTATE_RULE = ("POST", re.compile(r"^/v1/presence/(?:dnd|routing)$"))
-_BIOFEEDBACK_CHECKIN_RULE = ("POST", re.compile(r"^/v1/biofeedback/checkin$"))
+_BIOFEEDBACK_CHECKIN_RULE = ("POST", re.compile(r"^/v1/biofeedback/(?:checkin|log)$"))
 
 # Fail-closed server-side cloud classification: tokens shared with cloud sandboxes
 # (antigravity-gui, headless-agy, ephemeral cloud) default to cloud_caller=True and

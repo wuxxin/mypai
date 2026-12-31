@@ -1140,8 +1140,6 @@ async def test_signal_companion_reactions_read_receipts_selection_and_xxx_stop(
         inbox_dir=tmp_path / "inbox",
         attachments_dir=tmp_path / "att",
         board=BoardConfig(local_work_root=tmp_path / "lw", cloud_work_root=tmp_path / "cw"),
-        coalesce_window_seconds=0.5,
-        coalesce_max_seconds=2.0,
     )
     db = _UnifiedInMemoryDb()
     ch = _SignalStubChannel()
