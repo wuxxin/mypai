@@ -303,14 +303,12 @@ sessions:
     auto_reset_on_caller_change: true
   - name: agy-ops
     kind: agent
-    # Disabled inside lifeos-mounted mypai-gateway (P0-2): stays disabled until
-    # hosted in an isolated non-private sandbox with mypai-dbus-secrets-proxy
-    # and zero mounts.private.
-    enabled: false
+    enabled: true
     start: on_demand
     unload_on_idle: 1800
     bin: headless-agy
     lane: cloud
+    socket_path: $XDG_RUNTIME_DIR/mypai/agy-ops/agy-ops.sock
     cwd: ~/agent-shared/code/mypai
     peers_role: peer
     approver: null

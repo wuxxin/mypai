@@ -1,10 +1,15 @@
-description: "LifeOS 15-minute session cost aggregation (migrated from Pulse)"
-schedule: "*/15 * * * *"
+description: "Nightly & on-demand incremental LifeOS session cost aggregation (SessionEnd or nightly batch)"
+schedule: "15 3 * * *"
+catchup_window: "3h"
+overlap_policy: "latest"
 queue: cron-local
 worker_selector:
   lane: local
   lifeos: "true"
   tier: cron
+params:
+  - TRIGGER: "nightly"
+  - SESSION_ID: ""
 
 steps:
   - name: cost_aggregation
@@ -12,4 +17,8 @@ steps:
     timeout_sec: 120
     run: |
       set -euo pipefail
+      export MYPAI_COST_AGG_TRIGGER="${TRIGGER:-nightly}"
+      if [ -n "${SESSION_ID:-}" ]; then
+        export MYPAI_COST_AGG_SESSION_ID="${SESSION_ID}"
+      fi
       bun run "${LIFEOS_DIR}/PULSE/Performance/cost-aggregator.ts"

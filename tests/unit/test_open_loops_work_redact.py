@@ -10,6 +10,8 @@ from mypai.gateway.open_loops import (
     MAX_OPEN_LOOPS_BYTES,
     build_open_loops_context,
     read_open_loops,
+    resolve_open_loops_path,
+    snapshot_to_context,
     summarize_open_loops,
 )
 from mypai.gateway.work_redact import (
@@ -153,6 +155,16 @@ def test_open_loops_reads_jsonl_and_ignores_corrupt_or_oversized(tmp_path: Path)
     big_path = tmp_path / "big.json"
     big_path.write_bytes(b" " * (MAX_OPEN_LOOPS_BYTES + 10))
     assert read_open_loops(path=big_path).available is False
+
+    # resolve_open_loops_path prefers USER/STATE over MEMORY/STATE and rejects symlinks
+    assert resolve_open_loops_path(lifeos_cwd=sym_root) is None
+    assert resolve_open_loops_path(lifeos_cwd=tmp_path) == jsonl_path
+    mem_dir = tmp_path / "MEMORY" / "STATE"
+    mem_dir.mkdir(parents=True)
+    mem_file = mem_dir / "open-loops.json"
+    mem_file.write_text("[]", encoding="utf-8")
+    assert resolve_open_loops_path(lifeos_cwd=tmp_path) == jsonl_path
+    assert snapshot_to_context(snap)["count"] == 2
 
 
 def test_work_redact_scopes_and_hybrid_routes() -> None:

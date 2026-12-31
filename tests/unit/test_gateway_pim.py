@@ -634,3 +634,100 @@ def test_pim_build_ritual_context_and_free_cancelled_events_and_canonical_dedup(
     st = snap_path.stat()
     os.utime(snap_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
     assert reader.summary(now=now).in_meeting is False
+
+
+def test_pim_open_loops_mtime_cache_ritual_wiring_and_non_pii_summary(tmp_path: Path) -> None:
+    """M22 W1-D: open_loops.py wired into pim.py with mtime cache, ritual surfacing, zero summary PII."""
+    snap_path = tmp_path / "PIM" / "state" / "latest.json"
+    loops_path = tmp_path / "USER" / "STATE" / "open-loops.json"
+    now = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+    _write_snapshot(snap_path, _sample_snapshot(now))
+
+    reader = PimSnapshotReader(
+        PimConfig(enabled=True, snapshot_path=snap_path),
+        tz=timezone.utc,
+    )
+
+    # Absent open-loops file fails soft cleanly
+    empty_ctx = reader.open_loops_context()
+    assert empty_ctx["available"] is False
+    assert empty_ctx["count"] == 0
+    assert reader.open_loops_load_count == 0
+
+    # Write open-loops.json under inferred $LIFEOS_CWD/USER/STATE
+    loops_path.parent.mkdir(parents=True, exist_ok=True)
+    loops_path.write_text(
+        json.dumps(
+            {
+                "updated": "2026-12-21T08:00:00Z",
+                "loops": [
+                    {
+                        "id": "mail:vendor-1",
+                        "kind": "mail",
+                        "title": "Confirm confidential vendor contract",
+                        "who": "Vendor Alice",
+                        "age_days": 6,
+                    },
+                    {
+                        "id": "followup:clinic",
+                        "kind": "followup",
+                        "title": "Call clinic about blood test",
+                        "age_days": 11,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Repeated reads hit mtime cache (1 disk read)
+    ol1 = reader.open_loops()
+    ol2 = reader.open_loops()
+    assert reader.open_loops_load_count == 1
+    assert ol1 == ol2
+    assert ol1.available is True
+    assert ol1.count == 2
+    assert ol1.oldest_age_days == 11
+
+    # Ritual context surfaces open_loops dict + Markdown section
+    morning = reader.ritual_context(ritual="morning", now=now)
+    assert morning["open_loops"]["available"] is True
+    assert morning["open_loops"]["count"] == 2
+    assert "#### Open Loops (2, oldest 11d)" in morning["markdown"]
+    assert "Confirm confidential vendor contract" in morning["markdown"]
+    assert "Call clinic about blood test" in morning["markdown"]
+
+    # Combined UI state helper exposes open_loops alongside agenda/mail
+    combined = reader.state_with_open_loops(now=now)
+    assert combined["open_loops"]["count"] == 2
+    assert combined["mail"]["unread_count"] == 2
+
+    # Non-PII Bearer summary MUST NEVER leak open-loop titles or details
+    summary_json = reader.summary(now=now).model_dump_json()
+    assert "Confirm confidential vendor contract" not in summary_json
+    assert "Call clinic about blood test" not in summary_json
+    assert "Vendor Alice" not in summary_json
+
+    # Updating open-loops.json invalidates mtime cache cleanly
+    loops_path.write_text(
+        json.dumps(
+            {
+                "updated": "2026-12-21T09:00:00Z",
+                "loops": [
+                    {
+                        "id": "invoice:inv-9",
+                        "kind": "invoice",
+                        "title": "Pay utility invoice",
+                        "age_days": 2,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    st = loops_path.stat()
+    os.utime(loops_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    ol_after = reader.open_loops()
+    assert reader.open_loops_load_count == 2
+    assert ol_after.count == 1
+    assert ol_after.loops[0].id == "invoice:inv-9"

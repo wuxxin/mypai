@@ -144,6 +144,22 @@ def _candidate_paths(
     ]
 
 
+def resolve_open_loops_path(
+    path: Path | str | None = None,
+    *,
+    lifeos_cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Return the first existing non-symlink open-loops state file, or None when absent/unmounted."""
+    for candidate in _candidate_paths(path, lifeos_cwd=lifeos_cwd, env=env):
+        try:
+            if not candidate.is_symlink() and candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def _build_summary_lines(loops: list[OpenLoopItem]) -> list[str]:
     lines: list[str] = []
     for kind in KIND_ORDER:
@@ -292,15 +308,8 @@ def summarize_open_loops(snapshot: OpenLoopsSnapshot, *, max_lines: int = 5) -> 
     return "\n".join([header, *lines])
 
 
-def build_open_loops_context(
-    path: Path | str | None = None,
-    *,
-    lifeos_cwd: Path | str | None = None,
-    env: Mapping[str, str] | None = None,
-    max_items: int = 20,
-) -> dict[str, Any]:
-    """Build a JSON-serializable OpenLoops summary payload for Gateway briefings & attention."""
-    snap = read_open_loops(path=path, lifeos_cwd=lifeos_cwd, env=env, max_items=max_items)
+def snapshot_to_context(snap: OpenLoopsSnapshot) -> dict[str, Any]:
+    """Serialize an OpenLoopsSnapshot into the canonical Gateway briefing/attention dict."""
     return {
         "available": snap.available,
         "count": snap.count,
@@ -311,3 +320,15 @@ def build_open_loops_context(
         "briefing_text": summarize_open_loops(snap),
         "top_loops": [item.model_dump(mode="json") for item in snap.loops],
     }
+
+
+def build_open_loops_context(
+    path: Path | str | None = None,
+    *,
+    lifeos_cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    max_items: int = 20,
+) -> dict[str, Any]:
+    """Build a JSON-serializable OpenLoops summary payload for Gateway briefings & attention."""
+    snap = read_open_loops(path=path, lifeos_cwd=lifeos_cwd, env=env, max_items=max_items)
+    return snapshot_to_context(snap)

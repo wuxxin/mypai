@@ -24,6 +24,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from mypai.gateway.config import PimConfig
+from mypai.gateway.open_loops import (
+    OpenLoopsSnapshot,
+    read_open_loops,
+    resolve_open_loops_path,
+    snapshot_to_context,
+)
 from mypai.gateway.schemas import PimSummaryResponse, PimUiSnapshotResponse
 
 log = logging.getLogger(__name__)
@@ -274,13 +280,24 @@ class PimSnapshotReader:
         config: PimConfig | None = None,
         *,
         tz: tzinfo | None = None,
+        lifeos_cwd: Path | str | None = None,
+        open_loops_path: Path | str | None = None,
     ) -> None:
         self._cfg = config or PimConfig()
         self._path = self._cfg.snapshot_path
         self._tz = tz
+        self._lifeos_cwd: Path | None = (
+            Path(lifeos_cwd).expanduser() if lifeos_cwd is not None else None
+        )
+        self._open_loops_path: Path | None = (
+            Path(open_loops_path).expanduser() if open_loops_path is not None else None
+        )
         self._cache_sig: tuple[int, int] | None = None
         self._cache_data: dict[str, Any] | None = None
         self._load_count: int = 0
+        self._open_loops_cache_sig: tuple[str, int, int] | None = None
+        self._open_loops_cache_snap: OpenLoopsSnapshot | None = None
+        self._open_loops_load_count: int = 0
 
     @property
     def config(self) -> PimConfig:
@@ -294,6 +311,65 @@ class PimSnapshotReader:
     def load_count(self) -> int:
         """Number of actual disk reads performed (useful for verifying mtime cache hits)."""
         return self._load_count
+
+    @property
+    def open_loops_load_count(self) -> int:
+        """Number of actual open-loops disk reads performed (verifies mtime caching)."""
+        return self._open_loops_load_count
+
+    def _effective_lifeos_cwd(self) -> Path | None:
+        if self._lifeos_cwd is not None:
+            return self._lifeos_cwd
+        if self._path.parent.name == "state" and self._path.parent.parent.name == "PIM":
+            return self._path.parent.parent.parent
+        return None
+
+    def open_loops(self, *, max_items: int = 20) -> OpenLoopsSnapshot:
+        """Return mtime-cached, fail-soft LifeOS OpenLoops snapshot (zero steady-state polling)."""
+        if not self._cfg.enabled:
+            return OpenLoopsSnapshot()
+        bounded_max = max(1, min(int(max_items), 500))
+        resolved = resolve_open_loops_path(
+            self._open_loops_path,
+            lifeos_cwd=self._effective_lifeos_cwd(),
+        )
+        if resolved is None:
+            self._open_loops_cache_sig = None
+            self._open_loops_cache_snap = None
+            return OpenLoopsSnapshot()
+        try:
+            st = resolved.stat()
+        except OSError:
+            self._open_loops_cache_sig = None
+            self._open_loops_cache_snap = None
+            return OpenLoopsSnapshot()
+
+        sig = (str(resolved), st.st_mtime_ns, st.st_size)
+        if sig == self._open_loops_cache_sig and self._open_loops_cache_snap is not None:
+            snap = self._open_loops_cache_snap
+        else:
+            snap = read_open_loops(path=resolved, max_items=500)
+            self._open_loops_cache_sig = sig
+            self._open_loops_cache_snap = snap
+            self._open_loops_load_count += 1
+        if len(snap.loops) > bounded_max:
+            return snap.model_copy(update={"loops": snap.loops[:bounded_max]})
+        return snap
+
+    def open_loops_context(self, *, max_items: int = 20) -> dict[str, Any]:
+        """Return JSON-serializable OpenLoops summary payload (mtime-cached, fail-soft)."""
+        return snapshot_to_context(self.open_loops(max_items=max_items))
+
+    def state_with_open_loops(
+        self,
+        *,
+        now: datetime | None = None,
+        max_open_loops: int = 20,
+    ) -> dict[str, Any]:
+        """Return UI PIM projection combined with mtime-cached OpenLoops state (UI-cookie only)."""
+        payload = self.ui_snapshot(now=now).model_dump(mode="json")
+        payload["open_loops"] = self.open_loops_context(max_items=max_open_loops)
+        return payload
 
     def _effective_tz(self) -> tzinfo:
         return self._tz if self._tz is not None else _default_local_tz()
@@ -634,14 +710,16 @@ class PimSnapshotReader:
         now: datetime | None = None,
         max_events: int = 10,
         max_unread_mail: int = 8,
+        max_open_loops: int = 10,
     ) -> dict[str, Any]:
-        """Build structured PIM agenda + unread mail context for ConversationStarter rituals."""
+        """Build structured PIM agenda + unread mail + open loops context for ConversationStarter rituals."""
         return build_ritual_pim_context(
             self,
             ritual=ritual,
             now=now,
             max_events=max_events,
             max_unread_mail=max_unread_mail,
+            max_open_loops=max_open_loops,
         )
 
 
@@ -675,11 +753,13 @@ def build_ritual_pim_context(
     now: datetime | None = None,
     max_events: int = 10,
     max_unread_mail: int = 8,
+    max_open_loops: int = 10,
 ) -> dict[str, Any]:
     """Build structured zero-LLM PIM briefing context for morning/evening ConversationStarter rituals.
 
-    Includes today's agenda, tomorrow's agenda, and unread mail envelopes (titles, times,
-    calendars, locations, and mail subject/sender/date only — never raw descriptions or bodies).
+    Includes today's agenda, tomorrow's agenda, unread mail envelopes, and LifeOS open loops
+    (titles, times, calendars, locations, and mail subject/sender/date only — never raw
+    descriptions or bodies).
     """
     st = reader._compute_state(now=now)
     cur = _normalize_now(now)
@@ -761,6 +841,20 @@ def build_ritual_pim_context(
         else:
             md_lines.append("- Inbox clear.")
 
+    open_loops_ctx = reader.open_loops_context(max_items=max_open_loops)
+    if open_loops_ctx.get("available") and int(open_loops_ctx.get("count") or 0) > 0:
+        ol_count = int(open_loops_ctx["count"])
+        ol_oldest = int(open_loops_ctx.get("oldest_age_days") or 0)
+        md_lines.append(f"#### Open Loops ({ol_count}, oldest {ol_oldest}d)")
+        summary_lines = open_loops_ctx.get("summary_lines") or []
+        if summary_lines:
+            md_lines.extend(str(line) for line in summary_lines[:5])
+        else:
+            for item in (open_loops_ctx.get("top_loops") or [])[:5]:
+                title = str(item.get("title") or item.get("id") or "")
+                age = int(item.get("age_days") or 0)
+                md_lines.append(f"- {title} ({age}d)")
+
     return {
         "ritual": ritual,
         "configured": st.configured,
@@ -779,6 +873,7 @@ def build_ritual_pim_context(
             "unread_count": st.unread_count,
             "unread_items": unread_items,
         },
+        "open_loops": open_loops_ctx,
         "errors": dict(st.errors),
         "markdown": "\n".join(md_lines),
     }
