@@ -113,22 +113,22 @@ typecheck: ## Run ty type checker across codebase
 
 ## Documentation Targets (MkDocs)
 docs: ## Verify Mermaid <=9-block & link gate, then build docs strictly for local file:// browsing
-	@if [ ! -x "$(VENV_BIN)/mkdocs" ]; then $(MAKE) buildenv; fi
+	@if [ ! -x "$(VENV_BIN)/mkdocs" ] || [ ! -x "$(VENV_BIN)/pytest" ]; then $(MAKE) buildenv; fi
 	@echo "==> Running Mermaid <=9-block & internal link gate..."
-	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_ASYNC_PLUGINS) tests/test_docs_mermaid.py -q
+	@$(PYTEST_ENV) $(VENV_BIN)/pytest $(PYTEST_ASYNC_PLUGINS) tests/test_docs_mermaid.py -q
 	@echo "==> Building MkDocs site strictly for local usage..."
 	@mkdir -p build/docs
 	@NO_MKDOCS_2_WARNING=1 $(VENV_BIN)/mkdocs build --strict --no-directory-urls -d build/docs -f mkdocs.yml
 	@echo "Finished. Browse at file://$(CURDIR)/build/docs/index.html"
 
 docs-online-build: ## Verify Mermaid <=9-block & link gate, then build docs strictly for HTTP serving
-	@if [ ! -x "$(VENV_BIN)/mkdocs" ]; then $(MAKE) buildenv; fi
+	@if [ ! -x "$(VENV_BIN)/mkdocs" ] || [ ! -x "$(VENV_BIN)/pytest" ]; then $(MAKE) buildenv; fi
 	@echo "==> Running Mermaid <=9-block & internal link gate..."
-	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_ASYNC_PLUGINS) tests/test_docs_mermaid.py -q
+	@$(PYTEST_ENV) $(VENV_BIN)/pytest $(PYTEST_ASYNC_PLUGINS) tests/test_docs_mermaid.py -q
 	@echo "==> Building MkDocs site strictly for HTTP serving..."
 	@mkdir -p build/docs-online
 	@NO_MKDOCS_2_WARNING=1 $(VENV_BIN)/mkdocs build --strict -d build/docs-online -f mkdocs.yml
-	@echo "Finished. Serve with: $(PYTHON) -m http.server --directory build/docs-online"
+	@echo "Finished. Serve with: $(VENV_BIN)/python -m http.server --directory build/docs-online"
 
 docs-serve: ## Rebuild and serve docs with autoreload
 	@if [ ! -x "$(VENV_BIN)/mkdocs" ]; then $(MAKE) buildenv; fi
