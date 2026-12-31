@@ -78,13 +78,12 @@
  * per-version mechanics & incident history — references/omp-lifeos-OmpHooksBridge-changelog.md.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { homedir, tmpdir } from "os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "fs";
+import { homedir } from "os";
 import { join } from "path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { isInteractiveSession, isPrincipalRoutingEnabled, requestPrincipalApproval } from "./lib/principal-client.ts";
-
-type SweepTimer = ReturnType<typeof setInterval>;
+import { extractToolPaths, redactSecretText } from "./PrincipalIoExtension.ts";
 
 const HOME = homedir();
 // The payload dir (LIFEOS/) and the harness settings root are two different places.
@@ -254,29 +253,31 @@ export interface ClassifiedToolFailure {
   failureKind: ToolFailureKind;
 }
 
-const REDACTED = "[REDACTED]";
-const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; repl: string }> = [
-  { re: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/g, repl: REDACTED },
-  { re: /(\??)kpxc:\/\/(?!\[REDACTED\])[^\s'"`,;)}\]]+/gi, repl: `$1kpxc://${REDACTED}` },
-  { re: /([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^:\s/@'"`]{1,128}):([^@\s/'"`]{1,512})@/g, repl: `$1:${REDACTED}@` },
-  { re: /\b(Authorization)(\s*[:=]\s*)(Bearer|Basic|Token|Digest|Bot|ApiKey)\s+(?!\[REDACTED\])([^\s'"`,;)}\]]+)/gi, repl: `$1$2$3 ${REDACTED}` },
-  { re: /\b(Bearer|Basic)\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})/gi, repl: `$1 ${REDACTED}` },
-  { re: /\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, repl: REDACTED },
-  { re: /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|hf_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:glpat|gldt)-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{10,}|pypi-[A-Za-z0-9_-]{10,})\b/g, repl: REDACTED },
-  { re: /\b([A-Za-z0-9_.-]{0,48}(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|credential|cookie))(\s*[:=]\s*)(?!\[REDACTED\])(?:"[^"\\]{0,256}"|'[^'\\]{0,256}'|[^\s,;&)}\]"']+)/gi, repl: `$1$2${REDACTED}` },
-  { re: /(--(?:[A-Za-z0-9_-]{0,48}-)?(?:password|passwd|secret|token|api-key|api_key|authorization))(\s+)(?!\[REDACTED\])(?:"[^"\\]{0,256}"|'[^'\\]{0,256}'|[^\s"'-][^\s"']*)/gi, repl: `$1$2${REDACTED}` },
-];
-
 /** Scrub secrets/credentials and bound length before logging tool failure text. */
 export function redactAndTruncateToolError(raw: string, maxChars = MAX_TOOL_FAILURE_ERROR_CHARS): string {
-  let out = raw.replace(/\r\n/g, "\n").trim();
+  const out = redactSecretText(raw);
   if (!out) return "";
-  for (const { re, repl } of SECRET_PATTERNS) {
-    out = out.replace(re, repl);
-  }
   if (out.length <= maxChars) return out;
   if (maxChars <= 1) return "…";
   return `${out.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+/** Normalize omp v19.9.1 tool inputs for Claude Code hooks (preserving real `edit` `path`/`paths`). */
+export function normalizeToolInputForHook(toolName: string, rawInput: unknown): Record<string, unknown> {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return {};
+  const rec = rawInput as Record<string, unknown>;
+  const lowName = toolName.trim().toLowerCase();
+  if (lowName === "edit") {
+    const paths = extractToolPaths(rec);
+    if (paths.length > 0) {
+      const out: Record<string, unknown> = { ...rec };
+      if (!Array.isArray(out.paths) || out.paths.length === 0) out.paths = paths;
+      if (typeof out.path !== "string" || !out.path.trim()) out.path = paths[0];
+      if (typeof out.file_path !== "string" || !out.file_path.trim()) out.file_path = paths[0];
+      return out;
+    }
+  }
+  return rec;
 }
 
 /** Validate an ASCII call/parent call ID (<= 128 chars, `^[A-Za-z0-9._:-]+$`). */
@@ -957,6 +958,18 @@ interface MirrorState {
 
 const TRANSCRIPT_DIR = process.env.OMP_BRIDGE_TRANSCRIPT_DIR?.trim() || join(CONFIG_ROOT, "lifeos-bridge-transcripts");
 
+function unlinkTranscriptMirror(state: MirrorState): void {
+  const file = state.file;
+  state.file = null;
+  state.branchLen = 0;
+  if (!file) return;
+  try {
+    if (existsSync(file)) unlinkSync(file);
+  } catch {
+    /* best-effort cleanup */
+  }
+}
+
 function syncTranscriptMirror(ctx: unknown, state: MirrorState, fallbackSid?: string): string {
   try {
     const sm = (ctx as { sessionManager?: BridgeSessionManager } | null | undefined)?.sessionManager;
@@ -1136,53 +1149,56 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     });
   }
 
-  // ── Session-tree reaper loop — the LifeOSHooks function-hook module's TREE_MS poller, ported ───────
-  // The plugin loads in Claude Code only; its per-session half needs the env tags of this session's
-  // processes, and /proc/<pid>/environ is readable ONLY inside the sandbox that spawned them (measured
-  // 2026-11-20: from a foreign sandbox — Pulse's job runner — 833 of 835 reads return EACCES). So the
-  // per-session reaper runs here; the Pulse [[job]] session-tree-sweep covers only its own subtree.
-  // Every SWEEP_MS hand SessionTree.ts a snapshot built from ctx.getAsyncJobSnapshot(): task jobs are
-  // the agents feed (id/status/stopMs), bash jobs owned by a subagent are the command records — the
-  // native state the plugin got from $.agent.list(). SessionTree reaps this session's `orphaned` +
-  // `agent-stopped` work processes and writes MEMORY/STATE/session-tree/<id>.json, which Vigil's
-  // running adapter reads (2-minute freshness contract). A run without PI_SESSION_ID stays silent:
-  // no id, nothing to attribute — the headless passthrough property. pi.setInterval is cleared by the
-  // engine at session_shutdown; every step is guarded so a failing sweep never touches a hook path.
-  const SWEEP_MS = 120_000;
+  // Event-driven SessionTree reaper (zero steady-state polling): runs on session_start,
+  // turn_end, session_switch, and session_shutdown with single-flight serialization so
+  // orphaned work processes are reaped cleanly without a 120s setInterval loop.
   const SESSION_TREE_CLI = join(process.env.LIFEOS_DIR || join(homedir(), ".claude", "LIFEOS"), "TOOLS", "SessionTree.ts");
 
   interface JobItem { type?: string; status?: string; agentId?: string; ownerId?: string; command?: string; endTime?: number }
   let lastCtx: unknown = null;
   let sweepSid = "";
+  let sweepInFlight: Promise<void> | null = null;
   const captureCtx = (ctx: unknown): void => { if (ctx && typeof ctx === "object") lastCtx = ctx; };
 
-  async function sweepSessionTree(): Promise<void> {
-    if (!sweepSid) return;
-    try {
-      const getter = (lastCtx as { getAsyncJobSnapshot?: () => { running?: JobItem[]; recent?: JobItem[] } } | null)?.getAsyncJobSnapshot;
-      const snap = typeof getter === "function" ? getter() : null;
-      const jobs = [...(snap?.running ?? []), ...(snap?.recent ?? [])];
-      const agents = jobs.filter((j) => j.agentId).map((j) => ({ id: String(j.agentId), status: String(j.status ?? ""), stopMs: typeof j.endTime === "number" ? j.endTime : undefined }));
-      const commands = jobs.filter((j) => j.type === "bash" && j.command && j.ownerId && j.ownerId !== "Main").map((j) => ({ agentId: String(j.ownerId), command: String(j.command) }));
-      const proc = Bun.spawn(["bun", SESSION_TREE_CLI, "snapshot"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
-      proc.stdin.write(JSON.stringify({ session_id: sweepSid, agents, commands, apply: true }));
-      proc.stdin.end();
-      await proc.exited;
-    } catch (e) { log({ event: "session_tree_sweep_failed", error: String(e) }); }
-  }
-
-  // The id is armed from ctx.sessionManager.getSessionId() at session_start, NOT from process.env:
-  // core injects the PI_SESSION_ID tag into tool children only — the extension's own environment has
-  // none (probed 2026-11-20). And the scheduler lives on ctx, not pi: ExtensionAPI has no
-  // setInterval (types.ts puts it on ExtensionContext); a `pi.setInterval` guard silently never armed.
-  let sweepArmed = false;
-  let sweepTimer: SweepTimer | null = null; // timer handle returned by ctx.setInterval
   const readSessionId = (ctx: unknown): string | undefined => {
     if (!ctx || typeof ctx !== "object" || !("sessionManager" in ctx)) return undefined;
     const sm = ctx.sessionManager;
     if (!sm || typeof sm !== "object" || !("getSessionId" in sm) || typeof sm.getSessionId !== "function") return undefined;
     try { return (sm.getSessionId as () => string)(); } catch { return undefined; }
   };
+
+  const captureSweepSid = (ctx: unknown): void => {
+    captureCtx(ctx);
+    const sid = readSessionId(ctx);
+    if (typeof sid === "string" && /^[A-Za-z0-9_-]+$/.test(sid)) {
+      sweepSid = sid;
+    }
+  };
+
+  async function sweepSessionTree(ctx?: unknown): Promise<void> {
+    if (ctx) captureSweepSid(ctx);
+    if (!sweepSid || !existsSync(SESSION_TREE_CLI)) return;
+    if (sweepInFlight) return sweepInFlight;
+    const activeSid = sweepSid;
+    const run = (async () => {
+      try {
+        const getter = ((ctx ?? lastCtx) as { getAsyncJobSnapshot?: () => { running?: JobItem[]; recent?: JobItem[] } } | null)?.getAsyncJobSnapshot;
+        const snap = typeof getter === "function" ? getter() : null;
+        const jobs = [...(snap?.running ?? []), ...(snap?.recent ?? [])];
+        const agents = jobs.filter((j) => j.agentId).map((j) => ({ id: String(j.agentId), status: String(j.status ?? ""), stopMs: typeof j.endTime === "number" ? j.endTime : undefined }));
+        const commands = jobs.filter((j) => j.type === "bash" && j.command && j.ownerId && j.ownerId !== "Main").map((j) => ({ agentId: String(j.ownerId), command: String(j.command) }));
+        const proc = Bun.spawn(["bun", SESSION_TREE_CLI, "snapshot"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+        proc.stdin.write(JSON.stringify({ session_id: activeSid, agents, commands, apply: true }));
+        proc.stdin.end();
+        await proc.exited;
+      } catch (e) { log({ event: "session_tree_sweep_failed", error: String(e) }); }
+    })();
+    sweepInFlight = run.finally(() => {
+      if (sweepInFlight === run) sweepInFlight = null;
+    });
+    return sweepInFlight;
+  }
+
   let liveSessionId = "";
   const resolveSessionId = (ctx?: unknown): string => {
     const candidate = readSessionId(ctx) ?? readSessionId(lastCtx);
@@ -1194,6 +1210,19 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
   const mirrorState: MirrorState = { file: null, branchLen: 0 };
   const MAX_BLOCKED_TOOL_IDS = 512;
   const policyBlockedToolCallIds = new Set<string>();
+  const seenToolCallInputFingerprints = new Map<string, string>();
+  const recordToolCallFingerprint = (toolCallId: string, normalizedInput: Record<string, unknown>): void => {
+    if (!toolCallId) return;
+    if (seenToolCallInputFingerprints.size >= MAX_BLOCKED_TOOL_IDS) {
+      const oldest = seenToolCallInputFingerprints.keys().next().value;
+      if (oldest !== undefined) seenToolCallInputFingerprints.delete(oldest);
+    }
+    try {
+      seenToolCallInputFingerprints.set(toolCallId, JSON.stringify(normalizedInput));
+    } catch {
+      seenToolCallInputFingerprints.set(toolCallId, "");
+    }
+  };
   const markPolicyBlocked = (toolCallId: string): void => {
     if (!toolCallId || policyBlockedToolCallIds.has(toolCallId)) return;
     if (policyBlockedToolCallIds.size >= MAX_BLOCKED_TOOL_IDS) {
@@ -1208,25 +1237,10 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
   };
   const transcriptPathFor = (ctx?: unknown): string =>
     syncTranscriptMirror(ctx ?? lastCtx, mirrorState, resolveSessionId(ctx));
-  const armSweep = (ctx: unknown): void => {
-    captureCtx(ctx);
-    if (!ctx || typeof ctx !== "object" || !("setInterval" in ctx)) return;
-    const sid = readSessionId(ctx);
-    if (typeof sid !== "string" || !/^[A-Za-z0-9_-]+$/.test(sid)) return;
-    if (sweepArmed && sid === sweepSid) return; // same session, already scheduled
-    const scheduler = ctx.setInterval;
-    if (typeof scheduler !== "function") return;
-    if (sweepTimer && "clearTimer" in ctx && typeof ctx.clearTimer === "function") {
-      try { (ctx.clearTimer as (t: SweepTimer) => void)(sweepTimer); } catch { /* engine clears it on shutdown anyway */ }
-    }
-    sweepSid = sid;
-    sweepArmed = true;
-    sweepTimer = scheduler.call(ctx, () => void sweepSessionTree(), SWEEP_MS);
-    log({ event: "session_tree_loop_armed", session: sid.slice(0, 8), interval_ms: SWEEP_MS });
-  };
 
   pi.on("session_start", async (_event: unknown, ctx: unknown) => {
-    armSweep(ctx); // the stable context object; getAsyncJobSnapshot + sessionId live here
+    captureSweepSid(ctx);
+    void sweepSessionTree(ctx);
     const sid = resolveSessionId(ctx);
     log({ event: "session_start", session_id: sid });
     sendRow(`lifeos-bridge · registry loaded · hooks=${registry.length} · settings=${registrySource ?? "(none)"}`,
@@ -1275,6 +1289,8 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     const info = readToolCall(event);
     if (!info) return;
     const approvalMode = resolveApprovalMode(ctx, event);
+    const normalizedInput = normalizeToolInputForHook(info.name, info.input);
+    recordToolCallFingerprint(info.toolCallId, normalizedInput);
     log({ event: "tool_call", tool: info.name, ...(approvalMode ? { approval_mode: approvalMode } : {}) });
     tTools += 1;
     const ccName = toolCcName(info.name);
@@ -1285,7 +1301,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     // on the sum of its guards' latencies for no added safety — none of them sees shared state.
     const results = await dispatch("PreToolUse", regs, {
       tool_name: ccName,
-      tool_input: info.input ?? {},
+      tool_input: normalizedInput,
       session_id: resolveSessionId(ctx),
       transcript_path: transcriptPathFor(ctx),
       cwd: process.cwd(),
@@ -1348,10 +1364,65 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     }
   });
 
+  // omp v19.9.1 `tool_call_final`: fires after rewrites and approval, supporting veto-only enforcement.
+  pi.on("tool_call_final", async (event: unknown, ctx: unknown) => {
+    captureCtx(ctx);
+    const info = readToolCall(event);
+    if (!info) return;
+    const e = event as Record<string, unknown> | undefined;
+    const masked = e?.masked === true;
+    const ccName = toolCcName(info.name);
+    const normalizedInput = normalizeToolInputForHook(info.name, info.input);
+    const approvalMode = resolveApprovalMode(ctx, event);
+    const prevFp = info.toolCallId ? seenToolCallInputFingerprints.get(info.toolCallId) : undefined;
+    if (info.toolCallId) seenToolCallInputFingerprints.delete(info.toolCallId);
+    let nextFp = "";
+    try {
+      nextFp = JSON.stringify(normalizedInput);
+    } catch {
+      nextFp = "";
+    }
+    const inputChanged = prevFp === undefined || prevFp !== nextFp;
+
+    const finalRegs = forTool("PreToolUseFinal", ccName);
+    const recheckRegs = inputChanged ? forTool("PreToolUse", ccName) : [];
+    const combinedRegs = [...finalRegs, ...recheckRegs];
+    if (combinedRegs.length === 0) return;
+
+    const results = await dispatch("PreToolUse", combinedRegs, {
+      tool_name: ccName,
+      tool_input: normalizedInput,
+      session_id: resolveSessionId(ctx),
+      transcript_path: transcriptPathFor(ctx),
+      cwd: process.cwd(),
+      hook_event_name: "PreToolUse",
+      permission_mode: toClaudePermissionMode(approvalMode),
+      ...(approvalMode ? { approval_mode: approvalMode } : {}),
+      final_check: true,
+      ...(masked ? { masked: true } : {}),
+      source: "omp",
+      tool_use_id: info.toolCallId,
+    }, { tool: info.name, phase: "tool_call_final" });
+
+    const veto = results.find((d) => d.parsed.decision === "deny" || d.parsed.decision === "ask");
+    if (veto) {
+      tBlocked += 1;
+      markPolicyBlocked(info.toolCallId);
+      let vetoReason = veto.parsed.reason || `vetoed at tool_call_final by ${hookName(veto.reg)}`;
+      if (FAST_SCAN_REFUSAL_RE.test(vetoReason) && !vetoReason.includes("grep(pattern=")) {
+        vetoReason = `${vetoReason.trimEnd()} ${FAST_SCAN_TOOL_HINT}`;
+      }
+      log({ event: "tool_call_final_veto", tool: info.name, hook: hookName(veto.reg), reason: vetoReason });
+      return { block: true, reason: vetoReason };
+    }
+  });
+
   pi.on("tool_result", async (event: unknown, ctx?: unknown) => {
     captureCtx(ctx);
     const info = readToolResult(event);
     if (!info) return;
+    if (info.toolCallId) seenToolCallInputFingerprints.delete(info.toolCallId);
+    const normalizedInput = normalizeToolInputForHook(info.name, info.input);
     const wasPolicyBlocked = consumePolicyBlocked(info.toolCallId);
     const ccEvent = info.isError ? "PostToolUseFailure" : "PostToolUse";
     const failureDetail = info.isError ? extractToolFailureDetail(event, info.content) : "";
@@ -1367,7 +1438,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     await dispatch(ccEvent, forTool(ccEvent, toolCcName(info.name)), classified
       ? {
           tool_name: toolCcName(info.name),
-          tool_input: info.input ?? {},
+          tool_input: normalizedInput,
           error: classified.error,
           failure_kind: classified.failureKind,
           tool_response_error: failureDetail,
@@ -1380,7 +1451,7 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         }
       : {
           tool_name: toolCcName(info.name),
-          tool_input: info.input ?? {},
+          tool_input: normalizedInput,
           tool_response: info.content,
           tool_response_error: null,
           session_id: sid,
@@ -1394,8 +1465,9 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
         }, { tool: info.name });
   });
 
-  pi.on("turn_end", async () => {
+  pi.on("turn_end", async (_event: unknown, ctx?: unknown) => {
     log({ event: "turn_end" });
+    void sweepSessionTree(ctx);
   });
 
   pi.on("agent_end", async () => {
@@ -1504,6 +1576,9 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
       cwd: process.cwd(),
       hook_event_name: "SessionEnd",
     });
+    await sweepSessionTree(ctx);
+    unlinkTranscriptMirror(mirrorState);
+    seenToolCallInputFingerprints.clear();
   });
 
   // v18.20.2 added session_clear (in-place /clear reset). The dedup guard must forget the last
@@ -1513,8 +1588,9 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
   pi.on("session_clear", async () => {
     log({ event: "session_clear" });
     lastUserPrompt = "";
-    mirrorState.branchLen = 0;
+    unlinkTranscriptMirror(mirrorState);
     policyBlockedToolCallIds.clear();
+    seenToolCallInputFingerprints.clear();
   });
 
   // omp >= 19.4.10 emits session_switch on /new, /resume, and /fork. Unlike session_clear
@@ -1523,11 +1599,12 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
   pi.on("session_switch", async (event: unknown, ctx?: unknown) => {
     const e = event as Record<string, unknown> | undefined;
     const reason = typeof e?.reason === "string" ? e.reason : undefined;
+    await sweepSessionTree();
     lastUserPrompt = "";
     pendingContext = [];
-    mirrorState.file = null;
-    mirrorState.branchLen = 0;
+    unlinkTranscriptMirror(mirrorState);
     policyBlockedToolCallIds.clear();
+    seenToolCallInputFingerprints.clear();
     turnSeq = 0;
     tTools = 0;
     tBlocked = 0;
@@ -1535,42 +1612,41 @@ export default function lifeosBridge(pi: ExtensionAPI): void {
     tVoice = "-";
     liveSessionId = "";
     sweepSid = "";
-    sweepArmed = false;
-    if (sweepTimer && ctx && typeof ctx === "object" && "clearTimer" in ctx && typeof ctx.clearTimer === "function") {
-      try { (ctx.clearTimer as (t: SweepTimer) => void)(sweepTimer); } catch { /* ignore */ }
-    }
-    sweepTimer = null;
     lastCtx = null;
-    if (ctx) armSweep(ctx);
+    if (ctx) captureSweepSid(ctx);
     log({ event: "session_switch", reason: reason ?? null, session_id: resolveSessionId(ctx) });
   });
 
-  // One omp approval prompt was originally mapped to two Claude Code events: PermissionRequest
-  // (TabState stamps the tab ⏳ / "APPROVE: <tool>") and Notification{notification_type:
-  // "permission_prompt"} — the shape BlockerText accepted as a blocker announcement. Since
-  // #15107/#18868 (v18.20.x) every TUI dialog natively reports state `blocked` with what it asks
-  // until answered, so the LifeOS-side text announcement double-stamps: Fix A (2026-11-16)
-  // suppresses the Notification dispatch and keeps PermissionRequest — the tab stamp and the
-  // clear-on-resolve pairing stay intact. tool_input has no equivalent in
-  // ToolApprovalRequestedEvent, so TabState's permissionDetail() falls back to the tool name; that
-  // is its documented behavior for an unknown input, not a degraded stamp.
-  // Principal approval/notification/ask routing now lives in PrincipalIoExtension.ts.
-  // OmpHooksBridge.ts strictly handles LifeOS PermissionRequest & PostToolUseFailure hooks.
+  // Principal approval/notification/ask routing lives in PrincipalIoExtension.ts.
+  // OmpHooksBridge.ts handles LifeOS PermissionRequest & PostToolUseFailure hooks, forwarding
+  // omp v19.9.1 `input` (real `edit` `path`/`paths`), `source` trigger, and `masked` metadata.
   pi.on("tool_approval_requested", async (event: unknown, ctx?: unknown) => {
     captureCtx(ctx);
     const e = event as Record<string, unknown> | undefined;
-    const toolName = typeof e?.toolName === "string" ? toolCcName(e.toolName) : "tool";
+    const rawToolName = typeof e?.toolName === "string" ? e.toolName : "tool";
+    const toolName = toolCcName(rawToolName);
     const approvalMode = resolveApprovalMode(ctx, e);
+    const toolInput = normalizeToolInputForHook(rawToolName, e?.input ?? e?.tool_input);
+    const approvalTrigger = typeof e?.source === "string" && e.source.trim() ? e.source.trim() : undefined;
+    const masked = e?.masked === true;
 
-    log({ event: "tool_approval_requested", tool: toolName, ...(approvalMode ? { approval_mode: approvalMode } : {}) });
+    log({
+      event: "tool_approval_requested",
+      tool: toolName,
+      ...(approvalMode ? { approval_mode: approvalMode } : {}),
+      ...(approvalTrigger ? { approval_trigger: approvalTrigger } : {}),
+      ...(masked ? { masked: true } : {}),
+    });
     await dispatch("PermissionRequest", forEvent("PermissionRequest"), {
       session_id: resolveSessionId(ctx),
       cwd: process.cwd(),
       hook_event_name: "PermissionRequest",
       permission_mode: toClaudePermissionMode(approvalMode),
       ...(approvalMode ? { approval_mode: approvalMode } : {}),
+      ...(approvalTrigger ? { approval_trigger: approvalTrigger } : {}),
+      ...(masked ? { masked: true } : {}),
       tool_name: toolName,
-      tool_input: {},
+      tool_input: toolInput,
       tool_use_id: typeof e?.toolCallId === "string" ? e.toolCallId : undefined,
     }, { tool: toolName });
   });

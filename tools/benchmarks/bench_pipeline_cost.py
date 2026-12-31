@@ -389,6 +389,8 @@ class SampleResult:
     hook_overhead_ms: float
     subcall_count: int
     subcall_overhead_ms: float
+    hook_catches: int = 0
+    context_breakdown: dict[str, Any] | None = None
     call_id: str | None = None
     error: str | None = None
 
@@ -416,6 +418,8 @@ class TargetSummary:
     total_cost_usd: float
     mean_cost_usd: float
     mean_hook_overhead_ms: float
+    total_hook_catches: int
+    ms_per_hook_catch: float | None
     total_subcalls: int
     mean_subcall_overhead_ms: float
     overhead_pct: float
@@ -445,12 +449,14 @@ def compute_cache_hit_pct(input_tokens: int, cached_input_tokens: int) -> float:
     return round(min(100.0, max(0.0, raw)), 2)
 
 
-def parse_bridge_hook_overhead_ms(log_path: Path) -> tuple[float, int]:
-    """Sum hook execution durations (ms) and count from an ``OMP_BRIDGE_LOG`` JSONL file."""
+def parse_bridge_hook_metrics(log_path: Path) -> tuple[float, int, int, dict[str, dict[str, Any]]]:
+    """Extract hook execution latency (ms), count, catches, and per-hook ROI from ``OMP_BRIDGE_LOG``."""
     if not log_path.is_file():
-        return 0.0, 0
+        return 0.0, 0, 0, {}
     total_ms = 0.0
     hook_count = 0
+    catches = 0
+    per_hook: dict[str, dict[str, Any]] = {}
     try:
         for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
             stripped = line.strip()
@@ -460,15 +466,43 @@ def parse_bridge_hook_overhead_ms(log_path: Path) -> tuple[float, int]:
                 row = json.loads(stripped)
             except json.JSONDecodeError:
                 continue
-            if not isinstance(row, dict) or "hook" not in row:
+            if not isinstance(row, dict):
+                continue
+            hook = row.get("hook")
+            if not isinstance(hook, str) or not hook.strip():
                 continue
             ms_val = row.get("ms")
-            if isinstance(ms_val, (int, float)) and not isinstance(ms_val, bool) and ms_val >= 0:
-                total_ms += float(ms_val)
-                hook_count += 1
+            dur = (
+                float(ms_val)
+                if isinstance(ms_val, (int, float)) and not isinstance(ms_val, bool) and ms_val >= 0
+                else 0.0
+            )
+            decision = str(row.get("decision") or "").strip().lower()
+            event_name = str(row.get("event") or "").strip().lower()
+            caught = decision in ("deny", "block", "veto") or event_name in (
+                "session_stop_block",
+                "tool_call_final_veto",
+            )
+            total_ms += dur
+            hook_count += 1
+            if caught:
+                catches += 1
+            acc = per_hook.setdefault(
+                hook,
+                {"hook": hook, "invocations": 0, "catches": 0, "total_ms": 0.0},
+            )
+            acc["invocations"] += 1
+            acc["catches"] += 1 if caught else 0
+            acc["total_ms"] = round(float(acc["total_ms"]) + dur, 2)
     except OSError:
-        return 0.0, 0
-    return round(total_ms, 2), hook_count
+        return 0.0, 0, 0, {}
+    return round(total_ms, 2), hook_count, catches, per_hook
+
+
+def parse_bridge_hook_overhead_ms(log_path: Path) -> tuple[float, int]:
+    """Sum hook execution durations (ms) and count from an ``OMP_BRIDGE_LOG`` JSONL file."""
+    total_ms, hook_count, _catches, _per_hook = parse_bridge_hook_metrics(log_path)
+    return total_ms, hook_count
 
 
 def _build_priced_sample(
@@ -485,6 +519,8 @@ def _build_priced_sample(
     subcall_count: int,
     subcall_overhead_ms: float,
     pricing_cfg: PricingConfig,
+    hook_catches: int = 0,
+    context_breakdown: dict[str, Any] | None = None,
     call_id: str | None = None,
     error: str | None = None,
 ) -> SampleResult:
@@ -519,6 +555,8 @@ def _build_priced_sample(
         hook_overhead_ms=round(max(0.0, float(hook_overhead_ms)), 2),
         subcall_count=max(0, int(subcall_count)),
         subcall_overhead_ms=round(max(0.0, float(subcall_overhead_ms)), 2),
+        hook_catches=max(0, int(hook_catches)),
+        context_breakdown=dict(context_breakdown) if isinstance(context_breakdown, dict) else None,
         call_id=call_id,
         error=error,
     )
@@ -548,6 +586,11 @@ def aggregate_samples(
         total_cost = round(sum(r.estimated_cost_usd for r in metric_rows), 6)
         mean_wall = round(sum(walls) / len(walls), 2)
         mean_hook = round(sum(r.hook_overhead_ms for r in metric_rows) / len(metric_rows), 2)
+        total_hook_ms = round(sum(r.hook_overhead_ms for r in metric_rows), 2)
+        total_hook_catches = sum(r.hook_catches for r in metric_rows)
+        ms_per_catch = (
+            round(total_hook_ms / float(total_hook_catches), 2) if total_hook_catches > 0 else None
+        )
         mean_subcall = round(sum(r.subcall_overhead_ms for r in metric_rows) / len(metric_rows), 2)
         overhead_pct = (
             round(min(100.0, ((mean_hook + mean_subcall) / mean_wall) * 100.0), 2)
@@ -575,12 +618,56 @@ def aggregate_samples(
                 total_cost_usd=total_cost,
                 mean_cost_usd=round(total_cost / len(metric_rows), 6),
                 mean_hook_overhead_ms=mean_hook,
+                total_hook_catches=total_hook_catches,
+                ms_per_hook_catch=ms_per_catch,
                 total_subcalls=sum(r.subcall_count for r in metric_rows),
                 mean_subcall_overhead_ms=mean_subcall,
                 overhead_pct=overhead_pct,
             )
         )
     return summaries
+
+
+def compute_benchmark_hook_roi(samples: Sequence[SampleResult]) -> dict[str, Any]:
+    """Summarize Hook & Guard Cost-vs-Catch ROI across all measured benchmark samples."""
+    total_wall = sum(s.wall_ms for s in samples)
+    total_hook_ms = sum(s.hook_overhead_ms for s in samples)
+    total_subcall_ms = sum(s.subcall_overhead_ms for s in samples)
+    total_catches = sum(s.hook_catches for s in samples)
+    by_target: list[dict[str, Any]] = []
+    grouped: dict[str, list[SampleResult]] = {}
+    for s in samples:
+        grouped.setdefault(s.target, []).append(s)
+    for target, rows in grouped.items():
+        t_wall = sum(r.wall_ms for r in rows)
+        t_hook = sum(r.hook_overhead_ms for r in rows)
+        t_sub = sum(r.subcall_overhead_ms for r in rows)
+        t_catches = sum(r.hook_catches for r in rows)
+        by_target.append(
+            {
+                "target": target,
+                "runs": len(rows),
+                "hook_overhead_ms": round(t_hook, 2),
+                "subcall_overhead_ms": round(t_sub, 2),
+                "hook_overhead_pct": round(min(100.0, (t_hook / t_wall) * 100.0), 2)
+                if t_wall > 0
+                else 0.0,
+                "hook_catches": t_catches,
+                "ms_per_catch": round(t_hook / float(t_catches), 2) if t_catches > 0 else None,
+            }
+        )
+    return {
+        "total_hook_overhead_ms": round(total_hook_ms, 2),
+        "total_subcall_overhead_ms": round(total_subcall_ms, 2),
+        "total_hook_catches": total_catches,
+        "hook_overhead_pct": round(min(100.0, (total_hook_ms / total_wall) * 100.0), 2)
+        if total_wall > 0
+        else 0.0,
+        "ms_per_catch": round(total_hook_ms / float(total_catches), 2)
+        if total_catches > 0
+        else None,
+        "by_target": by_target,
+    }
 
 
 def load_mock_fixture_samples(
@@ -626,6 +713,10 @@ def load_mock_fixture_samples(
                     hook_overhead_ms=float(item.get("hook_overhead_ms", 0.0)),
                     subcall_count=int(item.get("subcall_count", 0)),
                     subcall_overhead_ms=float(item.get("subcall_overhead_ms", 0.0)),
+                    hook_catches=int(item.get("hook_catches", 0)),
+                    context_breakdown=item.get("context_breakdown")
+                    if isinstance(item.get("context_breakdown"), dict)
+                    else None,
                     pricing_cfg=pricing_cfg,
                     call_id=item.get("call_id"),
                     error=item.get("error"),
@@ -657,6 +748,10 @@ def load_mock_fixture_samples(
                         hook_overhead_ms=float(entry.get("hook_overhead_ms", 0.0)),
                         subcall_count=int(entry.get("subcall_count", 0)),
                         subcall_overhead_ms=float(entry.get("subcall_overhead_ms", 0.0)),
+                        hook_catches=int(entry.get("hook_catches", 0)),
+                        context_breakdown=entry.get("context_breakdown")
+                        if isinstance(entry.get("context_breakdown"), dict)
+                        else None,
                         pricing_cfg=pricing_cfg,
                         call_id=entry.get("call_id") or f"CL-mock-{tname}-{it}",
                         error=entry.get("error"),
@@ -708,6 +803,53 @@ def _resolve_cli_cmd(name: str, module_name: str) -> list[str]:
     if found:
         return [found]
     return [sys.executable, "-m", module_name]
+
+
+def _query_gateway_call_tree_overhead(
+    *,
+    gateway_url: str,
+    gateway_token: str,
+    parent_call_id: str,
+    timeout_seconds: float = 3.0,
+) -> tuple[int, float, float, int, dict[str, Any] | None]:
+    """Best-effort recursive Call-Tree query via ``/v1/telemetry/tree/{id}`` (falls back to flat)."""
+    if not gateway_token or not parent_call_id:
+        return 0, 0.0, 0.0, 0, None
+
+    tree_url = f"{gateway_url.rstrip('/')}/v1/telemetry/tree/{urllib.parse.quote(parent_call_id)}"
+    req_tree = urllib.request.Request(
+        tree_url,
+        method="GET",
+        headers={"Authorization": f"Bearer {gateway_token}"},
+    )
+    try:
+        with urllib.request.urlopen(req_tree, timeout=timeout_seconds) as resp:
+            tree = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(tree, dict) and isinstance(tree.get("totals"), dict):
+            totals = tree["totals"]
+            root_obj = tree.get("root") if isinstance(tree.get("root"), dict) else {}
+            ctx_bd = (
+                root_obj.get("context_breakdown")
+                if isinstance(root_obj.get("context_breakdown"), dict)
+                else None
+            )
+            return (
+                int(totals.get("subcall_nodes") or 0),
+                round(float(totals.get("subcall_duration_ms") or 0.0), 2),
+                round(float(totals.get("hook_duration_ms") or 0.0), 2),
+                int(totals.get("hook_catches") or 0),
+                ctx_bd,
+            )
+    except (OSError, urllib.error.URLError, ValueError):
+        pass
+
+    subcall_count, subcall_ms, hook_ms = _query_gateway_subcalls(
+        gateway_url=gateway_url,
+        gateway_token=gateway_token,
+        parent_call_id=parent_call_id,
+        timeout_seconds=timeout_seconds,
+    )
+    return subcall_count, subcall_ms, hook_ms, 0, None
 
 
 def _query_gateway_subcalls(
@@ -852,13 +994,14 @@ def _run_live_cli_sample(
         raw_trace = (
             trace_path.read_text(encoding="utf-8", errors="replace") if trace_path.is_file() else ""
         )
-        hook_ms, _ = parse_bridge_hook_overhead_ms(bridge_log)
-        subcalls, subcall_ms, gw_hook_ms = _query_gateway_subcalls(
+        hook_ms, _, bridge_catches, _ = parse_bridge_hook_metrics(bridge_log)
+        subcalls, subcall_ms, gw_hook_ms, gw_catches, ctx_bd = _query_gateway_call_tree_overhead(
             gateway_url=gateway_url,
             gateway_token=gateway_token,
             parent_call_id=call_id,
         )
         effective_hook_ms = max(hook_ms, gw_hook_ms)
+        effective_catches = max(bridge_catches, gw_catches)
 
         if spec.name == "agy-call":
             meta = extract_agy_stream_json_meta(raw_trace)
@@ -907,6 +1050,8 @@ def _run_live_cli_sample(
             hook_overhead_ms=effective_hook_ms,
             subcall_count=subcalls,
             subcall_overhead_ms=subcall_ms,
+            hook_catches=effective_catches,
+            context_breakdown=ctx_bd,
             pricing_cfg=pricing_cfg,
             call_id=call_id,
             error=err,
@@ -992,7 +1137,7 @@ def _run_live_session_sample(
     out_tok = int(usage.get("output_tokens") or usage.get("output") or 0)
     model = (data.get("model") if isinstance(data, dict) else None) or spec.default_model
     resp_call_id = (data.get("call_id") if isinstance(data, dict) else None) or call_id
-    subcalls, subcall_ms, hook_ms = _query_gateway_subcalls(
+    subcalls, subcall_ms, hook_ms, hook_catches, ctx_bd = _query_gateway_call_tree_overhead(
         gateway_url=gateway_url,
         gateway_token=gateway_token,
         parent_call_id=str(resp_call_id),
@@ -1009,6 +1154,8 @@ def _run_live_session_sample(
         hook_overhead_ms=hook_ms,
         subcall_count=subcalls,
         subcall_overhead_ms=subcall_ms,
+        hook_catches=hook_catches,
+        context_breakdown=ctx_bd,
         pricing_cfg=pricing_cfg,
         call_id=str(resp_call_id),
     )
@@ -1088,6 +1235,7 @@ def run_benchmark(
                     )
 
     summaries = aggregate_samples(samples, target_order=targets)
+    hook_roi = compute_benchmark_hook_roi(samples)
     all_ok = bool(samples) and all(s.ok for s in samples)
     return {
         "schema_version": 1,
@@ -1099,6 +1247,7 @@ def run_benchmark(
         "pricing_load_error": pricing_cfg.load_error,
         "ok": all_ok,
         "targets": list(targets),
+        "hook_roi": hook_roi,
         "summary": [asdict(s) for s in summaries],
         "samples": [asdict(s) for s in samples],
     }
@@ -1114,8 +1263,8 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Iterations:** `{report.get('iterations', 0)}`",
         f"- **Pricing SSOT:** `{report.get('pricing_source') or 'unconfigured'}`",
         "",
-        "| Target | Lane | Model | OK | p50 (ms) | p95 (ms) | In Tok | Cached | Cache % | Out Tok | Hook (ms) | Subcalls | Subcall (ms) | Overhead % | Est. Cost (USD) |",
-        "| :--- | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Target | Lane | Model | OK | p50 (ms) | p95 (ms) | In Tok | Cached | Cache % | Out Tok | Hook (ms) | Catches | Subcalls | Subcall (ms) | Overhead % | Est. Cost (USD) |",
+        "| :--- | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in report.get("summary", []):
         if not isinstance(row, Mapping):
@@ -1126,9 +1275,26 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             f"| {row['latency_p50_ms']:.1f} | {row['latency_p95_ms']:.1f} "
             f"| {row['total_input_tokens']} | {row['total_cached_input_tokens']} "
             f"| {row['cache_hit_pct']:.1f}% | {row['total_output_tokens']} "
-            f"| {row['mean_hook_overhead_ms']:.1f} | {row['total_subcalls']} "
+            f"| {row['mean_hook_overhead_ms']:.1f} | {row.get('total_hook_catches', 0)} "
+            f"| {row['total_subcalls']} "
             f"| {row['mean_subcall_overhead_ms']:.1f} | {row['overhead_pct']:.1f}% "
             f"| ${row['total_cost_usd']:.6f} |"
+        )
+    hook_roi = report.get("hook_roi")
+    if isinstance(hook_roi, Mapping):
+        ms_per_catch = hook_roi.get("ms_per_catch")
+        ms_per_catch_str = (
+            f"{float(ms_per_catch):.1f} ms" if isinstance(ms_per_catch, (int, float)) else "n/a"
+        )
+        lines.extend(
+            [
+                "",
+                "## Hook & Guard Cost-vs-Catch ROI",
+                "",
+                f"- **Total Hook Overhead:** `{float(hook_roi.get('total_hook_overhead_ms', 0.0)):.1f} ms` ({float(hook_roi.get('hook_overhead_pct', 0.0)):.1f}% of wall time)",
+                f"- **Total Subcall Overhead:** `{float(hook_roi.get('total_subcall_overhead_ms', 0.0)):.1f} ms`",
+                f"- **Total Hook Catches:** `{int(hook_roi.get('total_hook_catches', 0))}` (`ms/catch`: `{ms_per_catch_str}`)",
+            ]
         )
     return "\n".join(lines) + "\n"
 

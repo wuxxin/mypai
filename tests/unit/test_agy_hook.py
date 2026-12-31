@@ -215,7 +215,7 @@ def test_session_start_and_pre_invocation_upsert_running_with_zero_prompt_leakag
     assert secret_input not in json.dumps(payload)
     assert "secret-workspace" not in json.dumps(payload)
 
-    # 2. PreInvocation invocationNum=0 refreshes running
+    # 2. PreInvocation invocationNum=0 refreshes root CL-<cid> AND emits child span CL-<cid>-t1
     pre0_stdin = json.dumps(
         {
             "conversationId": SAMPLE_UUID,
@@ -235,12 +235,23 @@ def test_session_start_and_pre_invocation_upsert_running_with_zero_prompt_leakag
         now_epoch=1798100010.0,
     )
     assert rc_pre0 == 0
-    assert len(posted) == 2
-    v_pre0 = TurnTelemetryUpsertRequest.model_validate(posted[1][1])
-    assert v_pre0.status == "running"
-    assert v_pre0.harness_call == "agy:interactive"
-    assert v_pre0.metadata == {"hook": "PreInvocation", "invocation_num": 0}
+    assert len(posted) == 3
+    v_pre0_root = TurnTelemetryUpsertRequest.model_validate(posted[1][1])
+    assert v_pre0_root.call_id == f"CL-{SAMPLE_UUID}"
+    assert v_pre0_root.parent_call_id is None
+    assert v_pre0_root.root_session_class == "interactive-terminal"
+    assert v_pre0_root.status == "running"
+    assert v_pre0_root.harness_call == "agy:interactive"
+    assert v_pre0_root.metadata == {"hook": "PreInvocation", "invocation_num": 0}
     assert secret_input not in json.dumps(posted[1][1])
+
+    v_pre0_child = TurnTelemetryUpsertRequest.model_validate(posted[2][1])
+    assert v_pre0_child.call_id == f"CL-{SAMPLE_UUID}-t1"
+    assert v_pre0_child.parent_call_id == f"CL-{SAMPLE_UUID}"
+    assert v_pre0_child.root_session_class == "interactive-terminal"
+    assert v_pre0_child.status == "running"
+    assert v_pre0_child.metadata == {"hook": "PreInvocation", "invocation_num": 0, "turn_index": 1}
+    assert secret_input not in json.dumps(posted[2][1])
 
     # 3. PreInvocation invocationNum=2 skips redundant running POST inside same turn
     pre2_stdin = json.dumps(
@@ -257,7 +268,7 @@ def test_session_start_and_pre_invocation_upsert_running_with_zero_prompt_leakag
         post_fn=_capture,
     )
     assert rc_pre2 == 0
-    assert len(posted) == 2
+    assert len(posted) == 3
 
 
 def test_stop_multi_turn_aggregation_zero_leakage_and_transcript_path_override(
@@ -327,7 +338,7 @@ def test_stop_multi_turn_aggregation_zero_leakage_and_transcript_path_override(
         post_fn=_capture,
     )
     assert rc == 0
-    assert len(posted) == 1
+    assert len(posted) == 2
 
     url, payload = posted[0]
     assert url == "http://127.0.0.1:22085/v1/telemetry/turns"
@@ -339,6 +350,8 @@ def test_stop_multi_turn_aggregation_zero_leakage_and_transcript_path_override(
 
     validated = TurnTelemetryUpsertRequest.model_validate(payload)
     assert validated.call_id == f"CL-{SAMPLE_UUID}"
+    assert validated.parent_call_id is None
+    assert validated.root_session_class == "interactive-terminal"
     assert validated.status == "done"
     assert validated.harness_call == "agy:interactive"
     assert validated.resolved_model == "gemini-4-neon-high"
@@ -354,6 +367,20 @@ def test_stop_multi_turn_aggregation_zero_leakage_and_transcript_path_override(
         "planner_turns": 2,
         "termination_reason": "NO_TOOL_CALL",
     }
+
+    child_url, child_payload = posted[1]
+    assert child_url == "http://127.0.0.1:22085/v1/telemetry/turns"
+    child_serialized = json.dumps(child_payload)
+    assert secret_prompt not in child_serialized
+    assert secret_thinking not in child_serialized
+    assert secret_tool_arg not in child_serialized
+    child_validated = TurnTelemetryUpsertRequest.model_validate(child_payload)
+    assert child_validated.call_id == f"CL-{SAMPLE_UUID}-t1"
+    assert child_validated.parent_call_id == f"CL-{SAMPLE_UUID}"
+    assert child_validated.root_session_class == "interactive-terminal"
+    assert child_validated.status == "done"
+    assert child_validated.input_tokens == 3500
+    assert child_validated.output_tokens == 500
 
 
 def test_stop_error_and_cancelled_termination_reasons(tmp_path: Path) -> None:
@@ -376,9 +403,14 @@ def test_stop_error_and_cancelled_termination_reasons(tmp_path: Path) -> None:
             post_fn=lambda _u, p, _t, _to: posted.append(dict(p)) or True,
         )
         assert rc == 0
-        assert len(posted) == 1
-        validated = TurnTelemetryUpsertRequest.model_validate(posted[0])
-        assert validated.status == expected_status
+        assert len(posted) == 2
+        validated_root = TurnTelemetryUpsertRequest.model_validate(posted[0])
+        assert validated_root.status == expected_status
+        assert validated_root.call_id == f"CL-{SAMPLE_UUID}"
+        assert validated_root.root_session_class == "interactive-terminal"
+        validated_child = TurnTelemetryUpsertRequest.model_validate(posted[1])
+        assert validated_child.status == expected_status
+        assert validated_child.parent_call_id == f"CL-{SAMPLE_UUID}"
 
 
 def test_stop_afk_long_turn_inform_gates_on_threshold_and_presence(tmp_path: Path) -> None:
@@ -440,10 +472,11 @@ def test_stop_afk_long_turn_inform_gates_on_threshold_and_presence(tmp_path: Pat
         == 0
     )
     assert presence_queries == ["http://127.0.0.1:22085/v1/presence"]
-    assert len(posted) == 2
+    assert len(posted) == 3
     assert posted[0][0] == "http://127.0.0.1:22085/v1/telemetry/turns"
-    assert posted[1][0] == "http://127.0.0.1:22085/v1/informs"
-    inform = InformCreateRequest.model_validate(posted[1][1])
+    assert posted[1][0] == "http://127.0.0.1:22085/v1/telemetry/turns"
+    assert posted[2][0] == "http://127.0.0.1:22085/v1/informs"
+    inform = InformCreateRequest.model_validate(posted[2][1])
     assert inform.urgency == "low"
     assert inform.tier == "info"
     assert inform.source == "agy:interactive"
@@ -469,8 +502,8 @@ def test_stop_afk_long_turn_inform_gates_on_threshold_and_presence(tmp_path: Pat
         )
         == 0
     )
-    assert len(posted) == 1
-    assert posted[0][0].endswith("/v1/telemetry/turns")
+    assert len(posted) == 2
+    assert all(url.endswith("/v1/telemetry/turns") for url, _ in posted)
 
     # Stop < 60s -> does not even query presence
     posted.clear()
@@ -493,7 +526,7 @@ def test_stop_afk_long_turn_inform_gates_on_threshold_and_presence(tmp_path: Pat
         == 0
     )
     assert presence_called is False
-    assert len(posted) == 1
+    assert len(posted) == 2
 
 
 @pytest.mark.parametrize(
@@ -638,17 +671,39 @@ def test_bin_wrapper_end_to_end_and_bare_python(tmp_path: Path) -> None:
         server.server_close()
         thread.join(timeout=2.0)
 
-    assert len(received) == 3
-    assert [r["body"]["status"] for r in received] == ["running", "running", "done"]
+    assert len(received) == 5
+    assert [r["body"]["status"] for r in received] == [
+        "running",
+        "running",
+        "running",
+        "done",
+        "done",
+    ]
+    assert [r["body"]["call_id"] for r in received] == [
+        f"CL-{SAMPLE_UUID}",
+        f"CL-{SAMPLE_UUID}",
+        f"CL-{SAMPLE_UUID}-t1",
+        f"CL-{SAMPLE_UUID}",
+        f"CL-{SAMPLE_UUID}-t1",
+    ]
     assert [r["body"]["metadata"]["hook"] for r in received] == [
         "SessionStart",
         "PreInvocation",
+        "PreInvocation",
+        "Stop",
         "Stop",
     ]
-    final = TurnTelemetryUpsertRequest.model_validate(received[2]["body"])
-    assert final.call_id == f"CL-{SAMPLE_UUID}"
-    assert final.harness_call == "agy:interactive"
-    assert final.input_tokens == 320
-    assert final.cached_input_tokens == 100
-    assert final.output_tokens == 100
-    assert final.duration_ms == 2000
+    final_root = TurnTelemetryUpsertRequest.model_validate(received[3]["body"])
+    assert final_root.call_id == f"CL-{SAMPLE_UUID}"
+    assert final_root.root_session_class == "interactive-terminal"
+    assert final_root.harness_call == "agy:interactive"
+    assert final_root.input_tokens == 320
+    assert final_root.cached_input_tokens == 100
+    assert final_root.output_tokens == 100
+    assert final_root.duration_ms == 2000
+
+    final_child = TurnTelemetryUpsertRequest.model_validate(received[4]["body"])
+    assert final_child.call_id == f"CL-{SAMPLE_UUID}-t1"
+    assert final_child.parent_call_id == f"CL-{SAMPLE_UUID}"
+    assert final_child.root_session_class == "interactive-terminal"
+    assert final_child.status == "done"

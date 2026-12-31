@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -11,7 +13,7 @@ import shutil
 import tempfile
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,9 +21,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.telemetry import (
+    RootSessionClass,
     TurnTelemetryService,
     TurnTelemetryStatus,
     TurnTelemetryUpsertRequest,
+    infer_root_session_class,
     sanitize_call_id,
 )
 from mypai.gateway.watchdog import (
@@ -62,6 +66,67 @@ _SENDER_ALLOWED_RE = re.compile(r"[^A-Za-z0-9_./:@ -]+")
 MAX_CALL_TITLE_LEN = 128
 MYPAI_TURN_CONTEXT_FILE_ENV = "MYPAI_TURN_CONTEXT_FILE"
 _CALL_TITLE_SAFE_RE = re.compile(r"[^\x20-\x7e]+")
+
+CURRENT_PARENT_CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "mypai_current_parent_call_id", default=None
+)
+
+
+def get_current_parent_call_id() -> str | None:
+    """Return the active ambient ``parent_call_id`` in the current async task context, if any."""
+    return sanitize_call_id(CURRENT_PARENT_CALL_ID.get())
+
+
+@contextlib.contextmanager
+def parent_call_scope(parent_call_id: str | None) -> Generator[str | None, None, None]:
+    """Bind a sanitized ``parent_call_id`` for the current async execution context."""
+    clean = sanitize_call_id(parent_call_id)
+    token = CURRENT_PARENT_CALL_ID.set(clean)
+    try:
+        yield clean
+    finally:
+        CURRENT_PARENT_CALL_ID.reset(token)
+
+
+def sanitize_context_breakdown(raw: Any) -> dict[str, Any] | None:
+    """Sanitize an ``omp v19.9.1`` ``get_context_breakdown`` payload to strict numeric/label fields."""
+    if not isinstance(raw, Mapping):
+        return None
+
+    def _nn_int(val: Any) -> int:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return 0
+        return max(0, int(val))
+
+    window = _nn_int(raw.get("contextWindow") or raw.get("context_window"))
+    used = _nn_int(raw.get("usedTokens") or raw.get("used_tokens"))
+    free = _nn_int(raw.get("freeTokens") or raw.get("free_tokens"))
+    buf = _nn_int(raw.get("autoCompactBufferTokens") or raw.get("auto_compact_buffer_tokens"))
+    categories: list[dict[str, Any]] = []
+    raw_cats = raw.get("categories")
+    if isinstance(raw_cats, Sequence) and not isinstance(raw_cats, (str, bytes)):
+        for entry in raw_cats[:32]:
+            if not isinstance(entry, Mapping):
+                continue
+            cid = str(entry.get("id") or "").strip()[:64]
+            if not cid:
+                continue
+            label = str(entry.get("label") or cid).strip()[:96] or cid
+            categories.append({"id": cid, "label": label, "tokens": _nn_int(entry.get("tokens"))})
+    if window <= 0 and used <= 0 and not categories:
+        return None
+    out: dict[str, Any] = {
+        "contextWindow": window,
+        "usedTokens": used,
+        "autoCompactBufferTokens": buf,
+        "freeTokens": free,
+        "categories": categories,
+    }
+    raw_thresh = raw.get("thresholdTokens") or raw.get("threshold_tokens")
+    if isinstance(raw_thresh, (int, float)) and not isinstance(raw_thresh, bool):
+        out["thresholdTokens"] = max(0, int(raw_thresh))
+    return out
+
 
 TurnStatus = Literal["running", "completed", "error", "aborted", "exited"]
 TurnMode = Literal["prompt", "steer", "follow_up"]
@@ -1143,6 +1208,9 @@ class BaseRpcSession:
 
         # Durable principal_turn_telemetry state for the active RPC turn
         self._durable_call_id: str | None = None
+        self._durable_parent_call_id: str | None = None
+        self._durable_root_session_class: RootSessionClass | None = None
+        self._pending_parent_call_id: str | None = None
         self._durable_started_at: datetime | None = None
         self._durable_start_mono: float | None = None
         self._durable_input_tokens: int = 0
@@ -1152,6 +1220,8 @@ class BaseRpcSession:
         self._durable_model: str | None = None
         self._durable_resolved_model: str | None = None
         self._durable_metadata: dict[str, Any] = {}
+        self._context_breakdown: dict[str, Any] | None = None
+        self._pending_rpc_responses: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     @property
     def name(self) -> str:
@@ -1180,6 +1250,25 @@ class BaseRpcSession:
     @property
     def is_agy_backend(self) -> bool:
         return self._is_agy_backend
+
+    @property
+    def active_call_id(self) -> str | None:
+        return self._durable_call_id
+
+    @property
+    def context_breakdown(self) -> dict[str, Any] | None:
+        return dict(self._context_breakdown) if self._context_breakdown is not None else None
+
+    def set_pending_parent_call_id(self, parent_call_id: str | None) -> None:
+        """Set a one-shot incoming ``parent_call_id`` consumed by the next RPC turn start."""
+        self._pending_parent_call_id = sanitize_call_id(parent_call_id)
+
+    def _root_session_class(self) -> RootSessionClass:
+        return infer_root_session_class(
+            caller_type="session",
+            source=f"session:{self.name}",
+            harness_call=self._session_harness_call(),
+        )
 
     @property
     def turn_timeout_seconds(self) -> float:
@@ -1269,6 +1358,9 @@ class BaseRpcSession:
         raw["backend"] = "headless-agy" if self._is_agy_backend else "omp-rpc"
         raw["lane"] = "cloud" if self._is_agy_backend else "local"
         raw["active_caller"] = self._active_caller
+        raw["active_call_id"] = self._durable_call_id
+        raw["root_session_class"] = self._root_session_class()
+        raw["context_breakdown"] = self._context_breakdown
         raw["context_reset_count"] = self._context_reset_count
         raw["last_reset_reason"] = self._last_reset_reason
         return raw
@@ -1513,6 +1605,8 @@ class BaseRpcSession:
 
     def _reset_durable_telemetry_state(self) -> None:
         self._durable_call_id = None
+        self._durable_parent_call_id = None
+        self._durable_root_session_class = None
         self._durable_started_at = None
         self._durable_start_mono = None
         self._durable_input_tokens = 0
@@ -1528,12 +1622,24 @@ class BaseRpcSession:
         self,
         *,
         turn_id: str | None = None,
+        parent_call_id: str | None = None,
+        root_session_class: RootSessionClass | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> str:
         """Persist the start of a managed RPC session turn into ``principal_turn_telemetry``."""
         call_id = new_call_id()
         now = datetime.now(timezone.utc)
+        pending_parent = self._pending_parent_call_id
+        self._pending_parent_call_id = None
+        eff_parent = (
+            sanitize_call_id(parent_call_id)
+            or sanitize_call_id(pending_parent)
+            or get_current_parent_call_id()
+        )
+        eff_root_class = root_session_class or self._root_session_class()
         self._durable_call_id = call_id
+        self._durable_parent_call_id = eff_parent
+        self._durable_root_session_class = eff_root_class
         self._durable_started_at = now
         self._durable_start_mono = time.monotonic()
         self._durable_input_tokens = 0
@@ -1562,6 +1668,8 @@ class BaseRpcSession:
             await svc.upsert_turn(
                 TurnTelemetryUpsertRequest(
                     call_id=call_id,
+                    parent_call_id=eff_parent,
+                    root_session_class=eff_root_class,
                     source=f"session:{self.name}",
                     caller_type="session",
                     client_id="agy" if self._is_agy_backend else GATEWAY_ROUTER_CLIENT_ID,
@@ -1580,9 +1688,59 @@ class BaseRpcSession:
             log.debug("Failed to persist RPC turn telemetry start for %s", self.name, exc_info=True)
         return call_id
 
+    async def fetch_context_breakdown(self, *, timeout_s: float = 1.5) -> dict[str, Any] | None:
+        """Query ``omp v19.9.1`` ``get_context_breakdown`` over RPC fail-soft (non-blocking)."""
+        if self._is_agy_backend or not self.is_active:
+            return None
+        self._rpc_seq += 1
+        req_id = f"ctx-bd-{self._rpc_seq}"
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_rpc_responses[req_id] = fut
+        try:
+            await self._rpc.send_rpc({"id": req_id, "type": "get_context_breakdown"})
+            resp = await asyncio.wait_for(fut, timeout=max(0.1, float(timeout_s)))
+            if resp.get("success") is True:
+                parsed = sanitize_context_breakdown(resp.get("data"))
+                if parsed is not None:
+                    self._context_breakdown = parsed
+                    if self._durable_call_id is not None:
+                        self._durable_metadata["context_breakdown"] = parsed
+                return parsed
+            return None
+        except Exception:
+            return None
+        finally:
+            self._pending_rpc_responses.pop(req_id, None)
+
     def _observe_frame_durable_telemetry(self, frame: dict[str, Any]) -> None:
-        """Extract assistant token usage, context occupancy, cost, and model info from RPC frames."""
+        """Extract assistant token usage, context breakdown/occupancy, cost, and model info."""
         ftype = frame.get("type")
+        if ftype == "response":
+            resp_id = frame.get("id")
+            if isinstance(resp_id, str) and resp_id in self._pending_rpc_responses:
+                fut = self._pending_rpc_responses.pop(resp_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(frame)
+            if frame.get("command") == "get_context_breakdown" and frame.get("success") is True:
+                parsed_bd = sanitize_context_breakdown(frame.get("data"))
+                if parsed_bd is not None:
+                    self._context_breakdown = parsed_bd
+                    if parsed_bd.get("usedTokens"):
+                        self._context_tokens = int(parsed_bd["usedTokens"])
+                    if self._durable_call_id is not None:
+                        self._durable_metadata["context_breakdown"] = parsed_bd
+            return
+
+        if isinstance(frame.get("compactionBoundaries"), Mapping) and self._durable_call_id:
+            cb_raw = frame["compactionBoundaries"]
+            safe_cb = {
+                str(k)[:64]: int(v)
+                for k, v in cb_raw.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+            if safe_cb:
+                self._durable_metadata["compaction_boundaries"] = safe_cb
+
         usage: dict[str, Any] | None = None
         msg: dict[str, Any] | None = None
 
@@ -1673,6 +1831,8 @@ class BaseRpcSession:
             else None
         )
         started_at = self._durable_started_at
+        parent_call_id = self._durable_parent_call_id
+        root_session_class = self._durable_root_session_class or self._root_session_class()
         in_tok = self._durable_input_tokens
         cached_tok = self._durable_cached_tokens
         out_tok = self._durable_output_tokens
@@ -1680,6 +1840,8 @@ class BaseRpcSession:
         model = self._durable_model
         resolved_model = self._durable_resolved_model or model
         meta = dict(self._durable_metadata)
+        if self._context_breakdown is not None and "context_breakdown" not in meta:
+            meta["context_breakdown"] = self._context_breakdown
         self._reset_durable_telemetry_state()
 
         if self._db is None or not hasattr(self._db, "upsert_turn_telemetry"):
@@ -1692,6 +1854,8 @@ class BaseRpcSession:
             await svc.upsert_turn(
                 TurnTelemetryUpsertRequest(
                     call_id=call_id,
+                    parent_call_id=parent_call_id,
+                    root_session_class=root_session_class,
                     source=f"session:{self.name}",
                     caller_type="session",
                     client_id="agy" if self._is_agy_backend else GATEWAY_ROUTER_CLIENT_ID,
@@ -1877,6 +2041,7 @@ class BaseRpcSession:
 
 __all__ = [
     "AGY_BACKEND_BINS",
+    "CURRENT_PARENT_CALL_ID",
     "DEFAULT_CLOSE_EOF_TIMEOUT_S",
     "DEFAULT_CLOSE_TERM_TIMEOUT_S",
     "DEFAULT_HARD_CEILING_MULTIPLIER",
@@ -1910,12 +2075,15 @@ __all__ = [
     "format_peer_envelope",
     "format_tool_args_preview",
     "format_tool_output_preview",
+    "get_current_parent_call_id",
     "is_agy_backend",
     "is_lifeos_mounted_in_namespace",
     "is_private_lifeos_path",
     "normalize_turn_status",
+    "parent_call_scope",
     "redact_trace_preview",
     "sanitize_agy_child_env",
     "sanitize_call_title",
+    "sanitize_context_breakdown",
     "sanitize_peer_sender",
 ]

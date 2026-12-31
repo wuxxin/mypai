@@ -246,7 +246,13 @@ export function parseTranscriptLines(
       messages.push({
         role,
         text: extracted.text,
-        timestamp: ts ?? (typeof msg.timestamp === "string" ? msg.timestamp : undefined),
+        timestamp:
+          ts ??
+          (typeof msg.timestamp === "string"
+            ? msg.timestamp
+            : typeof msg.created_at === "string"
+              ? msg.created_at
+              : undefined),
         model,
         toolName: extracted.toolName,
         isError: extracted.isError,
@@ -268,7 +274,7 @@ export function parseTranscriptLines(
       messages.push({
         role: kind === "user" ? "user" : "assistant",
         text: extracted.text,
-        timestamp: ts,
+        timestamp: ts ?? (typeof msg?.created_at === "string" ? msg.created_at : undefined),
         model,
         toolName: extracted.toolName,
         isError: extracted.isError,
@@ -407,6 +413,11 @@ export function discoverTranscripts(opts: TranscriptDiscoveryOptions = {}): Tran
 
   out.sort((a, b) => b.mtimeMs - a.mtimeMs || FORMAT_PRIORITY[a.format] - FORMAT_PRIORITY[b.format]);
   return opts.limit !== undefined && opts.limit > 0 ? out.slice(0, opts.limit) : out;
+}
+
+/** Return the most recently-modified deduplicated transcript path across omp, claude, and agy. */
+export function findMostRecentTranscript(opts: TranscriptDiscoveryOptions = {}): string | null {
+  return discoverTranscripts({ ...opts, limit: 1 })[0]?.path ?? null;
 }
 
 /** Project normalized TranscriptMessages into SessionHarvester's ProjectsEntry shape. */

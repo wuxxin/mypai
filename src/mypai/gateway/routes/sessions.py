@@ -9,8 +9,10 @@ from starlette.routing import Route
 
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.role_auth import is_reserved_principal_sender
+from mypai.gateway.rpc_session_base import parent_call_scope
 from mypai.gateway.schemas import SessionSendRequest
 from mypai.gateway.sessions import SessionDisabledError, sanitize_peer_sender
+from mypai.gateway.telemetry import sanitize_call_id
 from mypai.gateway.watchdog import SessionKindClass, enrich_session_status
 
 
@@ -102,9 +104,34 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
         if ctx.sessions is None:
             return JSONResponse({"error": "Session manager not configured"}, status_code=503)
         try:
-            body = SessionSendRequest.model_validate(await request.json())
+            raw_payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=422)
+        if not isinstance(raw_payload, dict):
+            return JSONResponse({"error": "Request body must be a JSON object"}, status_code=422)
+        try:
+            body = SessionSendRequest.model_validate(raw_payload)
         except (ValidationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
+        raw_parent_hdr = request.headers.get("x-mypai-parent-call-id")
+        raw_parent_body = raw_payload.get("parent_call_id")
+        raw_parent = (
+            raw_parent_hdr.strip()
+            if isinstance(raw_parent_hdr, str) and raw_parent_hdr.strip()
+            else (
+                raw_parent_body.strip()
+                if isinstance(raw_parent_body, str) and raw_parent_body.strip()
+                else None
+            )
+        )
+        parent_call_id: str | None = None
+        if raw_parent is not None:
+            parent_call_id = sanitize_call_id(raw_parent)
+            if parent_call_id is None:
+                return JSONResponse(
+                    {"error": "Invalid parent_call_id (must match ^[A-Za-z0-9._:-]{1,128}$)"},
+                    status_code=422,
+                )
         raw_hdr_sender = request.headers.get("x-mypai-peer-sender")
         hdr_sender = sanitize_peer_sender(raw_hdr_sender)
         body_sender = sanitize_peer_sender(body.sender)
@@ -119,15 +146,16 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
                 status_code=403,
             )
         try:
-            res = await ctx.sessions.send_session(
-                name,
-                message=body.message,
-                mode=body.mode,
-                wait_reply=body.wait_reply,
-                timeout_s=float(body.timeout_seconds),
-                sender=eff_sender,
-                principal_verified=principal_verified,
-            )
+            with parent_call_scope(parent_call_id):
+                res = await ctx.sessions.send_session(
+                    name,
+                    message=body.message,
+                    mode=body.mode,
+                    wait_reply=body.wait_reply,
+                    timeout_s=float(body.timeout_seconds),
+                    sender=eff_sender,
+                    principal_verified=principal_verified,
+                )
             ctx.event_bus.publish(
                 "sessions",
                 {
@@ -135,6 +163,7 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
                     "name": name,
                     "turn_id": res.get("turn_id"),
                     "status": res.get("status"),
+                    **({"parent_call_id": parent_call_id} if parent_call_id else {}),
                 },
             )
             status_code = 202 if res.get("status") == "running" else 200

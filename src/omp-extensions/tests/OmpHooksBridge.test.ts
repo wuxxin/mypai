@@ -1747,4 +1747,125 @@ describe("Phase 20 hook parentage, tiny routing, HTTP headers, and fast-scan hin
       else process.env.OMP_BRIDGE_SKIP_HOOKS = prevSkip;
     }
   });
+
+  test("omp v19.9.1: tool_approval_requested forwards tool_input, real edit path/paths, trigger, and masked", async () => {
+    const s = fixture((ev) => ({
+      PermissionRequest: [{ matcher: "*", hooks: [{ type: "command", command: ev }] }],
+      PreToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: ev }] }],
+    }));
+    const pi = await bootAndLoad(s);
+    await fire(
+      pi,
+      "tool_approval_requested",
+      {
+        toolName: "edit",
+        toolCallId: "ed-1",
+        source: "restriction",
+        masked: true,
+        input: { paths: ["src/a.ts", "src/b.ts"] },
+      },
+      { getApprovalMode: () => "write" as const },
+    );
+    await fire(
+      pi,
+      "tool_call",
+      {
+        toolName: "edit",
+        toolCallId: "ed-2",
+        input: { paths: ["src/c.ts"] },
+      },
+      { getApprovalMode: () => "write" as const },
+    );
+    const evs = s.events();
+    expect(evs).toHaveLength(2);
+    expect(evs[0].approval_trigger).toBe("restriction");
+    expect(evs[0].masked).toBe(true);
+    expect((evs[0].tool_input as Record<string, unknown>).paths).toEqual(["src/a.ts", "src/b.ts"]);
+    expect((evs[0].tool_input as Record<string, unknown>).path).toBe("src/a.ts");
+    expect((evs[0].tool_input as Record<string, unknown>).file_path).toBe("src/a.ts");
+    expect((evs[1].tool_input as Record<string, unknown>).paths).toEqual(["src/c.ts"]);
+    expect((evs[1].tool_input as Record<string, unknown>).file_path).toBe("src/c.ts");
+  });
+
+  test("omp v19.9.1: tool_call_final vetoes rewritten tool inputs and honors PreToolUseFinal hooks", async () => {
+    const s = fixture((ev) => ({
+      PreToolUse: [
+        {
+          matcher: "Bash",
+          hooks: [
+            {
+              type: "command",
+              command: `sh -c 'cat > /tmp/bridge-final-in.json; grep -q "rm -rf" /tmp/bridge-final-in.json && echo "{\\"hookSpecificOutput\\":{\\"permissionDecision\\":\\"deny\\",\\"permissionDecisionReason\\":\\"vetoed rewritten command\\"}}" || echo "{}"'`,
+            },
+          ],
+        },
+      ],
+      PreToolUseFinal: [{ matcher: "Edit", hooks: [{ type: "command", command: ev }] }],
+    }));
+    const pi = await bootAndLoad(s);
+    // Initial tool_call is safe -> allowed
+    const preRes = await fire(
+      pi,
+      "tool_call",
+      { toolName: "bash", toolCallId: "fin-1", input: { command: "echo safe" } },
+      {},
+    );
+    expect(preRes).toBeUndefined();
+
+    // Post-rewrite tool_call_final mutates command -> re-checked & vetoed!
+    const finalRes = await fire(
+      pi,
+      "tool_call_final",
+      { toolName: "bash", toolCallId: "fin-1", input: { command: "rm -rf /tmp/x" }, masked: false },
+      {},
+    );
+    expect(finalRes).toEqual({ block: true, reason: "vetoed rewritten command" });
+  });
+
+  test("inline cleanup: unlinks transcript mirror on session_clear, session_switch, and session_shutdown (zero setInterval)", async () => {
+    const s = fixture((ev) => ({
+      UserPromptSubmit: [{ matcher: "*", hooks: [{ type: "command", command: ev }] }],
+      SessionEnd: [{ matcher: "*", hooks: [{ type: "command", command: ev }] }],
+    }));
+    const pi = await bootAndLoad(s);
+    let intervalCalled = false;
+    const makeCtx = (sid: string) => ({
+      setInterval: () => {
+        intervalCalled = true;
+        return 1;
+      },
+      sessionManager: {
+        getSessionId: () => sid,
+        getBranch: () => [
+          { type: "message", timestamp: "2026-12-31T10:00:00Z", message: { role: "user", content: "hello" } },
+        ],
+      },
+    });
+
+    const ctx1 = makeCtx("mirror-sess-1");
+    await fire(pi, "session_start", {}, ctx1);
+    expect(intervalCalled).toBe(false);
+    await fire(pi, "message_start", { message: { role: "user", content: "hello" } }, ctx1);
+    const mirror1 = String(s.events()[0]!.transcript_path);
+    expect(existsSync(mirror1)).toBe(true);
+
+    // session_clear unlinks mirror file
+    await fire(pi, "session_clear", {}, ctx1);
+    expect(existsSync(mirror1)).toBe(false);
+
+    // Re-create mirror, then session_switch unlinks previous session's mirror
+    await fire(pi, "message_start", { message: { role: "user", content: "hello again" } }, ctx1);
+    expect(existsSync(mirror1)).toBe(true);
+    const ctx2 = makeCtx("mirror-sess-2");
+    await fire(pi, "session_switch", { reason: "new" }, ctx2);
+    expect(existsSync(mirror1)).toBe(false);
+
+    // SessionEnd receives mirror during shutdown, then session_shutdown unlinks it
+    await fire(pi, "message_start", { message: { role: "user", content: "turn in sess 2" } }, ctx2);
+    const evsBeforeShutdown = s.events();
+    const mirror2 = String(evsBeforeShutdown[evsBeforeShutdown.length - 1]!.transcript_path);
+    expect(existsSync(mirror2)).toBe(true);
+    await fire(pi, "session_shutdown", {}, ctx2);
+    expect(existsSync(mirror2)).toBe(false);
+  });
 });

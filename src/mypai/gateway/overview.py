@@ -375,114 +375,19 @@ def _parse_iso_epoch(raw: Any) -> float | None:
         return None
 
 
-def _normalize_unpersisted_rpc_turn(item: dict[str, Any]) -> dict[str, Any]:
-    sess_name = str(item.get("session") or "session").strip() or "session"
-    raw_status = str(item.get("status") or "done").lower()
-    norm_status = "done" if raw_status == "completed" else raw_status
-    raw_in = item.get("input_tokens")
-    raw_cached = item.get("cached_input_tokens", item.get("cached_tokens"))
-    raw_out = item.get("output_tokens")
-    raw_cid = str(item.get("call_id") or "").strip()
-    if raw_cid:
-        call_id = raw_cid
-    else:
-        sid_part = str(item.get("session_id") or "").strip()[:8]
-        tid_part = str(item.get("turn_id") or "").strip()
-        started_part = str(item.get("started_at") or "").strip()
-        parts = [p for p in (sid_part, tid_part) if p]
-        if not parts and started_part:
-            parts.append(started_part)
-        call_id = f"rpc:{sess_name}:{':'.join(parts) if parts else 'turn'}"
-    out: dict[str, Any] = {
-        "call_id": call_id,
-        "short_id": call_id[-8:] if len(call_id) > 8 else call_id,
-        "parent_call_id": None,
-        "source": f"session:{sess_name}",
-        "caller_type": "session",
-        "client_id": "mypai",
-        "lane": "local",
-        "runner": "omp-rpc",
-        "model": item.get("model"),
-        "resolved_model": item.get("resolved_model") or item.get("model"),
-        "session_id": item.get("session_id"),
-        "title": item.get("title") or sess_name,
-        "harness_call": item.get("harness_call") or f"omp --rpc --name {sess_name}",
-        "session_size_bytes": item.get("session_size_bytes"),
-        "status": norm_status,
-        "input_tokens": int(raw_in) if isinstance(raw_in, (int, float)) else 0,
-        "cached_input_tokens": int(raw_cached) if isinstance(raw_cached, (int, float)) else 0,
-        "output_tokens": int(raw_out) if isinstance(raw_out, (int, float)) else 0,
-        "cost_usd": item.get("cost_usd"),
-        "duration_ms": item.get("duration_ms"),
-        "error_summary": item.get("error_summary"),
-        "metadata": dict(item.get("metadata") or {})
-        if isinstance(item.get("metadata"), dict)
-        else {},
-        "started_at": item.get("started_at"),
-        "finished_at": item.get("finished_at"),
-    }
-    if "ttft_ms" in item:
-        out["ttft_ms"] = item["ttft_ms"]
-    if "turn_id" in item:
-        out["turn_id"] = item["turn_id"]
-    return out
-
-
-def _merge_unified_turns(
-    db_turns: list[dict[str, Any]],
-    rpc_telemetry: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Build one unified turns list from durable PG telemetry + any unpersisted in-memory RPC turns."""
-    unified: list[dict[str, Any]] = []
-    persisted_running_sources: set[str] = set()
-    persisted_started: set[tuple[str, str]] = set()
-    persisted_session_epochs: dict[tuple[str, str], list[float]] = {}
+def _dedupe_canonical_turns(db_turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return canonical PG turn telemetry deduplicated strictly by exact ``call_id``."""
+    canonical: list[dict[str, Any]] = []
     seen_call_ids: set[str] = set()
-
     for row in db_turns:
         cid = str(row.get("call_id") or "").strip()
         if cid:
             if cid in seen_call_ids:
                 continue
             seen_call_ids.add(cid)
-        unified.append(row)
-        src = str(row.get("source") or "")
-        ctype = str(row.get("caller_type") or "")
-        if ctype == "session" or src.startswith("session:"):
-            started = str(row.get("started_at") or "")
-            if started:
-                persisted_started.add((src, started))
-            sid = str(row.get("session_id") or "").strip()
-            ep = _parse_iso_epoch(started)
-            if sid and ep is not None:
-                persisted_session_epochs.setdefault((src, sid), []).append(ep)
-            if str(row.get("status") or "").lower() == "running":
-                persisted_running_sources.add(src)
-
-    for raw in rpc_telemetry:
-        norm = _normalize_unpersisted_rpc_turn(raw)
-        cid = str(norm.get("call_id") or "").strip()
-        src = str(norm.get("source") or "")
-        started = str(norm.get("started_at") or "")
-        if cid and cid in seen_call_ids:
-            continue
-        if started and (src, started) in persisted_started:
-            continue
-        sid = str(norm.get("session_id") or "").strip()
-        ep = _parse_iso_epoch(started)
-        if sid and ep is not None:
-            if any(
-                abs(ep - db_ep) <= 5.0 for db_ep in persisted_session_epochs.get((src, sid), ())
-            ):
-                continue
-        if norm.get("status") == "running" and src in persisted_running_sources:
-            continue
-        if cid:
-            seen_call_ids.add(cid)
-        unified.append(norm)
-
-    unified.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
-    return unified
+        canonical.append(row)
+    canonical.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+    return canonical
 
 
 def compute_active_runs_summary(
@@ -1153,12 +1058,6 @@ async def build_overview(
     recent_history.sort(key=lambda item: str(item.get("resolved_at") or ""), reverse=True)
     recent_history = recent_history[:15]
 
-    if sessions is not None:
-        rpc_telemetry = sessions.telemetry(limit=25)
-    elif chat is not None and callable(getattr(chat, "telemetry", None)):
-        rpc_telemetry = list(getattr(chat, "telemetry")(limit=25))
-    else:
-        rpc_telemetry = []
     db_turns: list[dict[str, Any]] = []
     if db is not None and hasattr(db, "list_turn_telemetry"):
         try:
@@ -1226,7 +1125,7 @@ async def build_overview(
             }
         )
 
-    unified_turns = _merge_unified_turns(db_turns, rpc_telemetry)
+    unified_turns = _dedupe_canonical_turns(db_turns)
     finished_agents = compute_finished_agents(db_turns, active_agents=agents, limit=5)
     oneoffs = [
         t

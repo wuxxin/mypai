@@ -978,37 +978,73 @@ interface SSEAlgorithmSub {
 
 const algorithmStreamSubs = new Set<SSEAlgorithmSub>()
 let algorithmStreamPoller: ReturnType<typeof setInterval> | null = null
+let algorithmStreamKeepalive: ReturnType<typeof setInterval> | null = null
 // Push trigger (2026-06-10, work-events): fs.watch on the STATE *directory* —
 // never the file, because work.json is replaced by rename (watchers follow the
-// inode) and work-events.jsonl can be rotated. FSEvents may coalesce or drop;
-// the 100ms mtime poll below stays as the fallback, watch just makes the
-// common case instant.
+// inode) and work-events.jsonl can be rotated. Whenever fs.watch is active the
+// 100ms statSync fallback poller stays disabled (zero steady-state polling);
+// only a 25s SSE keepalive timer runs while subscribers are connected.
 let algorithmStreamWatcher: FSWatcher | null = null
 let lastWatchBroadcastMs = 0
 let lastBroadcastMtimeMs = 0
-// Wall clock of the last actual broadcast, from either path. The poller used to
-// debounce on `now - lastBroadcastMtimeMs`, comparing a clock against a file
-// mtime — that measures how long ago work.json was written, not how long ago we
-// broadcast.
+// Wall clock of the last actual broadcast, from either path.
 let lastBroadcastAtMs = 0
-const SSE_POLL_INTERVAL_MS = 100
+const SSE_FALLBACK_POLL_INTERVAL_MS = 100
 const SSE_KEEPALIVE_INTERVAL_MS = 25_000
 const SSE_DEBOUNCE_MS = 25
 const SSE_ENCODER = new TextEncoder()
 const SSE_DISABLED = process.env.LIFEOS_NO_SSE === "1"
+
+function stopAlgorithmStreamFallbackPoller(): void {
+  if (algorithmStreamPoller) {
+    clearInterval(algorithmStreamPoller)
+    algorithmStreamPoller = null
+  }
+}
+
+function startAlgorithmStreamFallbackPoller(): void {
+  if (algorithmStreamPoller || algorithmStreamWatcher || algorithmStreamSubs.size === 0) return
+  algorithmStreamPoller = setInterval(() => {
+    try {
+      if (algorithmStreamSubs.size === 0) {
+        stopAlgorithmStreamFallbackPoller()
+        return
+      }
+      if (algorithmStreamWatcher) {
+        stopAlgorithmStreamFallbackPoller()
+        return
+      }
+      let mtimeMs = 0
+      try {
+        mtimeMs = statSync(WORK_JSON_PATH).mtimeMs
+      } catch { return }
+      const now = Date.now()
+      if (mtimeMs !== lastBroadcastMtimeMs && now - lastBroadcastAtMs > SSE_DEBOUNCE_MS) {
+        lastBroadcastMtimeMs = mtimeMs
+        broadcastAlgorithmState()
+      }
+    } catch {}
+  }, SSE_FALLBACK_POLL_INTERVAL_MS)
+  if (typeof (algorithmStreamPoller as any)?.unref === "function") {
+    (algorithmStreamPoller as any).unref()
+  }
+}
 
 function removeAlgorithmStreamSub(sub: SSEAlgorithmSub): void {
   if (sub.closed) return
   sub.closed = true
   algorithmStreamSubs.delete(sub)
   try { sub.writer.close() } catch {}
-  if (algorithmStreamSubs.size === 0 && algorithmStreamPoller) {
-    clearInterval(algorithmStreamPoller)
-    algorithmStreamPoller = null
-  }
-  if (algorithmStreamSubs.size === 0 && algorithmStreamWatcher) {
-    try { algorithmStreamWatcher.close() } catch {}
-    algorithmStreamWatcher = null
+  if (algorithmStreamSubs.size === 0) {
+    stopAlgorithmStreamFallbackPoller()
+    if (algorithmStreamKeepalive) {
+      clearInterval(algorithmStreamKeepalive)
+      algorithmStreamKeepalive = null
+    }
+    if (algorithmStreamWatcher) {
+      try { algorithmStreamWatcher.close() } catch {}
+      algorithmStreamWatcher = null
+    }
   }
 }
 
@@ -1033,51 +1069,23 @@ function broadcastAlgorithmState(): void {
 }
 
 function ensureAlgorithmStreamPoller(): void {
-  if (algorithmStreamPoller) return
-  // Seed mtime so we don't fire a spurious initial broadcast — subscribers
-  // already receive the snapshot synchronously on connect (see handler).
-  try {
-    lastBroadcastMtimeMs = existsSync(WORK_JSON_PATH)
-      ? statSync(WORK_JSON_PATH).mtimeMs
-      : 0
-  } catch { lastBroadcastMtimeMs = 0 }
-
-  algorithmStreamPoller = setInterval(() => {
+  // Seed mtime once when starting watchers so fallback polling (if ever needed)
+  // doesn't emit a spurious initial broadcast.
+  if (!algorithmStreamWatcher && !algorithmStreamPoller) {
     try {
-      if (algorithmStreamSubs.size === 0) return
-      let mtimeMs = 0
-      try {
-        mtimeMs = statSync(WORK_JSON_PATH).mtimeMs
-      } catch { return }
-      const now = Date.now()
-      // mtime change is the trigger; the wall clock is the rate limit.
-      if (mtimeMs !== lastBroadcastMtimeMs && now - lastBroadcastAtMs > SSE_DEBOUNCE_MS) {
-        lastBroadcastMtimeMs = mtimeMs
-        broadcastAlgorithmState()
-      }
-      // Keepalive sweep — per-subscriber so slow ones don't drag the rest.
-      for (const sub of [...algorithmStreamSubs]) {
-        if (sub.closed) continue
-        if (now - sub.lastKeepaliveMs > SSE_KEEPALIVE_INTERVAL_MS) {
-          sub.writer.write(SSE_ENCODER.encode(": keepalive\n\n")).catch(() => removeAlgorithmStreamSub(sub))
-          sub.lastKeepaliveMs = now
-        }
-      }
-    } catch {}
-  }, SSE_POLL_INTERVAL_MS)
-  // Don't keep the event loop alive just for SSE polling.
-  if (typeof (algorithmStreamPoller as any)?.unref === "function") {
-    (algorithmStreamPoller as any).unref()
+      lastBroadcastMtimeMs = existsSync(WORK_JSON_PATH)
+        ? statSync(WORK_JSON_PATH).mtimeMs
+        : 0
+    } catch { lastBroadcastMtimeMs = 0 }
   }
 
-  // Push path: broadcast the moment a registry write lands instead of waiting
-  // for the next poll tick. Filename filter keeps busy STATE-dir neighbors
-  // (caches, kitty-env) from triggering spurious payload rebuilds.
+  // Primary push path: fs.watch on MEMORY/STATE directory. When active, the
+  // 100ms statSync poller is NOT started (zero polling).
   if (!algorithmStreamWatcher) {
     try {
-      algorithmStreamWatcher = watch(join(MEMORY_DIR, "STATE"), (_event, filename) => {
+      const watcher = watch(join(MEMORY_DIR, "STATE"), (_event, filename) => {
         try {
-          if (filename !== "work.json" && filename !== "work-events.jsonl") return
+          if (filename && filename !== "work.json" && filename !== "work-events.jsonl") return
           if (algorithmStreamSubs.size === 0) return
           const now = Date.now()
           if (now - lastWatchBroadcastMs < SSE_DEBOUNCE_MS) return
@@ -1086,11 +1094,45 @@ function ensureAlgorithmStreamPoller(): void {
           broadcastAlgorithmState()
         } catch {}
       })
-      if (typeof (algorithmStreamWatcher as any)?.unref === "function") {
-        (algorithmStreamWatcher as any).unref()
+      watcher.on("error", () => {
+        if (algorithmStreamWatcher === watcher) {
+          try { watcher.close() } catch {}
+          algorithmStreamWatcher = null
+          if (algorithmStreamSubs.size > 0) startAlgorithmStreamFallbackPoller()
+        }
+      })
+      if (typeof (watcher as any)?.unref === "function") {
+        (watcher as any).unref()
       }
+      algorithmStreamWatcher = watcher
+      stopAlgorithmStreamFallbackPoller()
     } catch {
-      algorithmStreamWatcher = null // watch unavailable — poll fallback carries it
+      algorithmStreamWatcher = null // fs.watch unavailable — fallback poller carries it
+      startAlgorithmStreamFallbackPoller()
+    }
+  }
+
+  // SSE keepalive (Polling Exception Register: 25s heartbeat strictly while subscribers exist, zero statSync).
+  if (!algorithmStreamKeepalive) {
+    algorithmStreamKeepalive = setInterval(() => {
+      if (algorithmStreamSubs.size === 0) {
+        if (algorithmStreamKeepalive) {
+          clearInterval(algorithmStreamKeepalive)
+          algorithmStreamKeepalive = null
+        }
+        return
+      }
+      const now = Date.now()
+      for (const sub of [...algorithmStreamSubs]) {
+        if (sub.closed) continue
+        if (now - sub.lastKeepaliveMs >= SSE_KEEPALIVE_INTERVAL_MS) {
+          sub.writer.write(SSE_ENCODER.encode(": keepalive\n\n")).catch(() => removeAlgorithmStreamSub(sub))
+          sub.lastKeepaliveMs = now
+        }
+      }
+    }, SSE_KEEPALIVE_INTERVAL_MS)
+    if (typeof (algorithmStreamKeepalive as any)?.unref === "function") {
+      (algorithmStreamKeepalive as any).unref()
     }
   }
 }

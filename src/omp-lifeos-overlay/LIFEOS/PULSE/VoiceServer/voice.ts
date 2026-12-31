@@ -400,12 +400,116 @@ let playbackQueue: Promise<void> = Promise.resolve()
 let playGen = 0
 let currentPlayer: ReturnType<typeof spawn> | null = null
 let stoppedPlayer: ReturnType<typeof spawn> | null = null
-// Talk-mic probe for interruptible clips: true while the principal has started
-// dictating. Resolved per clip from LIFEOS/TOOLS/lib/MicActive.ts; tests inject one.
+// Event-driven Talk-mic monitor for interruptible clips & mic-hold barge-in (zero 40ms polling).
+// Subscribes to PipeWire (`pactl subscribe` / `pw-mon`) or `desktop-bridge` mic events on Linux
+// while a clip is waiting/playing, tearing down immediately when playback finishes.
+type MicStateListener = (active: boolean) => void
+type MicEventSubscriber = (onChange: MicStateListener) => () => void
+
 let talkMicProbeOverride: (() => boolean) | null = null
-const TALK_MIC_POLL_MS = 40
+let micEventSubscriberOverride: MicEventSubscriber | null = null
+const micListeners = new Set<MicStateListener>()
 // How long a clip waits for an open talk mic to close before it is dropped (Pulse ISA ISC-6.6).
 let micHoldMs = 30_000
+
+/** Push an external mic-recording state change (e.g. from desktop-bridge or PipeWire events). */
+export function notifyTalkMicState(active: boolean): void {
+  for (const fn of [...micListeners]) {
+    try { fn(active) } catch {}
+  }
+}
+
+async function queryDesktopBridgeMicRecording(): Promise<boolean | null> {
+  const base = process.env.MYPAI_DESKTOP_BRIDGE_URL?.trim()
+  if (!base) return null
+  try {
+    const resp = await fetch(`${base.replace(/\/+$/, "")}/v1/presence`, {
+      method: "GET",
+      signal: AbortSignal.timeout(400),
+    })
+    if (!resp.ok) return null
+    const data = (await resp.json()) as Record<string, unknown>
+    if (typeof data?.mic_recording === "boolean") return data.mic_recording
+  } catch {
+    /* desktop-bridge unavailable */
+  }
+  return null
+}
+
+function subscribePipeWireMicEvents(onChange: MicStateListener, probe: (() => boolean) | null): () => void {
+  const pactl = Bun.which("pactl")
+  if (pactl) {
+    const proc = spawn(pactl, ["subscribe"], { stdio: ["ignore", "pipe", "ignore"] })
+    let buf = ""
+    const checkNow = () => {
+      if (probe) {
+        try { onChange(!!probe()) } catch {}
+      } else {
+        void queryDesktopBridgeMicRecording().then((rec) => {
+          if (rec !== null) onChange(rec)
+        })
+      }
+    }
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8")
+      const lines = buf.split("\n")
+      buf = lines.pop() ?? ""
+      for (const line of lines) {
+        if (/source-output/i.test(line)) {
+          if (/Event 'new'/i.test(line)) onChange(true)
+          else if (/Event 'remove'/i.test(line)) checkNow()
+          else checkNow()
+        }
+      }
+    })
+    proc.on("error", () => {})
+    return () => {
+      try { proc.kill("SIGTERM") } catch {}
+    }
+  }
+
+  const pwMon = Bun.which("pw-mon")
+  if (pwMon) {
+    const proc = spawn(pwMon, ["--hide-params"], { stdio: ["ignore", "pipe", "ignore"] })
+    let buf = ""
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8")
+      const lines = buf.split("\n")
+      buf = lines.pop() ?? ""
+      for (const line of lines) {
+        if (/Stream\/Input\/Audio|Audio\/Source/i.test(line)) {
+          if (probe) {
+            try { onChange(!!probe()) } catch {}
+          } else {
+            void queryDesktopBridgeMicRecording().then((rec) => {
+              if (rec !== null) onChange(rec)
+            })
+          }
+        }
+      }
+    })
+    proc.on("error", () => {})
+    return () => {
+      try { proc.kill("SIGTERM") } catch {}
+    }
+  }
+
+  return () => {}
+}
+
+function subscribeTalkMicEvents(onChange: MicStateListener, probe: (() => boolean) | null): () => void {
+  micListeners.add(onChange)
+  let unsubExternal: (() => void) | null = null
+  if (micEventSubscriberOverride) {
+    unsubExternal = micEventSubscriberOverride(onChange)
+  } else if (process.platform === "linux") {
+    unsubExternal = subscribePipeWireMicEvents(onChange, probe)
+  }
+  return () => {
+    micListeners.delete(onChange)
+    try { unsubExternal?.() } catch {}
+  }
+}
 
 async function resolveTalkMicProbe(): Promise<(() => boolean) | null> {
   if (talkMicProbeOverride) return talkMicProbeOverride
@@ -417,6 +521,29 @@ async function resolveTalkMicProbe(): Promise<(() => boolean) | null> {
     log("warn", "Voice: talk-mic probe unavailable, barge-in off for this clip", { error: String(error) })
     return null
   }
+}
+
+async function waitForTalkMicClose(
+  gen: number,
+  timeoutMs: number,
+  probe: (() => boolean) | null,
+): Promise<boolean> {
+  const micOpen = (): boolean => { try { return !!probe?.() } catch { return false } }
+  if (!micOpen()) return false
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (stillOpen: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      unsub()
+      resolve(stillOpen)
+    }
+    const unsub = subscribeTalkMicEvents((active) => {
+      if (gen !== playGen || !active || !micOpen()) finish(micOpen())
+    }, probe)
+    const timer = setTimeout(() => finish(micOpen()), Math.max(0, timeoutMs))
+  })
 }
 
 /** Stop the playing clip and drop everything queued or generating before now. */
@@ -516,6 +643,8 @@ export const __remoteVoiceTest = {
 export const __voiceModeTest = {
   setPlayer(p: { path: string; buildArgs: (file: string, volume: number) => string[] } | null) { resolvedPlayer = p ?? undefined },
   setTalkMicProbe(p: (() => boolean) | null) { talkMicProbeOverride = p },
+  setMicEventSubscriber(sub: MicEventSubscriber | null) { micEventSubscriberOverride = sub },
+  emitMicChange(active: boolean) { notifyTalkMicState(active) },
   setMicHoldMs(ms: number) { micHoldMs = ms },
   enqueue: (task: () => Promise<void>, gen?: number) => enqueuePlayback(task, gen),
   playAudio: (buf: Uint8Array, opts?: { interruptible?: boolean; bypassMute?: boolean }) => playAudio(buf, 0, "wav", opts),
@@ -563,17 +692,18 @@ async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number =
   const gen = playGen
   const tempFile = `/tmp/voice-${Date.now()}.${ext}`
   await Bun.write(tempFile, audioBuffer)
-  // All clips watch the Talk microphone (Pulse ISA ISC-6.6). Drop stale voice clips when it is already open.
-  // Other clips wait up to micHoldMs for it to close. Stop playback as soon as the microphone opens.
+  // All clips watch the Talk microphone via PipeWire / desktop-bridge events (zero 40ms polling).
+  // Drop stale voice clips when already open; non-interruptible clips wait up to micHoldMs for
+  // the mic-close event, and barge-in stops playback immediately when a mic-open event fires.
   const probe = await resolveTalkMicProbe()
   const micOpen = (): boolean => { try { return !!probe?.() } catch { return false } }
   let micOpenAlready = micOpen()
+  if (!micOpenAlready && !probe) {
+    const bridgeRec = await queryDesktopBridgeMicRecording()
+    if (bridgeRec === true) micOpenAlready = true
+  }
   if (micOpenAlready && !opts.interruptible) {
-    const until = Date.now() + micHoldMs
-    while (micOpenAlready && gen === playGen && Date.now() < until) {
-      await Bun.sleep(TALK_MIC_POLL_MS)
-      micOpenAlready = micOpen()
-    }
+    micOpenAlready = await waitForTalkMicClose(gen, micHoldMs, probe)
     if (micOpenAlready) log("info", "Voice: talk mic stayed open — dropping clip")
   }
   if (gen !== playGen || micOpenAlready) {
@@ -584,19 +714,16 @@ async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number =
   return new Promise((resolve, reject) => {
     const proc = spawn(player.path, player.buildArgs(tempFile, volume))
     currentPlayer = proc
-    // Barge-in: an interruptible clip stops the moment a talk mic opens. One stop
-    // per clip: the watch clears itself so a slow-dying player can't bump playGen
-    // again and drop clips queued after the barge-in.
-    const micWatch: ReturnType<typeof setInterval> | null = probe
-      ? setInterval(() => {
-          try {
-            if (probe()) {
-              clearInterval(micWatch!)
-              stopPlayback("talk mic opened")
-            }
-          } catch {}
-        }, TALK_MIC_POLL_MS)
-      : null
+    // Event-driven barge-in: stop immediately when PipeWire / desktop-bridge reports mic active.
+    let bargeTriggered = false
+    const unsubMic = subscribeTalkMicEvents((active) => {
+      if (bargeTriggered) return
+      if (active || micOpen()) {
+        bargeTriggered = true
+        unsubMic()
+        stopPlayback("talk mic opened")
+      }
+    }, probe)
 
     // Watchdog: a hung player must not wedge the serialized playback queue.
     let timedOut = false
@@ -608,7 +735,7 @@ async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number =
 
     proc.on("error", (error) => {
       clearTimeout(watchdog)
-      if (micWatch) clearInterval(micWatch)
+      unsubMic()
       if (currentPlayer === proc) currentPlayer = null
       log("error", "Voice: error playing audio", { error: String(error) })
       try { rmSync(tempFile, { force: true }) } catch {}
@@ -617,7 +744,7 @@ async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number =
 
     proc.on("exit", (code) => {
       clearTimeout(watchdog)
-      if (micWatch) clearInterval(micWatch)
+      unsubMic()
       if (currentPlayer === proc) currentPlayer = null
       try { rmSync(tempFile, { force: true }) } catch {}
       if (stoppedPlayer === proc) {
