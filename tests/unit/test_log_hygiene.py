@@ -93,42 +93,34 @@ def test_router_discovery_polling_quiet_at_info(
     )
     monkeypatch.setattr(router_mod, "resolve_config", lambda: {"chat": "http://127.0.0.1:20080"})
     monkeypatch.setattr(router_mod, "available_services", {"chat"})
-    monkeypatch.setenv("LROUT_DISCOVERY_INTERVAL", "5")
 
-    sleep_calls = 0
+    watcher_called = 0
 
-    async def _fake_sleep(_s: float) -> None:
-        nonlocal sleep_calls
-        sleep_calls += 1
-        if sleep_calls >= 2:
-            raise asyncio.CancelledError
+    async def _fake_watch(expected: list[str]) -> None:
+        nonlocal watcher_called
+        watcher_called += 1
+        router_mod.log.debug("Subscribed to systemd D-Bus unit signals for %s", expected)
 
     async def _fake_check(_name: str, _url: str) -> list[dict[str, Any]]:
         return [{"id": "chat"}]
 
     monkeypatch.setattr(router_mod, "check_service", _fake_check)
-    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(router_mod, "_watch_systemd_backend_units", _fake_watch)
 
-    with (
-        caplog.at_level(logging.INFO, logger=router_mod.log.name),
-        pytest.raises(asyncio.CancelledError),
-    ):
+    with caplog.at_level(logging.INFO, logger=router_mod.log.name):
         asyncio.run(router_mod.discover_services_background())
 
     info_msgs = [r.message for r in caplog.records if r.levelno == logging.INFO]
     # Only the single startup-ready transition banner should log at INFO.
     assert len(info_msgs) == 1
     assert "online and ready" in info_msgs[0]
+    assert watcher_called == 1
 
-    with (
-        caplog.at_level(logging.DEBUG, logger=router_mod.log.name),
-        pytest.raises(asyncio.CancelledError),
-    ):
+    with caplog.at_level(logging.DEBUG, logger=router_mod.log.name):
         caplog.clear()
-        sleep_calls = 0
         asyncio.run(router_mod.discover_services_background())
     assert any(
-        r.levelno == logging.DEBUG and "periodic background polling" in r.message
+        r.levelno == logging.DEBUG and "Subscribed to systemd D-Bus unit signals" in r.message
         for r in caplog.records
     )
 

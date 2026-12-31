@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 DEFAULT_CONFIG_PATH = "~/.config/mypai/inference/strata.json"
@@ -112,6 +113,95 @@ _ENSURE_PARENT_DIR_FLAGS: frozenset[str] = frozenset({"--expert-profile-save"})
 _clear_lock = threading.Lock()
 _reclaim_lock = threading.Lock()
 _strata_server: Any = None
+_active_idle_timer: IdleCacheClearTimer | None = None
+
+
+class IdleCacheClearTimer:
+    """Resettable ``threading.Timer`` flushing parked Strata RAM caches on idle (zero polling)."""
+
+    def __init__(
+        self,
+        idle_seconds: float,
+        *,
+        get_service: Callable[[], Any],
+        clear_fn: Callable[[str], bool],
+    ) -> None:
+        self._idle_s = max(0.0, float(idle_seconds))
+        self._get_service = get_service
+        self._clear_fn = clear_fn
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._last_cleared_req: float = -1.0
+        self._last_armed_req: float = 0.0
+
+    @property
+    def idle_seconds(self) -> float:
+        return self._idle_s
+
+    @property
+    def armed(self) -> bool:
+        with self._lock:
+            return self._timer is not None
+
+    def arm(self, request_ts: float | None = None) -> None:
+        """Reset the one-shot idle timer on request activity."""
+        if self._idle_s <= 0:
+            return
+        ts = float(request_ts) if request_ts is not None else time.time()
+        with self._lock:
+            self._last_armed_req = max(self._last_armed_req, ts)
+            if self._timer is not None:
+                self._timer.cancel()
+            timer = threading.Timer(self._idle_s, self._on_timeout)
+            timer.daemon = True
+            timer.name = "strata-idle-clear-timer"
+            self._timer = timer
+            timer.start()
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+    def _on_timeout(self) -> None:
+        with self._lock:
+            self._timer = None
+            last_cleared = self._last_cleared_req
+        svc = self._get_service()
+        if not svc or not svc.loaded():
+            return
+        with svc.status_lock:
+            if svc.status.get("busy") or svc.status.get("queued"):
+                self.arm(time.time())
+                return
+        last_req = float(getattr(svc, "last_request_at", 0.0) or self._last_armed_req or 0.0)
+        if last_req <= 0.0 or last_req <= last_cleared:
+            return
+        elapsed = time.time() - last_req
+        if elapsed < self._idle_s:
+            remaining = max(0.05, self._idle_s - elapsed)
+            with self._lock:
+                if self._timer is None:
+                    timer = threading.Timer(remaining, self._on_timeout)
+                    timer.daemon = True
+                    timer.name = "strata-idle-clear-timer"
+                    self._timer = timer
+                    timer.start()
+            return
+        if not svc.fifo.acquire(blocking=False):
+            self.arm(time.time())
+            return
+        try:
+            with svc.status_lock:
+                if svc.status.get("busy") or svc.status.get("queued"):
+                    self.arm(time.time())
+                    return
+            if self._clear_fn(f"idle {self._idle_s:.0f}s"):
+                with self._lock:
+                    self._last_cleared_req = last_req
+        finally:
+            svc.fifo.release()
 
 
 def default_config_path() -> str:
@@ -287,49 +377,30 @@ def _clear_ram_cache(reason: str) -> bool:
         _clear_lock.release()
 
 
-def _start_idle_cache_clear_timer() -> None:
+def _start_idle_cache_clear_timer() -> IdleCacheClearTimer | None:
+    global _active_idle_timer
     try:
         idle_s = float(os.environ.get("LCHAT_STRATA_IDLE_CACHE_CLEAR", "3600") or "0")
     except ValueError:
         idle_s = 0.0
+    if _active_idle_timer is not None:
+        _active_idle_timer.cancel()
+        _active_idle_timer = None
     if idle_s <= 0:
-        return
+        return None
     sys.stderr.write(
         f"[strata-launcher] idle RAM cache clear armed: {idle_s:.0f} s "
-        "(flushes parked RAM -> persistent SSD spill)\n"
+        "(event-driven threading.Timer; flushes parked RAM -> persistent SSD spill)\n"
     )
-
-    def _loop() -> None:
-        last_cleared_req = -1.0
-        poll_s = max(5.0, min(30.0, idle_s / 4.0))
-        while True:
-            time.sleep(poll_s)
-            if _strata_server is None:
-                continue
-            svc = getattr(_strata_server, "_active_svc", None)
-            if not svc or not svc.loaded():
-                continue
-            with svc.status_lock:
-                if svc.status.get("busy") or svc.status.get("queued"):
-                    continue
-            last_req = float(getattr(svc, "last_request_at", 0.0) or 0.0)
-            ref_ts = last_req or float(getattr(svc, "started_at", 0.0) or 0.0)
-            if last_req <= 0.0 or last_req <= last_cleared_req:
-                continue
-            if time.time() - ref_ts < idle_s:
-                continue
-            if not svc.fifo.acquire(blocking=False):
-                continue
-            try:
-                with svc.status_lock:
-                    if svc.status.get("busy") or svc.status.get("queued"):
-                        continue
-                if _clear_ram_cache(f"idle {idle_s:.0f}s"):
-                    last_cleared_req = last_req
-            finally:
-                svc.fifo.release()
-
-    threading.Thread(target=_loop, daemon=True, name="strata-idle-clear").start()
+    timer = IdleCacheClearTimer(
+        idle_s,
+        get_service=lambda: (
+            getattr(_strata_server, "_active_svc", None) if _strata_server is not None else None
+        ),
+        clear_fn=_clear_ram_cache,
+    )
+    _active_idle_timer = timer
+    return timer
 
 
 def _reclaim_for_sleep() -> None:
@@ -467,13 +538,22 @@ def _install_runtime_hooks(strata_server: Any, lifeline: Any) -> None:
         strata_server.parse_config_text = _hooked_parse_config_text
 
     orig_svc_init = strata_server.Service.__init__
+    orig_svc_setattr = getattr(strata_server.Service, "__setattr__", object.__setattr__)
 
     def _hooked_svc_init(self: Any, *a: Any, **kw: Any) -> None:
         orig_svc_init(self, *a, **kw)
         strata_server._active_svc = self
-        _start_idle_cache_clear_timer()
+        self._idle_clear_timer = _start_idle_cache_clear_timer()
+
+    def _hooked_svc_setattr(self: Any, name: str, value: Any) -> None:
+        orig_svc_setattr(self, name, value)
+        if name == "last_request_at" and isinstance(value, (int, float)) and value > 0:
+            timer = getattr(self, "_idle_clear_timer", None) or _active_idle_timer
+            if timer is not None:
+                timer.arm(float(value))
 
     strata_server.Service.__init__ = _hooked_svc_init
+    strata_server.Service.__setattr__ = _hooked_svc_setattr
 
 
 def build_forward_argv(argv: list[str]) -> list[str]:

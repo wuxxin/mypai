@@ -178,7 +178,9 @@ class GatewayMeshHub:
             advertise_state=True,
             ancestor_pids_fn=ancestor_pids_fn,
         )
-        self._keepalive_task: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._disconnect_event = asyncio.Event()
 
         # Monotonic shared inbox ring + independent per-caller read cursors and targeted queues
         self._inbox_capacity = max(16, int(inbox_capacity))
@@ -186,6 +188,34 @@ class GatewayMeshHub:
         self._shared_inbox: deque[tuple[int, dict[str, Any]]] = deque(maxlen=self._inbox_capacity)
         self._caller_cursors: dict[str, int] = {}
         self._caller_private_inbox: dict[str, deque[dict[str, Any]]] = {}
+        self._attach_client_callbacks()
+
+    def _attach_client_callbacks(self) -> None:
+        """Push delivered frames directly from ``OmpMeshClient._reader_loop`` and signal on EOF."""
+        orig_handle_down = getattr(self._client, "_handle_mesh_down", None)
+        if callable(orig_handle_down) and not getattr(
+            orig_handle_down, "_mypai_hub_wrapped", False
+        ):
+
+            async def _push_handle_down(msg: dict[str, Any]) -> None:
+                await orig_handle_down(msg)
+                if isinstance(msg, dict) and msg.get("t") == "deliver":
+                    self._sync_client_inbox()
+
+            setattr(_push_handle_down, "_mypai_hub_wrapped", True)
+            setattr(self._client, "_handle_mesh_down", _push_handle_down)
+
+        orig_reader = getattr(self._client, "_reader_loop", None)
+        if callable(orig_reader) and not getattr(orig_reader, "_mypai_hub_wrapped", False):
+
+            async def _eof_reader_loop() -> None:
+                try:
+                    await orig_reader()
+                finally:
+                    self._disconnect_event.set()
+
+            setattr(_eof_reader_loop, "_mypai_hub_wrapped", True)
+            setattr(self._client, "_reader_loop", _eof_reader_loop)
 
     @property
     def client(self) -> OmpMeshClient:
@@ -223,39 +253,134 @@ class GatewayMeshHub:
         return await self._client.ensure_connected()
 
     async def start(self) -> bool:
-        """Connect eagerly to ``daemon.sock`` and start background reconnect keepalive."""
+        """Connect eagerly to ``daemon.sock`` and start event-driven EOF/watchfiles reconnect."""
+        self._stop_event.clear()
+        self._disconnect_event.clear()
         ok = False
         try:
             ok = await self._client.ensure_connected()
         except Exception:
-            log.debug("Initial omp daemon.sock connect failed; keepalive will retry", exc_info=True)
-        if self._keepalive_task is None or self._keepalive_task.done():
-            self._keepalive_task = asyncio.create_task(
-                self._keepalive_loop(),
-                name="mypai-gateway-mesh-keepalive",
+            log.debug(
+                "Initial omp daemon.sock connect failed; watcher will reconnect", exc_info=True
+            )
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.create_task(
+                self._reconnect_loop(),
+                name="mypai-gateway-mesh-watcher",
             )
         return ok
 
-    async def _keepalive_loop(self) -> None:
-        while True:
-            await asyncio.sleep(self._keepalive_interval_s)
+    def _resolve_watch_target(self) -> Path | None:
+        """Return daemon_dir if it exists, else its nearest existing parent for watchfiles."""
+        candidate = self.daemon_dir
+        if candidate.is_dir():
+            return candidate
+        for parent in candidate.parents:
+            if parent.is_dir():
+                return parent
+        return None
+
+    async def _wait_for_socket_event(self, *, backoff_s: float) -> None:
+        """Wait for daemon.sock/token filesystem creation or modification via watchfiles."""
+        try:
+            from watchfiles import awatch
+        except ImportError:
             try:
-                await self._client.ensure_connected()
-                self._sync_client_inbox()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.debug("omp daemon.sock keepalive reconnect attempt failed", exc_info=True)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff_s)
+            except TimeoutError:
+                pass
+            return
+
+        watch_dir = self._resolve_watch_target()
+        if watch_dir is None:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff_s)
+            except TimeoutError:
+                pass
+            return
+
+        target_names = {"daemon.sock", "token", self.daemon_dir.name}
+        try:
+            async for changes in awatch(
+                watch_dir,
+                stop_event=self._stop_event,
+                recursive=False,
+            ):
+                if self._stop_event.is_set():
+                    return
+                for _change, raw_path in changes:
+                    if Path(raw_path).name in target_names:
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug(
+                "daemon.sock watchfiles wait failed; backing off %.1fs", backoff_s, exc_info=True
+            )
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff_s)
+            except TimeoutError:
+                pass
+
+    async def _reconnect_loop(self) -> None:
+        """Zero-polling reconnect loop: parked on EOF when connected, watchfiles when absent."""
+        backoff_s = 1.0
+        while not self._stop_event.is_set():
+            if self._client.connected:
+                backoff_s = 1.0
+                self._disconnect_event.clear()
+                if not self._client.connected:
+                    continue
+                stop_wait = asyncio.create_task(self._stop_event.wait())
+                disc_wait = asyncio.create_task(self._disconnect_event.wait())
+                try:
+                    await asyncio.wait(
+                        {stop_wait, disc_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (stop_wait, disc_wait):
+                        if not task.done():
+                            task.cancel()
+                            try:
+                                await task
+                            except asyncio.CancelledError:
+                                pass
+                continue
+
+            sock_path = self.daemon_dir / "daemon.sock"
+            token_path = self.daemon_dir / "token"
+            if sock_path.exists() and token_path.is_file():
+                try:
+                    ok = await self._client.ensure_connected()
+                    if ok:
+                        self._sync_client_inbox()
+                        backoff_s = 1.0
+                        continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.debug("omp daemon.sock reconnect attempt failed", exc_info=True)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=backoff_s)
+                except TimeoutError:
+                    backoff_s = min(30.0, backoff_s * 2.0)
+                    continue
+            else:
+                backoff_s = 1.0
+                await self._wait_for_socket_event(backoff_s=backoff_s)
 
     async def stop(self) -> None:
-        """Stop the keepalive task and close the persistent ``daemon.sock`` connection."""
-        if self._keepalive_task is not None:
-            self._keepalive_task.cancel()
+        """Stop the reconnect watcher and close the persistent ``daemon.sock`` connection."""
+        self._stop_event.set()
+        self._disconnect_event.set()
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
             try:
-                await self._keepalive_task
+                await self._reconnect_task
             except asyncio.CancelledError:
                 pass
-            self._keepalive_task = None
+            self._reconnect_task = None
         await self._client.close()
 
     async def close(self) -> None:
@@ -442,6 +567,7 @@ class GatewayMeshHub:
         wait_reply: bool = True,
         timeout_s: float = 60.0,
         sender: str | None = None,
+        parent_call_id: str | None = None,
         sessions: Any | None = None,
     ) -> dict[str, Any]:
         """Send a live message/steer to ``session:<name>`` or ``pid:<N>[/<subagent>]``."""
@@ -469,14 +595,16 @@ class GatewayMeshHub:
                 sanitize_peer_sender(sender) or f"{self._client.my_pid}/{self._client.title}"
             )
             try:
-                data = await sessions.send_session(
-                    sess_name,
-                    message=message,
-                    mode=mode,
-                    wait_reply=wait_reply,
-                    timeout_s=bounded_timeout,
-                    sender=eff_sender,
-                )
+                send_kwargs: dict[str, Any] = {
+                    "message": message,
+                    "mode": mode,
+                    "wait_reply": wait_reply,
+                    "timeout_s": bounded_timeout,
+                    "sender": eff_sender,
+                }
+                if parent_call_id is not None:
+                    send_kwargs["parent_call_id"] = parent_call_id
+                data = await sessions.send_session(sess_name, **send_kwargs)
             except KeyError as exc:
                 raise PeerNotFoundError(f"Unknown session {sess_name!r}") from exc
             except SessionDisabledError as exc:

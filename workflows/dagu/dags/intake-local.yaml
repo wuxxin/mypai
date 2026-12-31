@@ -14,6 +14,14 @@ preconditions:
   - condition: 'test -n "${CARD_ID}"'
 
 handler_on:
+  success:
+    run: |
+      set -euo pipefail
+      curl -fsS --max-time 3 -X POST \
+        -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN:-}" \
+        -H "Content-Type: application/json" \
+        -d "{\"card_id\":\"${CARD_ID:-}\",\"dag_name\":\"${DAG_NAME:-intake-local}\",\"dag_run_id\":\"${DAG_RUN_ID:-}\",\"event\":\"success\"}" \
+        "${consts.PRINCIPAL_GATEWAY}/internal/board/wake" >/dev/null 2>&1 || true
   failure:
     run: |
       set -euo pipefail
@@ -49,6 +57,14 @@ handler_on:
         "${ERR_ARGS[@]}" \
         --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
       rm -f "/tmp/board-stage-err-${DAG_RUN_ID}.log" || true
+  exit:
+    run: |
+      set -euo pipefail
+      curl -fsS --max-time 3 -X POST \
+        -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN:-}" \
+        -H "Content-Type: application/json" \
+        -d "{\"card_id\":\"${CARD_ID:-}\",\"dag_name\":\"${DAG_NAME:-intake-local}\",\"dag_run_id\":\"${DAG_RUN_ID:-}\",\"event\":\"exit\"}" \
+        "${consts.PRINCIPAL_GATEWAY}/internal/board/wake" >/dev/null 2>&1 || true
 
 steps:
   - name: guard_ready

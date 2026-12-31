@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
+import inspect
 import logging
 import time
 from datetime import datetime, timezone
@@ -187,8 +189,9 @@ class DisabledSessionEntry:
         timeout_s: float = 120.0,
         sender: str | None = None,
         principal_verified: bool = False,
+        parent_call_id: str | None = None,
     ) -> dict[str, Any]:
-        del principal_verified
+        del principal_verified, parent_call_id
         raise SessionDisabledError(f"Session {self._spec.name!r} is disabled")
 
     def list_turns(self, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -251,6 +254,10 @@ class ManagedAgentSession(BaseRpcSession):
         self._turn_text: str = ""
         self._turn_saw_activity: bool = False
         self._watchdog: SessionStallWatchdog | None = watchdog
+        self._turn_inactivity_handle: asyncio.TimerHandle | None = None
+        self._turn_ceiling_handle: asyncio.TimerHandle | None = None
+        self._turn_awaiting: bool = False
+        self._turn_escalated: bool = False
         raw_auto_reset = (
             auto_reset_on_caller_switch
             if auto_reset_on_caller_switch is not None
@@ -291,6 +298,7 @@ class ManagedAgentSession(BaseRpcSession):
 
     def _on_unexpected_exit(self, rc: int | None, prev_state: str) -> None:
         del prev_state
+        self._cancel_turn_timers()
         self._remove_turn_context_file()
         self._stall_reason = None
         self._waiting_on_principal = False
@@ -474,34 +482,87 @@ class ManagedAgentSession(BaseRpcSession):
         self._publish_session_state(reason="auto_reset")
         return reset_reason
 
+    def _cancel_turn_timers(self) -> None:
+        self._turn_awaiting = False
+        if self._turn_inactivity_handle is not None:
+            self._turn_inactivity_handle.cancel()
+            self._turn_inactivity_handle = None
+        if self._turn_ceiling_handle is not None:
+            self._turn_ceiling_handle.cancel()
+            self._turn_ceiling_handle = None
+
+    def _on_inactivity_timeout(self) -> None:
+        self._turn_inactivity_handle = None
+        if not self._turn_awaiting or self._turn_escalated:
+            return
+        self._turn_escalated = True
+        self.mark_stalled("turn_inactivity_timeout")
+        if self._watchdog is not None:
+            self._spawn_bg(
+                self._watchdog.evaluate_target(
+                    self.watchdog_target(),
+                    on_mark_stalled=lambda _tid, r: self.mark_stalled(r),
+                )
+            )
+
+    def _arm_inactivity_timer(self) -> None:
+        if self._turn_inactivity_handle is not None:
+            self._turn_inactivity_handle.cancel()
+            self._turn_inactivity_handle = None
+        if not self._turn_awaiting or self._turn_escalated:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = max(0.01, float(self.turn_timeout_seconds))
+        self._turn_inactivity_handle = loop.call_later(delay, self._on_inactivity_timeout)
+
+    def touch_turn_activity(self) -> None:
+        """Record fresh turn activity and reset the event-driven inactivity TimerHandle."""
+        super().touch_turn_activity()
+        if self._turn_awaiting:
+            self._turn_escalated = False
+            self._arm_inactivity_timer()
+
     async def _await_turn_with_watchdog(
         self,
         done_fut: asyncio.Future[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Await turn settlement respecting configurable turn inactivity timeout & hard safety ceiling."""
-        turn_timeout = self.turn_timeout_seconds
+        """Await turn settlement via resettable ``loop.call_later`` inactivity & hard-ceiling timers."""
+        if done_fut.done():
+            return done_fut.result()
+
         hard_ceiling = self.hard_turn_timeout_seconds
         turn_start_mono = time.monotonic()
         self._last_turn_activity_mono = turn_start_mono
-        poll_slice = min(1.0, max(0.02, turn_timeout / 4.0))
-        escalated_this_turn = False
+        self._turn_awaiting = True
+        self._turn_escalated = False
+        self._arm_inactivity_timer()
 
-        while not done_fut.done():
-            now_mono = time.monotonic()
-            last_act = self._last_turn_activity_mono or turn_start_mono
-            inactivity_s = max(0.0, now_mono - last_act)
-            elapsed_s = max(0.0, now_mono - turn_start_mono)
+        loop = asyncio.get_running_loop()
+        ceiling_event = asyncio.Event()
+        if hard_ceiling > 0:
+            self._turn_ceiling_handle = loop.call_later(float(hard_ceiling), ceiling_event.set)
 
-            if inactivity_s >= turn_timeout and not escalated_this_turn:
-                escalated_this_turn = True
-                self.mark_stalled("turn_inactivity_timeout")
-                if self._watchdog is not None:
-                    await self._watchdog.evaluate_target(
-                        self.watchdog_target(),
-                        on_mark_stalled=lambda _tid, r: self.mark_stalled(r),
-                    )
+        ceiling_wait: asyncio.Task[bool] | None = None
+        try:
+            if hard_ceiling > 0:
+                ceiling_wait = asyncio.create_task(
+                    ceiling_event.wait(), name=f"{self.name}-hard-ceiling"
+                )
+                done, _pending = await asyncio.wait(
+                    {done_fut, ceiling_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if done_fut in done:
+                    return done_fut.result()
 
-            if hard_ceiling > 0 and max(inactivity_s, elapsed_s) >= hard_ceiling:
+                now_mono = time.monotonic()
+                elapsed_s = max(0.0, now_mono - turn_start_mono)
+                inactivity_s = max(
+                    0.0, now_mono - (self._last_turn_activity_mono or turn_start_mono)
+                )
                 log.warning(
                     "%s exceeded hard turn ceiling (elapsed=%.1fs, inactivity=%.1fs, ceiling=%.1fs); auto-aborting",
                     self.name,
@@ -523,23 +584,22 @@ class ManagedAgentSession(BaseRpcSession):
                         f"stall_reason={self._stall_reason or 'hard_ceiling_exceeded'})"
                     ),
                 }
-
-            remaining_to_stall = (
-                max(0.01, turn_timeout - inactivity_s) if not escalated_this_turn else poll_slice
-            )
-            remaining_to_hard = max(0.01, hard_ceiling - max(inactivity_s, elapsed_s))
-            wait_for = min(poll_slice, remaining_to_stall, remaining_to_hard)
-            try:
-                return await asyncio.wait_for(asyncio.shield(done_fut), timeout=wait_for)
-            except TimeoutError:
-                continue
-
-        return done_fut.result()
+            return await asyncio.shield(done_fut)
+        finally:
+            self._cancel_turn_timers()
+            if ceiling_wait is not None and not ceiling_wait.done():
+                ceiling_wait.cancel()
+                try:
+                    await ceiling_wait
+                except asyncio.CancelledError:
+                    pass
 
     async def _run_prompt_turn(
         self,
         rec: SessionTurnRecord,
         wire_message: str,
+        *,
+        parent_call_id: str | None = None,
     ) -> dict[str, Any]:
         """Execute one RPC prompt turn to full completion under lock (serialized single-active-caller)."""
         if self._is_agy_backend:
@@ -571,10 +631,17 @@ class ManagedAgentSession(BaseRpcSession):
             self.touch_turn_activity()
             self._rpc.busy = True
             self._publish_session_state(reason="turn_start")
-            durable_call_id = await self._begin_durable_turn_telemetry(
-                turn_id=rec.turn_id,
-                metadata={"mode": rec.mode, "sender": rec.sender},
-            )
+            turn_meta: dict[str, Any] = {"mode": rec.mode, "sender": rec.sender}
+            if parent_call_id:
+                turn_meta["parent_call_id"] = parent_call_id
+            begin_kwargs: dict[str, Any] = {"turn_id": rec.turn_id, "metadata": turn_meta}
+            if (
+                parent_call_id is not None
+                and "parent_call_id"
+                in inspect.signature(self._begin_durable_turn_telemetry).parameters
+            ):
+                begin_kwargs["parent_call_id"] = parent_call_id
+            durable_call_id = await self._begin_durable_turn_telemetry(**begin_kwargs)
             self._rpc.begin_turn_telemetry(req_id=req_id, call_id=durable_call_id)
             self._start_live_trace_turn(rec.turn_id)
             done_fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -624,6 +691,8 @@ class ManagedAgentSession(BaseRpcSession):
                 return rec.to_dict(dispatched="prompt")
             finally:
                 if rpc_settled or done_fut.done() or not self.is_active:
+                    self._cancel_turn_timers()
+                    self._remove_turn_context_file()
                     self._turn_done = None
                     self._turn_req_id = None
                     self._active_turn_id = None
@@ -645,6 +714,7 @@ class ManagedAgentSession(BaseRpcSession):
         timeout_s: float = 120.0,
         sender: str | None = None,
         principal_verified: bool = False,
+        parent_call_id: str | None = None,
     ) -> dict[str, Any]:
         """Dispatch a tracked prompt, mid-turn steer, or follow_up to this named agent session."""
         if self._is_agy_backend:
@@ -675,7 +745,7 @@ class ManagedAgentSession(BaseRpcSession):
         rec = self._turns.create(self.name, mode=mode, sender=clean_sender)
         return await self._await_tracked_send(
             rec,
-            lambda: self._run_prompt_turn(rec, wire_message),
+            lambda: self._run_prompt_turn(rec, wire_message, parent_call_id=parent_call_id),
             wait_reply=wait_reply,
             timeout_s=timeout_s,
             task_name=f"{self.name}-turn-{rec.turn_id}",
@@ -683,6 +753,7 @@ class ManagedAgentSession(BaseRpcSession):
 
     async def close_session(self, reason: str = "manual") -> dict[str, Any]:
         """Gracefully close stdin (EOF) so omp/agy runs shutdown and exits cleanly."""
+        self._cancel_turn_timers()
         await self._abort_active_turn_before_close(reason=reason, current_text=self._turn_text)
         async with self._lock:
             self._context_tokens = 0
@@ -692,6 +763,7 @@ class ManagedAgentSession(BaseRpcSession):
             self._last_turn_activity_at = None
             self._last_turn_activity_mono = None
             self._active_caller = None
+            self._remove_turn_context_file()
             if not self._rpc.is_active and self._rpc.proc is None:
                 self._rpc.state = "idle"
                 self._rpc.last_outcome = "idle" if reason == "idle" else "stopped"
@@ -700,6 +772,7 @@ class ManagedAgentSession(BaseRpcSession):
             self._rpc.state = "retaining"
             self._rpc.last_outcome = "retaining"
             sid = await self._rpc.shutdown_eof(reason=reason)
+            self._remove_turn_context_file()
             self._live_trace.clear()
             self._publish_session_state(reason=reason)
             return {
@@ -734,10 +807,13 @@ class NamedSessionManager:
         self._cfg = config
         self._sessions: dict[str, ManagedSession] = {}
         self._primary_chat: ChatController | None = None
-        self._supervisor_task: asyncio.Task[None] | None = None
+        self._stopping: bool = False
         self._manual_stopped: set[str] = set()
         self._next_retry_at: dict[str, float] = {}
         self._backoff_seconds: dict[str, float] = {}
+        self._retry_handles: dict[str, asyncio.TimerHandle] = {}
+        self._uptime_handles: dict[str, asyncio.TimerHandle] = {}
+        self._restart_tasks: set[asyncio.Task[Any]] = set()
         self._shutdown_timeout_s: float = max(1.0, float(shutdown_timeout_seconds))
         wcfg = config.watchdog
         self._watchdog: SessionStallWatchdog = watchdog or SessionStallWatchdog(
@@ -781,6 +857,17 @@ class NamedSessionManager:
                 _bind_router_client_id(ctrl._rpc)
                 self._sessions[spec.name] = ctrl
                 self._primary_chat = ctrl
+            elif str(getattr(spec, "socket_path", "") or "").strip():
+                remote_mod = importlib.import_module("mypai.gateway.remote_session")
+                remote_cls = getattr(remote_mod, "RemoteSocketSession")
+
+                self._sessions[spec.name] = remote_cls(
+                    config,
+                    spec,
+                    db=db,
+                    event_bus=event_bus,
+                    watchdog=self._watchdog,
+                )
             else:
                 self._sessions[spec.name] = ManagedAgentSession(
                     config,
@@ -790,6 +877,7 @@ class NamedSessionManager:
                     event_bus=event_bus,
                     watchdog=self._watchdog,
                 )
+        self._bind_exit_restart_callbacks()
 
     @property
     def watchdog(self) -> SessionStallWatchdog:
@@ -827,26 +915,151 @@ class NamedSessionManager:
         items.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
         return items[:limit]
 
+    def _bind_exit_restart_callbacks(self) -> None:
+        """Attach event-driven EOF/exit restart callbacks directly to each session's RPC manager."""
+        for name, sess in self._sessions.items():
+            rpc = getattr(sess, "_rpc", None)
+            if rpc is None:
+                continue
+            orig_cb = getattr(rpc, "_on_unexpected_exit", None)
+
+            def _make_exit_hook(
+                sess_name: str,
+                prev_cb: Any,
+            ) -> Any:
+                def _on_exit(rc: int | None, prev_state: str) -> None:
+                    if callable(prev_cb):
+                        prev_cb(rc, prev_state)
+                    self._on_session_unexpected_exit(sess_name)
+
+                return _on_exit
+
+            setattr(rpc, "_on_unexpected_exit", _make_exit_hook(name, orig_cb))
+
+    def _cancel_session_timers(self, name: str) -> None:
+        retry_h = self._retry_handles.pop(name, None)
+        if retry_h is not None:
+            retry_h.cancel()
+        up_h = self._uptime_handles.pop(name, None)
+        if up_h is not None:
+            up_h.cancel()
+
+    def _arm_uptime_reset_timer(self, name: str) -> None:
+        old = self._uptime_handles.pop(name, None)
+        if old is not None:
+            old.cancel()
+        if self._stopping:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def _clear_backoff() -> None:
+            self._uptime_handles.pop(name, None)
+            sess = self._sessions.get(name)
+            if sess is not None and sess.is_active:
+                self._backoff_seconds.pop(name, None)
+                self._next_retry_at.pop(name, None)
+
+        self._uptime_handles[name] = loop.call_later(60.0, _clear_backoff)
+
+    def _schedule_session_restart(self, name: str, *, delay: float) -> None:
+        if self._stopping or name in self._manual_stopped:
+            return
+        old = self._retry_handles.pop(name, None)
+        if old is not None:
+            old.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        def _fire() -> None:
+            self._retry_handles.pop(name, None)
+            if self._stopping or name in self._manual_stopped:
+                return
+            task = asyncio.create_task(
+                self._restart_single_session(name),
+                name=f"session-restart-{name}",
+            )
+            self._restart_tasks.add(task)
+            task.add_done_callback(self._restart_tasks.discard)
+
+        self._retry_handles[name] = loop.call_later(max(0.0, float(delay)), _fire)
+
+    def _on_session_unexpected_exit(self, name: str) -> None:
+        """Immediate EOF/exit callback replacing the legacy 30s supervisor polling loop."""
+        up_h = self._uptime_handles.pop(name, None)
+        if up_h is not None:
+            up_h.cancel()
+        if self._stopping or name in self._manual_stopped:
+            return
+        sess = self._sessions.get(name)
+        if sess is None:
+            return
+        spec = sess.session_config
+        if not spec.enabled or spec.start != "always" or not spec.should_restart_on_crash:
+            return
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            return
+        retry_at = self._next_retry_at.get(name, 0.0)
+        delay = max(0.0, retry_at - now)
+        self._schedule_session_restart(name, delay=delay)
+
+    async def _restart_single_session(self, name: str) -> None:
+        if self._stopping or name in self._manual_stopped:
+            return
+        sess = self._sessions.get(name)
+        if sess is None:
+            return
+        spec = sess.session_config
+        if not spec.enabled or spec.start != "always" or not spec.should_restart_on_crash:
+            return
+        if sess.is_active:
+            return
+        now = asyncio.get_running_loop().time()
+        try:
+            sess.record_restart()
+            await sess.ensure_running()
+            self._next_retry_at.pop(name, None)
+            self._arm_uptime_reset_timer(name)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            delay = min(60.0, self._backoff_seconds.get(name, 1.0) * 2.0)
+            self._backoff_seconds[name] = delay
+            self._next_retry_at[name] = now + delay
+            log.warning(
+                "Failed to restart always-on session %s; retrying in %.1fs",
+                name,
+                delay,
+                exc_info=True,
+            )
+            self._schedule_session_restart(name, delay=delay)
+
     async def start(self) -> None:
-        """Startup hook: initialize all sessions, boot start='always' ones, and start supervisor."""
+        """Startup hook: initialize all sessions and boot start='always' sessions (zero polling)."""
+        self._stopping = False
         for sess in self._sessions.values():
             await sess.start()
         await self.reconcile_always_on(is_startup=True)
-        interval = max(0.05, float(self._cfg.session_supervisor_interval_seconds))
-        self._supervisor_task = asyncio.create_task(
-            self._supervisor_loop(interval),
-            name="named-session-supervisor",
-        )
 
     async def stop(self) -> None:
-        """Shutdown hook: cancel supervisor and concurrently close all managed sessions within budget."""
-        if self._supervisor_task is not None:
-            self._supervisor_task.cancel()
-            try:
-                await self._supervisor_task
-            except asyncio.CancelledError:
-                pass
-            self._supervisor_task = None
+        """Shutdown hook: cancel pending restart timers and close all managed sessions within budget."""
+        self._stopping = True
+        for name in list(self._retry_handles.keys()):
+            self._cancel_session_timers(name)
+        for name in list(self._uptime_handles.keys()):
+            self._cancel_session_timers(name)
+        for task in list(self._restart_tasks):
+            if not task.done():
+                task.cancel()
+        if self._restart_tasks:
+            await asyncio.gather(*list(self._restart_tasks), return_exceptions=True)
+        self._restart_tasks.clear()
 
         async def _stop_one(name: str, sess: ManagedSession) -> None:
             try:
@@ -938,6 +1151,7 @@ class NamedSessionManager:
                     sess.record_restart()
                 await sess.ensure_running()
                 self._next_retry_at.pop(name, None)
+                self._arm_uptime_reset_timer(name)
             except Exception:
                 delay = min(60.0, self._backoff_seconds.get(name, 1.0) * 2.0)
                 self._backoff_seconds[name] = delay
@@ -948,23 +1162,15 @@ class NamedSessionManager:
                     delay,
                     exc_info=True,
                 )
-
-    async def _supervisor_loop(self, interval: float) -> None:
-        while True:
-            try:
-                await asyncio.sleep(interval)
-                await self.reconcile_always_on(is_startup=False)
-                await self.run_watchdog_sweep()
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                log.warning("Named session supervisor tick failed", exc_info=True)
+                if spec.should_restart_on_crash:
+                    self._schedule_session_restart(name, delay=delay)
 
     async def start_session(self, name: str) -> dict[str, Any]:
         sess = self._sessions.get(name)
         if sess is None:
             raise KeyError(name)
         self._manual_stopped.discard(name)
+        self._cancel_session_timers(name)
         self._backoff_seconds.pop(name, None)
         self._next_retry_at.pop(name, None)
         return await sess.ensure_running()
@@ -973,6 +1179,7 @@ class NamedSessionManager:
         sess = self._sessions.get(name)
         if sess is None:
             raise KeyError(name)
+        self._cancel_session_timers(name)
         if reason in ("api", "manual"):
             self._manual_stopped.add(name)
         return await sess.close_session(reason=reason)
@@ -987,19 +1194,25 @@ class NamedSessionManager:
         timeout_s: float = 120.0,
         sender: str | None = None,
         principal_verified: bool = False,
+        parent_call_id: str | None = None,
     ) -> dict[str, Any]:
         sess = self._sessions.get(name)
         if sess is None:
             raise KeyError(name)
         self._manual_stopped.discard(name)
-        return await sess.send_message(
-            message,
-            mode=mode,
-            wait_reply=wait_reply,
-            timeout_s=timeout_s,
-            sender=sender,
-            principal_verified=principal_verified,
-        )
+        send_kwargs: dict[str, Any] = {
+            "mode": mode,
+            "wait_reply": wait_reply,
+            "timeout_s": timeout_s,
+            "sender": sender,
+            "principal_verified": principal_verified,
+        }
+        if (
+            parent_call_id is not None
+            and "parent_call_id" in inspect.signature(sess.send_message).parameters
+        ):
+            send_kwargs["parent_call_id"] = parent_call_id
+        return await sess.send_message(message, **send_kwargs)
 
     def list_turns(self, name: str, *, limit: int = 20) -> list[dict[str, Any]]:
         sess = self._sessions.get(name)

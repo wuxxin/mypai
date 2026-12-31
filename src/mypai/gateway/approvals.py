@@ -225,6 +225,15 @@ class ApprovalService:
             except Exception:
                 log.debug("Could not save message ref for approval %s", approval_id, exc_info=True)
 
+    async def _purge_message_refs(self, approval_id: str) -> None:
+        if hasattr(self._db, "delete_message_refs"):
+            try:
+                await self._db.delete_message_refs("approval", approval_id)
+            except Exception:
+                log.debug(
+                    "Could not purge message refs for approval %s", approval_id, exc_info=True
+                )
+
     async def create_approval(
         self,
         *,
@@ -521,6 +530,7 @@ class ApprovalService:
         resolved = _row_to_dict(row)
         await self._db.notify_request_resolved("approval", approval_id)
         await self._sync_signal_resolution(resolved)
+        await self._purge_message_refs(approval_id)
         publish_event_safe(
             self._event_bus,
             "approvals",
@@ -569,6 +579,8 @@ class ApprovalService:
         try:
             deadline = asyncio.get_running_loop().time() + max(0.1, timeout_seconds)
             while True:
+                # Clear before DB read so any concurrent LISTEN notification is never lost.
+                event.clear()
                 current = await self.get_approval(approval_id)
                 if current is None:
                     raise KeyError(f"Approval {approval_id} not found")
@@ -580,11 +592,11 @@ class ApprovalService:
                     expired = await self._expire_single(approval_id)
                     return expired or current
 
-                event.clear()
                 try:
-                    await asyncio.wait_for(event.wait(), timeout=min(remaining, 1.0))
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
                 except TimeoutError:
-                    continue
+                    expired = await self._expire_single(approval_id)
+                    return expired or current
         finally:
             self._db.unregister_request_waiter("approval", approval_id, event)
 
@@ -605,6 +617,7 @@ class ApprovalService:
         resolved = _row_to_dict(row)
         await self._db.notify_request_resolved("approval", approval_id)
         await self._sync_signal_resolution(resolved, idempotency_key=f"expired:{approval_id}")
+        await self._purge_message_refs(approval_id)
         if self._on_resolved is not None:
             self._spawn_bg(self._on_resolved(resolved))
         cb_url = str(resolved.get("callback_url") or "")
@@ -617,25 +630,25 @@ class ApprovalService:
 
     async def _finalize_expired_items(self, items: list[dict[str, Any]]) -> None:
         for item in items:
-            await self._db.notify_request_resolved("approval", str(item["id"]))
+            item_id = str(item["id"])
+            await self._db.notify_request_resolved("approval", item_id)
             if self._on_resolved is not None:
                 self._spawn_bg(self._on_resolved(item))
             if item.get("callback_url"):
                 self._spawn_bg(self._deliver_callback(item))
-            edited = await self._sync_signal_resolution(
-                item, idempotency_key=f"expired:{item['id']}"
-            )
+            edited = await self._sync_signal_resolution(item, idempotency_key=f"expired:{item_id}")
+            await self._purge_message_refs(item_id)
             if not edited and str(item.get("routing_target") or "") in ("messenger", "cc_both"):
                 try:
                     await self._channel.send_message(
                         format_approval_outcome(
                             item, "expired", dagu_base_url=self._cfg.dagu_base_url
                         ),
-                        idempotency_key=f"expired:{item['id']}",
+                        idempotency_key=f"expired:{item_id}",
                         text_mode="styled",
                     )
                 except Exception:
-                    log.warning("Failed to send expiry notice for %s", item["id"], exc_info=True)
+                    log.warning("Failed to send expiry notice for %s", item_id, exc_info=True)
 
     async def reap_overdue(self) -> dict[str, list[dict[str, Any]]]:
         """Expire all overdue pending approvals fail-closed (single-TTL lifecycle)."""

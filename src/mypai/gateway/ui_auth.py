@@ -209,7 +209,10 @@ class UiAuthManager:
 
         get_fn = getattr(self._db, "get_ui_session", None)
         if callable(get_fn):
-            row = await get_fn(session_hash)
+            try:
+                row = await get_fn(session_hash, include_expired=True)
+            except TypeError:
+                row = await get_fn(session_hash)
         else:
             row = self._fallback_sessions.get(session_hash)
         if not isinstance(row, dict):
@@ -219,6 +222,7 @@ class UiAuthManager:
         if isinstance(expires_at, str):
             expires_at = datetime.fromisoformat(expires_at)
         if not isinstance(expires_at, datetime):
+            await self.revoke_session(session_hash)
             return None
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
@@ -233,6 +237,7 @@ class UiAuthManager:
 
         csrf_token = str(row.get("csrf_token") or "")
         if not csrf_token:
+            await self.revoke_session(session_hash)
             return None
 
         return UiSession(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from mypai.gateway.board import BoardService
@@ -211,10 +211,43 @@ class BoardDispatcher:
         self._tick_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
+        self._deadline_handles: dict[str, asyncio.TimerHandle] = {}
 
     def wake(self) -> None:
-        """Immediately wake the dispatcher loop on card mutations or stage completions."""
+        """Immediately wake the dispatcher loop on card mutations, Dagu callbacks, or deadlines."""
         self._wake_event.set()
+
+    def _schedule_deadline(self, key: str, fire_at: datetime, *, now: datetime) -> None:
+        """Arm a per-run ``loop.call_at`` TimerHandle for stage timeouts or backoff expiry."""
+        old = self._deadline_handles.pop(key, None)
+        if old is not None:
+            old.cancel()
+        if self._stopping:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay_s = max(0.01, (fire_at - now).total_seconds())
+
+        def _on_deadline() -> None:
+            self._deadline_handles.pop(key, None)
+            if not self._stopping:
+                self._wake_event.set()
+
+        self._deadline_handles[key] = loop.call_at(loop.time() + delay_s, _on_deadline)
+
+    def _prune_deadlines(self, active_keys: set[str]) -> None:
+        for key in list(self._deadline_handles.keys()):
+            if key not in active_keys:
+                handle = self._deadline_handles.pop(key, None)
+                if handle is not None:
+                    handle.cancel()
+
+    def _cancel_all_deadlines(self) -> None:
+        for handle in list(self._deadline_handles.values()):
+            handle.cancel()
+        self._deadline_handles.clear()
 
     async def start(self) -> None:
         if not self._cfg.board.enabled:
@@ -228,6 +261,7 @@ class BoardDispatcher:
 
     async def stop(self) -> None:
         self._stopping = True
+        self._cancel_all_deadlines()
         self._wake_event.set()
         if self._task is not None and not self._task.done():
             self._task.cancel()
@@ -236,7 +270,7 @@ class BoardDispatcher:
         self._task = None
 
     async def _run_loop(self) -> None:
-        poll_s = float(self._cfg.board.dispatcher_poll_seconds)
+        """Pure event-driven loop: startup catch-up tick, then wait for wakes / TimerHandles."""
         while not self._stopping:
             self._wake_event.clear()
             try:
@@ -245,10 +279,10 @@ class BoardDispatcher:
                 raise
             except Exception:
                 log.warning("BoardDispatcher tick failed", exc_info=True)
+            if self._stopping:
+                break
             try:
-                await asyncio.wait_for(self._wake_event.wait(), timeout=poll_s)
-            except asyncio.TimeoutError:
-                pass
+                await self._wake_event.wait()
             except asyncio.CancelledError:
                 raise
 
@@ -274,6 +308,7 @@ class BoardDispatcher:
 
         active_cards = await self._db.list_active_board_cards()
         reconciled = 0
+        scheduled_keys: set[str] = set()
         for card in active_cards:
             card_id = str(card["id"])
             status = str(card.get("status") or "")
@@ -284,6 +319,9 @@ class BoardDispatcher:
             # Respect active exponential backoff window before touching card
             backoff_dt = _parse_utc_dt(card.get("backoff_until"))
             if backoff_dt is not None and backoff_dt > now:
+                bkey = f"{card_id}:backoff"
+                scheduled_keys.add(bkey)
+                self._schedule_deadline(bkey, backoff_dt, now=now)
                 continue
 
             # Case 1: Active status with NULL active_dagu_run_id (orphaned / stuck card)
@@ -319,6 +357,14 @@ class BoardDispatcher:
                                 event_type="run_reconciled_timeout",
                             )
                             reconciled += 1
+                        else:
+                            tkey = f"{card_id}:timeout"
+                            scheduled_keys.add(tkey)
+                            self._schedule_deadline(
+                                tkey,
+                                started_dt + timedelta(seconds=limit_s),
+                                now=now,
+                            )
                 continue
 
             if not callable(get_dag_run):
@@ -375,6 +421,14 @@ class BoardDispatcher:
                                 event_type="run_reconciled_timeout",
                             )
                             reconciled += 1
+                        else:
+                            tkey = f"{card_id}:timeout"
+                            scheduled_keys.add(tkey)
+                            self._schedule_deadline(
+                                tkey,
+                                started_ref + timedelta(seconds=limit_s),
+                                now=now,
+                            )
             elif state == "aborted":
                 await self._board.park_card(
                     card_id,
@@ -394,6 +448,7 @@ class BoardDispatcher:
                     event_type="run_reconciled_failed",
                 )
                 reconciled += 1
+        self._prune_deadlines(scheduled_keys)
         return reconciled
 
     async def _fetch_queue_totals(self) -> dict[str, int] | None:
@@ -555,6 +610,12 @@ class BoardDispatcher:
                     "stage_lane": stage_route.lane,
                 },
             )
+        now_utc = datetime.now(timezone.utc)
+        self._schedule_deadline(
+            f"{card_id}:timeout",
+            now_utc + timedelta(seconds=self._stage_wall_limit_seconds(stage)),
+            now=now_utc,
+        )
         return {
             "card_id": card_id,
             "stage": stage,

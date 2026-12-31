@@ -301,7 +301,14 @@ async def test_router_fim_fast_shed_when_saturated_and_client_disconnect_release
             self.query_params: dict[str, str] = {}
             self.url = _FakeUrl()
             self._disconnected = disconnected
+            self._disconnect_event = asyncio.Event()
+            if disconnected:
+                self._disconnect_event.set()
             self._body_raises = body_raises
+
+        def trigger_disconnect(self) -> None:
+            self._disconnected = True
+            self._disconnect_event.set()
 
         async def body(self) -> bytes:
             if self._body_raises:
@@ -310,6 +317,10 @@ async def test_router_fim_fast_shed_when_saturated_and_client_disconnect_release
 
         async def is_disconnected(self) -> bool:
             return self._disconnected
+
+        async def receive(self) -> dict[str, Any]:
+            await self._disconnect_event.wait()
+            return {"type": "http.disconnect"}
 
     # 1. Start first FIM call holding the single slot while waiting on upstream
     req1 = _FakeRequest(disconnected=False)
@@ -342,7 +353,7 @@ async def test_router_fim_fast_shed_when_saturated_and_client_disconnect_release
     assert json.loads(bytes(resp2.body))["error"]["type"] == "fim_queue_saturated"
 
     # 3. Disconnect client #1 -> aborts upstream with HTTP 499 and immediately releases the FIM slot
-    req1._disconnected = True
+    req1.trigger_disconnect()
     resp1 = await asyncio.wait_for(task1, timeout=1.0)
     assert resp1.status_code == 499
     assert json.loads(bytes(resp1.body))["error"]["type"] == "client_closed_request"

@@ -621,6 +621,13 @@ def build_workflow_proxy_routes(
 
             result = rpc_resp.get("result")
             is_tool_err = isinstance(result, Mapping) and bool(result.get("isError"))
+            if op == "execute" and not is_tool_err and ctx.hitl_bridge is not None:
+                wake_fn = getattr(ctx.hitl_bridge, "wake", None)
+                if callable(wake_fn):
+                    try:
+                        wake_fn(delay_seconds=1.0)
+                    except TypeError:
+                        wake_fn()
             return JSONResponse(
                 {
                     "ok": not is_tool_err,
@@ -632,6 +639,66 @@ def build_workflow_proxy_routes(
             )
 
         return _handler
+
+    async def _hitl_wake_handler(request: Request) -> JSONResponse:
+        try:
+            body = await read_json_dict(request, allow_empty=True)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)},
+                status_code=400,
+                headers=NO_STORE_HEADERS,
+            )
+        bridge = ctx.hitl_bridge
+        woken = False
+        if bridge is not None:
+            event_kind = str(body.get("event") or "").strip().lower()
+            delay_s = 1.0 if event_kind == "pre_gate" else 0.0
+            wake_fn = getattr(bridge, "wake", None)
+            if callable(wake_fn):
+                try:
+                    wake_fn(delay_seconds=delay_s)
+                except TypeError:
+                    wake_fn()
+                woken = True
+        return JSONResponse(
+            {
+                "ok": True,
+                "woken": woken,
+                "dag_name": body.get("dag_name"),
+                "dag_run_id": body.get("dag_run_id"),
+                "event": body.get("event"),
+            },
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def _board_wake_handler(request: Request) -> JSONResponse:
+        try:
+            body = await read_json_dict(request, allow_empty=True)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)},
+                status_code=400,
+                headers=NO_STORE_HEADERS,
+            )
+        dispatcher = ctx.board_dispatcher
+        woken = False
+        if dispatcher is not None:
+            wake_fn = getattr(dispatcher, "wake", None)
+            if callable(wake_fn):
+                wake_fn()
+                woken = True
+        return JSONResponse(
+            {
+                "ok": True,
+                "woken": woken,
+                "card_id": body.get("card_id"),
+                "dag_name": body.get("dag_name"),
+                "dag_run_id": body.get("dag_run_id"),
+                "event": body.get("event"),
+            },
+            headers=NO_STORE_HEADERS,
+        )
 
     async def _dagu_proxy_handler(request: Request) -> Response:
         return await ctx.dagu_proxy.handle(request)
@@ -648,6 +715,8 @@ def build_workflow_proxy_routes(
         Route("/v1/workflows/change", _make_workflow_handler("change"), methods=["POST"]),
         Route("/v1/workflows/execute", _make_workflow_handler("execute"), methods=["POST"]),
         Route("/v1/workflows/watch", _make_workflow_handler("watch"), methods=["POST"]),
+        Route("/internal/workflows/hitl/wake", _hitl_wake_handler, methods=["POST"]),
+        Route("/internal/board/wake", _board_wake_handler, methods=["POST"]),
         Route("/dagu", _dagu_proxy_handler, methods=proxy_methods),
         Route("/dagu/{path:path}", _dagu_proxy_handler, methods=proxy_methods),
         Route("/pulse", _pulse_proxy_handler, methods=proxy_methods),

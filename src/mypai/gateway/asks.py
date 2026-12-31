@@ -184,6 +184,13 @@ class AskService:
             except Exception:
                 log.debug("Could not record ask message ref for %s", ask_id, exc_info=True)
 
+    async def _purge_message_refs(self, ask_id: str) -> None:
+        if hasattr(self._db, "delete_message_refs"):
+            try:
+                await self._db.delete_message_refs("ask", ask_id)
+            except Exception:
+                log.debug("Could not purge message refs for ask %s", ask_id, exc_info=True)
+
     async def create_ask(
         self,
         *,
@@ -430,6 +437,7 @@ class AskService:
         result = _row_to_dict(updated)
         if not allow_multiple:
             await self._cleanup_ask_message(poll_target_ts)
+            await self._purge_message_refs(ask_id)
             await self._notify_waiters(ask_id)
             await self._fold_ask_resolution(result)
             if self._on_resolved is not None:
@@ -476,6 +484,7 @@ class AskService:
             return None
         result = _row_to_dict(updated)
         await self._cleanup_ask_message(poll_target_ts)
+        await self._purge_message_refs(ask_id)
         await self._notify_waiters(ask_id)
         await self._fold_ask_resolution(result)
         if self._on_resolved is not None:
@@ -517,6 +526,7 @@ class AskService:
             return None
         result = _row_to_dict(row)
         await self._sync_signal_resolution(result)
+        await self._purge_message_refs(ask_id)
         await self._notify_waiters(ask_id)
         publish_event_safe(
             self._event_bus,
@@ -555,6 +565,7 @@ class AskService:
             return None
         result = _row_to_dict(row)
         await self._sync_signal_resolution(result)
+        await self._purge_message_refs(ask_id)
         await self._notify_waiters(ask_id)
         publish_event_safe(
             self._event_bus,
@@ -604,6 +615,8 @@ class AskService:
         deadline = asyncio.get_running_loop().time() + max(0.1, float(timeout_seconds))
         try:
             while True:
+                # Clear before DB read so any concurrent LISTEN notification is never lost.
+                event.clear()
                 current = await self.get_ask(ask_id)
                 if current is None:
                     raise KeyError(f"Unknown ask {ask_id}")
@@ -612,11 +625,10 @@ class AskService:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     return await self._handle_soft_timeout(ask_id)
-                event.clear()
                 try:
-                    await asyncio.wait_for(event.wait(), timeout=min(remaining, 1.0))
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
                 except TimeoutError:
-                    continue
+                    return await self._handle_soft_timeout(ask_id)
         finally:
             self._db.unregister_request_waiter("ask", ask_id, event)
 
@@ -644,6 +656,7 @@ class AskService:
             item = _row_to_dict(row)
             answered.append(item)
             await self._sync_signal_resolution(item)
+            await self._purge_message_refs(str(item["id"]))
             await self._notify_waiters(str(item["id"]))
             if self._on_resolved is not None:
                 await self._on_resolved(item)
@@ -670,6 +683,7 @@ class AskService:
             item = _row_to_dict(row)
             expired.append(item)
             await self._sync_signal_resolution(item)
+            await self._purge_message_refs(str(item["id"]))
             await self._notify_waiters(str(item["id"]))
             if self._on_resolved is not None:
                 await self._on_resolved(item)

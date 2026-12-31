@@ -506,6 +506,37 @@ class GatewayDatabase(BoardDatabaseMixin):
         except Exception:
             return 0
 
+    async def prune_signal_ux_state(self) -> int:
+        """Delete expired rows from ``principal_signal_ux_state``."""
+        return await self.prune_expired_signal_ux_state()
+
+    async def get_next_lifecycle_deadlines(self) -> dict[str, Any]:
+        """Fetch earliest upcoming expiry/unread-timeout timestamps in a single query."""
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                (
+                    SELECT MIN(expires_at)
+                    FROM principal_approvals
+                    WHERE status = 'pending' AND expires_at IS NOT NULL
+                ) AS next_approval_expiry,
+                (
+                    SELECT MIN(expires_at)
+                    FROM principal_asks
+                    WHERE status = 'pending' AND expires_at IS NOT NULL
+                ) AS next_ask_expiry,
+                (
+                    SELECT MIN(unread_expires_at)
+                    FROM principal_informs
+                    WHERE unread_expires_at IS NOT NULL
+                      AND read_at IS NULL
+                      AND unread_timeout_fired_at IS NULL
+                      AND on_unread_timeout <> 'noop'
+                ) AS next_inform_timeout
+            """
+        )
+        return dict(row) if row is not None else {}
+
     async def ping(self) -> bool:
         try:
             val = await self.pool.fetchval("SELECT 1")
@@ -1069,17 +1100,31 @@ class GatewayDatabase(BoardDatabaseMixin):
             expires_at,
         )
 
-    async def get_ui_session(self, session_hash: str) -> dict[str, Any] | None:
+    async def get_ui_session(
+        self,
+        session_hash: str,
+        *,
+        include_expired: bool = False,
+    ) -> dict[str, Any] | None:
         row = await self.pool.fetchrow(
             """
             SELECT session_hash, csrf_token, pw_fingerprint, auth_method,
-                   created_at, last_seen_at, expires_at
+                   created_at, last_seen_at, expires_at,
+                   (expires_at <= now()) AS is_expired
             FROM principal_ui_sessions
-            WHERE session_hash = $1 AND expires_at > now()
+            WHERE session_hash = $1
             """,
             session_hash,
         )
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        is_expired = bool(row["is_expired"])
+        if is_expired and not include_expired:
+            await self.delete_ui_session(session_hash)
+            return None
+        out = dict(row)
+        out.pop("is_expired", None)
+        return out
 
     async def delete_ui_session(self, session_hash: str) -> None:
         await self.pool.execute(
