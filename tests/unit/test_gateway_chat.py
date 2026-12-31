@@ -966,22 +966,17 @@ async def test_rpc_large_frame_prompt_error_dict_timeout_and_typing_http(tmp_pat
         "type": "read",
     }
 
-    # 5. Delayed typing indicator: fast turns (<delay) emit no typing PUT/DELETE; slow turns emit True->False
+    # 5. Zero-Wait typing indicator (M22 Seam 6): sends typing immediately at 0ms and stops on turn end
     ch_fast = _FakeChannel()
-    ctrl_delay = PrincipalChatController(
-        GatewayConfig(chat_typing_delay_seconds=0.08, chat_typing_interval_seconds=1.0),
+    ctrl_fast = PrincipalChatController(
+        GatewayConfig(chat_typing_interval_seconds=1.0),
         None,
         ch_fast,
         session_config=spec,
     )
-    await ctrl_delay._start_typing_loop()
-    await asyncio.sleep(0.02)
-    await ctrl_delay._stop_typing_loop()
-    assert ch_fast.typing_events == []
-
-    await ctrl_delay._start_typing_loop()
-    await asyncio.sleep(0.12)
-    await ctrl_delay._stop_typing_loop()
+    await ctrl_fast._start_typing_loop()
+    assert ch_fast.typing_events == [True]
+    await ctrl_fast._stop_typing_loop()
     assert ch_fast.typing_events == [True, False]
 
 

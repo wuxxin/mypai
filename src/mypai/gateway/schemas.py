@@ -800,15 +800,85 @@ class BioFeedbackBodyEntry(BaseModel):
 
 
 class BioFeedbackHistoryEntry(BaseModel):
-    """Unified chronological history item spanning Mind (``log.jsonl``) and Body (``body.jsonl``)."""
+    """Unified chronological history item spanning Mind (``log.jsonl``) and Body/Scale (``body.jsonl``)."""
 
     ts: str
     day: str
-    kind: Literal["mind", "pain_free", "pain"]
+    kind: Literal["mind", "pain_free", "pain", "bio", "scale"]
     summary: dict[str, Any] = Field(default_factory=dict)
     entries: list[BioFeedbackBodyEntry] = Field(default_factory=list)
     note: str = ""
     source: str = ""
+
+
+class BioFeedbackTrendPoint(BaseModel):
+    """One daily point in the 14-day Mind / Body / Bodyscale trend strip."""
+
+    date: str
+    mind: float | None = None
+    body: int | None = None
+    weight_kg: float | None = None
+    body_fat_pct: float | None = None
+    muscle_mass_kg: float | None = None
+    regions: list[str] = Field(default_factory=list)
+    note: str = ""
+
+
+class BioFeedbackLogRequest(BaseModel):
+    """Zero-LLM BioFeedback & Bodyscale write payload for ``POST /{ui,v1}/biofeedback/log``."""
+
+    mind: int | None = Field(default=None, ge=-3, le=3)
+    body: int | None = Field(default=None, ge=0, le=5)
+    regions: list[str] = Field(default_factory=list)
+    note: str = Field(default="", max_length=1000)
+    weight_kg: float | None = Field(default=None, gt=20.0, lt=400.0)
+    body_fat_pct: float | None = Field(default=None, ge=1.0, le=75.0)
+    muscle_mass_kg: float | None = Field(default=None, gt=5.0, lt=200.0)
+    source: str = Field(default="ui", max_length=64)
+
+    @field_validator("mind")
+    @classmethod
+    def _reject_zero_mind(cls, v: int | None) -> int | None:
+        if v == 0:
+            raise ValueError("mind uses -3..+3 with zero excluded")
+        return v
+
+    @field_validator("regions")
+    @classmethod
+    def _clean_regions(cls, v: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in v:
+            cleaned = str(item).strip().lower()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+        return out
+
+    @field_validator("note")
+    @classmethod
+    def _clean_note(cls, v: str) -> str:
+        return v.strip()
+
+    @field_validator("source")
+    @classmethod
+    def _clean_source(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        return cleaned or "ui"
+
+    @model_validator(mode="after")
+    def _require_metric(self) -> BioFeedbackLogRequest:
+        if (
+            self.mind is None
+            and self.body is None
+            and self.weight_kg is None
+            and self.body_fat_pct is None
+            and self.muscle_mass_kg is None
+        ):
+            raise ValueError(
+                "Provide at least one metric: mind, body, weight_kg, body_fat_pct, or muscle_mass_kg"
+            )
+        return self
 
 
 class BioFeedbackSummaryResponse(BaseModel):
@@ -839,6 +909,8 @@ class BioFeedbackUiSnapshotResponse(BaseModel):
     body_pain_free_days_14d: int = 0
     body_logged_days_14d: int = 0
     history_14d: list[BioFeedbackHistoryEntry] = Field(default_factory=list)
+    trend_14d: list[BioFeedbackTrendPoint] = Field(default_factory=list)
+    latest_scale: dict[str, Any] | None = None
     errors: dict[str, str] = Field(default_factory=dict)
 
 

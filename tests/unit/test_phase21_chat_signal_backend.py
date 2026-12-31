@@ -1478,17 +1478,8 @@ async def test_signal_companion_reactions_read_receipts_selection_and_xxx_stop(
         assert len(pinned) == 1
         assert pinned[0]["status"] == "ideas"
 
-        # 8. Priority-0 `xxx` aborts chat, cancels coalescer, purges queue, replies exact phrase
-        await router.handle_event(
-            InboundEvent(
-                channel="signal",
-                sender_id=OWNER,
-                envelope_ts=9000,
-                event_kind="message",
-                text="queued msg",
-            )
-        )
-        assert router._coalesce_texts == ["queued msg"]
+        # 8. Priority-0 `xxx` aborts chat, cancels attachment grace, purges queue, replies exact phrase
+        assert not hasattr(router, "_coalesce_texts")
         await router.handle_event(
             InboundEvent(
                 channel="signal",
@@ -1500,7 +1491,6 @@ async def test_signal_companion_reactions_read_receipts_selection_and_xxx_stop(
         )
         assert chat_stub.aborted is True
         assert ch.purged_count == 1
-        assert router._coalesce_texts == []
         assert ch.sent[-1]["text"] == EMERGENCY_STOP_REPLY
     finally:
         await router.stop()
@@ -1530,23 +1520,31 @@ async def test_signal_channel_purge_queue_drains_pending_items() -> None:
 
 @pytest.mark.asyncio
 async def test_signal_editable_working_progress_banner_for_long_turns(tmp_path: Path) -> None:
-    """Short Signal turns send typing only; long turns send at most 1 editable ⏳ Working message."""
+    """M22 Zero-Wait Choreography: 0ms typing, minimal ⏳ at 3s, ⏳ Thinking… at 8s (no 'Working…')."""
     cfg = GatewayConfig(
-        signal_owner_uuid=OWNER, chat_typing_delay_seconds=0.0, chat_typing_interval_seconds=0.05
+        signal_owner_uuid=OWNER, chat_typing_delay_seconds=0.0, chat_typing_interval_seconds=1.0
     )
     ch = _SignalStubChannel()
     spec = NamedSessionConfig(name="principal-chat", kind="chat", cwd=tmp_path)
     ctrl = PrincipalChatController(cfg, None, ch, session_config=spec)
-    ctrl._signal_progress_delay_seconds = 0.05
+    ctrl._signal_progress_delay_seconds = 0.04
+    ctrl._signal_thinking_delay_seconds = 0.09
     try:
         await ctrl._start_typing_loop()
+        assert ch.typing_calls == [True]
         await asyncio.sleep(0.01)
-        # < delay: typing sent, zero progress messages
+        # < 3s delay: typing sent, zero progress messages
         assert ch.sent == []
-        # > delay: exactly one editable ⏳ Working… message
-        await asyncio.sleep(0.08)
+        # >= 3s delay: single minimal editable ⏳ bubble (no "Working…" text)
+        await asyncio.sleep(0.05)
         assert len(ch.sent) == 1
-        assert "⏳ Working" in ch.sent[0]["text"]
+        assert ch.sent[0]["text"] == "⏳"
+        assert ch.sent[0]["no_urgent"] is True
+        # >= 8s delay (extended reasoning without tool call): in-place edit -> ⏳ Thinking…
+        await asyncio.sleep(0.06)
+        assert len(ch.sent) == 2
+        assert ch.sent[1]["text"] == "⏳ Thinking…"
+        assert ch.sent[1]["edit_timestamp"] == ch.sent[0]["ts"]
         prog_ts = ctrl.pop_signal_progress_ts()
         assert prog_ts == ch.sent[0]["ts"]
         await ctrl._stop_typing_loop()

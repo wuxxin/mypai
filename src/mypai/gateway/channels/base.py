@@ -25,7 +25,7 @@ class InboundEvent:
     channel: str  # 'signal' | 'syncthing'
     sender_id: str
     envelope_ts: int
-    event_kind: str  # 'message' | 'reaction' | 'poll_vote' | 'attachment' | 'file' | 'read_receipt'
+    event_kind: str  # 'message' | 'reaction' | 'poll_vote' | 'attachment' | 'file' | 'read_receipt' | 'edit_message' | 'remote_delete'
     text: str = ""
     reaction_emoji: str | None = None
     reaction_target_ts: int | None = None
@@ -34,6 +34,8 @@ class InboundEvent:
     poll_option_indexes: list[int] = field(default_factory=list)
     quote_target_ts: int | None = None
     quote_text: str | None = None
+    edit_target_ts: int | None = None
+    delete_target_ts: int | None = None
     attachments: list[InboundAttachment] = field(default_factory=list)
     read_timestamps: list[int] = field(default_factory=list)
     previews: list[dict[str, Any]] = field(default_factory=list)

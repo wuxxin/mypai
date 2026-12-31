@@ -458,7 +458,7 @@ async def test_priority_6_grace_and_priority_7_coalescer_and_steer(tmp_path: Pat
         assert len(chat.turns) == 0
         assert any("📎 Saved 500_report.pdf" in m for m in ch.sent)
 
-        # Case B: Attachment followed by caption within grace -> bundled together
+        # Case B: Attachment followed by caption within grace -> bundled together and executed at 0ms (no text coalescer)
         await router.handle_event(
             InboundEvent(
                 channel="signal",
@@ -484,23 +484,13 @@ async def test_priority_6_grace_and_priority_7_coalescer_and_steer(tmp_path: Pat
                 text="Summarize this invoice",
             )
         )
-        # Second bubble within coalesce window -> merged into single turn
         await asyncio.sleep(0.02)
-        await router.handle_event(
-            InboundEvent(
-                channel="signal",
-                sender_id=OWNER,
-                envelope_ts=503,
-                event_kind="message",
-                text="especially VAT",
-            )
-        )
-        await asyncio.sleep(0.10)
         assert len(chat.turns) == 1
         assert "Summarize this invoice" in chat.turns[0].text
-        assert "especially VAT" in chat.turns[0].text
         assert len(chat.turns[0].attachments) == 1
         assert chat.turns[0].attachments[0].file_path.name == "501_invoice.pdf"
+        # Ephemeral staged temp file unlinked in finally: after turn completion (Seam 1)
+        assert not (tmp_path / "inbox" / "501_invoice.pdf").exists()
 
         # Case C: In-flight message while chat is active + busy -> immediate 👀 + steer
         chat._active = True
