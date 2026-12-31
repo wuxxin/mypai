@@ -1,4 +1,4 @@
-export type RouteView = 'chat' | 'board' | 'pim' | 'sessions';
+export type RouteView = 'sessions' | 'chat' | 'board' | 'pim' | 'host';
 
 export type RoutingMode = 'auto' | 'desktop' | 'mobile' | 'dnd';
 
@@ -205,7 +205,45 @@ export type ValidityVerdict = 'approve' | 'needs_principal' | 'revise';
 export type ValidityConfidence = 'high' | 'medium' | 'low';
 export type BoardPrincipalOutcome = 'shipped' | 'adjusted' | 'extended' | 'replanned' | 'parked';
 export type BoardRiskLevel = 'low' | 'high';
-export type BoardParkReason = 'someday' | 'blocked' | 'paused-in-review';
+export type BoardParkReason = 'someday' | 'blocked' | 'paused-in-review' | 'obsolete';
+export type BoardReplanMode = 'fresh' | 'extend';
+export type BoardApplicabilityStatus = 'valid' | 'partially_valid' | 'obsolete';
+export type BoardApplicabilityOutcome = 'archived' | 'rewritten' | 'parked' | 'kept';
+
+export interface BoardApplicabilityVerdict {
+  status: BoardApplicabilityStatus;
+  confidence: ValidityConfidence;
+  still_valid_summary?: string;
+  evidence_refs?: string[];
+  reasoning?: string;
+  model?: string;
+  duration_ms?: number;
+  checked_at?: string | null;
+  head_commit_sha?: string | null;
+  precheck?: Record<string, unknown>;
+  outcome?: BoardApplicabilityOutcome | null;
+}
+
+export interface BoardVerifyApplicableResponse {
+  ok: boolean;
+  card: BoardCard;
+  verdict: BoardApplicabilityVerdict;
+  outcome?: BoardApplicabilityOutcome | string | null;
+}
+
+export interface BoardVerifyAllResponse {
+  ok: boolean;
+  checked: number;
+  results: Array<{
+    card_id: string;
+    short_id?: string;
+    status?: string;
+    confidence?: string;
+    outcome?: string;
+    error?: string | null;
+  }>;
+  summary?: Record<string, number>;
+}
 export type BoardStage = 'intake' | 'plan' | 'build' | 'verify' | 'ship';
 export type BoardErrorClass =
   | 'infra_unavailable'
@@ -273,6 +311,9 @@ export interface BoardCard {
   branch_name: string | null;
   base_commit_sha: string | null;
   build_commit_sha: string | null;
+  plan_base_commit_sha?: string | null;
+  applicability_json?: BoardApplicabilityVerdict | null;
+  applicability_checked_at?: string | null;
   latest_evidence_id: string | null;
   latest_evidence_short_id: string | null;
   approval_id: string | null;
@@ -492,6 +533,108 @@ export interface SessionAbortResponse {
   error?: string;
 }
 
+export interface WeeklyAnomalyAlert {
+  iso_week: string;
+  metric: 'total_tokens' | 'api_equiv_usd' | 'error_rate_pct' | 'avg_duration_ms' | 'cache_hit_pct' | string;
+  severity: 'warn' | 'alert';
+  current_value: number;
+  baseline_mean: number;
+  baseline_std?: number | null;
+  z_score?: number | null;
+  ratio?: number | null;
+  message: string;
+}
+
+export interface HookGuardRoiEntry {
+  key: string;
+  label: string;
+  invocations: number;
+  catches: number;
+  catch_rate_pct: number;
+  total_duration_ms: number;
+  avg_duration_ms: number | null;
+  p95_duration_ms: number | null;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  api_equiv_usd: number;
+  ms_per_catch: number | null;
+  tokens_per_catch: number | null;
+  api_equiv_usd_per_catch: number | null;
+  roi_grade: 'high' | 'medium' | 'zero_catch_costly' | 'idle';
+}
+
+export interface ContextBreakdownCategoryAvg {
+  id: string;
+  label: string;
+  avg_tokens: number;
+  share_pct: number;
+}
+
+export interface ContextBreakdownSummary {
+  samples: number;
+  avg_context_window: number | null;
+  avg_used_tokens: number | null;
+  avg_free_tokens: number | null;
+  avg_occupancy_pct: number | null;
+  categories: ContextBreakdownCategoryAvg[];
+}
+
+export interface TelemetryRoiResponse {
+  range: TelemetrySummaryRange;
+  retention_days: number;
+  since: string | null;
+  total_turns: number;
+  hook_turns: number;
+  subcall_turns: number;
+  total_catches: number;
+  total_duration_ms: number;
+  hook_duration_ms: number;
+  subcall_duration_ms: number;
+  hook_overhead_pct: number;
+  total_tokens: number;
+  hook_tokens: number;
+  subcall_tokens: number;
+  hook_token_share_pct: number;
+  total_api_equiv_usd: number;
+  hook_api_equiv_usd: number;
+  hooks: HookGuardRoiEntry[];
+  context_breakdown: ContextBreakdownSummary;
+}
+
+export interface CallTreeApiNode extends Record<string, unknown> {
+  call_id: string;
+  short_id?: string;
+  parent_call_id?: string | null;
+  root_session_class?: RootSessionClass | string | null;
+  depth?: number;
+  is_hook?: boolean;
+  catches?: number;
+  total_tokens?: number;
+  cost_usd?: number;
+  api_equiv_usd?: number;
+  router_requests?: RouterSubRequest[];
+  subtree_totals?: Record<string, number>;
+  children: CallTreeApiNode[];
+}
+
+export interface CallTreeApiResponse {
+  root_call_id: string;
+  root_session_class: RootSessionClass | string;
+  node_count: number;
+  max_depth: number;
+  totals: Record<string, number>;
+  router: {
+    available: boolean;
+    requests_total: number;
+    error?: string | null;
+  };
+  root: CallTreeApiNode;
+  nodes: Array<Record<string, unknown>>;
+}
+
 export interface WeeklyRollupsResponse {
   weeks_requested: number;
   retention_weeks: number;
@@ -502,6 +645,7 @@ export interface WeeklyRollupsResponse {
     weeks: Array<Record<string, unknown>>;
     error?: string | null;
   };
+  anomalies?: WeeklyAnomalyAlert[];
 }
 
 export interface ChatTurnsResponse {
@@ -755,11 +899,18 @@ export interface AgentSession extends SessionStatus {
   start: string | null;
 }
 
+export type RootSessionClass =
+  | 'interactive-terminal'
+  | 'workflow'
+  | 'chat'
+  | 'realtime-audio';
+
 export interface NormalizedTurn {
   kind: 'rpc' | 'oneoff';
   call_id: string;
   short_id: string;
   parent_call_id: string | null;
+  root_session_class?: RootSessionClass | string | null;
   runner: string;
   lane: string | null;
   source: string;
@@ -1292,6 +1443,46 @@ export interface BioFeedbackHistoryEntry {
   source: string;
 }
 
+export interface BioFeedbackTrendPoint {
+  day: string;
+  mind_avg?: number | null;
+  mind_latest?: number | null;
+  body_level?: number | null;
+  body_max?: number | null;
+  pain_free?: boolean | null;
+  regions?: string[];
+  weight_kg?: number | null;
+  body_fat_pct?: number | null;
+  muscle_mass_kg?: number | null;
+  entries_count?: number;
+  note?: string | null;
+}
+
+export interface BioFeedbackLogEntry {
+  ts?: string;
+  date?: string;
+  kind?: string;
+  mind?: number | null;
+  body?: number | null;
+  regions?: string[];
+  note?: string | null;
+  weight_kg?: number | null;
+  body_fat_pct?: number | null;
+  muscle_mass_kg?: number | null;
+  source?: string;
+}
+
+export interface BioFeedbackLogRequest {
+  mind?: -3 | -2 | -1 | 1 | 2 | 3 | null;
+  body?: number | null;
+  regions?: string[];
+  note?: string | null;
+  weight_kg?: number | null;
+  body_fat_pct?: number | null;
+  muscle_mass_kg?: number | null;
+  source?: string;
+}
+
 export interface BioFeedbackUiSnapshotResponse {
   configured: boolean;
   available: boolean;
@@ -1308,7 +1499,15 @@ export interface BioFeedbackUiSnapshotResponse {
   body_pain_free_days_14d: number;
   body_logged_days_14d: number;
   history_14d: BioFeedbackHistoryEntry[];
+  trend_14d?: BioFeedbackTrendPoint[];
   errors: Record<string, string>;
+}
+
+export interface BioFeedbackLogResponse {
+  ok: boolean;
+  entry?: BioFeedbackLogEntry;
+  snapshot?: BioFeedbackUiSnapshotResponse;
+  error?: string;
 }
 
 export interface BioFeedbackCheckinResponse {
@@ -1373,6 +1572,8 @@ export interface TelemetrySummaryResponse {
   by_harness?: TelemetryUsageBucket[];
   by_model?: TelemetryUsageBucket[];
   by_agent?: TelemetryUsageBucket[];
+  by_root_session_class?: TelemetryUsageBucket[];
+  weekly_anomalies?: WeeklyAnomalyAlert[];
   pricing_meta?: TelemetryPricingMeta;
 }
 

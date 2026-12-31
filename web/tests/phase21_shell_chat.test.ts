@@ -238,7 +238,7 @@ function makeOverviewForHostPanel(overrides?: Partial<OverviewResponse>): Overvi
 describe('Phase 21 Router, Viewport & Legacy Deletion Gates', () => {
   test('defaults to chat, redirects #/attention -> #/chat, supports #/bio and ?surface=dropdown', () => {
     expect(DEFAULT_VIEW).toBe('chat');
-    expect(ROUTE_VIEWS).toEqual(['chat', 'board', 'pim', 'sessions']);
+    expect(ROUTE_VIEWS).toEqual(['sessions', 'chat', 'board', 'pim', 'host']);
 
     const att = parseHashRoute('#/attention');
     expect(att.view).toBe('chat');

@@ -16,9 +16,11 @@ import {
   fetchOverview,
   fetchPim,
   fetchSession,
+  fetchTelemetryRoi,
   fetchTelemetrySummary,
   fetchValidityCalibration,
   hostMediaControl,
+  logBioFeedback,
   mergeBoardCard,
   parkBoardCard,
   patchBoardCard,
@@ -39,6 +41,8 @@ import {
   updateBoardPrivacyScope,
   updateChatSettings,
   uploadChatAttachment,
+  verifyAllBoardCards,
+  verifyBoardCardApplicable,
 } from './api';
 import {
   DEFAULT_CHAT_SCROLL_MEMORY,
@@ -62,6 +66,20 @@ import {
   detectDropdownSurface,
   parseHashRoute,
 } from './router';
+import {
+  createDefaultRowDepths,
+  readConsoleModePref,
+  readFocusHaloPref,
+  readRememberedBoardTab,
+  stepSpatialDepth as computeNextDepth,
+  stepSpatialRow as computeNextRow,
+  writeConsoleModePref,
+  writeFocusHaloPref,
+  writeRememberedBoardTab,
+  type ConsoleMode,
+  type SpatialDepth,
+} from './spatial';
+import type { BoardInspectorTab } from './board';
 import { createSseClient, type EventSourceLike, type SseClientHandle, type SseStatus } from './sse';
 import {
   computeHostHealth,
@@ -73,10 +91,12 @@ import type {
   ApprovalPlanResponse,
   AttachmentRecord,
   AttentionQueueResponse,
+  BioFeedbackLogRequest,
   BioFeedbackUiSnapshotResponse,
   BoardCardDetailResponse,
   BoardParkReason,
   BoardPrivacyScope,
+  BoardReplanMode,
   BoardRevisionKind,
   BoardRiskLevel,
   BoardStageRoutes,
@@ -100,6 +120,7 @@ import type {
   SessionLiveRpcResponse,
   SessionSteerMode,
   SlashCommandSpec,
+  TelemetryRoiResponse,
   TelemetrySummaryRange,
   TelemetrySummaryResponse,
   ToastItem,
@@ -113,14 +134,24 @@ class AppStore {
   bootstrapping = $state<boolean>(true);
   bootError = $state<string | null>(null);
 
-  // Navigation & Global 50/50 Shell state
+  // Navigation & Global 2D Spatial Console state
   activeView = $state<RouteView>('chat');
   routeParams = $state<URLSearchParams>(new URLSearchParams());
-  isWide = $state<boolean>(true);
+  viewportWide = $state<boolean>(true);
+  consoleMode = $state<ConsoleMode>(readConsoleModePref('full'));
+  consoleModeExplicit = $state<boolean>(false);
+  isWide = $derived<boolean>(this.consoleMode === 'full');
   halfPane = $state<'left' | 'right'>('left');
   inspectorFullscreen = $state<boolean>(false);
   isDropdownSurface = $state<boolean>(false);
   shortcutsHelpOpen = $state<boolean>(false);
+  hotkeysModalOpen = $state<boolean>(false);
+  focusHaloEnabled = $state<boolean>(readFocusHaloPref(true));
+  rowDepths = $state<Record<RouteView, SpatialDepth>>(createDefaultRowDepths());
+  activeDepth = $derived<SpatialDepth>(this.rowDepths[this.activeView] ?? 0);
+  rememberedBoardTab = $state<BoardInspectorTab | null>(readRememberedBoardTab(null));
+  boardVerifyAllBusy = $state<boolean>(false);
+  boardSearchFocusSeq = $state<number>(0);
 
   // Core data slices
   overview = $state<OverviewResponse | null>(null);
@@ -133,10 +164,13 @@ class AppStore {
   bioFeedbackLoading = $state<boolean>(false);
   bioFeedbackError = $state<string | null>(null);
   bioCheckinBusy = $state<boolean>(false);
+  bioLogBusy = $state<boolean>(false);
   telemetrySummary = $state<TelemetrySummaryResponse | null>(null);
   telemetrySummaryRange = $state<TelemetrySummaryRange>('7d');
   telemetrySummaryLoading = $state<boolean>(false);
   telemetrySummaryError = $state<string | null>(null);
+  telemetryRoi = $state<TelemetryRoiResponse | null>(null);
+  telemetryRoiLoading = $state<boolean>(false);
   calibration = $state<ValidityCalibrationResponse | null>(null);
   calibrationLoading = $state<boolean>(false);
 
@@ -391,7 +425,13 @@ class AppStore {
       // Unified 50/50 PIM + Bio-Feedback view loads both halves together
       await Promise.all([this.refreshPim(), this.refreshBioFeedback()]);
     } else if (view === 'sessions') {
-      await Promise.all([this.refreshOverview(true), this.refreshTelemetrySummary()]);
+      await Promise.all([
+        this.refreshOverview(true),
+        this.refreshTelemetrySummary(),
+        this.refreshTelemetryRoi(),
+      ]);
+    } else if (view === 'host') {
+      await this.refreshOverview(true);
     }
   }
 
@@ -663,6 +703,40 @@ class AppStore {
     void this.onViewActivated('pim');
   }
 
+  async submitBioFeedbackLog(payload: BioFeedbackLogRequest): Promise<boolean> {
+    if (this.bioLogBusy) return false;
+    this.bioLogBusy = true;
+    try {
+      const res = await logBioFeedback(payload);
+      if (res.snapshot) {
+        this.bioFeedback = res.snapshot;
+      } else {
+        void this.refreshBioFeedback();
+      }
+      this.pushToast('Logged to Bio-Feedback (0 LLM)', 'ok', 2800);
+      return true;
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        this.pushToast(this.formatError(err, 'Failed to log Bio-Feedback entry'), 'bad');
+      }
+      return false;
+    } finally {
+      this.bioLogBusy = false;
+    }
+  }
+
+  async refreshTelemetryRoi(range?: TelemetrySummaryRange): Promise<void> {
+    const targetRange = range ?? this.telemetrySummaryRange;
+    this.telemetryRoiLoading = true;
+    try {
+      this.telemetryRoi = await fetchTelemetryRoi(targetRange);
+    } catch {
+      // Fail-soft when backend ROI endpoint is unavailable in older snapshots
+    } finally {
+      this.telemetryRoiLoading = false;
+    }
+  }
+
   async refreshTelemetrySummary(range?: TelemetrySummaryRange): Promise<void> {
     const targetRange = range ?? this.telemetrySummaryRange;
     this.telemetrySummaryRange = targetRange;
@@ -713,13 +787,101 @@ class AppStore {
     }
   }
 
-  // Host & Presence Panel, Shell Layout & Sessions navigation controls
+  // Host & Presence Panel, 2D Spatial Console & Sessions navigation controls
   setIsWide(wide: boolean): void {
-    this.isWide = wide;
+    this.viewportWide = wide;
+    if (!this.consoleModeExplicit) {
+      const saved = readConsoleModePref(wide ? 'full' : 'half');
+      // Respect explicit localStorage choice unless running in dropdown surface without explicit override
+      this.consoleMode = this.isDropdownSurface && !wide ? 'half' : saved;
+    }
+  }
+
+  setConsoleMode(mode: ConsoleMode): void {
+    this.consoleModeExplicit = true;
+    this.consoleMode = mode;
+    writeConsoleModePref(mode);
+    if (mode === 'full' && this.activeDepth === 1) {
+      this.halfPane = 'right';
+    }
+  }
+
+  toggleConsoleMode(): void {
+    this.setConsoleMode(this.consoleMode === 'full' ? 'half' : 'full');
+  }
+
+  toggleFocusHalo(): void {
+    this.focusHaloEnabled = !this.focusHaloEnabled;
+    writeFocusHaloPref(this.focusHaloEnabled);
+  }
+
+  setFocusHaloEnabled(enabled: boolean): void {
+    this.focusHaloEnabled = enabled;
+    writeFocusHaloPref(enabled);
+  }
+
+  setRememberedBoardTab(tab: BoardInspectorTab): void {
+    this.rememberedBoardTab = tab;
+    writeRememberedBoardTab(tab);
+  }
+
+  openHotkeysModal(): void {
+    this.hotkeysModalOpen = true;
+    this.shortcutsHelpOpen = true;
+  }
+
+  closeHotkeysModal(): void {
+    this.hotkeysModalOpen = false;
+    this.shortcutsHelpOpen = false;
+  }
+
+  toggleHotkeysModal(): void {
+    if (this.hotkeysModalOpen) this.closeHotkeysModal();
+    else this.openHotkeysModal();
+  }
+
+  setRowDepth(view: RouteView, depth: SpatialDepth): void {
+    this.rowDepths = { ...this.rowDepths, [view]: depth };
+    if (view === this.activeView) {
+      this.inspectorFullscreen = depth >= 2;
+      if (depth === 0) this.halfPane = 'left';
+      else if (depth === 1) this.halfPane = 'right';
+    }
+  }
+
+  stepSpatialRow(delta: -1 | 1): void {
+    const nextView = computeNextRow(this.activeView, delta);
+    if (nextView === this.activeView) return;
+    this.navigate(nextView);
+    // Restore remembered right-half depth when switching rows
+    const memDepth = this.rowDepths[nextView] ?? 0;
+    this.inspectorFullscreen = memDepth >= 2;
+    this.halfPane = memDepth >= 1 ? 'right' : 'left';
+  }
+
+  stepSpatialDepth(delta: -1 | 1): void {
+    const nextDepth = computeNextDepth(this.activeDepth, delta);
+    this.setRowDepth(this.activeView, nextDepth);
+    if (this.activeView === 'chat') {
+      if (nextDepth === 0) {
+        this.chatHalfSlot = 'trace';
+      } else {
+        this.chatRightOpen = true;
+        this.chatHalfSlot = 'actionable';
+      }
+    } else if (this.activeView === 'pim') {
+      this.navigateToPimTab(nextDepth >= 1 ? 'bio' : 'agenda');
+    }
+  }
+
+  requestBoardSearchFocus(): void {
+    this.boardSearchFocusSeq += 1;
   }
 
   setHalfPane(pane: 'left' | 'right'): void {
     this.halfPane = pane;
+    const targetDepth: SpatialDepth = this.inspectorFullscreen ? 2 : pane === 'right' ? 1 : 0;
+    this.rowDepths = { ...this.rowDepths, [this.activeView]: targetDepth };
   }
 
   toggleHalfPane(): void {
@@ -727,15 +889,19 @@ class AppStore {
       this.rotateChatHalfSlot();
       return;
     }
-    this.halfPane = this.halfPane === 'left' ? 'right' : 'left';
+    this.setHalfPane(this.halfPane === 'left' ? 'right' : 'left');
   }
 
   setInspectorFullscreen(open: boolean): void {
     this.inspectorFullscreen = open;
+    this.rowDepths = {
+      ...this.rowDepths,
+      [this.activeView]: open ? 2 : this.halfPane === 'right' ? 1 : 0,
+    };
   }
 
   toggleInspectorFullscreen(): void {
-    this.inspectorFullscreen = !this.inspectorFullscreen;
+    this.setInspectorFullscreen(!this.inspectorFullscreen);
   }
 
   rotateChatHalfSlot(): void {
@@ -1012,9 +1178,10 @@ class AppStore {
     askId: string,
     targetId: string,
     sourceId: string,
+    swap = false,
   ): Promise<{ ok: boolean; status?: number; error?: string }> {
     try {
-      await mergeBoardCard(targetId, sourceId);
+      await mergeBoardCard(targetId, sourceId, { swap });
     } catch (err) {
       const status = err instanceof ApiError ? err.status : undefined;
       const msg = this.formatError(
@@ -1327,13 +1494,81 @@ class AppStore {
     }
   }
 
-  async replanCard(cardId: string): Promise<void> {
+  async replanCard(
+    cardId: string,
+    mode: BoardReplanMode = 'fresh',
+    note?: string,
+  ): Promise<boolean> {
     try {
-      await replanBoardCard(cardId);
-      this.pushToast('Sent back for replan', 'info');
+      await replanBoardCard(cardId, { mode, note });
+      this.pushToast(
+        mode === 'extend' ? 'Queued extend replan on branch' : 'Sent back for fresh replan',
+        'info',
+      );
       await this.afterBoardAction(cardId);
+      return true;
     } catch (err) {
       this.pushToast(this.formatError(err, 'Failed to replan card'), 'bad');
+      return false;
+    }
+  }
+
+  async verifyCardApplicable(
+    cardId: string,
+    opts?: { force_llm?: boolean; dry_run?: boolean },
+  ): Promise<boolean> {
+    try {
+      const res = await verifyBoardCardApplicable(cardId, opts);
+      const st = res.verdict?.status ?? 'valid';
+      const conf = res.verdict?.confidence ?? '';
+      const tone = st === 'obsolete' ? 'warn' : st === 'partially_valid' ? 'info' : 'ok';
+      this.pushToast(
+        `Applicability: ${st}${conf ? ` (${conf})` : ''}${res.outcome ? ` · ${res.outcome}` : ''}`,
+        tone,
+      );
+      await this.afterBoardAction(cardId);
+      return true;
+    } catch (err) {
+      this.pushToast(this.formatError(err, 'Failed to verify applicability'), 'bad');
+      return false;
+    }
+  }
+
+  async verifyAllCards(opts?: {
+    statuses?: Array<'ideas' | 'backlog' | 'planned'>;
+    privacy_scope?: BoardPrivacyScope | null;
+    force_llm?: boolean;
+  }): Promise<boolean> {
+    if (this.boardVerifyAllBusy) return false;
+    this.boardVerifyAllBusy = true;
+    try {
+      const res = await verifyAllBoardCards(opts);
+      this.pushToast(`Verified ${res.checked} board cards`, 'ok');
+      await Promise.all([this.refreshOverview(false), this.refreshAttention()]);
+      return true;
+    } catch (err) {
+      this.pushToast(this.formatError(err, 'Failed to verify all cards'), 'bad');
+      return false;
+    } finally {
+      this.boardVerifyAllBusy = false;
+    }
+  }
+
+  async mergeCard(
+    targetId: string,
+    sourceId: string,
+    swap = false,
+  ): Promise<{ ok: boolean; targetCardId?: string; error?: string }> {
+    try {
+      const res = await mergeBoardCard(targetId, sourceId, { swap });
+      this.pushToast(`Merged into ${res.card.short_id}`, 'ok');
+      await Promise.all([this.refreshOverview(false), this.refreshAttention()]);
+      await this.openBoardCard(res.card.id);
+      return { ok: true, targetCardId: res.card.id };
+    } catch (err) {
+      const msg = this.formatError(err, 'Failed to merge cards');
+      this.pushToast(msg, 'bad');
+      return { ok: false, error: msg };
     }
   }
 
@@ -1515,6 +1750,11 @@ class AppStore {
     const sourceChannel = this.isDropdownSurface ? 'gnome-webview' : 'webui';
 
     if (!trimmed && !attachmentIds.length && !informId && !savedDiscuss) return false;
+
+    if (trimmed.toLowerCase() === '/hotkeys' || trimmed === '?') {
+      this.openHotkeysModal();
+      return true;
+    }
 
     const composedText =
       savedDiscuss && savedDiscuss.kind !== 'inform' && !trimmed.startsWith('/')

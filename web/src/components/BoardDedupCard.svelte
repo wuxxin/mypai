@@ -10,7 +10,8 @@
     targetCard?: BoardCard | null;
     busy?: boolean;
     errorMessage?: string | null;
-    onApproveMerge?: () => void;
+    initialSwapped?: boolean;
+    onApproveMerge?: (opts?: { targetId: string; sourceId: string; swap: boolean }) => void;
     onDismiss?: () => void;
   }
 
@@ -21,15 +22,28 @@
     targetCard = null,
     busy = false,
     errorMessage = null,
+    initialSwapped = false,
     onApproveMerge,
     onDismiss,
   }: Props = $props();
 
+  let swapped = $state<boolean>(false);
+  $effect(() => {
+    swapped = initialSwapped;
+  });
+
   const simPct = $derived(formatSimilarityPct(dedup.similarity));
-  const resolvedSourceTitle = $derived(sourceCard?.title ?? dedup.source_title ?? null);
-  const resolvedTargetTitle = $derived(targetCard?.title ?? dedup.target_title ?? null);
-  const resolvedSourceScope = $derived(sourceCard?.privacy_scope ?? dedup.source_scope ?? null);
-  const resolvedTargetScope = $derived(targetCard?.privacy_scope ?? dedup.target_scope ?? null);
+  const rawSourceTitle = $derived(sourceCard?.title ?? dedup.source_title ?? null);
+  const rawTargetTitle = $derived(targetCard?.title ?? dedup.target_title ?? null);
+  const rawSourceScope = $derived(sourceCard?.privacy_scope ?? dedup.source_scope ?? null);
+  const rawTargetScope = $derived(targetCard?.privacy_scope ?? dedup.target_scope ?? null);
+
+  const effectiveSourceId = $derived(swapped ? dedup.target_id : dedup.source_id);
+  const effectiveTargetId = $derived(swapped ? dedup.source_id : dedup.target_id);
+  const resolvedSourceTitle = $derived(swapped ? rawTargetTitle : rawSourceTitle);
+  const resolvedTargetTitle = $derived(swapped ? rawSourceTitle : rawTargetTitle);
+  const resolvedSourceScope = $derived(swapped ? rawTargetScope : rawSourceScope);
+  const resolvedTargetScope = $derived(swapped ? rawSourceScope : rawTargetScope);
   const privacyConflict = $derived(
     resolvedSourceScope === 'private_required' && resolvedTargetScope === 'non_private',
   );
@@ -73,7 +87,7 @@
         {/if}
       </div>
       <div class="mt-1 font-mono text-xs font-semibold text-sky-700 dark:text-sky-300">
-        {shortHandle(dedup.source_id)}
+        {shortHandle(effectiveSourceId)}
       </div>
       {#if resolvedSourceTitle}
         <div class="mt-0.5 text-xs font-medium text-slate-900 dark:text-slate-100">
@@ -101,7 +115,7 @@
         {/if}
       </div>
       <div class="mt-1 font-mono text-xs font-semibold text-sky-700 dark:text-sky-300">
-        {shortHandle(dedup.target_id)}
+        {shortHandle(effectiveTargetId)}
       </div>
       {#if resolvedTargetTitle}
         <div class="mt-0.5 text-xs font-medium text-slate-900 dark:text-slate-100">
@@ -144,11 +158,25 @@
     <button
       type="button"
       disabled={busy}
-      onclick={() => onApproveMerge?.()}
+      onclick={() =>
+        onApproveMerge?.({
+          targetId: effectiveTargetId,
+          sourceId: effectiveSourceId,
+          swap: swapped,
+        })}
       class="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
-      aria-label={`Approve merge of ${dedup.source_id} into ${dedup.target_id}`}
+      aria-label={`Approve merge of ${effectiveSourceId} into ${effectiveTargetId}`}
     >
       {busy ? 'Merging…' : 'Approve Merge'}
+    </button>
+    <button
+      type="button"
+      data-testid="dedup-swap-btn"
+      disabled={busy}
+      onclick={() => (swapped = !swapped)}
+      class="rounded-lg border border-sky-500/50 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-700 transition hover:bg-sky-500/25 disabled:opacity-50 dark:text-sky-200"
+    >
+      ⇄ Swap Target ↔ Source
     </button>
     <button
       type="button"

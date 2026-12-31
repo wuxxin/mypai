@@ -2,9 +2,14 @@ import { shortHandle } from './format';
 import type {
   ActiveRunsSummary,
   AgentSession,
+  CallTreeApiNode,
+  CallTreeApiResponse,
+  HookGuardRoiEntry,
   NormalizedTurn,
   OverviewResponse,
+  RootSessionClass,
   RouterHierarchyModel,
+  RouterSubRequest,
   SessionLiveTarget,
   SystemdUnit,
   TelemetrySummaryRange,
@@ -39,6 +44,7 @@ export function normalizeRpcTurn(raw: Record<string, unknown>): NormalizedTurn {
     call_id: raw.call_id ? String(raw.call_id) : `rpc:${sessionName}:${turnId}`,
     short_id: raw.short_id ? String(raw.short_id) : turnId ? `RPC #${turnId}` : 'RPC',
     parent_call_id: raw.parent_call_id ? String(raw.parent_call_id) : null,
+    root_session_class: raw.root_session_class ? String(raw.root_session_class) : null,
     runner: String(raw.runner ?? 'omp-rpc'),
     lane: raw.lane ? String(raw.lane) : null,
     source: String(raw.source ?? sessionName),
@@ -72,6 +78,7 @@ export function normalizeOneOffTurn(raw: Record<string, unknown>): NormalizedTur
     call_id: callId,
     short_id: raw.short_id ? String(raw.short_id) : shortHandle(callId) || 'CL-?',
     parent_call_id: raw.parent_call_id ? String(raw.parent_call_id) : null,
+    root_session_class: raw.root_session_class ? String(raw.root_session_class) : null,
     runner: String(raw.runner ?? 'oneoff'),
     lane: raw.lane ? String(raw.lane) : null,
     source: String(raw.source ?? '—'),
@@ -872,4 +879,118 @@ export function extractSessionContextMeta(
       ? ag.max_context_tokens
       : null;
   return { contextTokens: ctx, maxContextTokens: maxCtx };
+}
+
+export type RootSessionClassFilter = 'all' | RootSessionClass;
+
+export const ROOT_SESSION_CLASS_FILTERS: ReadonlyArray<{
+  key: RootSessionClassFilter;
+  label: string;
+}> = [
+  { key: 'all', label: 'All' },
+  { key: 'interactive-terminal', label: 'Terminal' },
+  { key: 'workflow', label: 'Workflow' },
+  { key: 'chat', label: 'Chat' },
+  { key: 'realtime-audio', label: 'Audio' },
+] as const;
+
+export function inferTurnRootClass(turn: NormalizedTurn): RootSessionClass {
+  const explicit = String(turn.root_session_class ?? '').trim().toLowerCase();
+  if (
+    explicit === 'interactive-terminal' ||
+    explicit === 'workflow' ||
+    explicit === 'chat' ||
+    explicit === 'realtime-audio'
+  ) {
+    return explicit;
+  }
+  const src = `${turn.source} ${turn.harness_call ?? ''} ${turn.runner}`.toLowerCase();
+  if (src.includes('dagu') || src.includes('workflow') || src.includes('board-')) return 'workflow';
+  if (src.includes('voice') || src.includes('audio') || src.includes('stt') || src.includes('tts')) {
+    return 'realtime-audio';
+  }
+  if (src.includes('principal-chat') || src.includes('chat')) return 'chat';
+  return 'interactive-terminal';
+}
+
+export function matchesRootSessionClass(
+  turn: NormalizedTurn,
+  filter: RootSessionClassFilter,
+): boolean {
+  if (filter === 'all') return true;
+  return inferTurnRootClass(turn) === filter;
+}
+
+export interface NormalizedApiCallTree {
+  root: CallTreeNode;
+  requestsByCallId: Record<string, RouterSubRequest[]>;
+  nodeCount: number;
+  maxDepth: number;
+  routerAvailable: boolean;
+  routerRequestsTotal: number;
+  routerError: string | null;
+}
+
+export function normalizeApiCallTree(payload: CallTreeApiResponse): NormalizedApiCallTree {
+  const requestsByCallId: Record<string, RouterSubRequest[]> = {};
+
+  function convert(apiNode: CallTreeApiNode, depth: number): CallTreeNode {
+    const turn = normalizeUnifiedTurn(apiNode);
+    if (Array.isArray(apiNode.router_requests) && turn.call_id) {
+      requestsByCallId[turn.call_id] = apiNode.router_requests;
+    }
+    const kids = Array.isArray(apiNode.children)
+      ? apiNode.children.map((c) => convert(c, depth + 1))
+      : [];
+    return {
+      turn: {
+        ...turn,
+        api_equiv_usd:
+          typeof apiNode.api_equiv_usd === 'number' ? apiNode.api_equiv_usd : turn.api_equiv_usd,
+      },
+      children: kids,
+      depth: typeof apiNode.depth === 'number' ? apiNode.depth : depth,
+    };
+  }
+
+  return {
+    root: convert(payload.root, 0),
+    requestsByCallId,
+    nodeCount: payload.node_count,
+    maxDepth: payload.max_depth,
+    routerAvailable: Boolean(payload.router?.available ?? true),
+    routerRequestsTotal: payload.router?.requests_total ?? 0,
+    routerError: payload.router?.error ?? null,
+  };
+}
+
+export function roiGradeMeta(grade: HookGuardRoiEntry['roi_grade']): {
+  label: string;
+  badgeClass: string;
+} {
+  switch (grade) {
+    case 'high':
+      return {
+        label: 'High ROI',
+        badgeClass:
+          'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200',
+      };
+    case 'medium':
+      return {
+        label: 'Med ROI',
+        badgeClass: 'border-sky-500/45 bg-sky-500/15 text-sky-700 dark:text-sky-200',
+      };
+    case 'zero_catch_costly':
+      return {
+        label: '0-Catch Cost',
+        badgeClass: 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-200',
+      };
+    case 'idle':
+    default:
+      return {
+        label: 'Idle',
+        badgeClass:
+          'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400',
+      };
+  }
 }

@@ -27,10 +27,11 @@
     initialTab?: HostPanelTab;
     initialOverview?: OverviewResponse | null;
     wide?: boolean;
+    inline?: boolean;
     onClose?: () => void;
   }
 
-  let { initialOpen, initialTab, initialOverview, wide, onClose }: Props = $props();
+  let { initialOpen, initialTab, initialOverview, wide, inline = false, onClose }: Props = $props();
 
   const tabs: Array<{ key: HostPanelTab; num: number; label: string }> = [
     { key: 'presence', num: 1, label: 'Presence' },
@@ -59,7 +60,7 @@
   let shareTextDrafts = $state<Record<string, string>>({});
   let busyDeviceAction = $state<string | null>(null);
 
-  const isOpen = $derived<boolean>(initialOpen ?? appStore.drawerOpen);
+  const isOpen = $derived<boolean>(inline || (initialOpen ?? appStore.drawerOpen));
   const isWideMode = $derived<boolean>(wide ?? appStore.isWide);
   const activeTab = $derived<HostPanelTab>(localTab ?? initialTab ?? appStore.hostPanelTab);
   const overview = $derived<OverviewResponse | null>(
@@ -229,7 +230,15 @@
 
   function handleKeydown(ev: KeyboardEvent): void {
     if (!isOpen) return;
-    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+    if (inline && appStore.activeView !== 'host') return;
+    const target = ev.target as HTMLElement | null;
+    const editable =
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable);
+    if (!editable && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
       const idx = ['1', '2', '3', '4', '5'].indexOf(ev.key);
       if (idx >= 0) {
         ev.preventDefault();
@@ -324,11 +333,11 @@
 
 {#if isOpen}
   <aside
-    id="host-panel"
+    id={inline ? 'host-spatial-panel' : 'host-panel'}
     aria-label="Host and Presence"
-    class="fixed top-2 right-2 bottom-[36px] z-40 flex flex-col overflow-hidden rounded-xl border border-slate-300/90 bg-white/98 shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98 {isWideMode
-      ? 'w-[calc(50%-12px)]'
-      : 'left-2'}"
+    class="{inline
+      ? 'flex h-full min-h-0 w-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/90'
+      : `fixed top-2 right-2 bottom-[36px] z-40 flex flex-col overflow-hidden rounded-xl border border-slate-300/90 bg-white/98 shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98 ${isWideMode ? 'w-[calc(50%-12px)]' : 'left-2'}`}"
   >
     <!-- Header: Title + Daemon Health Pill + 3-state Theme Switcher + Refresh + Esc Close -->
     <div class="shrink-0 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
@@ -388,18 +397,20 @@
             ↻
           </button>
 
-          <button
-            type="button"
-            onclick={handleClose}
-            aria-label="Close Host Panel"
-            class="rounded-md border border-slate-300 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            Esc ×
-          </button>
+          {#if !inline}
+            <button
+              type="button"
+              onclick={handleClose}
+              aria-label="Close Host Panel"
+              class="rounded-md border border-slate-300 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              Esc ×
+            </button>
+          {/if}
         </div>
       </div>
 
-      <!-- 5 Tabs (Alt+1..5) -->
+      <!-- 5 Sub-Tabs (1..5 when Host row is focused) -->
       <div class="mt-2 flex gap-1 overflow-x-auto" role="tablist" aria-label="Host panel sections">
         {#each tabs as tab (tab.key)}
           <button

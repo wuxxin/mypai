@@ -4,11 +4,19 @@
   import BottomDock from './components/BottomDock.svelte';
   import ChatView from './components/ChatView.svelte';
   import HostPanel from './components/HostPanel.svelte';
+  import HotkeysModal from './components/HotkeysModal.svelte';
   import PimView from './components/PimView.svelte';
   import SessionsView from './components/SessionsView.svelte';
   import ToastContainer from './components/ToastContainer.svelte';
   import { clockStore } from './lib/clock.svelte';
+  import {
+    isEditableEventTarget,
+    resolveAltShiftHorizontalDelta,
+    resolveAltShiftRowJump,
+    resolveAltShiftVerticalDelta,
+  } from './lib/hotkeys';
   import { isWideViewport } from './lib/router';
+  import { rowTrackTransform, spatialRowIndex } from './lib/spatial';
   import { appStore } from './lib/store.svelte';
   import type { DiscussItemContext } from './lib/types';
 
@@ -25,14 +33,15 @@
     bioFocused?: boolean;
   }
 
-  // Typed shell bindings match the locked Track 3 <-> Track 4 prop contract while keeping
-  // independent worktrees 100% svelte-check clean prior to merge.
   const BoardPane = BoardView as unknown as Component<ShellViewProps>;
   const PimPane = PimView as unknown as Component<PimShellViewProps>;
   const SessionsPane = SessionsView as unknown as Component<ShellViewProps>;
 
   let stopClock: (() => void) | null = null;
   let resizeListener: (() => void) | null = null;
+
+  const trackTransform = $derived(rowTrackTransform(appStore.activeView));
+  const activeRowIdx = $derived(spatialRowIndex(appStore.activeView));
 
   function syncViewport(): void {
     if (typeof window === 'undefined') return;
@@ -46,52 +55,54 @@
   function handleGlobalKeydown(ev: KeyboardEvent): void {
     if (ev.isComposing) return;
 
-    // Alt+Shift+1..4: switch primary views (code-based for German QWERTZ + US parity)
+    const editable = isEditableEventTarget(ev.target);
+
+    // Alt+Shift+1..5: direct row jump (1=Sessions, 2=Chat, 3=Board, 4=PIM+Bio, 5=Host)
+    const rowJump = resolveAltShiftRowJump(ev);
+    if (rowJump) {
+      ev.preventDefault();
+      appStore.navigate(rowJump);
+      return;
+    }
+
+    // Alt+Shift+W/S or Alt+Shift+Up/Down: vertical row slide
+    const vDelta = resolveAltShiftVerticalDelta(ev);
+    if (vDelta !== null) {
+      ev.preventDefault();
+      appStore.stepSpatialRow(vDelta);
+      return;
+    }
+
+    // Alt+Shift+A/D or Alt+Shift+Left/Right: horizontal depth / focus slide
+    const hDelta = resolveAltShiftHorizontalDelta(ev);
+    if (hDelta !== null) {
+      ev.preventDefault();
+      appStore.stepSpatialDepth(hDelta);
+      return;
+    }
+
+    // Alt+Shift+F: Half <-> Full toggle (works even inside inputs)
     if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-      if (ev.code === 'Digit1' || ev.key === '1' || ev.key === '!') {
-        ev.preventDefault();
-        appStore.navigate('chat');
-        return;
-      }
-      if (ev.code === 'Digit2' || ev.key === '2' || ev.key === '"') {
-        ev.preventDefault();
-        appStore.navigate('board');
-        return;
-      }
-      if (ev.code === 'Digit3' || ev.key === '3' || ev.key === '§') {
-        ev.preventDefault();
-        appStore.navigate('pim');
-        return;
-      }
-      if (ev.code === 'Digit4' || ev.key === '4' || ev.key === '$') {
-        ev.preventDefault();
-        appStore.navigate('sessions');
-        return;
-      }
-    }
-
-    // Alt+R / Alt+F / Alt+S global shell chords
-    if (ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
       const k = ev.key.toLowerCase();
-      if (k === 'r') {
+      if (ev.code === 'KeyF' || k === 'f') {
         ev.preventDefault();
-        appStore.toggleHostPanel();
+        appStore.toggleConsoleMode();
         return;
       }
-      if (k === 'f' && (appStore.activeView === 'board' || appStore.activeView === 'sessions')) {
+      if (ev.code === 'KeyH' || k === 'h') {
         ev.preventDefault();
-        appStore.toggleInspectorFullscreen();
-        return;
-      }
-      if (k === 's') {
-        ev.preventDefault();
-        appStore.toggleHalfPane();
+        appStore.toggleFocusHalo();
         return;
       }
     }
 
-    // Global layered Esc: HostPanel -> Inspector Fullscreen -> Half-Screen Right Pane
+    // Global layered Esc: Hotkeys modal -> Host drawer -> Inspector Fullscreen -> Right half pane
     if (ev.key === 'Escape') {
+      if (appStore.hotkeysModalOpen) {
+        ev.preventDefault();
+        appStore.closeHotkeysModal();
+        return;
+      }
       if (appStore.drawerOpen) {
         ev.preventDefault();
         appStore.closeHostPanel();
@@ -102,9 +113,43 @@
         appStore.setInspectorFullscreen(false);
         return;
       }
-      if (!appStore.isWide && appStore.activeView !== 'chat' && appStore.halfPane === 'right') {
+      if (appStore.activeDepth > 0 && appStore.activeView !== 'chat') {
         ev.preventDefault();
-        appStore.setHalfPane('left');
+        appStore.stepSpatialDepth(-1);
+        return;
+      }
+      return;
+    }
+
+    // Single-key conflict-free shortcuts (only outside editable text inputs & modals)
+    if (editable || ev.altKey || ev.ctrlKey || ev.metaKey || appStore.hotkeysModalOpen) {
+      return;
+    }
+
+    if (ev.key === '?') {
+      ev.preventDefault();
+      appStore.openHotkeysModal();
+      return;
+    }
+
+    const k = ev.key.toLowerCase();
+    if (k === 'f' && !ev.shiftKey) {
+      ev.preventDefault();
+      appStore.toggleConsoleMode();
+      return;
+    }
+
+    if (k === 'i' && !ev.shiftKey) {
+      ev.preventDefault();
+      appStore.focusChatComposer();
+      return;
+    }
+
+    if (ev.key === 'Tab' && !ev.shiftKey && appStore.isWide && appStore.activeView !== 'host') {
+      const tag = (ev.target as HTMLElement | null)?.tagName;
+      if (tag === 'BODY' || tag === 'MAIN' || tag === 'DIV' || tag === 'SECTION') {
+        ev.preventDefault();
+        appStore.setHalfPane(appStore.halfPane === 'left' ? 'right' : 'left');
       }
     }
   }
@@ -164,46 +209,97 @@
     </div>
   </main>
 {:else}
-  <!-- Zero-top-chrome 100dvh Whole-WebUI 50/50 Shell -->
+  <!-- Zero-top-chrome 100dvh 2D Spatial Slide Console (Half 50% <-> Full 100%) -->
   <div
     data-surface={appStore.isDropdownSurface ? 'dropdown' : 'browser'}
     data-viewport={appStore.isWide ? 'wide' : 'half'}
+    data-console-mode={appStore.consoleMode}
+    data-focus-halo={appStore.focusHaloEnabled ? 'on' : 'off'}
+    data-spatial-row={appStore.activeView}
+    data-spatial-row-index={activeRowIdx}
+    data-spatial-depth={appStore.activeDepth}
     class="flex h-[100dvh] w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100"
   >
-    <main class="min-h-0 flex-1 overflow-hidden p-2.5">
-      {#if appStore.activeView === 'chat'}
-        <ChatView wide={appStore.isWide} />
-      {:else if appStore.activeView === 'board'}
-        <BoardPane
-          wide={appStore.isWide}
-          halfPane={appStore.halfPane}
-          onHalfPaneChange={(p) => appStore.setHalfPane(p)}
-          inspectorFullscreen={appStore.inspectorFullscreen}
-          onInspectorFullscreenChange={(o) => appStore.setInspectorFullscreen(o)}
-          onDiscussItem={handleDiscussItem}
-        />
-      {:else if appStore.activeView === 'pim'}
-        <PimPane
-          wide={appStore.isWide}
-          halfPane={appStore.halfPane}
-          onHalfPaneChange={(p) => appStore.setHalfPane(p)}
-          bioFocused={appStore.bioFocused}
-          onDiscussItem={handleDiscussItem}
-        />
-      {:else if appStore.activeView === 'sessions'}
-        <SessionsPane
-          wide={appStore.isWide}
-          halfPane={appStore.halfPane}
-          onHalfPaneChange={(p) => appStore.setHalfPane(p)}
-          inspectorFullscreen={appStore.inspectorFullscreen}
-          onInspectorFullscreenChange={(o) => appStore.setInspectorFullscreen(o)}
-          onDiscussItem={handleDiscussItem}
-        />
-      {/if}
+    <main class="relative min-h-0 flex-1 overflow-hidden">
+      <!-- Pre-rendered 5-Row Vertical Slide Track (GPU translate3d, <16ms switch) -->
+      <div
+        data-testid="spatial-row-track"
+        class="mypai-spatial-track"
+        style={`transform: ${trackTransform};`}
+      >
+        <!-- Row 1 (index 0): Sessions -->
+        <div
+          class="mypai-spatial-row p-2.5"
+          data-row-view="sessions"
+          aria-hidden={appStore.activeView !== 'sessions'}
+        >
+          <SessionsPane
+            wide={appStore.isWide}
+            halfPane={appStore.halfPane}
+            onHalfPaneChange={(p) => appStore.setHalfPane(p)}
+            inspectorFullscreen={appStore.inspectorFullscreen}
+            onInspectorFullscreenChange={(o) => appStore.setInspectorFullscreen(o)}
+            onDiscussItem={handleDiscussItem}
+          />
+        </div>
+
+        <!-- Row 2 (index 1, HOME): Unified Chat -->
+        <div
+          class="mypai-spatial-row p-2.5"
+          data-row-view="chat"
+          aria-hidden={appStore.activeView !== 'chat'}
+        >
+          <ChatView wide={appStore.isWide} />
+        </div>
+
+        <!-- Row 3 (index 2): Work Board -->
+        <div
+          class="mypai-spatial-row p-2.5"
+          data-row-view="board"
+          aria-hidden={appStore.activeView !== 'board'}
+        >
+          <BoardPane
+            wide={appStore.isWide}
+            halfPane={appStore.halfPane}
+            onHalfPaneChange={(p) => appStore.setHalfPane(p)}
+            inspectorFullscreen={appStore.inspectorFullscreen}
+            onInspectorFullscreenChange={(o) => appStore.setInspectorFullscreen(o)}
+            onDiscussItem={handleDiscussItem}
+          />
+        </div>
+
+        <!-- Row 4 (index 3): PIM + BioFeedback -->
+        <div
+          class="mypai-spatial-row p-2.5"
+          data-row-view="pim"
+          aria-hidden={appStore.activeView !== 'pim'}
+        >
+          <PimPane
+            wide={appStore.isWide}
+            halfPane={appStore.halfPane}
+            onHalfPaneChange={(p) => appStore.setHalfPane(p)}
+            bioFocused={appStore.bioFocused}
+            onDiscussItem={handleDiscussItem}
+          />
+        </div>
+
+        <!-- Row 5 (index 4): Host & Presence -->
+        <div
+          class="mypai-spatial-row p-2.5"
+          data-row-view="host"
+          aria-hidden={appStore.activeView !== 'host'}
+        >
+          <HostPanel inline={true} wide={appStore.isWide} />
+        </div>
+      </div>
     </main>
 
     <BottomDock />
     <HostPanel wide={appStore.isWide} />
+    <HotkeysModal
+      open={appStore.hotkeysModalOpen}
+      onClose={() => appStore.closeHotkeysModal()}
+    />
     <ToastContainer />
   </div>
 {/if}

@@ -86,6 +86,7 @@
 
   const gatewayWeeks = $derived(data?.gateway ?? []);
   const routerWeeks = $derived(data?.router?.weeks ?? []);
+  const anomalies = $derived(data?.anomalies ?? []);
   const routerAvailable = $derived(Boolean(data?.router?.available));
   const routerError = $derived(data?.router?.error ?? null);
 
@@ -333,6 +334,29 @@
       {/if}
     </div>
   </div>
+
+  {#if anomalies.length > 0}
+    <div
+      data-testid="weekly-anomalies-strip"
+      class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-amber-500/30 bg-amber-500/5 px-3 py-1.5 text-[10px]"
+    >
+      <span class="font-semibold tracking-wider text-amber-800 uppercase dark:text-amber-300">
+        Anomalies
+      </span>
+      {#each anomalies as alert (`${alert.iso_week}-${alert.metric}`)}
+        <span
+          data-anomaly-severity={alert.severity}
+          title={`${alert.iso_week} · baseline ${alert.baseline_mean} · current ${alert.current_value}`}
+          class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium {alert.severity === 'alert'
+            ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-200'
+            : 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200'}"
+        >
+          <span class="font-mono font-semibold">{alert.iso_week}</span>
+          <span>{alert.message}</span>
+        </span>
+      {/each}
+    </div>
+  {/if}
 
   {#if error}
     <div role="alert" class="m-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-200">

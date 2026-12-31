@@ -415,7 +415,7 @@ function makeDedupAsk(overrides: Partial<AttentionItem> = {}): AttentionItem {
 
 describe('Phase 19/21 routing & BottomDock 4-view constraint', () => {
   test('#/bio deep-links cleanly to PIM Bio-Feedback half without adding top-level nav views', () => {
-    expect(ROUTE_VIEWS).toEqual(['chat', 'board', 'pim', 'sessions']);
+    expect(ROUTE_VIEWS).toEqual(['sessions', 'chat', 'board', 'pim', 'host']);
     const bioRoute = parseHashRoute('#/bio');
     expect(bioRoute.view).toBe('pim');
     expect(bioRoute.params.get('tab')).toBe('bio');
@@ -428,17 +428,18 @@ describe('Phase 19/21 routing & BottomDock 4-view constraint', () => {
     expect(buildPimTabHash('bio')).toBe('#/bio');
   });
 
-  test('BottomDock keeps exactly 4 primary navigation items (Chat, Board, PIM, Sess)', async () => {
+  test('BottomDock keeps exactly 5 M22 spatial rows (Sess, Chat, Board, PIM, Host)', async () => {
     ensureSvelteTestPlugin();
     const { default: BottomDock } = await import('../src/components/BottomDock.svelte');
     const { body } = render(BottomDock, {});
-    const navMatch = body.match(/<nav[^>]*aria-label="Primary views"[^>]*>([\s\S]*?)<\/nav>/i);
+    const navMatch = body.match(/<nav[^>]*aria-label="Primary spatial rows"[^>]*>([\s\S]*?)<\/nav>/i);
     expect(navMatch).not.toBeNull();
     const navHtml = navMatch?.[1] ?? '';
+    expect(navHtml).toContain('Sess');
     expect(navHtml).toContain('Chat');
     expect(navHtml).toContain('Board');
     expect(navHtml).toContain('PIM');
-    expect(navHtml).toContain('Sess');
+    expect(navHtml).toContain('Host');
     expect(navHtml).not.toContain('Attention');
     expect(navHtml).not.toContain('Bio-Feedback');
     expect(navHtml).not.toContain('href="#/bio"');
@@ -548,8 +549,9 @@ describe('Phase 19 Bio-Feedback helpers & pure-English SSR rendering', () => {
       },
     });
 
-    // Unified 50/50 Bio-Feedback with updated /bio check-in button and zero plumbing badges
-    expect(body).toContain('Bio-Feedback · 14-Day History');
+    // Unified 50/50 Bio-Feedback with updated M22 14-day trend, 0-LLM ramp, and zero plumbing badges
+    expect(body).toContain('14-Day Mind / Body / Weight Trend');
+    expect(body).toContain('14-Day History');
     expect(body).toContain('+ Start Check-In (/bio)');
     expect(body).not.toContain('Super+Shift+Y');
     expect(body).not.toContain('Read-Only · Cookie-Only');
@@ -559,8 +561,8 @@ describe('Phase 19 Bio-Feedback helpers & pure-English SSR rendering', () => {
     expect(body).not.toContain('body.jsonl');
 
     // Mind & Body content
-    expect(body).toContain('Current Mind &amp; Mood (-3..+3)');
-    expect(body).toContain('Body &amp; Pain (0–5)');
+    expect(body).toContain('1 · Mind State — ±3 Visual Ramp (Zero Excluded)');
+    expect(body).toContain('2 · Body &amp; Pain Quick Selector (0–5)');
     expect(body).toContain('1 stale (>24h)');
     expect(body).toContain('9 / 14 Pain-Free');
     expect(body).toContain('2 Active Regions');

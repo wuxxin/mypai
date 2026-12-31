@@ -2,6 +2,7 @@ import type {
   BioFeedbackBodyEntry,
   BioFeedbackHistoryEntry,
   BioFeedbackMindDimension,
+  BioFeedbackTrendPoint,
 } from './types';
 
 export const MIND_SCALE_VALUES = [-3, -2, -1, 1, 2, 3] as const;
@@ -244,4 +245,117 @@ export function shouldShowPainScaleLegend(
   if (opts.activeRegions.some((r) => r.level > 0)) return true;
   if (opts.painFreeToday === true) return false;
   return false;
+}
+
+export type BioTrendFilter = 'all' | 'mind' | 'body' | 'scale';
+
+export interface QuickBodyRegionChip {
+  key: string;
+  label: string;
+  painFree?: boolean;
+}
+
+export const QUICK_BODY_REGIONS: readonly QuickBodyRegionChip[] = [
+  { key: 'neck', label: 'Neck' },
+  { key: 'back', label: 'Back' },
+  { key: 'shoulders', label: 'Shoulders' },
+  { key: 'head', label: 'Head' },
+  { key: 'knee', label: 'Knee' },
+  { key: 'pain_free', label: 'Pain-Free', painFree: true },
+] as const;
+
+export interface BioTrendSummary {
+  mindAvg: number | null;
+  bodyAvg: number | null;
+  latestWeightKg: number | null;
+  weightDelta14d: number | null;
+  latestFatPct: number | null;
+  latestMuscleKg: number | null;
+}
+
+export function deriveTrendPoints(
+  trend14d: readonly BioFeedbackTrendPoint[] | undefined,
+  history14d: readonly BioFeedbackHistoryEntry[],
+): BioFeedbackTrendPoint[] {
+  if (Array.isArray(trend14d) && trend14d.length > 0) {
+    return trend14d.slice(-14);
+  }
+  const byDay = new Map<string, { mind: number[]; bodyMax: number | null; painFree: boolean | null }>();
+  for (const entry of history14d) {
+    const day = String(entry.day ?? '').trim() || String(entry.ts ?? '').slice(0, 10);
+    if (!day) continue;
+    const bucket = byDay.get(day) ?? { mind: [], bodyMax: null, painFree: null };
+    if (entry.kind === 'mind') {
+      const vals = Object.values(entry.summary ?? {}).filter(
+        (v): v is number => typeof v === 'number' && Number.isFinite(v) && v !== 0,
+      );
+      if (vals.length > 0) {
+        bucket.mind.push(vals.reduce((a, b) => a + b, 0) / vals.length);
+      }
+    } else if (entry.kind === 'pain_free') {
+      bucket.painFree = true;
+      if (bucket.bodyMax === null) bucket.bodyMax = 0;
+    } else if (entry.kind === 'pain') {
+      const maxLvl = entry.entries.reduce((m, e) => Math.max(m, e.level), 0);
+      bucket.bodyMax = Math.max(bucket.bodyMax ?? 0, maxLvl);
+      bucket.painFree = false;
+    }
+    byDay.set(day, bucket);
+  }
+  const days = [...byDay.keys()].sort().slice(-14);
+  return days.map((day) => {
+    const b = byDay.get(day)!;
+    const mindAvg = b.mind.length > 0 ? Math.round((b.mind.reduce((a, x) => a + x, 0) / b.mind.length) * 10) / 10 : null;
+    return {
+      day,
+      mind_avg: mindAvg,
+      body_max: b.bodyMax,
+      body_level: b.bodyMax,
+      pain_free: b.painFree,
+    };
+  });
+}
+
+export function computeBioTrendSummary(points: readonly BioFeedbackTrendPoint[]): BioTrendSummary {
+  const mindVals = points
+    .map((p) => p.mind_avg ?? p.mind_latest ?? null)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v !== 0);
+  const bodyVals = points
+    .map((p) => p.body_max ?? p.body_level ?? null)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const weights = points
+    .map((p) => p.weight_kg ?? null)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const fats = points
+    .map((p) => p.body_fat_pct ?? null)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const muscles = points
+    .map((p) => p.muscle_mass_kg ?? null)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+
+  return {
+    mindAvg:
+      mindVals.length > 0
+        ? Math.round((mindVals.reduce((a, b) => a + b, 0) / mindVals.length) * 10) / 10
+        : null,
+    bodyAvg:
+      bodyVals.length > 0
+        ? Math.round((bodyVals.reduce((a, b) => a + b, 0) / bodyVals.length) * 10) / 10
+        : null,
+    latestWeightKg: weights.length > 0 ? weights[weights.length - 1] : null,
+    weightDelta14d:
+      weights.length >= 2
+        ? Math.round((weights[weights.length - 1] - weights[0]) * 10) / 10
+        : null,
+    latestFatPct: fats.length > 0 ? fats[fats.length - 1] : null,
+    latestMuscleKg: muscles.length > 0 ? muscles[muscles.length - 1] : null,
+  };
+}
+
+export function parseOptionalMetric(raw: string): number | null {
+  const cleaned = raw.trim().replace(',', '.');
+  if (!cleaned) return null;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.round(num * 100) / 100;
 }

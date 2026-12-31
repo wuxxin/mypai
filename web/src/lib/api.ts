@@ -2,6 +2,8 @@ import type {
   ApprovalPlanResponse,
   AttentionQueueResponse,
   BioFeedbackCheckinResponse,
+  BioFeedbackLogRequest,
+  BioFeedbackLogResponse,
   BioFeedbackUiSnapshotResponse,
   BoardArtifactContentResponse,
   BoardArtifactsResponse,
@@ -12,10 +14,14 @@ import type {
   BoardParkReason,
   BoardPlanResponse,
   BoardPrivacyScope,
+  BoardReplanMode,
   BoardRevisionKind,
   BoardRiskLevel,
   BoardRunResponse,
   BoardStageRoutes,
+  BoardVerifyAllResponse,
+  BoardVerifyApplicableResponse,
+  CallTreeApiResponse,
   ChatCommandsResponse,
   ChatSettingsResponse,
   ChatSourceChannel,
@@ -33,6 +39,7 @@ import type {
   SessionLiveRpcResponse,
   SessionSteerRequest,
   SessionSteerResponse,
+  TelemetryRoiResponse,
   TelemetrySummaryRange,
   TelemetrySummaryResponse,
   TurnRouterRequestsResponse,
@@ -330,11 +337,71 @@ export function requestBoardChanges(
   );
 }
 
-export function replanBoardCard(cardId: string): Promise<{ ok: boolean; card: BoardCard }> {
+export function replanBoardCard(
+  cardId: string,
+  req: { mode?: BoardReplanMode; note?: string | null } = {},
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<{ ok: boolean; card: BoardCard }> {
+  const body: Record<string, unknown> = { mode: req.mode ?? 'fresh' };
+  const cleanedNote = typeof req.note === 'string' ? req.note.trim() : '';
+  if (cleanedNote) {
+    body.note = cleanedNote;
+  }
   return apiFetch<{ ok: boolean; card: BoardCard }>(
     `/ui/board/cards/${encodeURIComponent(cardId)}/replan`,
-    { method: 'POST', body: {} },
+    {
+      method: 'POST',
+      body,
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
   );
+}
+
+export function verifyBoardCardApplicable(
+  cardId: string,
+  req: { force_llm?: boolean; dry_run?: boolean } = {},
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BoardVerifyApplicableResponse> {
+  return apiFetch<BoardVerifyApplicableResponse>(
+    `/ui/board/cards/${encodeURIComponent(cardId)}/verify-applicable`,
+    {
+      method: 'POST',
+      body: {
+        force_llm: Boolean(req.force_llm),
+        dry_run: Boolean(req.dry_run),
+      },
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
+}
+
+export function verifyAllBoardCards(
+  req: {
+    statuses?: Array<'ideas' | 'backlog' | 'planned'>;
+    privacy_scope?: BoardPrivacyScope | null;
+    limit?: number;
+    force_llm?: boolean;
+    dry_run?: boolean;
+  } = {},
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BoardVerifyAllResponse> {
+  const body: Record<string, unknown> = {
+    statuses: req.statuses ?? ['ideas', 'backlog'],
+    limit: req.limit ?? 100,
+    force_llm: Boolean(req.force_llm),
+    dry_run: Boolean(req.dry_run),
+  };
+  if (req.privacy_scope) {
+    body.privacy_scope = req.privacy_scope;
+  }
+  return apiFetch<BoardVerifyAllResponse>('/ui/board/verify-all', {
+    method: 'POST',
+    body,
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
 }
 
 export function parkBoardCard(
@@ -446,13 +513,17 @@ export function fetchBoardCardRun(
 export function mergeBoardCard(
   targetId: string,
   sourceId: string,
-  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'> & { swap?: boolean },
 ): Promise<BoardMergeResponse> {
+  const body: Record<string, unknown> = { source_id: sourceId };
+  if (opts?.swap) {
+    body.swap = true;
+  }
   return apiFetch<BoardMergeResponse>(
     `/ui/board/cards/${encodeURIComponent(targetId)}/merge`,
     {
       method: 'POST',
-      body: { source_id: sourceId },
+      body,
       fetchImpl: opts?.fetchImpl,
       redirectOn401: opts?.redirectOn401,
     },
@@ -622,6 +693,53 @@ export function triggerBioFeedbackCheckin(
     fetchImpl: opts?.fetchImpl,
     redirectOn401: opts?.redirectOn401,
   });
+}
+
+export function logBioFeedback(
+  req: BioFeedbackLogRequest,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<BioFeedbackLogResponse> {
+  return apiFetch<BioFeedbackLogResponse>('/ui/biofeedback/log', {
+    method: 'POST',
+    body: req,
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function fetchCallTree(
+  callId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'> & {
+    maxDepth?: number;
+    requestsLimit?: number;
+  },
+): Promise<CallTreeApiResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.maxDepth !== undefined) qs.set('max_depth', String(opts.maxDepth));
+  if (opts?.requestsLimit !== undefined) qs.set('requests_limit', String(opts.requestsLimit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiFetch<CallTreeApiResponse>(
+    `/ui/telemetry/tree/${encodeURIComponent(callId)}${suffix}`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
+}
+
+export function fetchTelemetryRoi(
+  range: TelemetrySummaryRange = '7d',
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<TelemetryRoiResponse> {
+  return apiFetch<TelemetryRoiResponse>(
+    `/ui/telemetry/roi?range=${encodeURIComponent(range)}`,
+    {
+      method: 'GET',
+      fetchImpl: opts?.fetchImpl,
+      redirectOn401: opts?.redirectOn401,
+    },
+  );
 }
 
 export function fetchTelemetrySummary(

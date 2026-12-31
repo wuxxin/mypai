@@ -681,7 +681,7 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
     expect(inspectorSrc).not.toMatch(/<iframe[^>]*boardCardArtifactUrl/);
   });
 
-  test('BoardInspectorPane exposes plan-stage request_changes without skip_replan checkbox', async () => {
+  test('BoardInspectorPane removes flat Decision note input and uses clustered modal action triggers', async () => {
     ensureSvelteTestPlugin();
     const { default: BoardInspectorPane } = await import(
       '../src/components/BoardInspectorPane.svelte'
@@ -700,11 +700,15 @@ describe('Phase 17 Svelte 5 SSR component verification', () => {
       },
     });
 
-    expect(body).toContain('Approve Plan (a)');
-    expect(body).toContain('Request Changes');
-    expect(body).toContain('value="adjust"');
-    expect(body).toContain('value="extend"');
-    expect(body).toContain('value="replan"');
+    // Mandatory M22 legacy deletion: zero flat Decision note text input
+    expect(body).not.toContain('aria-label="Decision note"');
     expect(body).not.toContain('Skip replan (go straight to Build)');
+    // Clustered modal trigger buttons
+    expect(body).toContain('Edit (e)');
+    expect(body).toContain('Verify (v)');
+    expect(body).toContain('Merge (m)');
+    expect(body).toContain('Park (p)');
+    expect(body).toContain('Replan (r)');
+    expect(body).toContain('Approve Plan (a)');
   });
 });

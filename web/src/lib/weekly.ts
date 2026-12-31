@@ -105,12 +105,25 @@ export interface WeeklyRouterResponse {
   error?: string | null;
 }
 
+export interface WeeklyAnomalyAlert {
+  iso_week: string;
+  metric: string;
+  severity: 'warn' | 'alert';
+  current_value: number;
+  baseline_mean: number;
+  baseline_std?: number | null;
+  z_score?: number | null;
+  ratio?: number | null;
+  message: string;
+}
+
 export interface WeeklyRollupsResponse {
   weeks_requested: number;
   retention_weeks: number;
   timezone: string;
   gateway: WeeklyGatewayBucket[];
   router: WeeklyRouterResponse;
+  anomalies?: WeeklyAnomalyAlert[];
 }
 
 export interface SessionAbortResponse {
