@@ -1,21 +1,20 @@
-"""Explicit opt-in GNOME global hotkey helper for MyPAI left-hand QWERTZ shortcuts.
+"""Explicit opt-in GNOME global hotkey helper for MyPAI's 7 locked German ISO QWERTZ shortcuts.
 
 Idempotently registers MyPAI GNOME custom shortcuts inside
 ``org.gnome.settings-daemon.plugins.media-keys`` ``custom-keybindings``
-using ``gsettings`` as a scripted fallback when XDG ``GlobalShortcuts`` portal
-binding is unavailable or declined, without clobbering existing user shortcuts:
+using ``gsettings`` as a scripted fallback when native ``mypai@mypai`` / XDG
+``GlobalShortcuts`` bindings are unavailable, without clobbering existing user shortcuts:
 
-- ``Super+Shift+Y`` (``<Super><Shift>y``) -> ``~/.local/bin/mypai-dropdown --toggle``
+- ``Super+Shift+<`` (``<Super>greater``) -> ``~/.local/bin/mypai-dropdown --toggle``
 - ``Super+Shift+A`` (``<Super><Shift>a``) -> ``~/.local/bin/mypai-dropdown --show inbox``
-- ``Super+Shift+D`` (``<Super><Shift>d``) -> ``~/.local/bin/mypai-ui-open /ui#/chat``
-- ``Super+Shift+W`` (``<Super><Shift>w``) -> ``~/.local/bin/mypai-ui-open /ui#/board``
+- ``Super+Shift+Y`` (``<Super><Shift>y``) -> ``~/.local/bin/mypai-dropdown --toggle-mode``
 - ``Super+Shift+S`` (``<Super><Shift>s``) -> ``~/.local/bin/mypai-capture``
-- ``Super+Shift+X`` (``<Super><Shift>x``) -> ``~/.local/bin/mypai-ui-open /ui#/sessions``
 - ``Ctrl+Alt+Space`` (``<Control><Alt>space``) -> ``busctl --user call org.mypai.DesktopBridge /org/mypai/DesktopBridge org.mypai.DesktopBridge ToggleDictation``
 - ``Super+Shift+E`` (``<Super><Shift>e``) -> ``busctl --user call org.mypai.DesktopBridge /org/mypai/DesktopBridge org.mypai.DesktopBridge ToggleVoiceNote``
 - ``Super+Shift+C`` (``<Super><Shift>c``) -> ``~/.local/bin/mypai-dropdown --voice-live``
 
-``Q`` is never bound (zero close risk).
+``Q`` is never bound (zero close risk); legacy desktop browser-launch globals
+(``Super+Shift+{W,D,X}``) are retired.
 """
 
 from __future__ import annotations
@@ -37,15 +36,15 @@ MEDIA_KEYS_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
 CUSTOM_KEYBINDING_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding"
 CUSTOM_KEYBINDINGS_KEY = "custom-keybindings"
 
-DEFAULT_CHAT_DROPDOWN_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-chat-dropdown/"
+DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-console-toggle/"
 )
-DEFAULT_CHAT_DROPDOWN_NAME = "MyPAI Toggle Quake Unified Chat"
-DEFAULT_CHAT_DROPDOWN_BINDING = "<Super><Shift>y"
+DEFAULT_CONSOLE_TOGGLE_NAME = "MyPAI Toggle Quake Console"
+DEFAULT_CONSOLE_TOGGLE_BINDING = "<Super>greater"
 
-DEFAULT_ENTRY_PATH = DEFAULT_CHAT_DROPDOWN_ENTRY_PATH
-DEFAULT_NAME = DEFAULT_CHAT_DROPDOWN_NAME
-DEFAULT_BINDING = DEFAULT_CHAT_DROPDOWN_BINDING
+DEFAULT_ENTRY_PATH = DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH
+DEFAULT_NAME = DEFAULT_CONSOLE_TOGGLE_NAME
+DEFAULT_BINDING = DEFAULT_CONSOLE_TOGGLE_BINDING
 
 DEFAULT_INBOX_DROPDOWN_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-inbox-dropdown/"
@@ -53,29 +52,17 @@ DEFAULT_INBOX_DROPDOWN_ENTRY_PATH = (
 DEFAULT_INBOX_DROPDOWN_NAME = "MyPAI Approvals & Actionable Inbox"
 DEFAULT_INBOX_DROPDOWN_BINDING = "<Super><Shift>a"
 
-DEFAULT_CHAT_BROWSER_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-chat-browser/"
+DEFAULT_CONSOLE_MODE_ENTRY_PATH = (
+    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-console-mode/"
 )
-DEFAULT_CHAT_BROWSER_NAME = "MyPAI Unified Chat (Browser)"
-DEFAULT_CHAT_BROWSER_BINDING = "<Super><Shift>d"
-
-DEFAULT_BOARD_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-board/"
-)
-DEFAULT_BOARD_NAME = "MyPAI Work Board"
-DEFAULT_BOARD_BINDING = "<Super><Shift>w"
+DEFAULT_CONSOLE_MODE_NAME = "MyPAI Toggle Half/Full Console"
+DEFAULT_CONSOLE_MODE_BINDING = "<Super><Shift>y"
 
 DEFAULT_CAPTURE_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-capture/"
 )
 DEFAULT_CAPTURE_NAME = "MyPAI Screen Capture"
 DEFAULT_CAPTURE_BINDING = "<Super><Shift>s"
-
-DEFAULT_SESSIONS_ENTRY_PATH = (
-    "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-sessions/"
-)
-DEFAULT_SESSIONS_NAME = "MyPAI Sessions & Telemetry"
-DEFAULT_SESSIONS_BINDING = "<Super><Shift>x"
 
 DEFAULT_DICTATION_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-dictation/"
@@ -86,21 +73,19 @@ DEFAULT_DICTATION_BINDING = "<Control><Alt>space"
 DEFAULT_VOICE_NOTE_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-voice-note/"
 )
-DEFAULT_VOICE_NOTE_NAME = "MyPAI Inbound Voice Note"
+DEFAULT_VOICE_NOTE_NAME = "MyPAI Quick Voice Note"
 DEFAULT_VOICE_NOTE_BINDING = "<Super><Shift>e"
 
 DEFAULT_VOICE_LIVE_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-voice-live/"
 )
-DEFAULT_VOICE_LIVE_NAME = "MyPAI Live Voice Chat & Coaching"
+DEFAULT_VOICE_LIVE_NAME = "MyPAI Live Voice / Audio Dock"
 DEFAULT_VOICE_LIVE_BINDING = "<Super><Shift>c"
 
-ENV_CHAT_DROPDOWN_HOTKEY = "MYPAI_CHAT_DROPDOWN_HOTKEY"
+ENV_CONSOLE_TOGGLE_HOTKEY = "MYPAI_CONSOLE_TOGGLE_HOTKEY"
 ENV_INBOX_DROPDOWN_HOTKEY = "MYPAI_INBOX_DROPDOWN_HOTKEY"
-ENV_CHAT_BROWSER_HOTKEY = "MYPAI_CHAT_BROWSER_HOTKEY"
-ENV_BOARD_HOTKEY = "MYPAI_BOARD_HOTKEY"
+ENV_CONSOLE_MODE_HOTKEY = "MYPAI_CONSOLE_MODE_HOTKEY"
 ENV_CAPTURE_HOTKEY = "MYPAI_CAPTURE_HOTKEY"
-ENV_SESSIONS_HOTKEY = "MYPAI_SESSIONS_HOTKEY"
 ENV_DICTATION_HOTKEY = "MYPAI_DICTATION_HOTKEY"
 ENV_VOICE_NOTE_HOTKEY = "MYPAI_VOICE_NOTE_HOTKEY"
 ENV_VOICE_LIVE_HOTKEY = "MYPAI_VOICE_LIVE_HOTKEY"
@@ -113,18 +98,15 @@ __all__ = [
     "CUSTOM_KEYBINDINGS_KEY",
     "CUSTOM_KEYBINDING_SCHEMA",
     "DEFAULT_BINDING",
-    "DEFAULT_BOARD_BINDING",
-    "DEFAULT_BOARD_ENTRY_PATH",
-    "DEFAULT_BOARD_NAME",
     "DEFAULT_CAPTURE_BINDING",
     "DEFAULT_CAPTURE_ENTRY_PATH",
     "DEFAULT_CAPTURE_NAME",
-    "DEFAULT_CHAT_BROWSER_BINDING",
-    "DEFAULT_CHAT_BROWSER_ENTRY_PATH",
-    "DEFAULT_CHAT_BROWSER_NAME",
-    "DEFAULT_CHAT_DROPDOWN_BINDING",
-    "DEFAULT_CHAT_DROPDOWN_ENTRY_PATH",
-    "DEFAULT_CHAT_DROPDOWN_NAME",
+    "DEFAULT_CONSOLE_MODE_BINDING",
+    "DEFAULT_CONSOLE_MODE_ENTRY_PATH",
+    "DEFAULT_CONSOLE_MODE_NAME",
+    "DEFAULT_CONSOLE_TOGGLE_BINDING",
+    "DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH",
+    "DEFAULT_CONSOLE_TOGGLE_NAME",
     "DEFAULT_DICTATION_BINDING",
     "DEFAULT_DICTATION_ENTRY_PATH",
     "DEFAULT_DICTATION_NAME",
@@ -133,22 +115,17 @@ __all__ = [
     "DEFAULT_INBOX_DROPDOWN_ENTRY_PATH",
     "DEFAULT_INBOX_DROPDOWN_NAME",
     "DEFAULT_NAME",
-    "DEFAULT_SESSIONS_BINDING",
-    "DEFAULT_SESSIONS_ENTRY_PATH",
-    "DEFAULT_SESSIONS_NAME",
     "DEFAULT_VOICE_LIVE_BINDING",
     "DEFAULT_VOICE_LIVE_ENTRY_PATH",
     "DEFAULT_VOICE_LIVE_NAME",
     "DEFAULT_VOICE_NOTE_BINDING",
     "DEFAULT_VOICE_NOTE_ENTRY_PATH",
     "DEFAULT_VOICE_NOTE_NAME",
-    "ENV_BOARD_HOTKEY",
     "ENV_CAPTURE_HOTKEY",
-    "ENV_CHAT_BROWSER_HOTKEY",
-    "ENV_CHAT_DROPDOWN_HOTKEY",
+    "ENV_CONSOLE_MODE_HOTKEY",
+    "ENV_CONSOLE_TOGGLE_HOTKEY",
     "ENV_DICTATION_HOTKEY",
     "ENV_INBOX_DROPDOWN_HOTKEY",
-    "ENV_SESSIONS_HOTKEY",
     "ENV_VOICE_LIVE_HOTKEY",
     "ENV_VOICE_NOTE_HOTKEY",
     "EXIT_ENV_ERROR",
@@ -263,20 +240,16 @@ def _command_executable_exists(command: str) -> bool:
 
 def default_hotkey_specs(
     *,
-    chat_dropdown_binding: str | None = None,
-    chat_dropdown_command: str | None = None,
-    chat_dropdown_name: str = DEFAULT_CHAT_DROPDOWN_NAME,
-    chat_dropdown_path: str = DEFAULT_CHAT_DROPDOWN_ENTRY_PATH,
+    console_toggle_binding: str | None = None,
+    console_toggle_command: str | None = None,
+    console_toggle_name: str = DEFAULT_CONSOLE_TOGGLE_NAME,
+    console_toggle_path: str = DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH,
     inbox_dropdown_binding: str | None = None,
     inbox_dropdown_command: str | None = None,
-    chat_browser_binding: str | None = None,
-    chat_browser_command: str | None = None,
-    board_binding: str | None = None,
-    board_command: str | None = None,
+    console_mode_binding: str | None = None,
+    console_mode_command: str | None = None,
     capture_binding: str | None = None,
     capture_command: str | None = None,
-    sessions_binding: str | None = None,
-    sessions_command: str | None = None,
     dictation_binding: str | None = None,
     dictation_command: str | None = None,
     voice_note_binding: str | None = None,
@@ -284,32 +257,24 @@ def default_hotkey_specs(
     voice_live_binding: str | None = None,
     voice_live_command: str | None = None,
 ) -> list[HotkeySpec]:
-    """Build all 9 canonical locked left-hand German QWERTZ MyPAI GNOME custom shortcut specs."""
-    eff_chat_dd = (
-        chat_dropdown_binding
-        or os.environ.get(ENV_CHAT_DROPDOWN_HOTKEY, "").strip()
-        or DEFAULT_CHAT_DROPDOWN_BINDING
+    """Build all 7 canonical locked German ISO QWERTZ MyPAI GNOME custom shortcut specs."""
+    eff_console = (
+        console_toggle_binding
+        or os.environ.get(ENV_CONSOLE_TOGGLE_HOTKEY, "").strip()
+        or DEFAULT_CONSOLE_TOGGLE_BINDING
     ).strip()
-    eff_inbox_dd = (
+    eff_inbox = (
         inbox_dropdown_binding
         or os.environ.get(ENV_INBOX_DROPDOWN_HOTKEY, "").strip()
         or DEFAULT_INBOX_DROPDOWN_BINDING
     ).strip()
-    eff_chat_br = (
-        chat_browser_binding
-        or os.environ.get(ENV_CHAT_BROWSER_HOTKEY, "").strip()
-        or DEFAULT_CHAT_BROWSER_BINDING
-    ).strip()
-    eff_board = (
-        board_binding or os.environ.get(ENV_BOARD_HOTKEY, "").strip() or DEFAULT_BOARD_BINDING
+    eff_mode = (
+        console_mode_binding
+        or os.environ.get(ENV_CONSOLE_MODE_HOTKEY, "").strip()
+        or DEFAULT_CONSOLE_MODE_BINDING
     ).strip()
     eff_capture = (
         capture_binding or os.environ.get(ENV_CAPTURE_HOTKEY, "").strip() or DEFAULT_CAPTURE_BINDING
-    ).strip()
-    eff_sessions = (
-        sessions_binding
-        or os.environ.get(ENV_SESSIONS_HOTKEY, "").strip()
-        or DEFAULT_SESSIONS_BINDING
     ).strip()
     eff_dictation = (
         dictation_binding
@@ -329,32 +294,25 @@ def default_hotkey_specs(
 
     return [
         HotkeySpec(
-            slot="chat-dropdown",
-            entry_path=chat_dropdown_path,
-            name=chat_dropdown_name,
-            binding=eff_chat_dd,
-            command=(chat_dropdown_command or default_dropdown_command("--toggle")).strip(),
+            slot="console-toggle",
+            entry_path=console_toggle_path,
+            name=console_toggle_name,
+            binding=eff_console,
+            command=(console_toggle_command or default_dropdown_command("--toggle")).strip(),
         ),
         HotkeySpec(
             slot="inbox-dropdown",
             entry_path=DEFAULT_INBOX_DROPDOWN_ENTRY_PATH,
             name=DEFAULT_INBOX_DROPDOWN_NAME,
-            binding=eff_inbox_dd,
+            binding=eff_inbox,
             command=(inbox_dropdown_command or default_dropdown_command("--show inbox")).strip(),
         ),
         HotkeySpec(
-            slot="chat-browser",
-            entry_path=DEFAULT_CHAT_BROWSER_ENTRY_PATH,
-            name=DEFAULT_CHAT_BROWSER_NAME,
-            binding=eff_chat_br,
-            command=(chat_browser_command or default_ui_open_command("/ui#/chat")).strip(),
-        ),
-        HotkeySpec(
-            slot="board",
-            entry_path=DEFAULT_BOARD_ENTRY_PATH,
-            name=DEFAULT_BOARD_NAME,
-            binding=eff_board,
-            command=(board_command or default_ui_open_command("/ui#/board")).strip(),
+            slot="console-mode",
+            entry_path=DEFAULT_CONSOLE_MODE_ENTRY_PATH,
+            name=DEFAULT_CONSOLE_MODE_NAME,
+            binding=eff_mode,
+            command=(console_mode_command or default_dropdown_command("--toggle-mode")).strip(),
         ),
         HotkeySpec(
             slot="capture",
@@ -362,13 +320,6 @@ def default_hotkey_specs(
             name=DEFAULT_CAPTURE_NAME,
             binding=eff_capture,
             command=(capture_command or default_capture_command()).strip(),
-        ),
-        HotkeySpec(
-            slot="sessions",
-            entry_path=DEFAULT_SESSIONS_ENTRY_PATH,
-            name=DEFAULT_SESSIONS_NAME,
-            binding=eff_sessions,
-            command=(sessions_command or default_ui_open_command("/ui#/sessions")).strip(),
         ),
         HotkeySpec(
             slot="dictation",
@@ -907,14 +858,14 @@ def remove_hotkeys(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``mypai-hotkey-setup``."""
-    default_dd_binding = (
-        os.environ.get(ENV_CHAT_DROPDOWN_HOTKEY, "").strip() or DEFAULT_CHAT_DROPDOWN_BINDING
+    default_console_binding = (
+        os.environ.get(ENV_CONSOLE_TOGGLE_HOTKEY, "").strip() or DEFAULT_CONSOLE_TOGGLE_BINDING
     )
 
     parser = argparse.ArgumentParser(
         description=(
-            "Explicit opt-in GNOME custom shortcut helper for all 9 MyPAI left-hand QWERTZ "
-            "shortcuts (Super+Shift+Y/A/D/W/S/X/E/C and Ctrl+Alt+Space); defaults to --install"
+            "Explicit opt-in GNOME custom shortcut helper for all 7 locked MyPAI German ISO "
+            "QWERTZ shortcuts (Super+Shift+</A/Y/S/E/C and Ctrl+Alt+Space); defaults to --install"
         )
     )
     mode = parser.add_mutually_exclusive_group()
@@ -939,12 +890,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--only",
         choices=(
             "all",
-            "chat-dropdown",
+            "console-toggle",
             "inbox-dropdown",
-            "chat-browser",
-            "board",
+            "console-mode",
             "capture",
-            "sessions",
             "dictation",
             "voice-note",
             "voice-live",
@@ -959,28 +908,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--binding",
-        default=default_dd_binding,
+        default=default_console_binding,
         help=(
-            "GTK accelerator for Toggle Quake Unified Chat "
-            f"(default: ${ENV_CHAT_DROPDOWN_HOTKEY} or {DEFAULT_CHAT_DROPDOWN_BINDING})"
+            "GTK accelerator for Toggle Quake Console "
+            f"(default: ${ENV_CONSOLE_TOGGLE_HOTKEY} or {DEFAULT_CONSOLE_TOGGLE_BINDING})"
         ),
     )
     parser.add_argument(
         "--command",
         default="",
-        help="Command for Toggle Quake Unified Chat (default: ~/.local/bin/mypai-dropdown --toggle)",
+        help="Command for Toggle Quake Console (default: ~/.local/bin/mypai-dropdown --toggle)",
     )
     parser.add_argument(
         "--name",
-        default=DEFAULT_CHAT_DROPDOWN_NAME,
-        help=f"GNOME display name for Toggle Quake Unified Chat (default: {DEFAULT_CHAT_DROPDOWN_NAME!r})",
+        default=DEFAULT_CONSOLE_TOGGLE_NAME,
+        help=f"GNOME display name for Toggle Quake Console (default: {DEFAULT_CONSOLE_TOGGLE_NAME!r})",
     )
     parser.add_argument(
         "--path",
-        default=DEFAULT_CHAT_DROPDOWN_ENTRY_PATH,
+        default=DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH,
         help=(
-            "GNOME custom-keybinding dconf subpath for Toggle Quake Unified Chat "
-            f"(default: {DEFAULT_CHAT_DROPDOWN_ENTRY_PATH})"
+            "GNOME custom-keybinding dconf subpath for Toggle Quake Console "
+            f"(default: {DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH})"
         ),
     )
     parser.add_argument(
@@ -994,10 +943,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def _select_specs(args: argparse.Namespace) -> list[HotkeySpec]:
     all_specs = default_hotkey_specs(
-        chat_dropdown_binding=args.binding,
-        chat_dropdown_command=args.command.strip() or None,
-        chat_dropdown_name=args.name,
-        chat_dropdown_path=args.path,
+        console_toggle_binding=args.binding,
+        console_toggle_command=args.command.strip() or None,
+        console_toggle_name=args.name,
+        console_toggle_path=args.path,
     )
     if args.only and args.only != "all":
         return [spec for spec in all_specs if spec.slot == args.only]

@@ -557,7 +557,12 @@ def test_run_dropdown_daemon_ephemeral_webkit_and_gtk_hooks_offline(
     assert win.decorated is False
     assert "mypai-dropdown-window" in win.css_classes
     assert win.visible is False
+    # Milestone 22 default console mode is Half-GUI (50% right-docked); toggling switches to Full (100%)
+    assert win.default_size == (960, int(round((1080 - 32) * 1.0)))
+    ctrl.toggle_half_full()
     assert win.default_size == (1920, int(round((1080 - 32) * 1.0)))
+    ctrl.toggle_half_full()
+    assert win.default_size == (960, int(round((1080 - 32) * 1.0)))
     assert wv.settings.media_stream is True
 
     # Show -> visible & dispatches focus JS; close-request hides instead of destroying

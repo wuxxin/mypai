@@ -11,8 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
-from dbus_fast import MessageFlag, MessageType, Variant
-from dbus_fast._private.marshaller import Marshaller
+from dbus_fast import MessageType, Variant
 
 from mypai.desktop import dictation as dict_mod
 from mypai.desktop import hotkey_setup as hs_mod
@@ -39,13 +38,11 @@ from mypai.desktop.dictation import (
     parse_wpctl_muted,
 )
 from mypai.desktop.hotkey_setup import (
-    DEFAULT_BOARD_BINDING,
     DEFAULT_CAPTURE_BINDING,
-    DEFAULT_CHAT_BROWSER_BINDING,
-    DEFAULT_CHAT_DROPDOWN_BINDING,
+    DEFAULT_CONSOLE_MODE_BINDING,
+    DEFAULT_CONSOLE_TOGGLE_BINDING,
     DEFAULT_DICTATION_BINDING,
     DEFAULT_INBOX_DROPDOWN_BINDING,
-    DEFAULT_SESSIONS_BINDING,
     DEFAULT_VOICE_LIVE_BINDING,
     DEFAULT_VOICE_NOTE_BINDING,
     check_hotkeys,
@@ -56,42 +53,14 @@ from mypai.desktop.hotkey_setup import (
 from mypai.desktop.shortcuts import (
     LOCKED_SHORTCUTS,
     PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
-    SHORTCUT_ID_BOARD,
     SHORTCUT_ID_CAPTURE,
-    SHORTCUT_ID_CHAT_BROWSER,
-    SHORTCUT_ID_CHAT_DROPDOWN,
+    SHORTCUT_ID_CONSOLE_MODE,
+    SHORTCUT_ID_CONSOLE_TOGGLE,
     SHORTCUT_ID_DICTATION,
     SHORTCUT_ID_INBOX_DROPDOWN,
-    SHORTCUT_ID_SESSIONS,
     SHORTCUT_ID_VOICE_LIVE,
     SHORTCUT_ID_VOICE_NOTE,
     GlobalShortcutsManager,
-)
-from mypai.desktop.tray import (
-    DBUS_INTERFACE,
-    DBUSMENU_OBJECT_PATH,
-    MENU_ID_BOARD,
-    MENU_ID_CAPTURE,
-    MENU_ID_DICTATE,
-    MENU_ID_DROPDOWN,
-    MENU_ID_INBOX,
-    MENU_ID_ROOT,
-    MENU_ID_ROUTING_AUTO,
-    MENU_ID_ROUTING_DESKTOP,
-    MENU_ID_ROUTING_DND,
-    MENU_ID_ROUTING_MOBILE,
-    MENU_ID_VOICE_LIVE,
-    MENU_ID_WEBUI,
-    SNI_OBJECT_PATH,
-    SNI_WATCHER_BUS_NAME,
-    SNI_WATCHER_INTERFACE,
-    TRAY_STATE_ICONS,
-    StatusNotifierTray,
-    TrayCallbacks,
-    TrayState,
-    build_menu_items,
-    format_tooltip_subtitle,
-    resolve_visual_state,
 )
 from mypai.gateway.formatting import (
     format_for_desktop,
@@ -144,186 +113,6 @@ def test_formatting_strips_inference_model_label_from_gnome_notifications() -> N
     # Signal card formatting stays untouched
     sig = format_structured_card(title="Note", fields={"Status": "OK"}, footer="mypai")
     assert "**Note**" in sig
-
-
-class _FakeTrayBus:
-    def __init__(self, *, watcher_present: bool = True) -> None:
-        self.watcher_present = watcher_present
-        self.exported: dict[str, Any] = {}
-        self.requested_names: list[str] = []
-        self.released_names: list[str] = []
-        self.calls: list[Any] = []
-        self.handlers: list[Any] = []
-
-    def export(self, path: str, iface: Any) -> None:
-        self.exported[path] = iface
-
-    def unexport(self, path: str, iface: Any = None) -> None:
-        del iface
-        self.exported.pop(path, None)
-
-    async def request_name(self, name: str) -> int:
-        self.requested_names.append(name)
-        return 1
-
-    async def release_name(self, name: str) -> int:
-        self.released_names.append(name)
-        return 1
-
-    def add_message_handler(self, handler: Any) -> None:
-        self.handlers.append(handler)
-
-    def remove_message_handler(self, handler: Any) -> None:
-        if handler in self.handlers:
-            self.handlers.remove(handler)
-
-    async def call(self, msg: Any) -> Any:
-        self.calls.append(msg)
-        if (
-            msg.destination == SNI_WATCHER_BUS_NAME
-            and msg.interface == SNI_WATCHER_INTERFACE
-            and msg.member == "RegisterStatusNotifierItem"
-        ):
-            if self.watcher_present:
-                return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
-            return SimpleNamespace(
-                message_type=MessageType.ERROR,
-                error_name="org.freedesktop.DBus.Error.ServiceUnknown",
-                body=["StatusNotifierWatcher not running"],
-            )
-        return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
-
-
-@pytest.mark.asyncio
-async def test_sni_tray_states_menu_marshalling_actions_and_graceful_watcher_absence() -> None:
-    # 1. All 5 symbolic icon states end in -symbolic and follow priority order
-    assert set(TRAY_STATE_ICONS.keys()) == {
-        "idle",
-        "attention_pending",
-        "urgent",
-        "dnd",
-        "recording",
-    }
-    for icon in TRAY_STATE_ICONS.values():
-        assert icon.endswith("-symbolic")
-
-    assert resolve_visual_state(TrayState()) == "idle"
-    assert resolve_visual_state(TrayState(attention_count=2)) == "attention_pending"
-    assert resolve_visual_state(TrayState(attention_count=2, routing_mode="dnd")) == "dnd"
-    assert resolve_visual_state(TrayState(attention_count=2, desktop_dnd=True)) == "dnd"
-    assert (
-        resolve_visual_state(TrayState(attention_count=3, urgent_count=1, routing_mode="dnd"))
-        == "urgent"
-    )
-    assert (
-        resolve_visual_state(TrayState(attention_count=3, urgent_count=1, recording=True))
-        == "recording"
-    )
-
-    # 2. Menu structure points cleanly to mypai-dropdown / WebUI with strictly non-PII counts
-    state = TrayState(
-        attention_count=3,
-        urgent_count=1,
-        routing_mode="auto",
-        preferred_channel="desktop",
-        recording=False,
-    )
-    items = build_menu_items(state)
-    by_id = dict(items)
-    assert by_id[MENU_ID_DROPDOWN]["label"] == "Unified Chat (Super+Shift+Y)"
-    assert by_id[MENU_ID_INBOX]["label"] == "Approvals & Inbox (3)"
-    assert by_id[MENU_ID_BOARD]["label"] == "Work Board"
-    assert by_id[MENU_ID_CAPTURE]["label"] == "Screen Capture"
-    assert by_id[MENU_ID_ROUTING_AUTO]["toggle-type"] == "radio"
-    assert by_id[MENU_ID_ROUTING_AUTO]["toggle-state"] == 1
-    assert by_id[MENU_ID_ROUTING_DESKTOP]["toggle-state"] == 0
-    assert by_id[MENU_ID_ROUTING_MOBILE]["toggle-state"] == 0
-    assert by_id[MENU_ID_ROUTING_DND]["toggle-state"] == 0
-    assert by_id[MENU_ID_WEBUI]["label"] == "Open Full Browser"
-    assert by_id[MENU_ID_DICTATE]["label"] == "Dictate (Ctrl+Alt+Space)"
-    assert by_id[MENU_ID_VOICE_LIVE]["label"] == "Live Voice Chat (Super+Shift+C)"
-    assert "3 open (1 urgent)" in format_tooltip_subtitle(state)
-
-    # 3. Real dbus-fast ServiceInterface export, introspection, wire marshaling & menu dispatch
-    events: list[tuple[str, Any]] = []
-    callbacks = TrayCallbacks(
-        on_toggle_dropdown=lambda: _record(events, ("dropdown", None)),
-        on_open_inbox_dropdown=lambda: _record(events, ("inbox", None)),
-        on_open_voice_live=lambda: _record(events, ("voice_live", None)),
-        on_open_webui=lambda p: _record(events, ("webui", p)),
-        on_capture_screen=lambda: _record(events, ("capture", None)),
-        on_set_routing_mode=lambda m: _record(events, ("routing", m)),
-        on_toggle_dictation=lambda: _record(events, ("dictate", None)),
-    )
-    tray = StatusNotifierTray(callbacks=callbacks, bus_name="org.kde.StatusNotifierItem-test-1")
-    tray.update_state(
-        attention_count=3, urgent_count=1, routing_mode="auto", preferred_channel="desktop"
-    )
-    bus = _FakeTrayBus(watcher_present=True)
-    ok = await tray.start(bus=bus)
-    assert ok is True
-    assert tray.registered is True
-    assert SNI_OBJECT_PATH in bus.exported
-    assert DBUSMENU_OBJECT_PATH in bus.exported
-    assert all(m.flags == MessageFlag.NO_AUTOSTART for m in bus.calls)
-
-    # Verify dbus-fast marshals GetLayout u(ia{sv}av) cleanly
-    layout = tray.get_menu_layout(parent_id=MENU_ID_ROOT, recursion_depth=-1, property_names=[])
-    assert len(Marshaller("u(ia{sv}av)", layout).marshall()) > 0
-
-    # Click every menu item
-    for item_id in (
-        MENU_ID_DROPDOWN,
-        MENU_ID_INBOX,
-        MENU_ID_BOARD,
-        MENU_ID_CAPTURE,
-        MENU_ID_ROUTING_MOBILE,
-        MENU_ID_ROUTING_DND,
-        MENU_ID_WEBUI,
-        MENU_ID_DICTATE,
-        MENU_ID_VOICE_LIVE,
-    ):
-        assert await tray.handle_menu_click(item_id) is True
-
-    assert events == [
-        ("dropdown", None),
-        ("inbox", None),
-        ("webui", "/ui#/board"),
-        ("capture", None),
-        ("routing", "mobile"),
-        ("routing", "dnd"),
-        ("webui", "/ui#/chat"),
-        ("dictate", None),
-        ("voice_live", None),
-    ]
-    await tray.stop()
-    assert SNI_OBJECT_PATH not in bus.exported
-
-    # 4. Graceful degradation when StatusNotifierWatcher (AppIndicator extension) is absent
-    bus_absent = _FakeTrayBus(watcher_present=False)
-    tray2 = StatusNotifierTray(bus_name="org.kde.StatusNotifierItem-test-2")
-    assert await tray2.start(bus=bus_absent) is False
-    assert tray2.registered is False
-    assert tray2.exported is True
-
-    # Re-registers automatically when watcher later appears via NameOwnerChanged
-    bus_absent.watcher_present = True
-    bus_absent.handlers[0](
-        SimpleNamespace(
-            message_type=MessageType.SIGNAL,
-            interface=DBUS_INTERFACE,
-            member="NameOwnerChanged",
-            path="/org/freedesktop/DBus",
-            body=[SNI_WATCHER_BUS_NAME, "", ":1.99"],
-        )
-    )
-    await asyncio.sleep(0.02)
-    assert tray2.registered is True
-    await tray2.stop()
-
-
-async def _record(target: list[tuple[str, Any]], item: tuple[str, Any]) -> None:
-    target.append(item)
 
 
 class _FakePortalBus:
@@ -472,25 +261,21 @@ class _FakePortalBus:
 
 @pytest.mark.asyncio
 async def test_global_shortcuts_locked_qwertz_map_bind_dispatch_and_teardown() -> None:
-    # 1. Verify exact locked Phase 21 QWERTZ shortcut map (zero Q risk)
+    # 1. Verify exact locked M22 7-key QWERTZ shortcut map (zero Q risk, zero legacy W/D/X)
     by_id = {s.shortcut_id: s for s in LOCKED_SHORTCUTS}
     assert set(by_id.keys()) == {
-        SHORTCUT_ID_CHAT_DROPDOWN,
+        SHORTCUT_ID_CONSOLE_TOGGLE,
         SHORTCUT_ID_INBOX_DROPDOWN,
-        SHORTCUT_ID_CHAT_BROWSER,
-        SHORTCUT_ID_BOARD,
+        SHORTCUT_ID_CONSOLE_MODE,
         SHORTCUT_ID_CAPTURE,
-        SHORTCUT_ID_SESSIONS,
         SHORTCUT_ID_DICTATION,
         SHORTCUT_ID_VOICE_NOTE,
         SHORTCUT_ID_VOICE_LIVE,
     }
-    assert by_id[SHORTCUT_ID_CHAT_DROPDOWN].preferred_trigger == "LOGO+SHIFT+y"
+    assert by_id[SHORTCUT_ID_CONSOLE_TOGGLE].preferred_trigger == "LOGO+SHIFT+less"
     assert by_id[SHORTCUT_ID_INBOX_DROPDOWN].preferred_trigger == "LOGO+SHIFT+a"
-    assert by_id[SHORTCUT_ID_CHAT_BROWSER].preferred_trigger == "LOGO+SHIFT+d"
-    assert by_id[SHORTCUT_ID_BOARD].preferred_trigger == "LOGO+SHIFT+w"
+    assert by_id[SHORTCUT_ID_CONSOLE_MODE].preferred_trigger == "LOGO+SHIFT+y"
     assert by_id[SHORTCUT_ID_CAPTURE].preferred_trigger == "LOGO+SHIFT+s"
-    assert by_id[SHORTCUT_ID_SESSIONS].preferred_trigger == "LOGO+SHIFT+x"
     assert by_id[SHORTCUT_ID_DICTATION].preferred_trigger == "CTRL+ALT+space"
     assert by_id[SHORTCUT_ID_VOICE_NOTE].preferred_trigger == "LOGO+SHIFT+e"
     assert by_id[SHORTCUT_ID_VOICE_LIVE].preferred_trigger == "LOGO+SHIFT+c"
@@ -510,8 +295,8 @@ async def test_global_shortcuts_locked_qwertz_map_bind_dispatch_and_teardown() -
     assert mgr.active is True
     assert set(mgr.bound_shortcuts.keys()) == set(by_id.keys())
 
-    # Emit Activated for dictation & board
-    for sid in (SHORTCUT_ID_DICTATION, SHORTCUT_ID_BOARD):
+    # Emit Activated for dictation & console mode
+    for sid in (SHORTCUT_ID_DICTATION, SHORTCUT_ID_CONSOLE_MODE):
         bus.handlers[0](
             SimpleNamespace(
                 message_type=MessageType.SIGNAL,
@@ -522,7 +307,7 @@ async def test_global_shortcuts_locked_qwertz_map_bind_dispatch_and_teardown() -
             )
         )
     await asyncio.sleep(0.02)
-    assert activated == [SHORTCUT_ID_DICTATION, SHORTCUT_ID_BOARD]
+    assert activated == [SHORTCUT_ID_DICTATION, SHORTCUT_ID_CONSOLE_MODE]
 
     await mgr.stop()
     assert bus.closed_sessions == ["/org/freedesktop/portal/desktop/session/1_42/gs1"]
@@ -545,12 +330,10 @@ def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
     monkeypatch.setenv("HOME", str(tmp_path))
     specs = default_hotkey_specs()
     assert [(s.slot, s.binding) for s in specs] == [
-        ("chat-dropdown", DEFAULT_CHAT_DROPDOWN_BINDING),
+        ("console-toggle", DEFAULT_CONSOLE_TOGGLE_BINDING),
         ("inbox-dropdown", DEFAULT_INBOX_DROPDOWN_BINDING),
-        ("chat-browser", DEFAULT_CHAT_BROWSER_BINDING),
-        ("board", DEFAULT_BOARD_BINDING),
+        ("console-mode", DEFAULT_CONSOLE_MODE_BINDING),
         ("capture", DEFAULT_CAPTURE_BINDING),
-        ("sessions", DEFAULT_SESSIONS_BINDING),
         ("dictation", DEFAULT_DICTATION_BINDING),
         ("voice-note", DEFAULT_VOICE_NOTE_BINDING),
         ("voice-live", DEFAULT_VOICE_LIVE_BINDING),
@@ -594,7 +377,7 @@ def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
     which_fn = lambda n: "/usr/bin/gsettings" if n == "gsettings" else None  # noqa: E731
     res_inst = install_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
     assert all(r.ok and r.installed for r in res_inst)
-    assert len(paths) == 9
+    assert len(paths) == 7
 
     res_chk = check_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
     assert all(r.ok and r.installed for r in res_chk)

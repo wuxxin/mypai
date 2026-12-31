@@ -60,6 +60,10 @@ DEFAULT_REMINT_COOLDOWN_SECONDS = 3.0
 DEFAULT_MAX_CONSECUTIVE_REMINTS = 3
 INITIAL_PRELOAD_RETRY_DELAYS_SECONDS: tuple[int, ...] = (1, 2, 3, 5, 8, 10, 15, 15)
 
+ConsoleGeometryMode = Literal["half", "full"]
+DEFAULT_DROPDOWN_GEOMETRY_MODE: ConsoleGeometryMode = "half"
+VALID_GEOMETRY_MODES: frozenset[str] = frozenset({"half", "full"})
+
 DROPDOWN_GTK_CSS = """
 window.mypai-dropdown-window {
     border-radius: 0px;
@@ -83,6 +87,10 @@ DROPDOWN_DBUS_XML = f"""
       <arg type="s" name="focus_target" direction="in"/>
       <arg type="b" name="visible" direction="out"/>
     </method>
+    <method name="FocusConsole">
+      <arg type="s" name="focus_target" direction="in"/>
+      <arg type="b" name="visible" direction="out"/>
+    </method>
     <method name="Hide">
       <arg type="b" name="visible" direction="out"/>
     </method>
@@ -92,11 +100,22 @@ DROPDOWN_DBUS_XML = f"""
     <method name="ShowVoiceLive">
       <arg type="b" name="visible" direction="out"/>
     </method>
+    <method name="ToggleHalfFull">
+      <arg type="s" name="mode" direction="out"/>
+    </method>
+    <method name="SetGeometryMode">
+      <arg type="s" name="mode" direction="in"/>
+      <arg type="s" name="active_mode" direction="out"/>
+    </method>
     <property name="Visible" type="b" access="read"/>
     <property name="HeightRatio" type="d" access="read"/>
     <property name="FocusTarget" type="s" access="read"/>
+    <property name="GeometryMode" type="s" access="read"/>
     <signal name="VisibilityChanged">
       <arg type="b" name="visible"/>
+    </signal>
+    <signal name="GeometryModeChanged">
+      <arg type="s" name="mode"/>
     </signal>
   </interface>
 </node>
@@ -114,9 +133,15 @@ FOCUS_TARGET_TO_NEXT: dict[str, str] = {
     "wish": "/ui#/chat?surface=dropdown&modal=wish",
     "voice_live": "/ui#/chat?surface=dropdown&audio=live",
     "voice": "/ui#/chat?surface=dropdown&audio=live",
+    "board": "/ui#/board?surface=dropdown",
+    "sessions": "/ui#/sessions?surface=dropdown",
+    "bio": "/ui#/bio?surface=dropdown",
+    "host": "/ui#/host?surface=dropdown",
 }
 
 __all__ = [
+    "ConsoleGeometryMode",
+    "DEFAULT_DROPDOWN_GEOMETRY_MODE",
     "DEFAULT_DROPDOWN_HEIGHT_RATIO",
     "DEFAULT_DROPDOWN_NEXT",
     "DEFAULT_MAX_CONSECUTIVE_REMINTS",
@@ -138,9 +163,11 @@ __all__ = [
     "MAX_DROPDOWN_HEIGHT_RATIO",
     "MIN_DROPDOWN_HEIGHT_RATIO",
     "NavigationDecision",
+    "VALID_GEOMETRY_MODES",
     "build_arg_parser",
     "build_dropdown_next_path",
     "build_focus_dispatch_js",
+    "build_geometry_mode_dispatch_js",
     "clamp_height_ratio",
     "compute_dropdown_geometry",
     "decide_navigation_action",
@@ -148,6 +175,7 @@ __all__ = [
     "is_allowed_loopback_url",
     "main",
     "normalize_focus_target",
+    "normalize_geometry_mode",
     "resolve_dropdown_token",
     "resolve_open_full_url",
     "run_dropdown_daemon",
@@ -179,7 +207,7 @@ class DropdownSandboxForbiddenError(DropdownError):
 
 @dataclass(frozen=True)
 class DropdownGeometry:
-    """Computed monitor-anchored Quake dropdown geometry (full width, flush under panel)."""
+    """Computed monitor-anchored Quake dropdown geometry (right-docked half or full width)."""
 
     x: int
     y: int
@@ -188,6 +216,7 @@ class DropdownGeometry:
     height_ratio: float
     corner_radius_px: int = 0
     bottom_hairline_px: int = 1
+    geometry_mode: ConsoleGeometryMode = "full"
 
 
 def ensure_host_dropdown_environment() -> None:
@@ -225,6 +254,20 @@ def resolve_dropdown_token(
     return ""
 
 
+def normalize_geometry_mode(
+    mode: str | None,
+    *,
+    default: ConsoleGeometryMode = DEFAULT_DROPDOWN_GEOMETRY_MODE,
+) -> ConsoleGeometryMode:
+    """Normalize a console geometry mode into ``'half'`` or ``'full'``."""
+    norm = str(mode or "").strip().lower()
+    if norm == "half":
+        return "half"
+    if norm == "full":
+        return "full"
+    return default
+
+
 def clamp_height_ratio(value: float) -> float:
     """Clamp configurable Quake height ratio to safe bounds (40%..100%)."""
     return max(MIN_DROPDOWN_HEIGHT_RATIO, min(MAX_DROPDOWN_HEIGHT_RATIO, float(value)))
@@ -238,21 +281,31 @@ def compute_dropdown_geometry(
     *,
     panel_height: int = DEFAULT_PANEL_HEIGHT_PX,
     height_ratio: float = DEFAULT_DROPDOWN_HEIGHT_RATIO,
+    geometry_mode: ConsoleGeometryMode = "full",
 ) -> DropdownGeometry:
-    """Compute full-width, flush-under-panel, square-corner Quake geometry for a monitor."""
+    """Compute flush-under-panel Quake geometry (right-docked 50% ``half`` or 100% ``full``)."""
     ratio = clamp_height_ratio(height_ratio)
+    eff_mode = normalize_geometry_mode(geometry_mode, default="full")
     eff_panel = max(0, int(panel_height))
     eff_width = max(320, int(monitor_width))
     usable_height = max(240, int(monitor_height) - eff_panel)
     target_height = max(240, min(usable_height, int(round(usable_height * ratio))))
+    if eff_mode == "half":
+        half_width = max(320, int(round(eff_width * 0.5)))
+        target_x = int(monitor_x) + (eff_width - half_width)
+        target_w = half_width
+    else:
+        target_x = int(monitor_x)
+        target_w = eff_width
     return DropdownGeometry(
-        x=int(monitor_x),
+        x=target_x,
         y=int(monitor_y) + eff_panel,
-        width=eff_width,
+        width=target_w,
         height=target_height,
         height_ratio=ratio,
         corner_radius_px=0,
         bottom_hairline_px=1,
+        geometry_mode=eff_mode,
     )
 
 
@@ -282,6 +335,18 @@ def build_focus_dispatch_js(focus_target: str | None = None) -> str:
         f" if (window.location.hash !== {hash_json}) {{ window.location.hash = {hash_json}; }}"
         f" window.dispatchEvent(new CustomEvent('mypai:dropdown-focus', "
         f"{{ detail: {{ target: {target_json} }} }}));"
+        f"}})()"
+    )
+
+
+def build_geometry_mode_dispatch_js(mode: ConsoleGeometryMode) -> str:
+    """Return safe, zero-token JS snippet notifying the SPA of Half (50%) <-> Full (100%) change."""
+    eff_mode = normalize_geometry_mode(mode)
+    mode_json = json.dumps(eff_mode)
+    return (
+        f"(() => {{"
+        f" window.dispatchEvent(new CustomEvent('mypai:geometry-mode', "
+        f"{{ detail: {{ mode: {mode_json} }} }}));"
         f"}})()"
     )
 
@@ -387,6 +452,7 @@ class DropdownController:
         gateway_url: str = DEFAULT_GATEWAY_URL,
         token: str = "",
         height_ratio: float = DEFAULT_DROPDOWN_HEIGHT_RATIO,
+        geometry_mode: ConsoleGeometryMode = DEFAULT_DROPDOWN_GEOMETRY_MODE,
         http_client: httpx.Client | None = None,
         external_opener: Callable[[str], Any] | None = None,
         clock: Callable[[], float] | None = None,
@@ -397,10 +463,12 @@ class DropdownController:
         on_hide: Callable[[], None] | None = None,
         on_navigate: Callable[[str], None] | None = None,
         on_visibility_changed: Callable[[bool], None] | None = None,
+        on_geometry_mode_changed: Callable[[ConsoleGeometryMode], None] | None = None,
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
         self._token = token.strip()
         self._height_ratio = clamp_height_ratio(height_ratio)
+        self._geometry_mode: ConsoleGeometryMode = normalize_geometry_mode(geometry_mode)
         self._timeout = max(1.0, float(timeout))
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
@@ -416,6 +484,7 @@ class DropdownController:
         self._on_hide = on_hide
         self._on_navigate = on_navigate
         self._on_visibility_changed = on_visibility_changed
+        self._on_geometry_mode_changed = on_geometry_mode_changed
 
         self._visible: bool = False
         self._focus_target: str = "chat"
@@ -436,6 +505,10 @@ class DropdownController:
         return self._height_ratio
 
     @property
+    def geometry_mode(self) -> ConsoleGeometryMode:
+        return self._geometry_mode
+
+    @property
     def focus_target(self) -> str:
         return self._focus_target
 
@@ -454,6 +527,7 @@ class DropdownController:
         on_hide: Callable[[], None] | None = None,
         on_navigate: Callable[[str], None] | None = None,
         on_visibility_changed: Callable[[bool], None] | None = None,
+        on_geometry_mode_changed: Callable[[ConsoleGeometryMode], None] | None = None,
     ) -> None:
         if on_show is not None:
             self._on_show = on_show
@@ -463,6 +537,8 @@ class DropdownController:
             self._on_navigate = on_navigate
         if on_visibility_changed is not None:
             self._on_visibility_changed = on_visibility_changed
+        if on_geometry_mode_changed is not None:
+            self._on_geometry_mode_changed = on_geometry_mode_changed
 
     def mint_launch_url(self, focus_target: str | None = None) -> str:
         """Request a single-use launch ticket from ``POST /v1/ui/tickets`` using ``token:desktop-bridge``.
@@ -622,11 +698,33 @@ class DropdownController:
         """Open dropdown focused directly on the inline Live Voice / Audio Dock."""
         return self.show("voice_live")
 
-    def dispatch_dbus_method(self, method_name: str, params: tuple[Any, ...] = ()) -> bool:
+    def focus_console(self, focus_target: str = "") -> bool:
+        """Show and focus the Quake console on *focus_target*."""
+        return self.show(focus_target)
+
+    def set_geometry_mode(self, mode: str) -> ConsoleGeometryMode:
+        """Switch Quake console geometry between right-docked 50% (``half``) and 100% (``full``)."""
+        norm = str(mode or "").strip().lower()
+        if norm not in VALID_GEOMETRY_MODES:
+            raise DropdownError(f"Invalid geometry mode {mode!r}; expected 'half' or 'full'")
+        typed_mode: ConsoleGeometryMode = "half" if norm == "half" else "full"
+        changed = typed_mode != self._geometry_mode
+        self._geometry_mode = typed_mode
+        if changed and self._on_geometry_mode_changed is not None:
+            with contextlib.suppress(Exception):
+                self._on_geometry_mode_changed(typed_mode)
+        return self._geometry_mode
+
+    def toggle_half_full(self) -> ConsoleGeometryMode:
+        """Toggle Quake console geometry between Half-GUI (50%) and Full-GUI (100%)."""
+        next_mode: ConsoleGeometryMode = "full" if self._geometry_mode == "half" else "half"
+        return self.set_geometry_mode(next_mode)
+
+    def dispatch_dbus_method(self, method_name: str, params: tuple[Any, ...] = ()) -> bool | str:
         """Dispatch an ``org.mypai.Dropdown`` D-Bus method call deterministically."""
         if method_name == "Toggle":
             return self.toggle()
-        if method_name == "Show":
+        if method_name in ("Show", "FocusConsole"):
             target = str(params[0]) if params else ""
             return self.show(target)
         if method_name == "Hide":
@@ -635,6 +733,11 @@ class DropdownController:
             return self.show_wish_modal()
         if method_name == "ShowVoiceLive":
             return self.show_voice_live()
+        if method_name == "ToggleHalfFull":
+            return self.toggle_half_full()
+        if method_name == "SetGeometryMode":
+            mode = str(params[0]) if params else ""
+            return self.set_geometry_mode(mode)
         raise DropdownError(f"Unknown D-Bus method: {method_name}")
 
     def get_dbus_property(self, prop_name: str) -> Any:
@@ -645,6 +748,8 @@ class DropdownController:
             return self._height_ratio
         if prop_name == "FocusTarget":
             return self._focus_target
+        if prop_name == "GeometryMode":
+            return self._geometry_mode
         raise DropdownError(f"Unknown D-Bus property: {prop_name}")
 
 
@@ -652,6 +757,7 @@ async def send_dbus_command(
     method: str,
     *,
     focus_target: str = "",
+    geometry_mode: str = "",
     bus: Any | None = None,
     timeout: float = 2.0,
 ) -> tuple[bool, Any]:
@@ -664,8 +770,15 @@ async def send_dbus_command(
     try:
         if active_bus is None:
             active_bus = await asyncio.wait_for(MessageBus().connect(), timeout=timeout)
-        signature = "s" if method == "Show" else ""
-        body: list[Any] = [focus_target] if method == "Show" else []
+        if method in ("Show", "FocusConsole"):
+            signature = "s"
+            body: list[Any] = [focus_target]
+        elif method == "SetGeometryMode":
+            signature = "s"
+            body = [geometry_mode]
+        else:
+            signature = ""
+            body = []
         msg = Message(
             destination=DROPDOWN_DBUS_NAME,
             path=DROPDOWN_DBUS_PATH,
@@ -763,10 +876,16 @@ def run_dropdown_daemon(
                 rect.width,
                 rect.height,
                 height_ratio=controller.height_ratio,
+                geometry_mode=controller.geometry_mode,
             )
-            self._window.set_default_size(geom.width, geom.height)
-            if controller.height_ratio >= 0.999 and hasattr(self._window, "maximize"):
-                self._window.maximize()
+            if controller.geometry_mode == "full" and controller.height_ratio >= 0.999:
+                self._window.set_default_size(geom.width, geom.height)
+                if hasattr(self._window, "maximize"):
+                    self._window.maximize()
+            else:
+                if hasattr(self._window, "unmaximize"):
+                    self._window.unmaximize()
+                self._window.set_default_size(geom.width, geom.height)
 
         def _cancel_preload_retry(self) -> None:
             if self._preload_retry_source_id:
@@ -851,6 +970,23 @@ def run_dropdown_daemon(
                     GLib.Variant("(b)", (bool(visible),)),
                 )
 
+        def _on_geometry_mode_changed(self, mode: ConsoleGeometryMode) -> None:
+            self._apply_monitor_size()
+            if self._webview is not None:
+                js = build_geometry_mode_dispatch_js(mode)
+                with contextlib.suppress(Exception):
+                    self._webview.evaluate_javascript(js, -1, None, None, None, None, None)
+            if self._dbus_conn is None:
+                return
+            with contextlib.suppress(Exception):
+                self._dbus_conn.emit_signal(
+                    None,
+                    DROPDOWN_DBUS_PATH,
+                    DROPDOWN_DBUS_INTERFACE,
+                    "GeometryModeChanged",
+                    GLib.Variant("(s)", (str(mode),)),
+                )
+
         def _on_decide_policy(
             self,
             _webview: Any,
@@ -919,6 +1055,11 @@ def run_dropdown_daemon(
             action = str(payload.get("action") or "").strip().lower()
             if action == "hide":
                 controller.hide()
+            elif action == "toggle_half_full":
+                controller.toggle_half_full()
+            elif action == "set_geometry_mode":
+                with contextlib.suppress(DropdownError):
+                    controller.set_geometry_mode(str(payload.get("mode") or ""))
             elif action == "open_full":
                 open_external_url(
                     resolve_open_full_url(
@@ -940,7 +1081,10 @@ def run_dropdown_daemon(
             try:
                 unpacked = parameters.unpack() if parameters is not None else ()
                 result = controller.dispatch_dbus_method(method_name, tuple(unpacked))
-                invocation.return_value(GLib.Variant("(b)", (bool(result),)))
+                if method_name in ("ToggleHalfFull", "SetGeometryMode"):
+                    invocation.return_value(GLib.Variant("(s)", (str(result),)))
+                else:
+                    invocation.return_value(GLib.Variant("(b)", (bool(result),)))
             except Exception as exc:
                 invocation.return_dbus_error(f"{DROPDOWN_DBUS_INTERFACE}.Error", str(exc))
 
@@ -1029,6 +1173,7 @@ def run_dropdown_daemon(
                 on_hide=self._on_ui_hide,
                 on_navigate=self._on_ui_navigate,
                 on_visibility_changed=self._on_visibility_changed,
+                on_geometry_mode_changed=self._on_geometry_mode_changed,
             )
             self._register_dbus()
 
@@ -1086,6 +1231,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Monitor height fraction 0.40..1.00 (default: {DEFAULT_DROPDOWN_HEIGHT_RATIO})",
     )
     parser.add_argument(
+        "--geometry-mode",
+        choices=("half", "full"),
+        default=normalize_geometry_mode(os.environ.get("MYPAI_CONSOLE_MODE")),
+        help=f"Initial daemon geometry mode: half (50%% right-docked) or full (100%%) (default: {DEFAULT_DROPDOWN_GEOMETRY_MODE})",
+    )
+    parser.add_argument(
         "--start-visible",
         action="store_true",
         default=False,
@@ -1103,12 +1254,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Send org.mypai.Dropdown.Toggle() over session D-Bus",
     )
     cmd_group.add_argument(
+        "--toggle-mode",
+        action="store_true",
+        help="Send org.mypai.Dropdown.ToggleHalfFull() over session D-Bus",
+    )
+    cmd_group.add_argument(
+        "--mode",
+        choices=("half", "full"),
+        default=None,
+        help="Send org.mypai.Dropdown.SetGeometryMode(MODE) over session D-Bus",
+    )
+    cmd_group.add_argument(
         "--show",
         nargs="?",
         const="chat",
         default=None,
         metavar="TARGET",
-        help="Send org.mypai.Dropdown.Show(TARGET) over session D-Bus (chat|inbox|wish|voice_live)",
+        help="Send org.mypai.Dropdown.Show(TARGET) over session D-Bus (chat|inbox|wish|voice_live|host)",
     )
     cmd_group.add_argument(
         "--hide",
@@ -1150,6 +1312,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {detail}", file=sys.stderr)
             return 1
         return 0
+    if args.toggle_mode:
+        ok, detail = asyncio.run(send_dbus_command("ToggleHalfFull"))
+        if not ok:
+            print(f"error: {detail}", file=sys.stderr)
+            return 1
+        return 0
+    if args.mode is not None:
+        ok, detail = asyncio.run(send_dbus_command("SetGeometryMode", geometry_mode=str(args.mode)))
+        if not ok:
+            print(f"error: {detail}", file=sys.stderr)
+            return 1
+        return 0
     if args.show is not None:
         ok, detail = asyncio.run(send_dbus_command("Show", focus_target=str(args.show)))
         if not ok:
@@ -1180,6 +1354,7 @@ def main(argv: list[str] | None = None) -> int:
         gateway_url=str(args.gateway_url),
         token=token,
         height_ratio=float(args.height_ratio),
+        geometry_mode=normalize_geometry_mode(args.geometry_mode),
     )
     return run_dropdown_daemon(controller, start_visible=bool(args.start_visible))
 

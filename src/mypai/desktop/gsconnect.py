@@ -1174,6 +1174,7 @@ class GSConnectMonitor:
         self._available: bool = False
         self._devices_by_path: dict[str, dict[str, Any]] = {}
         self._telephony_by_path: dict[str, tuple[CallState, str | None]] = {}
+        self._shell_call_state: CallState = "idle"
         self._snapshot = MobilePresenceSnapshot()
         self._last_emitted_key: tuple[Any, ...] | None = None
 
@@ -1366,9 +1367,36 @@ class GSConnectMonitor:
                 break
             await self.refresh(force_emit=False)
 
+    async def report_shell_call_state(
+        self,
+        active: bool,
+        call_state: str = "idle",
+    ) -> MobilePresenceSnapshot:
+        """Accept strictly non-PII boolean/enum call state from ``mypai@mypai`` ``Main.messageTray``.
+
+        Never accepts caller names, phone numbers, or message text.
+        """
+        norm = str(call_state or "idle").strip().lower()
+        if not bool(active):
+            eff_state: CallState = "idle"
+        elif norm == "talking":
+            eff_state = "talking"
+        else:
+            eff_state = "ringing"
+        self._shell_call_state = eff_state
+        return await self._emit_if_changed(force=False)
+
     def _rebuild_snapshot(self) -> MobilePresenceSnapshot:
         if not self._available:
-            self._snapshot = MobilePresenceSnapshot(available=False)
+            if self._shell_call_state != "idle":
+                self._snapshot = MobilePresenceSnapshot(
+                    available=True,
+                    phone_call_active=True,
+                    call_state=self._shell_call_state,
+                    call_id=None,
+                )
+            else:
+                self._snapshot = MobilePresenceSnapshot(available=False)
             return self._snapshot
 
         devices = list(self._devices_by_path.values())
@@ -1386,9 +1414,21 @@ class GSConnectMonitor:
             "connected_count": sum(1 for d in devices if bool(d.get("connected"))),
             "devices": devices,
         }
-        self._snapshot = summarize_mobile_presence(
-            devices_snapshot, telephony_by_id=telephony_by_id
-        )
+        snap = summarize_mobile_presence(devices_snapshot, telephony_by_id=telephony_by_id)
+        if self._shell_call_state != "idle" and not snap.phone_call_active:
+            snap = MobilePresenceSnapshot(
+                available=snap.available,
+                connected_count=snap.connected_count,
+                lan_reachable=snap.lan_reachable,
+                device_id=snap.device_id,
+                device_name=snap.device_name,
+                battery_level=snap.battery_level,
+                battery_charging=snap.battery_charging,
+                phone_call_active=True,
+                call_state=self._shell_call_state,
+                call_id=None,
+            )
+        self._snapshot = snap
         return self._snapshot
 
     async def _emit_if_changed(self, *, force: bool = False) -> MobilePresenceSnapshot:

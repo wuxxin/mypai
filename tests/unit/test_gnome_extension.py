@@ -1,4 +1,4 @@
-"""Offline unit & syntax validation tests for GNOME Shell 51 companion extension."""
+"""Offline unit & syntax validation tests for unified GNOME Shell 51 extension mypai@mypai."""
 
 from __future__ import annotations
 
@@ -10,25 +10,48 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-EXT_DIR = REPO_ROOT / "desktop" / "gnome-extension" / "mypai-dropdown@mypai"
+EXT_DIR = REPO_ROOT / "desktop" / "gnome-extension" / "mypai@mypai"
+LEGACY_EXT_DIR = REPO_ROOT / "desktop" / "gnome-extension" / "mypai-dropdown@mypai"
 
 
-def test_gnome_extension_metadata_and_stylesheet() -> None:
+def test_gnome_extension_metadata_schema_and_stylesheet() -> None:
+    assert not LEGACY_EXT_DIR.exists(), "Legacy mypai-dropdown@mypai directory must be deleted"
+
     meta_path = EXT_DIR / "metadata.json"
     css_path = EXT_DIR / "stylesheet.css"
     js_path = EXT_DIR / "extension.js"
+    prefs_path = EXT_DIR / "prefs.js"
+    schema_dir = EXT_DIR / "schemas"
+    schema_path = schema_dir / "org.gnome.shell.extensions.mypai.gschema.xml"
 
     assert meta_path.is_file()
     assert css_path.is_file()
     assert js_path.is_file()
+    assert prefs_path.is_file()
+    assert schema_path.is_file()
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    assert meta["uuid"] == "mypai-dropdown@mypai"
-    assert "51" in meta["shell-version"]
+    assert meta["uuid"] == "mypai@mypai"
+    assert meta["shell-version"] == ["51"]
+    assert meta["settings-schema"] == "org.gnome.shell.extensions.mypai"
     assert isinstance(meta["name"], str) and meta["name"].strip()
+
+    compiler = shutil.which("glib-compile-schemas")
+    assert compiler is not None, "glib-compile-schemas is required to validate GSettings XML"
+    proc = subprocess.run(
+        [compiler, "--strict", "--dry-run", str(schema_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"GSettings schema compile error:\n{proc.stderr}"
 
     css = css_path.read_text(encoding="utf-8")
     for cls in (
+        ".mypai-myinfo-box",
+        ".mypai-mem-calm",
+        ".mypai-mem-amber",
+        ".mypai-mem-rose",
         ".mypai-indicator-box",
         ".mypai-led-dot",
         ".mypai-led-indigo",
@@ -36,28 +59,34 @@ def test_gnome_extension_metadata_and_stylesheet() -> None:
         ".mypai-led-amber",
         ".mypai-led-emerald",
         ".mypai-led-slate",
-        ".mypai-badge-label",
+        ".mypai-tok-label",
+        ".mypai-agents-label",
+        ".mypai-ap-badge",
+        ".mypai-ak-badge",
     ):
         assert cls in css, f"Missing CSS class {cls} in stylesheet.css"
 
 
 def test_gnome_extension_esm_syntax_and_contracts() -> None:
     js_path = EXT_DIR / "extension.js"
+    prefs_path = EXT_DIR / "prefs.js"
     js_text = js_path.read_text(encoding="utf-8")
+    prefs_text = prefs_path.read_text(encoding="utf-8")
 
-    # 1. Valid ESM JS syntax via Node.js
+    # 1. Valid ESM JS syntax via Node.js for both extension.js and prefs.js
     node = shutil.which("node")
-    assert node is not None, "node is required to syntax-check extension.js"
-    proc = subprocess.run(
-        [node, "--input-type=module", "--check"],
-        input=js_text,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"extension.js syntax error:\n{proc.stderr}"
+    assert node is not None, "node is required to syntax-check extension.js and prefs.js"
+    for name, content in (("extension.js", js_text), ("prefs.js", prefs_text)):
+        proc = subprocess.run(
+            [node, "--input-type=module", "--check"],
+            input=content,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{name} syntax error:\n{proc.stderr}"
 
-    # 2. GNOME Shell 51 ESM extension structure & Mutter geometry positioning
+    # 2. GNOME Shell 51 ESM extension structure, Mutter geometry, keybindings, Activities hide & GSConnect call hook
     assert "resource:///org/gnome/shell/extensions/extension.js" in js_text
     assert "export default class" in js_text
     assert "org.mypai.Dropdown" in js_text
@@ -65,16 +94,23 @@ def test_gnome_extension_esm_syntax_and_contracts() -> None:
     assert "move_resize_frame" in js_text
     assert "make_above" in js_text
     assert "Main.panel" in js_text
-    assert "BUTTON_PRIMARY" in js_text
-    assert "BUTTON_SECONDARY" in js_text
+    assert "Main.wm.addKeybinding" in js_text
+    assert "Main.wm.removeKeybinding" in js_text
+    assert "Main.messageTray" in js_text
+    assert "statusArea?.activities" in js_text
+    assert "hide-activities-button" in js_text
+    assert "myinfo-position" in js_text
+    assert "mypai-position" in js_text
+    assert "ReportPhoneCallState" in js_text
     assert "IndicatorStateChanged" in js_text
 
-    # 3. Right-click menu actions match spec §1.2
+    # 3. Right-click menu actions
     for label in (
         "Routing: Auto",
         "Routing: Desktop",
         "Routing: Mobile",
         "Routing: DND",
+        "Toggle Half / Full Console",
         "Dictate",
         "Voice Note",
         "Capture Screen",
@@ -94,61 +130,115 @@ def test_gnome_extension_esm_syntax_and_contracts() -> None:
         "fetch(",
         "127.0.0.1:22085",
         "mypai-attention",
+        "bannerBodyText",
+        "notification.title",
+        "notification.body",
     ):
         assert forbidden not in js_text, (
-            f"Forbidden token/HTTP/legacy ref {forbidden!r} in extension.js"
+            f"Forbidden token/HTTP/PII/legacy ref {forbidden!r} in extension.js"
         )
 
 
-def test_gnome_extension_pure_geometry_and_badge_helpers_via_node() -> None:
-    """Execute the extension's pure JS geometry/badge/non-PII sanitizer helpers under Node."""
+def test_gnome_extension_pure_helpers_via_node() -> None:
+    """Execute the extension's pure JS geometry, RAM/VRAM, call-detector & non-PII helpers under Node."""
     node = shutil.which("node")
     if not node:
         pytest.skip("node not installed")
 
     js_text = (EXT_DIR / "extension.js").read_text(encoding="utf-8")
-    pure_chunk = (
+    pure_body = js_text.split("// Pure helper block (unit-tested offline under Node.js)", 1)[
+        1
+    ].split("// End pure helper block", 1)[0]
+    preamble = (
         "const DEFAULT_HEIGHT_RATIO = 1.0;\n"
         "const MIN_HEIGHT_RATIO = 0.40;\n"
         "const MAX_HEIGHT_RATIO = 1.0;\n"
         "const LED_COLORS = ['indigo', 'rose', 'amber', 'emerald', 'slate', 'neutral'];\n"
+        "const PANEL_POSITIONS = ['left', 'center', 'right'];\n"
+        "const CONSOLE_MODES = ['half', 'full'];\n"
         "const DROPDOWN_APP_ID = 'org.mypai.Dropdown';\n"
-        "function clampHeightRatio"
-        + js_text.split("function clampHeightRatio", 1)[1].split("const MyPaiTopBarIndicator", 1)[0]
+        "const GIB = 1024 * 1024 * 1024;\n"
+        "const WHOLE_DISK_RE = /^(?:nvme\\d+n\\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|mmcblk\\d+)$/;\n"
+        "const IGNORED_NET_PREFIXES = ['lo', 'veth', 'docker', 'br-', 'virbr'];\n"
     )
 
     test_script = (
-        pure_chunk
+        preamble
+        + pure_body
         + """
 const assert = await import('node:assert/strict');
-const geom = computeQuakeGeometry({x: 0, y: 0, width: 2560, height: 1440}, 32, 1.0);
-assert.equal(geom.x, 0);
-assert.equal(geom.y, 32);
-assert.equal(geom.width, 2560);
-assert.equal(geom.height, 1440 - 32);
 
-assert.equal(formatCompactBadge({ap_count: 0, ak_count: 0, urgent_count: 0}), '');
-assert.equal(formatCompactBadge({ap_count: 3, ak_count: 1, urgent_count: 1}), '4 · 1⚡');
+// 1. Half (50% right-docked) and Full (100%) console geometry
+const half = computeConsoleGeometry({x: 0, y: 0, width: 2560, height: 1440}, 32, 'half', 1.0);
+assert.equal(half.x, 1280);
+assert.equal(half.y, 32);
+assert.equal(half.width, 1280);
+assert.equal(half.height, 1408);
+assert.equal(half.mode, 'half');
 
+const full = computeConsoleGeometry({x: 1920, y: 0, width: 2560, height: 1440}, 32, 'full', 1.0);
+assert.equal(full.x, 1920);
+assert.equal(full.y, 32);
+assert.equal(full.width, 2560);
+assert.equal(full.height, 1408);
+assert.equal(full.mode, 'full');
+
+// 2. Inverse remaining-% color ramp
+assert.equal(classifyRemainingPercent(55), 'calm');
+assert.equal(classifyRemainingPercent(30.1), 'calm');
+assert.equal(classifyRemainingPercent(25), 'amber');
+assert.equal(classifyRemainingPercent(15), 'amber');
+assert.equal(classifyRemainingPercent(10), 'rose');
+assert.equal(classifyRemainingPercent(4.2), 'rose');
+
+// 3. Reclaimable-free RAM = MemAvailable + max(0, arc.size - arc.c_min)
+const meminfo = 'MemTotal:       67108864 kB\\nMemAvailable:   16777216 kB\\n';
+const arcstats = 'size 4 21474836480\\nc_min 4 4294967296\\n';
+const ramWithZfs = computeReclaimableRam(meminfo, arcstats);
+assert.equal(ramWithZfs.zfsPresent, true);
+assert.equal(ramWithZfs.freeGib, 32);
+assert.equal(ramWithZfs.remainingPct, 50);
+assert.equal(ramWithZfs.colorClass, 'calm');
+
+const ramNoZfs = computeReclaimableRam(meminfo, null);
+assert.equal(ramNoZfs.zfsPresent, false);
+assert.equal(ramNoZfs.freeGib, 16);
+assert.equal(ramNoZfs.remainingPct, 25);
+assert.equal(ramNoZfs.colorClass, 'amber');
+
+// 4. GPU remaining GiB & rose alert when <=10%
+const dgpuLow = computeGpuRemaining(22 * GIB, 24 * GIB);
+assert.equal(dgpuLow.remainingGib, 2);
+assert.equal(dgpuLow.colorClass, 'rose');
+
+// 5. Strictly non-PII GSConnect incoming-call detector
+assert.equal(isGsConnectCallNotification('org.gnome.Shell.Extensions.GSConnect', ['muteCall']), true);
+assert.equal(isGsConnectCallNotification('org.gnome.Shell.Extensions.GSConnect', ['reply']), false);
+assert.equal(isGsConnectCallNotification('org.mozilla.firefox', ['muteCall']), false);
+
+// 6. Strictly non-PII indicator state allowlist
 const clean = normalizeIndicatorState({
     led_color: 'indigo',
-    ap_count: 2,
-    ak_count: 1,
+    ap_count: 3,
+    ak_count: 2,
     in_count: 4,
     urgent_count: 1,
+    tok_per_sec: 94.3,
+    active_agents: 2,
     routing_mode: 'mobile',
     mic_mode: 'voice_note',
     secret_title: 'PRIVATE_PII',
     token: 'SECRET_TOKEN',
+    caller_name: 'DO_NOT_LEAK',
 });
 assert.equal(clean.led_color, 'indigo');
-assert.equal(clean.ap_count, 2);
-assert.equal(clean.ak_count, 1);
-assert.equal(clean.in_count, 4);
-assert.equal(clean.routing_mode, 'mobile');
-assert.equal(clean.mic_mode, 'voice_note');
+assert.equal(clean.ap_count, 3);
+assert.equal(clean.ak_count, 2);
+assert.equal(clean.tok_per_sec, 94.3);
+assert.equal(clean.active_agents, 2);
 assert.equal('secret_title' in clean, false);
 assert.equal('token' in clean, false);
+assert.equal('caller_name' in clean, false);
 console.log('OK');
 """
     )

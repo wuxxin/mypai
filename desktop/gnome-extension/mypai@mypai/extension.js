@@ -1,0 +1,1875 @@
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+const DROPDOWN_APP_ID = 'org.mypai.Dropdown';
+const DROPDOWN_BUS_NAME = 'org.mypai.Dropdown';
+const DROPDOWN_OBJECT_PATH = '/org/mypai/Dropdown';
+const DROPDOWN_INTERFACE = 'org.mypai.Dropdown';
+
+const BRIDGE_BUS_NAME = 'org.mypai.DesktopBridge';
+const BRIDGE_OBJECT_PATH = '/org/mypai/DesktopBridge';
+const BRIDGE_INTERFACE = 'org.mypai.DesktopBridge';
+
+const SHELL_DBUS_PATH = '/org/mypai/Shell';
+const SHELL_DBUS_INTERFACE = 'org.mypai.Shell';
+
+const DEFAULT_HEIGHT_RATIO = 1.0;
+const MIN_HEIGHT_RATIO = 0.40;
+const MAX_HEIGHT_RATIO = 1.0;
+const CONSOLE_ANIM_MS = 140;
+
+const LED_COLORS = ['indigo', 'rose', 'amber', 'emerald', 'slate', 'neutral'];
+const MEM_COLOR_CLASSES = ['calm', 'amber', 'rose', 'neutral'];
+const PANEL_POSITIONS = ['left', 'center', 'right'];
+const CONSOLE_MODES = ['half', 'full'];
+
+const ROUTING_MODES = [
+    ['auto', 'Routing: Auto'],
+    ['desktop', 'Routing: Desktop'],
+    ['mobile', 'Routing: Mobile'],
+    ['dnd', 'Routing: DND'],
+];
+
+const KEYBINDING_SPECS = [
+    ['keybinding-console-toggle', 'toggleConsole'],
+    ['keybinding-inbox-dropdown', 'focusInbox'],
+    ['keybinding-console-half-full', 'toggleHalfFull'],
+    ['keybinding-capture-screen', 'captureScreen'],
+    ['keybinding-dictation', 'toggleDictation'],
+    ['keybinding-voice-note', 'toggleVoiceNote'],
+    ['keybinding-voice-live', 'showVoiceLive'],
+];
+
+const BRIDGE_IFACE_XML = `
+<node>
+  <interface name="${BRIDGE_INTERFACE}">
+    <method name="GetIndicatorState">
+      <arg type="a{sv}" name="state" direction="out"/>
+    </method>
+    <method name="ToggleDropdown">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="ToggleConsole">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="ShowDropdown">
+      <arg type="s" name="focus_target" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="FocusConsole">
+      <arg type="s" name="focus_target" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="ToggleHalfFull">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="SetGeometryMode">
+      <arg type="s" name="mode" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="SetRoutingMode">
+      <arg type="s" name="mode" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="ToggleDictation">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="ToggleVoiceNote">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="ShowVoiceLive">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="CaptureScreen">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="CaptureUiWish">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="OpenFullBrowser">
+      <arg type="s" name="route" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="ReportPhoneCallState">
+      <arg type="b" name="active" direction="in"/>
+      <arg type="s" name="call_state" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <signal name="IndicatorStateChanged">
+      <arg type="a{sv}" name="state"/>
+    </signal>
+  </interface>
+</node>
+`;
+
+const DROPDOWN_IFACE_XML = `
+<node>
+  <interface name="${DROPDOWN_INTERFACE}">
+    <method name="Toggle">
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <method name="Show">
+      <arg type="s" name="focus_target" direction="in"/>
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <method name="FocusConsole">
+      <arg type="s" name="focus_target" direction="in"/>
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <method name="ToggleHalfFull">
+      <arg type="s" name="mode" direction="out"/>
+    </method>
+    <method name="SetGeometryMode">
+      <arg type="s" name="mode" direction="in"/>
+      <arg type="s" name="active_mode" direction="out"/>
+    </method>
+    <signal name="GeometryModeChanged">
+      <arg type="s" name="mode"/>
+    </signal>
+  </interface>
+</node>
+`;
+
+const SHELL_IFACE_XML = `
+<node>
+  <interface name="${SHELL_DBUS_INTERFACE}">
+    <method name="ToggleHalfFull">
+      <arg type="s" name="mode" direction="out"/>
+    </method>
+    <method name="SetGeometryMode">
+      <arg type="s" name="mode" direction="in"/>
+      <arg type="s" name="active_mode" direction="out"/>
+    </method>
+    <method name="ToggleConsole">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="FocusConsole">
+      <arg type="s" name="focus_target" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="GetGeometryMode">
+      <arg type="s" name="mode" direction="out"/>
+    </method>
+  </interface>
+</node>
+`;
+
+const BridgeProxy = Gio.DBusProxy.makeProxyWrapper(BRIDGE_IFACE_XML);
+const DropdownProxy = Gio.DBusProxy.makeProxyWrapper(DROPDOWN_IFACE_XML);
+
+const GIB = 1024 * 1024 * 1024;
+const WHOLE_DISK_RE = /^(?:nvme\d+n\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|mmcblk\d+)$/;
+const IGNORED_NET_PREFIXES = ['lo', 'veth', 'docker', 'br-', 'virbr'];
+
+// Pure helper block (unit-tested offline under Node.js)
+
+function clampHeightRatio(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num))
+        return DEFAULT_HEIGHT_RATIO;
+    return Math.max(MIN_HEIGHT_RATIO, Math.min(MAX_HEIGHT_RATIO, num));
+}
+
+function normalizePanelPosition(value, fallback = 'right') {
+    const norm = String(value ?? '').trim().toLowerCase();
+    return PANEL_POSITIONS.includes(norm) ? norm : fallback;
+}
+
+function normalizeConsoleMode(value, fallback = 'half') {
+    const norm = String(value ?? '').trim().toLowerCase();
+    return CONSOLE_MODES.includes(norm) ? norm : fallback;
+}
+
+function classifyRemainingPercent(remainingPct) {
+    if (remainingPct === null || remainingPct === undefined)
+        return 'neutral';
+    const pct = Number(remainingPct);
+    if (!Number.isFinite(pct))
+        return 'neutral';
+    if (pct <= 10.0)
+        return 'rose';
+    if (pct <= 30.0)
+        return 'amber';
+    return 'calm';
+}
+
+function parseMeminfo(text) {
+    let memTotalBytes = 0;
+    let memAvailableBytes = 0;
+    let hasAvailable = false;
+    let memFreeBytes = 0;
+    for (const rawLine of String(text ?? '').split('\n')) {
+        const line = rawLine.trim();
+        if (!line)
+            continue;
+        const m = /^([A-Za-z0-9_()]+):\s+(\d+)/.exec(line);
+        if (!m)
+            continue;
+        const key = m[1];
+        const bytes = Number(m[2]) * 1024;
+        if (key === 'MemTotal') {
+            memTotalBytes = bytes;
+        } else if (key === 'MemAvailable') {
+            memAvailableBytes = bytes;
+            hasAvailable = true;
+        } else if (key === 'MemFree') {
+            memFreeBytes = bytes;
+        }
+    }
+    if (!hasAvailable)
+        memAvailableBytes = memFreeBytes;
+    return {memTotalBytes, memAvailableBytes};
+}
+
+function parseZfsArcstats(text) {
+    if (!text)
+        return {present: false, sizeBytes: 0, cMinBytes: 0, reclaimableBytes: 0};
+    let sizeBytes = 0;
+    let cMinBytes = 0;
+    let foundSize = false;
+    for (const rawLine of String(text).split('\n')) {
+        const parts = rawLine.trim().split(/\s+/);
+        if (parts.length < 3)
+            continue;
+        if (parts[0] === 'size') {
+            sizeBytes = Math.max(0, Number(parts[2]) || 0);
+            foundSize = true;
+        } else if (parts[0] === 'c_min') {
+            cMinBytes = Math.max(0, Number(parts[2]) || 0);
+        }
+    }
+    if (!foundSize)
+        return {present: false, sizeBytes: 0, cMinBytes: 0, reclaimableBytes: 0};
+    return {
+        present: true,
+        sizeBytes,
+        cMinBytes,
+        reclaimableBytes: Math.max(0, sizeBytes - cMinBytes),
+    };
+}
+
+function computeReclaimableRam(meminfoText, arcstatsText = null) {
+    const {memTotalBytes, memAvailableBytes} = parseMeminfo(meminfoText);
+    const arc = parseZfsArcstats(arcstatsText);
+    const rawFree = memAvailableBytes + arc.reclaimableBytes;
+    const freeBytes = memTotalBytes > 0 ? Math.min(memTotalBytes, rawFree) : rawFree;
+    const remainingPct = memTotalBytes > 0
+        ? Math.round((freeBytes / memTotalBytes) * 1000) / 10
+        : null;
+    return {
+        totalBytes: memTotalBytes,
+        availableBytes: memAvailableBytes,
+        zfsPresent: arc.present,
+        zfsReclaimableBytes: arc.reclaimableBytes,
+        freeBytes,
+        freeGib: Math.round((freeBytes / GIB) * 100) / 100,
+        totalGib: Math.round((memTotalBytes / GIB) * 100) / 100,
+        remainingPct,
+        colorClass: classifyRemainingPercent(remainingPct),
+    };
+}
+
+function computeGpuRemaining(usedBytes, totalBytes) {
+    const total = Number(totalBytes);
+    const used = Number(usedBytes);
+    if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(used) || used < 0) {
+        return {
+            remainingBytes: null,
+            remainingGib: null,
+            totalGib: null,
+            remainingPct: null,
+            colorClass: 'neutral',
+        };
+    }
+    const remainingBytes = Math.max(0, total - used);
+    const remainingPct = Math.round((remainingBytes / total) * 1000) / 10;
+    return {
+        remainingBytes,
+        remainingGib: Math.round((remainingBytes / GIB) * 100) / 100,
+        totalGib: Math.round((total / GIB) * 100) / 100,
+        remainingPct,
+        colorClass: classifyRemainingPercent(remainingPct),
+    };
+}
+
+function parseProcStatCpu(text) {
+    for (const rawLine of String(text ?? '').split('\n')) {
+        if (!rawLine.startsWith('cpu '))
+            continue;
+        const parts = rawLine.trim().split(/\s+/).slice(1).map(Number);
+        if (parts.length < 4 || parts.some(n => !Number.isFinite(n)))
+            return null;
+        const idle = (parts[3] || 0) + (parts[4] || 0);
+        const total = parts.reduce((acc, n) => acc + n, 0);
+        return {total, idle};
+    }
+    return null;
+}
+
+function computeCpuDeltaPercent(prev, curr) {
+    if (!prev || !curr)
+        return null;
+    const dTotal = curr.total - prev.total;
+    const dIdle = curr.idle - prev.idle;
+    if (dTotal <= 0)
+        return 0;
+    const busy = Math.max(0, Math.min(dTotal, dTotal - Math.max(0, dIdle)));
+    return Math.round((busy / dTotal) * 100);
+}
+
+function parseProcNetDev(text) {
+    let rxBytes = 0;
+    let txBytes = 0;
+    for (const rawLine of String(text ?? '').split('\n')) {
+        const idx = rawLine.indexOf(':');
+        if (idx < 0)
+            continue;
+        const iface = rawLine.slice(0, idx).trim();
+        if (!iface || IGNORED_NET_PREFIXES.some(pfx => iface === pfx || iface.startsWith(pfx)))
+            continue;
+        const fields = rawLine.slice(idx + 1).trim().split(/\s+/);
+        if (fields.length < 9)
+            continue;
+        const rx = Number(fields[0]);
+        const tx = Number(fields[8]);
+        if (Number.isFinite(rx) && rx >= 0)
+            rxBytes += rx;
+        if (Number.isFinite(tx) && tx >= 0)
+            txBytes += tx;
+    }
+    return {rxBytes, txBytes};
+}
+
+function parseProcDiskstats(text) {
+    let readBytes = 0;
+    let writeBytes = 0;
+    for (const rawLine of String(text ?? '').split('\n')) {
+        const fields = rawLine.trim().split(/\s+/);
+        if (fields.length < 10)
+            continue;
+        const devName = fields[2];
+        if (!WHOLE_DISK_RE.test(devName))
+            continue;
+        const sectorsRead = Number(fields[5]);
+        const sectorsWritten = Number(fields[9]);
+        if (Number.isFinite(sectorsRead) && sectorsRead >= 0)
+            readBytes += sectorsRead * 512;
+        if (Number.isFinite(sectorsWritten) && sectorsWritten >= 0)
+            writeBytes += sectorsWritten * 512;
+    }
+    return {readBytes, writeBytes};
+}
+
+function formatCompactGiB(gib) {
+    if (gib === null || gib === undefined || !Number.isFinite(Number(gib)))
+        return '—';
+    const val = Math.max(0, Number(gib));
+    if (val >= 10)
+        return `${Math.round(val)}G`;
+    return `${val.toFixed(1)}G`;
+}
+
+function formatByteRate(bytesPerSec) {
+    const bps = Math.max(0, Number(bytesPerSec) || 0);
+    if (bps < 1024)
+        return `${Math.round(bps)}B`;
+    if (bps < 1024 * 1024)
+        return `${Math.round(bps / 1024)}K`;
+    if (bps < GIB)
+        return `${(bps / (1024 * 1024)).toFixed(1)}M`;
+    return `${(bps / GIB).toFixed(1)}G`;
+}
+
+function isDropdownWindow(metaWindow) {
+    if (!metaWindow)
+        return false;
+    const appId = (metaWindow.get_gtk_application_id?.() ?? '').trim();
+    if (appId === DROPDOWN_APP_ID)
+        return true;
+    const wmClass = (metaWindow.get_wm_class?.() ?? '').trim();
+    const wmInst = (metaWindow.get_wm_class_instance?.() ?? '').trim();
+    return wmClass === DROPDOWN_APP_ID || wmInst === DROPDOWN_APP_ID;
+}
+
+function computeConsoleGeometry(monitor, panelHeight, mode = 'half', heightRatio = DEFAULT_HEIGHT_RATIO) {
+    const ratio = clampHeightRatio(heightRatio);
+    const effMode = normalizeConsoleMode(mode, 'half');
+    const effPanel = Math.max(0, Math.round(panelHeight ?? 0));
+    const usableHeight = Math.max(240, monitor.height - effPanel);
+    const height = Math.max(240, Math.min(usableHeight, Math.round(usableHeight * ratio)));
+    if (effMode === 'half') {
+        const halfWidth = Math.max(320, Math.round(monitor.width * 0.5));
+        return {
+            x: monitor.x + (monitor.width - halfWidth),
+            y: monitor.y + effPanel,
+            width: halfWidth,
+            height,
+            mode: 'half',
+        };
+    }
+    return {
+        x: monitor.x,
+        y: monitor.y + effPanel,
+        width: monitor.width,
+        height,
+        mode: 'full',
+    };
+}
+
+function isGsConnectCallNotification(sourceId, actionIds) {
+    // Strictly non-PII: inspects ONLY source/app ID and action ID strings.
+    // NEVER inspects notification titles, bodies, caller names, or phone numbers.
+    const normSource = String(sourceId ?? '').trim().toLowerCase();
+    if (!normSource.includes('gsconnect'))
+        return false;
+    if (!Array.isArray(actionIds))
+        return false;
+    for (const rawId of actionIds) {
+        const clean = String(rawId ?? '').trim().toLowerCase();
+        if (clean === 'mutecall' || clean === 'mute-call' || clean.endsWith('.mutecall'))
+            return true;
+    }
+    return false;
+}
+
+function normalizeIndicatorState(rawDict) {
+    // Strictly non-PII allowlist: zero message text, titles, sender names, caller info, or tokens.
+    const raw = rawDict ?? {};
+    const unwrap = key => {
+        const val = raw[key];
+        if (val && typeof val.deepUnpack === 'function')
+            return val.deepUnpack();
+        if (val && typeof val.unpack === 'function')
+            return val.unpack();
+        return val;
+    };
+
+    const colorRaw = String(unwrap('led_color') ?? unwrap('color') ?? 'slate').toLowerCase();
+    const ledColor = LED_COLORS.includes(colorRaw) ? colorRaw : 'slate';
+    const routingRaw = String(unwrap('routing_mode') ?? 'auto').toLowerCase();
+    const routingMode = ['auto', 'desktop', 'mobile', 'dnd'].includes(routingRaw)
+        ? routingRaw
+        : 'auto';
+    const micRaw = String(unwrap('mic_mode') ?? 'idle').toLowerCase();
+    const callRaw = String(unwrap('call_state') ?? 'idle').toLowerCase();
+    const callState = ['idle', 'ringing', 'talking'].includes(callRaw) ? callRaw : 'idle';
+    const rawTok = Number(unwrap('tok_per_sec') ?? 0);
+    const tokPerSec = Number.isFinite(rawTok) && rawTok > 0 ? Math.round(rawTok * 10) / 10 : 0;
+
+    return {
+        led_color: ledColor,
+        ap_count: Math.max(0, Number(unwrap('ap_count') ?? 0) | 0),
+        ak_count: Math.max(0, Number(unwrap('ak_count') ?? 0) | 0),
+        in_count: Math.max(0, Number(unwrap('in_count') ?? 0) | 0),
+        attention_count: Math.max(0, Number(unwrap('attention_count') ?? 0) | 0),
+        urgent_count: Math.max(0, Number(unwrap('urgent_count') ?? 0) | 0),
+        tok_per_sec: tokPerSec,
+        active_agents: Math.max(0, Number(unwrap('active_agents') ?? 0) | 0),
+        routing_mode: routingMode,
+        mic_mode: micRaw,
+        working: Boolean(unwrap('working')),
+        phone_call_active: Boolean(unwrap('phone_call_active')),
+        call_state: callState,
+    };
+}
+
+function formatCompactBadge(state) {
+    const ap = Math.max(0, Number(state.ap_count ?? 0) | 0);
+    const ak = Math.max(0, Number(state.ak_count ?? 0) | 0);
+    const urgent = Math.max(0, Number(state.urgent_count ?? 0) | 0);
+    const parts = [];
+    if (ap > 0)
+        parts.push(`${ap} AP`);
+    if (ak > 0)
+        parts.push(`${ak} AK`);
+    if (parts.length === 0) {
+        const pending = Math.max(0, Number(state.attention_count ?? 0) | 0);
+        if (pending > 0)
+            parts.push(`${pending}`);
+    }
+    if (urgent > 0)
+        parts.push(`${urgent}⚡`);
+    return parts.join(' · ');
+}
+
+// End pure helper block
+
+function readTextFileSync(path) {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(path);
+        if (!ok || !bytes)
+            return null;
+        return new TextDecoder('utf-8').decode(bytes);
+    } catch (_err) {
+        return null;
+    }
+}
+
+function readIntFileSync(path) {
+    const text = readTextFileSync(path);
+    if (text === null)
+        return null;
+    const n = Number(text.trim());
+    return Number.isFinite(n) ? n : null;
+}
+
+function listDirNamesSync(path) {
+    const names = [];
+    try {
+        const dir = Gio.File.new_for_path(path);
+        const enumerator = dir.enumerate_children(
+            'standard::name',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+        let info;
+        while ((info = enumerator.next_file(null)) !== null)
+            names.push(info.get_name());
+        enumerator.close(null);
+    } catch (_err) {
+        return [];
+    }
+    return names;
+}
+
+function readCpuTempCelsius() {
+    const hwmonRoot = '/sys/class/hwmon';
+    const preferred = new Set(['k10temp', 'coretemp', 'zenpower', 'cpu_thermal']);
+    for (const hname of listDirNamesSync(hwmonRoot).sort()) {
+        const hdir = `${hwmonRoot}/${hname}`;
+        const drv = (readTextFileSync(`${hdir}/name`) ?? '').trim().toLowerCase();
+        if (!preferred.has(drv))
+            continue;
+        let fallback = null;
+        for (const fname of listDirNamesSync(hdir).sort()) {
+            const m = /^temp(\d+)_label$/.exec(fname);
+            if (!m)
+                continue;
+            const label = (readTextFileSync(`${hdir}/${fname}`) ?? '').trim().toLowerCase();
+            const raw = readIntFileSync(`${hdir}/temp${m[1]}_input`);
+            if (raw === null)
+                continue;
+            const deg = Math.round(raw / 1000);
+            if (label === 'tctl' || label === 'tdie' || label === 'package id 0')
+                return deg;
+            if (fallback === null)
+                fallback = deg;
+        }
+        if (fallback !== null)
+            return fallback;
+        const t1 = readIntFileSync(`${hdir}/temp1_input`);
+        if (t1 !== null)
+            return Math.round(t1 / 1000);
+    }
+    return null;
+}
+
+function readGpuTempCelsius(deviceDir) {
+    const hwmonRoot = `${deviceDir}/hwmon`;
+    for (const hname of listDirNamesSync(hwmonRoot).sort()) {
+        const hdir = `${hwmonRoot}/${hname}`;
+        let edge = null;
+        let fallback = null;
+        for (const fname of listDirNamesSync(hdir).sort()) {
+            const m = /^temp(\d+)_label$/.exec(fname);
+            if (!m)
+                continue;
+            const label = (readTextFileSync(`${hdir}/${fname}`) ?? '').trim().toLowerCase();
+            const raw = readIntFileSync(`${hdir}/temp${m[1]}_input`);
+            if (raw === null)
+                continue;
+            const deg = Math.round(raw / 1000);
+            if (label === 'edge')
+                edge = deg;
+            else if (fallback === null)
+                fallback = deg;
+        }
+        if (edge !== null)
+            return edge;
+        if (fallback !== null)
+            return fallback;
+        const t1 = readIntFileSync(`${hdir}/temp1_input`);
+        if (t1 !== null)
+            return Math.round(t1 / 1000);
+    }
+    return null;
+}
+
+function collectDrmGpuMetrics() {
+    const drmRoot = '/sys/class/drm';
+    const out = {igpu: null, dgpu: null};
+    const cards = listDirNamesSync(drmRoot)
+        .filter(name => /^card\d+$/.test(name))
+        .sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)));
+
+    for (const card of cards) {
+        const devDir = `${drmRoot}/${card}/device`;
+        const vendor = (readTextFileSync(`${devDir}/vendor`) ?? '').trim().toLowerCase();
+        const device = (readTextFileSync(`${devDir}/device`) ?? '').trim().toLowerCase();
+        const vramUsed = readIntFileSync(`${devDir}/mem_info_vram_used`);
+        const vramTotal = readIntFileSync(`${devDir}/mem_info_vram_total`);
+        const gttUsed = readIntFileSync(`${devDir}/mem_info_gtt_used`);
+        const gttTotal = readIntFileSync(`${devDir}/mem_info_gtt_total`);
+        const busy = readIntFileSync(`${devDir}/gpu_busy_percent`);
+        if (!vendor && !device && vramTotal === null)
+            continue;
+
+        let role = 'dgpu';
+        if (vendor === '0x1002' && (device.startsWith('0x15') || device.startsWith('0x16')))
+            role = 'igpu';
+        else if (vendor === '0x8086' && (vramTotal === null || vramTotal < 4 * GIB))
+            role = 'igpu';
+
+        const memUsed = vramTotal && vramTotal > 0 ? vramUsed : gttUsed;
+        const memTotal = vramTotal && vramTotal > 0 ? vramTotal : gttTotal;
+        const rem = computeGpuRemaining(memUsed, memTotal);
+        const tempC = readGpuTempCelsius(devDir);
+        const entry = {
+            card,
+            role,
+            busyPercent: busy,
+            tempC,
+            ...rem,
+        };
+        if (role === 'igpu' && !out.igpu)
+            out.igpu = entry;
+        else if (role === 'dgpu' && !out.dgpu)
+            out.dgpu = entry;
+    }
+    return out;
+}
+
+function applyMemColorClass(widget, colorClass) {
+    for (const cls of MEM_COLOR_CLASSES)
+        widget.remove_style_class_name(`mypai-mem-${cls}`);
+    const eff = MEM_COLOR_CLASSES.includes(colorClass) ? colorClass : 'neutral';
+    widget.add_style_class_name(`mypai-mem-${eff}`);
+}
+
+const MyInfoTopBarIndicator = GObject.registerClass(
+class MyInfoTopBarIndicator extends PanelMenu.Button {
+    _init(actions) {
+        super._init(0.0, 'MyPAI Host Telemetry', false);
+        this._actions = actions;
+        this._showNetDisk = true;
+
+        const box = new St.BoxLayout({
+            style_class: 'mypai-myinfo-box',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        this._cpuIcon = new St.Icon({
+            icon_name: 'utilities-system-monitor-symbolic',
+            style_class: 'mypai-myinfo-icon',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._cpuPctLabel = new St.Label({
+            text: 'CPU —%',
+            style_class: 'mypai-myinfo-label',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._cpuSlash = new St.Label({
+            text: '/',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._ramLabel = new St.Label({
+            text: 'RAM —',
+            style_class: 'mypai-mem-neutral',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._cpuTempSep = new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._cpuTempLabel = new St.Label({
+            text: '—°C',
+            style_class: 'mypai-myinfo-muted',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        box.add_child(this._cpuIcon);
+        box.add_child(this._cpuPctLabel);
+        box.add_child(this._cpuSlash);
+        box.add_child(this._ramLabel);
+        box.add_child(this._cpuTempSep);
+        box.add_child(this._cpuTempLabel);
+
+        this._igpuBox = new St.BoxLayout({
+            style_class: 'mypai-myinfo-box',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        this._igpuBox.add_child(new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._igpuBox.add_child(new St.Icon({
+            icon_name: 'video-display-symbolic',
+            style_class: 'mypai-myinfo-icon',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._igpuPctLabel = new St.Label({
+            text: 'iGPU —%',
+            style_class: 'mypai-myinfo-muted',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._igpuBox.add_child(this._igpuPctLabel);
+        this._igpuBox.add_child(new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._igpuMemLabel = new St.Label({
+            text: '—',
+            style_class: 'mypai-mem-neutral',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._igpuBox.add_child(this._igpuMemLabel);
+        this._igpuBox.add_child(new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._igpuTempLabel = new St.Label({
+            text: '—°C',
+            style_class: 'mypai-myinfo-muted',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._igpuBox.add_child(this._igpuTempLabel);
+        box.add_child(this._igpuBox);
+
+        this._dgpuBox = new St.BoxLayout({
+            style_class: 'mypai-myinfo-box',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        this._dgpuBox.add_child(new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._dgpuBox.add_child(new St.Icon({
+            icon_name: 'applications-graphics-symbolic',
+            style_class: 'mypai-myinfo-icon',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._dgpuPctLabel = new St.Label({
+            text: 'dGPU —%',
+            style_class: 'mypai-myinfo-muted',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._dgpuBox.add_child(this._dgpuPctLabel);
+        this._dgpuBox.add_child(new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._dgpuMemLabel = new St.Label({
+            text: '—',
+            style_class: 'mypai-mem-neutral',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._dgpuBox.add_child(this._dgpuMemLabel);
+        this._dgpuBox.add_child(new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._dgpuTempLabel = new St.Label({
+            text: '—°C',
+            style_class: 'mypai-myinfo-muted',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._dgpuBox.add_child(this._dgpuTempLabel);
+        box.add_child(this._dgpuBox);
+
+        this._ioBox = new St.BoxLayout({
+            style_class: 'mypai-myinfo-box',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: true,
+        });
+        this._ioBox.add_child(new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._ioBox.add_child(new St.Icon({
+            icon_name: 'network-transmit-receive-symbolic',
+            style_class: 'mypai-myinfo-icon',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._netLabel = new St.Label({
+            text: '▼0B ▲0B',
+            style_class: 'mypai-myinfo-muted',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._ioBox.add_child(this._netLabel);
+        this._ioBox.add_child(new St.Label({
+            text: '|',
+            style_class: 'mypai-myinfo-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._ioBox.add_child(new St.Icon({
+            icon_name: 'drive-harddisk-symbolic',
+            style_class: 'mypai-myinfo-icon',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._diskLabel = new St.Label({
+            text: '▼0B ▲0B',
+            style_class: 'mypai-myinfo-muted',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._ioBox.add_child(this._diskLabel);
+        box.add_child(this._ioBox);
+
+        this.add_child(box);
+        this._buildMenu();
+    }
+
+    _buildMenu() {
+        const hostItem = new PopupMenu.PopupMenuItem('Open Host Telemetry in Console');
+        hostItem.connect('activate', () => this._actions.openHostView());
+        this.menu.addMenuItem(hostItem);
+
+        const prefsItem = new PopupMenu.PopupMenuItem('MyPAI Extension Preferences…');
+        prefsItem.connect('activate', () => this._actions.openPreferences());
+        this.menu.addMenuItem(prefsItem);
+    }
+
+    vfunc_event(event) {
+        if (event.type() === Clutter.EventType.BUTTON_PRESS) {
+            const button = event.get_button();
+            if (button === Clutter.BUTTON_PRIMARY) {
+                if (this.menu.isOpen)
+                    this.menu.close();
+                this._actions.openHostView();
+                return Clutter.EVENT_STOP;
+            }
+            if (button === Clutter.BUTTON_SECONDARY) {
+                this.menu.toggle();
+                return Clutter.EVENT_STOP;
+            }
+        }
+        return super.vfunc_event(event);
+    }
+
+    setShowNetDisk(visible) {
+        this._showNetDisk = Boolean(visible);
+        this._ioBox.visible = this._showNetDisk;
+    }
+
+    applyMetrics(metrics) {
+        const cpuStr = metrics.cpuPercent !== null && metrics.cpuPercent !== undefined
+            ? `${metrics.cpuPercent}%`
+            : '—%';
+        this._cpuPctLabel.text = cpuStr;
+
+        const ram = metrics.ram ?? {};
+        this._ramLabel.text = formatCompactGiB(ram.freeGib);
+        applyMemColorClass(this._ramLabel, ram.colorClass ?? 'neutral');
+
+        const cpuTempVisible = metrics.cpuTempC !== null && metrics.cpuTempC !== undefined;
+        this._cpuTempSep.visible = cpuTempVisible;
+        this._cpuTempLabel.visible = cpuTempVisible;
+        if (cpuTempVisible)
+            this._cpuTempLabel.text = `${metrics.cpuTempC}°C`;
+
+        const igpu = metrics.igpu;
+        this._igpuBox.visible = Boolean(igpu);
+        if (igpu) {
+            this._igpuPctLabel.text = igpu.busyPercent !== null ? `${igpu.busyPercent}%` : '—%';
+            this._igpuMemLabel.text = formatCompactGiB(igpu.remainingGib);
+            applyMemColorClass(this._igpuMemLabel, igpu.colorClass);
+            this._igpuTempLabel.text = igpu.tempC !== null ? `${igpu.tempC}°C` : '—°C';
+        }
+
+        const dgpu = metrics.dgpu;
+        this._dgpuBox.visible = Boolean(dgpu);
+        if (dgpu) {
+            this._dgpuPctLabel.text = dgpu.busyPercent !== null ? `${dgpu.busyPercent}%` : '—%';
+            this._dgpuMemLabel.text = formatCompactGiB(dgpu.remainingGib);
+            applyMemColorClass(this._dgpuMemLabel, dgpu.colorClass);
+            this._dgpuTempLabel.text = dgpu.tempC !== null ? `${dgpu.tempC}°C` : '—°C';
+        }
+
+        this._ioBox.visible = this._showNetDisk;
+        if (this._showNetDisk) {
+            this._netLabel.text = `▼${formatByteRate(metrics.netRxBps)} ▲${formatByteRate(metrics.netTxBps)}`;
+            this._diskLabel.text = `▼${formatByteRate(metrics.diskReadBps)} ▲${formatByteRate(metrics.diskWriteBps)}`;
+        }
+    }
+});
+
+const MyPaiTopBarIndicator = GObject.registerClass(
+class MyPaiTopBarIndicator extends PanelMenu.Button {
+    _init(actions) {
+        super._init(0.5, 'MyPAI', false);
+        this._actions = actions;
+        this._state = normalizeIndicatorState({});
+        this._routingItems = new Map();
+
+        const box = new St.BoxLayout({
+            style_class: 'mypai-indicator-box',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        const mpPill = new St.BoxLayout({
+            style_class: 'mypai-mp-pill',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._mpLabel = new St.Label({
+            text: 'MP',
+            style_class: 'mypai-mp-label',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        mpPill.add_child(this._mpLabel);
+        box.add_child(mpPill);
+
+        this._ledDot = new St.Widget({
+            style_class: 'mypai-led-dot mypai-led-slate',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        box.add_child(this._ledDot);
+
+        this._tokLabel = new St.Label({
+            text: '',
+            style_class: 'mypai-tok-label',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        box.add_child(this._tokLabel);
+
+        this._agentsLabel = new St.Label({
+            text: '',
+            style_class: 'mypai-agents-label',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        box.add_child(this._agentsLabel);
+
+        this._badgeSep = new St.Label({
+            text: '·',
+            style_class: 'mypai-cluster-sep',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        box.add_child(this._badgeSep);
+
+        this._apBadge = new St.Label({
+            text: '',
+            style_class: 'mypai-badge-label mypai-ap-badge',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        box.add_child(this._apBadge);
+
+        this._akBadge = new St.Label({
+            text: '',
+            style_class: 'mypai-badge-label mypai-ak-badge',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        box.add_child(this._akBadge);
+
+        this._urgentBadge = new St.Label({
+            text: '',
+            style_class: 'mypai-badge-label mypai-badge-urgent',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        box.add_child(this._urgentBadge);
+
+        this.add_child(box);
+        this._buildMenu();
+        this.applyState(this._state);
+    }
+
+    _buildMenu() {
+        for (const [mode, label] of ROUTING_MODES) {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.connect('activate', () => this._actions.setRoutingMode(mode));
+            this.menu.addMenuItem(item);
+            this._routingItems.set(mode, item);
+        }
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const halfFullItem = new PopupMenu.PopupMenuItem('Toggle Half / Full Console (Super+Shift+Y)');
+        halfFullItem.connect('activate', () => this._actions.toggleHalfFull());
+        this.menu.addMenuItem(halfFullItem);
+
+        const inboxItem = new PopupMenu.PopupMenuItem('Attention Inbox (Super+Shift+A)');
+        inboxItem.connect('activate', () => this._actions.focusInbox());
+        this.menu.addMenuItem(inboxItem);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this._dictateItem = new PopupMenu.PopupMenuItem('Dictate (Ctrl+Alt+Space)');
+        this._dictateItem.connect('activate', () => this._actions.toggleDictation());
+        this.menu.addMenuItem(this._dictateItem);
+
+        this._voiceNoteItem = new PopupMenu.PopupMenuItem('Voice Note (Super+Shift+E)');
+        this._voiceNoteItem.connect('activate', () => this._actions.toggleVoiceNote());
+        this.menu.addMenuItem(this._voiceNoteItem);
+
+        const voiceLiveItem = new PopupMenu.PopupMenuItem('Live Voice Chat (Super+Shift+C)');
+        voiceLiveItem.connect('activate', () => this._actions.showVoiceLive());
+        this.menu.addMenuItem(voiceLiveItem);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const captureItem = new PopupMenu.PopupMenuItem('Capture Screen (Super+Shift+S)');
+        captureItem.connect('activate', () => this._actions.captureScreen());
+        this.menu.addMenuItem(captureItem);
+
+        const wishItem = new PopupMenu.PopupMenuItem('Capture UI Wish');
+        wishItem.connect('activate', () => this._actions.captureUiWish());
+        this.menu.addMenuItem(wishItem);
+
+        const browserItem = new PopupMenu.PopupMenuItem('Open Full Browser');
+        browserItem.connect('activate', () => this._actions.openFullBrowser('/ui#/chat'));
+        this.menu.addMenuItem(browserItem);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const prefsItem = new PopupMenu.PopupMenuItem('Extension Preferences…');
+        prefsItem.connect('activate', () => this._actions.openPreferences());
+        this.menu.addMenuItem(prefsItem);
+    }
+
+    vfunc_event(event) {
+        if (event.type() === Clutter.EventType.BUTTON_PRESS) {
+            const button = event.get_button();
+            if (button === Clutter.BUTTON_PRIMARY) {
+                if (this.menu.isOpen)
+                    this.menu.close();
+                this._actions.toggleConsole();
+                return Clutter.EVENT_STOP;
+            }
+            if (button === Clutter.BUTTON_SECONDARY) {
+                this.menu.toggle();
+                return Clutter.EVENT_STOP;
+            }
+        }
+        return super.vfunc_event(event);
+    }
+
+    applyState(rawState) {
+        this._state = normalizeIndicatorState(rawState);
+
+        for (const color of LED_COLORS)
+            this._ledDot.remove_style_class_name(`mypai-led-${color}`);
+        this._ledDot.add_style_class_name(`mypai-led-${this._state.led_color}`);
+
+        const hasTok = this._state.tok_per_sec > 0;
+        this._tokLabel.text = hasTok ? `${Math.round(this._state.tok_per_sec)} t/s` : '';
+        this._tokLabel.visible = hasTok;
+
+        const hasAgents = this._state.active_agents > 0;
+        this._agentsLabel.text = hasAgents ? `${this._state.active_agents}●` : '';
+        this._agentsLabel.visible = hasAgents;
+
+        const hasAp = this._state.ap_count > 0;
+        const hasAk = this._state.ak_count > 0;
+        const hasUrgent = this._state.urgent_count > 0;
+
+        this._apBadge.text = hasAp ? `${this._state.ap_count} AP` : '';
+        this._apBadge.visible = hasAp;
+
+        this._akBadge.text = hasAk ? `${this._state.ak_count} AK` : '';
+        this._akBadge.visible = hasAk;
+
+        this._urgentBadge.text = hasUrgent ? `${this._state.urgent_count}⚡` : '';
+        this._urgentBadge.visible = hasUrgent;
+
+        this._badgeSep.visible = (hasTok || hasAgents) && (hasAp || hasAk || hasUrgent);
+
+        for (const [mode, item] of this._routingItems.entries()) {
+            item.setOrnament(
+                mode === this._state.routing_mode
+                    ? PopupMenu.Ornament.DOT
+                    : PopupMenu.Ornament.NONE
+            );
+        }
+
+        if (this._dictateItem) {
+            this._dictateItem.label.text = this._state.mic_mode === 'dictation'
+                ? 'Stop Dictation (Ctrl+Alt+Space)'
+                : 'Dictate (Ctrl+Alt+Space)';
+        }
+        if (this._voiceNoteItem) {
+            this._voiceNoteItem.label.text = this._state.mic_mode === 'voice_note'
+                ? 'Stop Voice Note (Super+Shift+E)'
+                : 'Voice Note (Super+Shift+E)';
+        }
+    }
+});
+
+export default class MyPaiExtension extends Extension {
+    enable() {
+        this._settings = this.getSettings();
+        this._settingsIds = [];
+        this._heightRatio = DEFAULT_HEIGHT_RATIO;
+        this._consoleMode = normalizeConsoleMode(
+            this._settings.get_string('default-console-mode'),
+            'half'
+        );
+
+        this._windowCreatedId = 0;
+        this._monitorsChangedId = 0;
+        this._sessionModeId = 0;
+        this._windowSignals = new Map();
+
+        this._bridgeProxy = null;
+        this._bridgeSignalId = 0;
+        this._bridgeOwnerId = 0;
+        this._dropdownProxy = null;
+        this._dropdownModeSignalId = 0;
+        this._shellDbus = null;
+
+        this._myinfoIndicator = null;
+        this._mypaiIndicator = null;
+        this._myinfoTimerId = 0;
+        this._prevCpu = null;
+        this._prevNet = null;
+        this._prevDisk = null;
+        this._prevSampleMs = 0;
+        this._lastIndicatorState = {};
+
+        this._activitiesWasVisible = null;
+
+        this._traySourceAddedId = 0;
+        this._trackedSources = new Map();
+        this._activeCallNotifications = new Set();
+        this._lastReportedCallActive = null;
+
+        this._applyActivitiesButtonVisibility();
+        this._rebuildMyinfoIndicator();
+        this._rebuildMyPaiIndicator();
+        this._bindSettings();
+        this._registerKeybindings();
+        this._exportShellDbus();
+
+        this._windowCreatedId = global.display.connect('window-created', (_display, win) => {
+            if (isDropdownWindow(win))
+                this._trackDropdownWindow(win);
+        });
+        this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
+            this._repositionExistingDropdownWindows(false);
+        });
+        this._sessionModeId = Main.sessionMode.connect('updated', () => {
+            this._syncMyinfoTimer();
+            this._applyActivitiesButtonVisibility();
+        });
+
+        this._repositionExistingDropdownWindows(false);
+        this._connectBridgeProxy();
+        this._connectDropdownProxy();
+        this._attachGsConnectCallDetector();
+        this._syncMyinfoTimer();
+    }
+
+    disable() {
+        this._stopMyinfoTimer();
+        this._detachGsConnectCallDetector();
+        this._unregisterKeybindings();
+        this._unexportShellDbus();
+        this._restoreActivitiesButton();
+
+        if (this._settings) {
+            for (const sid of this._settingsIds) {
+                try {
+                    this._settings.disconnect(sid);
+                } catch (_err) {
+                    // Ignore
+                }
+            }
+        }
+        this._settingsIds = [];
+
+        if (this._windowCreatedId) {
+            global.display.disconnect(this._windowCreatedId);
+            this._windowCreatedId = 0;
+        }
+        if (this._monitorsChangedId) {
+            Main.layoutManager.disconnect(this._monitorsChangedId);
+            this._monitorsChangedId = 0;
+        }
+        if (this._sessionModeId) {
+            Main.sessionMode.disconnect(this._sessionModeId);
+            this._sessionModeId = 0;
+        }
+
+        for (const [win, sigIds] of this._windowSignals.entries()) {
+            for (const sigId of sigIds) {
+                try {
+                    win.disconnect(sigId);
+                } catch (_err) {
+                    // Window may already be finalized
+                }
+            }
+        }
+        this._windowSignals.clear();
+
+        if (this._bridgeProxy) {
+            if (this._bridgeSignalId) {
+                this._bridgeProxy.disconnectSignal(this._bridgeSignalId);
+                this._bridgeSignalId = 0;
+            }
+            if (this._bridgeOwnerId) {
+                this._bridgeProxy.disconnect(this._bridgeOwnerId);
+                this._bridgeOwnerId = 0;
+            }
+            this._bridgeProxy = null;
+        }
+
+        if (this._dropdownProxy) {
+            if (this._dropdownModeSignalId) {
+                this._dropdownProxy.disconnectSignal(this._dropdownModeSignalId);
+                this._dropdownModeSignalId = 0;
+            }
+            this._dropdownProxy = null;
+        }
+
+        if (this._myinfoIndicator) {
+            this._myinfoIndicator.destroy();
+            this._myinfoIndicator = null;
+        }
+        if (this._mypaiIndicator) {
+            this._mypaiIndicator.destroy();
+            this._mypaiIndicator = null;
+        }
+
+        this._prevCpu = null;
+        this._prevNet = null;
+        this._prevDisk = null;
+        this._prevSampleMs = 0;
+        this._settings = null;
+    }
+
+    _bindSettings() {
+        const watch = (key, fn) => {
+            this._settingsIds.push(this._settings.connect(`changed::${key}`, fn));
+        };
+        watch('hide-activities-button', () => this._applyActivitiesButtonVisibility());
+        watch('show-myinfo', () => {
+            this._rebuildMyinfoIndicator();
+            this._syncMyinfoTimer();
+        });
+        watch('myinfo-position', () => {
+            this._rebuildMyinfoIndicator();
+            this._syncMyinfoTimer();
+        });
+        watch('show-net-disk', () => {
+            if (this._myinfoIndicator) {
+                this._myinfoIndicator.setShowNetDisk(this._settings.get_boolean('show-net-disk'));
+                this._sampleMyinfoOnce();
+            }
+        });
+        watch('myinfo-refresh-seconds', () => this._syncMyinfoTimer());
+        watch('mypai-position', () => this._rebuildMyPaiIndicator());
+        watch('default-console-mode', () => {
+            this._consoleMode = normalizeConsoleMode(
+                this._settings.get_string('default-console-mode'),
+                'half'
+            );
+            this._repositionExistingDropdownWindows(true);
+        });
+    }
+
+    _applyActivitiesButtonVisibility() {
+        const activities = Main.panel?.statusArea?.activities;
+        if (!activities)
+            return;
+        const hide = Boolean(this._settings?.get_boolean('hide-activities-button'));
+        const container = activities.container ?? activities;
+        if (hide) {
+            if (this._activitiesWasVisible === null)
+                this._activitiesWasVisible = Boolean(container.visible);
+            container.hide();
+        } else {
+            this._restoreActivitiesButton();
+        }
+    }
+
+    _restoreActivitiesButton() {
+        const activities = Main.panel?.statusArea?.activities;
+        if (!activities) {
+            this._activitiesWasVisible = null;
+            return;
+        }
+        const container = activities.container ?? activities;
+        if (this._activitiesWasVisible !== false)
+            container.show();
+        this._activitiesWasVisible = null;
+    }
+
+    _rebuildMyinfoIndicator() {
+        if (this._myinfoIndicator) {
+            this._myinfoIndicator.destroy();
+            this._myinfoIndicator = null;
+        }
+        if (!this._settings?.get_boolean('show-myinfo'))
+            return;
+
+        const pos = normalizePanelPosition(this._settings.get_string('myinfo-position'), 'left');
+        this._myinfoIndicator = new MyInfoTopBarIndicator({
+            openHostView: () => this._focusConsole('host'),
+            openPreferences: () => this.openPreferences(),
+        });
+        this._myinfoIndicator.setShowNetDisk(this._settings.get_boolean('show-net-disk'));
+        const idx = pos === 'left' ? 0 : 1;
+        Main.panel.addToStatusArea(`${this.uuid}-myinfo`, this._myinfoIndicator, idx, pos);
+        this._sampleMyinfoOnce();
+    }
+
+    _rebuildMyPaiIndicator() {
+        if (this._mypaiIndicator) {
+            this._mypaiIndicator.destroy();
+            this._mypaiIndicator = null;
+        }
+        const pos = normalizePanelPosition(this._settings.get_string('mypai-position'), 'right');
+        this._mypaiIndicator = new MyPaiTopBarIndicator({
+            toggleConsole: () => this._toggleConsole(),
+            toggleHalfFull: () => this._toggleHalfFull(),
+            focusInbox: () => this._focusConsole('inbox'),
+            setRoutingMode: mode => this._callBridge('SetRoutingMode', new GLib.Variant('(s)', [mode])),
+            toggleDictation: () => this._callBridge('ToggleDictation', null),
+            toggleVoiceNote: () => this._callBridge('ToggleVoiceNote', null),
+            showVoiceLive: () => this._callBridge('ShowVoiceLive', null),
+            captureScreen: () => this._callBridge('CaptureScreen', null),
+            captureUiWish: () => this._callBridge('CaptureUiWish', null),
+            openFullBrowser: route => this._callBridge('OpenFullBrowser', new GLib.Variant('(s)', [route])),
+            openPreferences: () => this.openPreferences(),
+        });
+        this._mypaiIndicator.applyState(this._lastIndicatorState);
+        const idx = pos === 'left' ? 1 : 0;
+        Main.panel.addToStatusArea(`${this.uuid}-status`, this._mypaiIndicator, idx, pos);
+    }
+
+    _syncMyinfoTimer() {
+        this._stopMyinfoTimer();
+        if (!this._settings?.get_boolean('show-myinfo') || !this._myinfoIndicator)
+            return;
+        if (Main.sessionMode?.isLocked)
+            return;
+
+        const interval = Math.max(1, Math.min(30, this._settings.get_int('myinfo-refresh-seconds') || 2));
+        this._sampleMyinfoOnce();
+        this._myinfoTimerId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT_IDLE,
+            interval,
+            () => {
+                if (!this._myinfoIndicator || Main.sessionMode?.isLocked) {
+                    this._myinfoTimerId = 0;
+                    return GLib.SOURCE_REMOVE;
+                }
+                this._sampleMyinfoOnce();
+                return GLib.SOURCE_CONTINUE;
+            }
+        );
+    }
+
+    _stopMyinfoTimer() {
+        if (this._myinfoTimerId) {
+            GLib.Source.remove(this._myinfoTimerId);
+            this._myinfoTimerId = 0;
+        }
+    }
+
+    _sampleMyinfoOnce() {
+        if (!this._myinfoIndicator)
+            return;
+        const nowMs = GLib.get_monotonic_time() / 1000;
+        const dtSec = this._prevSampleMs > 0 ? Math.max(0.2, (nowMs - this._prevSampleMs) / 1000) : 0;
+
+        const currCpu = parseProcStatCpu(readTextFileSync('/proc/stat'));
+        const cpuPercent = computeCpuDeltaPercent(this._prevCpu, currCpu);
+        this._prevCpu = currCpu;
+
+        const ram = computeReclaimableRam(
+            readTextFileSync('/proc/meminfo'),
+            readTextFileSync('/proc/spl/kstat/zfs/arcstats')
+        );
+        const cpuTempC = readCpuTempCelsius();
+        const gpus = collectDrmGpuMetrics();
+
+        let netRxBps = 0;
+        let netTxBps = 0;
+        let diskReadBps = 0;
+        let diskWriteBps = 0;
+        if (this._settings?.get_boolean('show-net-disk')) {
+            const currNet = parseProcNetDev(readTextFileSync('/proc/net/dev'));
+            const currDisk = parseProcDiskstats(readTextFileSync('/proc/diskstats'));
+            if (dtSec > 0 && this._prevNet) {
+                netRxBps = Math.max(0, currNet.rxBytes - this._prevNet.rxBytes) / dtSec;
+                netTxBps = Math.max(0, currNet.txBytes - this._prevNet.txBytes) / dtSec;
+            }
+            if (dtSec > 0 && this._prevDisk) {
+                diskReadBps = Math.max(0, currDisk.readBytes - this._prevDisk.readBytes) / dtSec;
+                diskWriteBps = Math.max(0, currDisk.writeBytes - this._prevDisk.writeBytes) / dtSec;
+            }
+            this._prevNet = currNet;
+            this._prevDisk = currDisk;
+        }
+        this._prevSampleMs = nowMs;
+
+        this._myinfoIndicator.applyMetrics({
+            cpuPercent,
+            cpuTempC,
+            ram,
+            igpu: gpus.igpu,
+            dgpu: gpus.dgpu,
+            netRxBps,
+            netTxBps,
+            diskReadBps,
+            diskWriteBps,
+        });
+    }
+
+    _registerKeybindings() {
+        const actionHandlers = {
+            toggleConsole: () => this._toggleConsole(),
+            focusInbox: () => this._focusConsole('inbox'),
+            toggleHalfFull: () => this._toggleHalfFull(),
+            captureScreen: () => this._callBridge('CaptureScreen', null),
+            toggleDictation: () => this._callBridge('ToggleDictation', null),
+            toggleVoiceNote: () => this._callBridge('ToggleVoiceNote', null),
+            showVoiceLive: () => this._callBridge('ShowVoiceLive', null),
+        };
+        const modes = Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW;
+        for (const [key, actionName] of KEYBINDING_SPECS) {
+            const handler = actionHandlers[actionName];
+            Main.wm.addKeybinding(
+                key,
+                this._settings,
+                Meta.KeyBindingFlags.NONE,
+                modes,
+                handler
+            );
+        }
+    }
+
+    _unregisterKeybindings() {
+        for (const [key] of KEYBINDING_SPECS) {
+            try {
+                Main.wm.removeKeybinding(key);
+            } catch (_err) {
+                // Ignore if already removed
+            }
+        }
+    }
+
+    _exportShellDbus() {
+        const impl = {
+            ToggleHalfFull: () => this._toggleHalfFull(),
+            SetGeometryMode: mode => this._setGeometryMode(mode),
+            ToggleConsole: () => {
+                this._toggleConsole();
+                return true;
+            },
+            FocusConsole: focusTarget => {
+                this._focusConsole(focusTarget);
+                return true;
+            },
+            GetGeometryMode: () => this._consoleMode,
+        };
+        try {
+            this._shellDbus = Gio.DBusExportedObject.wrapJSObject(SHELL_IFACE_XML, impl);
+            this._shellDbus.export(Gio.DBus.session, SHELL_DBUS_PATH);
+        } catch (_err) {
+            this._shellDbus = null;
+        }
+    }
+
+    _unexportShellDbus() {
+        if (this._shellDbus) {
+            try {
+                this._shellDbus.unexport();
+            } catch (_err) {
+                // Ignore
+            }
+            this._shellDbus = null;
+        }
+    }
+
+    _connectBridgeProxy() {
+        try {
+            this._bridgeProxy = new BridgeProxy(
+                Gio.DBus.session,
+                BRIDGE_BUS_NAME,
+                BRIDGE_OBJECT_PATH,
+                (proxy, error) => {
+                    if (error || !proxy || !this._mypaiIndicator)
+                        return;
+                    this._refreshIndicatorState();
+                },
+                null,
+                Gio.DBusProxyFlags.DO_NOT_AUTO_START
+            );
+            this._bridgeSignalId = this._bridgeProxy.connectSignal(
+                'IndicatorStateChanged',
+                (_proxy, _sender, [stateDict]) => {
+                    this._lastIndicatorState = stateDict ?? {};
+                    if (this._mypaiIndicator)
+                        this._mypaiIndicator.applyState(stateDict);
+                }
+            );
+            this._bridgeOwnerId = this._bridgeProxy.connect('notify::g-name-owner', () => {
+                if (this._bridgeProxy?.g_name_owner) {
+                    this._refreshIndicatorState();
+                    this._emitPhoneCallState(true);
+                } else if (this._mypaiIndicator) {
+                    this._lastIndicatorState = {};
+                    this._mypaiIndicator.applyState({});
+                }
+            });
+        } catch (_err) {
+            this._bridgeProxy = null;
+        }
+    }
+
+    _connectDropdownProxy() {
+        try {
+            this._dropdownProxy = new DropdownProxy(
+                Gio.DBus.session,
+                DROPDOWN_BUS_NAME,
+                DROPDOWN_OBJECT_PATH,
+                null,
+                null,
+                Gio.DBusProxyFlags.DO_NOT_AUTO_START
+            );
+            this._dropdownModeSignalId = this._dropdownProxy.connectSignal(
+                'GeometryModeChanged',
+                (_proxy, _sender, [mode]) => {
+                    const nextMode = normalizeConsoleMode(mode, this._consoleMode);
+                    if (nextMode !== this._consoleMode) {
+                        this._consoleMode = nextMode;
+                        this._repositionExistingDropdownWindows(true);
+                    }
+                }
+            );
+        } catch (_err) {
+            this._dropdownProxy = null;
+        }
+    }
+
+    _refreshIndicatorState() {
+        if (!this._bridgeProxy || !this._bridgeProxy.g_name_owner)
+            return;
+        this._bridgeProxy.GetIndicatorStateRemote((result, error) => {
+            if (error || !result || !this._mypaiIndicator)
+                return;
+            this._lastIndicatorState = result[0] ?? {};
+            this._mypaiIndicator.applyState(result[0]);
+        });
+    }
+
+    _callBridge(method, variantParams) {
+        Gio.DBus.session.call(
+            BRIDGE_BUS_NAME,
+            BRIDGE_OBJECT_PATH,
+            BRIDGE_INTERFACE,
+            method,
+            variantParams,
+            null,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2000,
+            null,
+            null
+        );
+    }
+
+    _toggleConsole() {
+        Gio.DBus.session.call(
+            DROPDOWN_BUS_NAME,
+            DROPDOWN_OBJECT_PATH,
+            DROPDOWN_INTERFACE,
+            'Toggle',
+            null,
+            null,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2000,
+            null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (_err) {
+                    this._callBridge('ToggleConsole', null);
+                }
+            }
+        );
+    }
+
+    _focusConsole(focusTarget = 'chat') {
+        const clean = String(focusTarget || 'chat');
+        Gio.DBus.session.call(
+            DROPDOWN_BUS_NAME,
+            DROPDOWN_OBJECT_PATH,
+            DROPDOWN_INTERFACE,
+            'Show',
+            new GLib.Variant('(s)', [clean]),
+            null,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2000,
+            null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (_err) {
+                    this._callBridge('FocusConsole', new GLib.Variant('(s)', [clean]));
+                }
+            }
+        );
+    }
+
+    _setGeometryMode(mode) {
+        const nextMode = normalizeConsoleMode(mode, this._consoleMode);
+        this._consoleMode = nextMode;
+        this._repositionExistingDropdownWindows(true);
+        Gio.DBus.session.call(
+            DROPDOWN_BUS_NAME,
+            DROPDOWN_OBJECT_PATH,
+            DROPDOWN_INTERFACE,
+            'SetGeometryMode',
+            new GLib.Variant('(s)', [nextMode]),
+            null,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2000,
+            null,
+            null
+        );
+        return nextMode;
+    }
+
+    _toggleHalfFull() {
+        const nextMode = this._consoleMode === 'half' ? 'full' : 'half';
+        return this._setGeometryMode(nextMode);
+    }
+
+    _repositionExistingDropdownWindows(animate = false) {
+        for (const actor of global.get_window_actors()) {
+            const win = actor?.meta_window;
+            if (isDropdownWindow(win))
+                this._trackDropdownWindow(win, animate);
+        }
+    }
+
+    _trackDropdownWindow(metaWindow, animate = false) {
+        if (!this._windowSignals.has(metaWindow)) {
+            const ids = [
+                metaWindow.connect('shown', () => this._positionDropdownWindow(metaWindow, true)),
+                metaWindow.connect('size-changed', () => this._enforceSkipAndAbove(metaWindow)),
+                metaWindow.connect('unmanaged', () => {
+                    const sigs = this._windowSignals.get(metaWindow) ?? [];
+                    for (const sid of sigs) {
+                        try {
+                            metaWindow.disconnect(sid);
+                        } catch (_err) {
+                            // Ignore
+                        }
+                    }
+                    this._windowSignals.delete(metaWindow);
+                }),
+            ];
+            this._windowSignals.set(metaWindow, ids);
+        }
+        this._positionDropdownWindow(metaWindow, animate);
+    }
+
+    _enforceSkipAndAbove(metaWindow) {
+        try {
+            if (typeof metaWindow.make_above === 'function')
+                metaWindow.make_above();
+            if (typeof metaWindow.stick === 'function')
+                metaWindow.stick();
+            if (typeof metaWindow.set_skip_taskbar === 'function')
+                metaWindow.set_skip_taskbar(true);
+            if (typeof metaWindow.set_skip_pager === 'function')
+                metaWindow.set_skip_pager(true);
+        } catch (_err) {
+            // Gracefully tolerate Mutter property restrictions
+        }
+    }
+
+    _positionDropdownWindow(metaWindow, animate = false) {
+        if (!metaWindow)
+            return;
+        const monitorIdx = global.display.get_current_monitor();
+        const monitor = Main.layoutManager.monitors[monitorIdx] ?? Main.layoutManager.primaryMonitor;
+        if (!monitor)
+            return;
+
+        const panelHeight = monitor === Main.layoutManager.primaryMonitor
+            ? (Main.panel?.height ?? 32)
+            : 0;
+        const geom = computeConsoleGeometry(
+            monitor,
+            panelHeight,
+            this._consoleMode,
+            this._heightRatio
+        );
+
+        try {
+            if (typeof metaWindow.unmaximize === 'function')
+                metaWindow.unmaximize(Meta.MaximizeFlags.BOTH);
+            const activeWorkspace = global.workspace_manager?.get_active_workspace?.();
+            if (activeWorkspace && typeof metaWindow.change_workspace === 'function')
+                metaWindow.change_workspace(activeWorkspace);
+            metaWindow.move_resize_frame(false, geom.x, geom.y, geom.width, geom.height);
+
+            if (animate) {
+                const actor = metaWindow.get_compositor_private?.();
+                if (actor && typeof actor.ease === 'function') {
+                    actor.remove_all_transitions?.();
+                    actor.set_opacity(220);
+                    actor.ease({
+                        opacity: 255,
+                        duration: CONSOLE_ANIM_MS,
+                        mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                    });
+                }
+            }
+        } catch (_err) {
+            // Ignore transient Mutter geometry races
+        }
+        this._enforceSkipAndAbove(metaWindow);
+    }
+
+    _extractSourceId(source) {
+        // Strictly non-PII: app/policy identifier only (never source.title).
+        const candidates = [
+            source?.app?.get_id?.(),
+            source?.policy?.id,
+            source?._appId,
+            source?.id,
+        ];
+        for (const cand of candidates) {
+            if (typeof cand === 'string' && cand.trim())
+                return cand.trim();
+        }
+        return '';
+    }
+
+    _extractNotificationActionIds(notification) {
+        // Strictly non-PII: action key identifiers only (never title/body/caller).
+        const ids = [];
+        const rawActions = notification?.actions ?? notification?._actions;
+        if (Array.isArray(rawActions)) {
+            for (const item of rawActions) {
+                if (typeof item === 'string')
+                    ids.push(item);
+                else if (item && typeof item.id === 'string')
+                    ids.push(item.id);
+                else if (item && typeof item.action === 'string')
+                    ids.push(item.action);
+            }
+        } else if (rawActions && typeof rawActions === 'object') {
+            for (const key of Object.keys(rawActions))
+                ids.push(key);
+        }
+        return ids;
+    }
+
+    _attachGsConnectCallDetector() {
+        const tray = Main.messageTray;
+        if (!tray)
+            return;
+        const sources = typeof tray.getSources === 'function' ? tray.getSources() : [];
+        for (const src of sources)
+            this._watchTraySource(src);
+        this._traySourceAddedId = tray.connect('source-added', (_tray, src) => {
+            this._watchTraySource(src);
+        });
+    }
+
+    _detachGsConnectCallDetector() {
+        if (this._traySourceAddedId && Main.messageTray) {
+            try {
+                Main.messageTray.disconnect(this._traySourceAddedId);
+            } catch (_err) {
+                // Ignore
+            }
+            this._traySourceAddedId = 0;
+        }
+        for (const [src, sigIds] of this._trackedSources.entries()) {
+            for (const sid of sigIds) {
+                try {
+                    src.disconnect(sid);
+                } catch (_err) {
+                    // Ignore
+                }
+            }
+        }
+        this._trackedSources.clear();
+        this._activeCallNotifications.clear();
+        this._lastReportedCallActive = null;
+    }
+
+    _watchTraySource(source) {
+        if (!source || this._trackedSources.has(source))
+            return;
+        const sourceId = this._extractSourceId(source);
+        if (!sourceId.toLowerCase().includes('gsconnect'))
+            return;
+
+        const sigIds = [];
+        try {
+            sigIds.push(source.connect('notification-added', (_src, notification) => {
+                this._inspectGsConnectNotification(sourceId, notification);
+            }));
+            sigIds.push(source.connect('destroy', () => {
+                this._trackedSources.delete(source);
+                this._emitPhoneCallState(false);
+            }));
+        } catch (_err) {
+            return;
+        }
+        this._trackedSources.set(source, sigIds);
+
+        const existing = Array.isArray(source.notifications) ? source.notifications : [];
+        for (const notif of existing)
+            this._inspectGsConnectNotification(sourceId, notif);
+    }
+
+    _inspectGsConnectNotification(sourceId, notification) {
+        if (!notification || this._activeCallNotifications.has(notification))
+            return;
+        const actionIds = this._extractNotificationActionIds(notification);
+        if (!isGsConnectCallNotification(sourceId, actionIds))
+            return;
+
+        this._activeCallNotifications.add(notification);
+        try {
+            notification.connect('destroy', () => {
+                this._activeCallNotifications.delete(notification);
+                this._emitPhoneCallState(false);
+            });
+        } catch (_err) {
+            // Ignore
+        }
+        this._emitPhoneCallState(false);
+    }
+
+    _emitPhoneCallState(force = false) {
+        const active = this._activeCallNotifications.size > 0;
+        if (!force && this._lastReportedCallActive === active)
+            return;
+        this._lastReportedCallActive = active;
+        const state = active ? 'ringing' : 'idle';
+        this._callBridge('ReportPhoneCallState', new GLib.Variant('(bs)', [active, state]));
+    }
+}

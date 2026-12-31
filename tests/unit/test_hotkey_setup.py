@@ -194,7 +194,7 @@ def test_install_refuses_to_clobber_conflicting_user_binding(
             existing_path: {
                 "name": "User Action",
                 "command": "/usr/bin/true",
-                "binding": "<Super><Shift>Y",  # case-insensitive conflict with <Super><Shift>y
+                "binding": "<Super>GREATER",  # case-insensitive conflict with <Super>greater
             }
         },
     )
