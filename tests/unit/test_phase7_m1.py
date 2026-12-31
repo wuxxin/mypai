@@ -665,6 +665,9 @@ async def test_build_overview_session_attribution_mesh_dagu_requests_and_events(
                 }
             ]
 
+    async def _fake_agy_probe() -> dict[str, Any]:
+        return {"ok": True, "skipped": False, "latency_ms": 1, "detail": "stub"}
+
     overview = await ui_mod.build_overview(
         config=GatewayConfig(),
         db=cast(Any, _FakeDb()),
@@ -678,6 +681,7 @@ async def test_build_overview_session_attribution_mesh_dagu_requests_and_events(
         workflows=_FakeWorkflows(),
         started_at=now,
         probe_external=True,
+        agy_probe_fn=_fake_agy_probe,
     )
 
     agents_by_id = {a["id"]: a for a in overview["agents"]}

@@ -36,6 +36,7 @@ test = [
     "pytest>=7.4.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.1.0",
+    "pytest-xdist>=3.5.0",
     "ruff>=0.1.0",
     "ty",
 ]
@@ -62,7 +63,7 @@ include = ["mypai*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
-addopts = "-v --strict-markers -p no:pylama"
+addopts = "-v --strict-markers -p no:pylama -p no:mpl -p no:benchmark -p no:hypothesispytest -p no:typeguard -p no:langsmith -p no:jaxtyping -p no:flaky -p no:rerunfailures -p no:flakefinder -p no:order -p no:lazy-fixture -p no:aiohttp -p no:mock -p no:socket -p no:huggingface_hub -p no:mypy -p no:examples -p no:inline_snapshot -p no:syrupy -p no:trio -p no:anyio"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "live_db: tests requiring an isolated *_test Postgres database (run via make test-pg)",

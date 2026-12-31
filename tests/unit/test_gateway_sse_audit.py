@@ -261,6 +261,9 @@ async def test_overview_host_contract_and_include_host_guard(
     cfg.router_base_url = "http://127.0.0.1:21080/v1"
     routing = _FakeRouting()
 
+    async def fake_agy_probe() -> dict[str, Any]:
+        return {"ok": True, "skipped": False, "latency_ms": 1, "detail": "stub"}
+
     # 1. include_host=True populates full host contract & active board counts
     snap = await build_overview(
         config=cfg,
@@ -271,6 +274,7 @@ async def test_overview_host_contract_and_include_host_guard(
         started_at=datetime.now(timezone.utc),
         probe_external=True,
         include_host=True,
+        agy_probe_fn=fake_agy_probe,
     )
     assert snap["counts"]["board_in_flight"] == 1
     assert snap["counts"]["board_attention"] == 1
@@ -307,6 +311,7 @@ async def test_overview_host_contract_and_include_host_guard(
         started_at=datetime.now(timezone.utc),
         probe_external=True,
         include_host=False,
+        agy_probe_fn=fake_agy_probe,
     )
     assert routing.desktop_bridge.calls == []
     assert snap_no_host["host"]["mypai"] is None

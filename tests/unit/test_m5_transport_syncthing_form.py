@@ -229,7 +229,7 @@ async def test_syncthing_watermark_debounce_and_storm_cap(tmp_path: Path) -> Non
     cfg = GatewayConfig(token_admin="tok")
     cfg.syncthing.enabled = True
     cfg.syncthing.inbox_dir = inbox
-    cfg.syncthing.debounce_seconds = 0.05
+    cfg.syncthing.debounce_seconds = 0.02
     cfg.syncthing.storm_threshold_files = 3
 
     emitted: list[InboundEvent] = []
@@ -253,7 +253,7 @@ async def test_syncthing_watermark_debounce_and_storm_cap(tmp_path: Path) -> Non
 
     # Re-enqueueing old file with unchanged mtime must not emit
     watcher.enqueue_paths([old_file])
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.04)
     assert emitted == []
 
     # Drop 2 fresh files + 1 ignored temp file -> coalesced into ONE InboundEvent with 2 attachments
@@ -264,7 +264,10 @@ async def test_syncthing_watermark_debounce_and_storm_cap(tmp_path: Path) -> Non
     f1.write_bytes(b"%PDF-1.4")
     f2.write_bytes(b"\x89PNG\r\n")
     watcher.enqueue_paths([tmp_file, f1, f2])
-    await asyncio.sleep(0.12)
+    for _ in range(20):
+        if len(emitted) >= 1:
+            break
+        await asyncio.sleep(0.01)
 
     assert len(emitted) == 1
     assert emitted[0].channel == "syncthing"
@@ -280,7 +283,10 @@ async def test_syncthing_watermark_debounce_and_storm_cap(tmp_path: Path) -> Non
         p.write_text(f"bulk {i}", encoding="utf-8")
         burst.append(p)
     watcher.enqueue_paths(burst)
-    await asyncio.sleep(0.12)
+    for _ in range(20):
+        if len(storms) >= 1:
+            break
+        await asyncio.sleep(0.01)
 
     assert len(emitted) == 1
     assert len(storms) == 1
@@ -293,7 +299,7 @@ async def test_syncthing_watermark_debounce_and_storm_cap(tmp_path: Path) -> Non
         p.write_text(f"bulk {i}", encoding="utf-8")
         burst2.append(p)
     watcher.enqueue_paths(burst2)
-    await asyncio.sleep(0.12)
+    await asyncio.sleep(0.04)
     assert len(emitted) == 1
     assert len(storms) == 1
 

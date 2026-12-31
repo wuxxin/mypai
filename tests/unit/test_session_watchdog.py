@@ -470,8 +470,8 @@ for line in sys.stdin:
     if req.get("type") == "prompt":
         msg = req.get("message", "")
         if "STREAM_ALIVE" in msg:
-            for i in range(6):
-                time.sleep(0.06)
+            for i in range(5):
+                time.sleep(0.025)
                 print(json.dumps({
                     "type": "message_update",
                     "assistantMessageEvent": {"type": "text_delta", "delta": f"chunk{i}-"},
@@ -500,7 +500,7 @@ for line in sys.stdin:
         start="on_demand",
         unload_on_idle=None,
         cwd=tmp_path,
-        turn_timeout_seconds=0.18,
+        turn_timeout_seconds=0.09,
     )
     mgr = NamedSessionManager(
         cfg,

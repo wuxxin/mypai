@@ -290,7 +290,7 @@ async def test_named_session_manager_always_on_on_demand_and_crash_restart(
             kind="chat",
             enabled=True,
             start="on_demand",
-            unload_on_idle=0.25,
+            unload_on_idle=0.08,
             cwd=tmp_path,
         ),
         NamedSessionConfig(
@@ -347,8 +347,8 @@ async def test_named_session_manager_always_on_on_demand_and_crash_restart(
         await proc.wait()
 
         # Wait briefly for supervisor tick to detect crash and restart
-        for _ in range(30):
-            await asyncio.sleep(0.05)
+        for _ in range(40):
+            await asyncio.sleep(0.02)
             cur = mgr.get_status("principal-controller")
             if cur is not None and cur["active"] and cur["pid"] != first_pid:
                 break
@@ -361,7 +361,7 @@ async def test_named_session_manager_always_on_on_demand_and_crash_restart(
         # Explicit API stop suppresses supervisor auto-restart
         stop_res = await mgr.stop_session("principal-controller", reason="api")
         assert stop_res["closed"] is True
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.12)
         after_stop = mgr.get_status("principal-controller")
         assert after_stop is not None and after_stop["active"] is False
 
@@ -369,7 +369,11 @@ async def test_named_session_manager_always_on_on_demand_and_crash_restart(
         woke = await mgr.start_session("principal-chat")
         assert woke["active"] is True
         assert woke["idle_remaining_s"] is not None
-        await asyncio.sleep(0.45)
+        for _ in range(30):
+            cur_chat = mgr.get_status("principal-chat")
+            if cur_chat is not None and not cur_chat["active"]:
+                break
+            await asyncio.sleep(0.02)
         after_idle = mgr.get_status("principal-chat")
         assert after_idle is not None and after_idle["active"] is False
     finally:
@@ -689,7 +693,7 @@ for line in sys.stdin:
             "assistantMessageEvent": {"type": "text_delta", "delta": "working..."},
         }), flush=True)
         if "SLOW" in msg:
-            time.sleep(0.35)
+            time.sleep(0.15)
         print(json.dumps({
             "type": "message_end",
             "message": {"role": "assistant", "content": [{"type": "text", "text": f"echo:{msg}"}]},
@@ -739,7 +743,7 @@ for line in sys.stdin:
             message="SLOW check",
             mode="prompt",
             wait_reply=True,
-            timeout_s=0.08,
+            timeout_s=0.05,
             sender="4242/antigravity-bridge",
         )
         assert slow_res["status"] == "running"
@@ -757,7 +761,7 @@ for line in sys.stdin:
             final_turn = mgr.get_turn("lifeos-ops", turn_id)
             if final_turn is not None and final_turn["status"] == "completed":
                 break
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.015)
         assert final_turn is not None
         assert final_turn["status"] == "completed"
         assert final_turn["text"] == "echo:[peer:4242/antigravity-bridge] SLOW check"

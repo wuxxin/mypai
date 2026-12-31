@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -451,10 +450,12 @@ async def test_tool_agent_policy_judge_approvals_and_ask_cited_rule_guard() -> N
     assert ev_ask_ok.verdict.cited_rule == "USER/CONFIG/PREFERENCES.md#format"
     assert ev_ask_ok.verdict.answer == "Option A"
 
-    # 4. tool_agent timeout -> fail closed
-    async def _slow_runner(_cmd: list[str], _sla: float) -> str:
-        await asyncio.sleep(5.0)
-        return "{}"
+    # 4. tool_agent timeout -> fail closed (deterministic TimeoutError, asserting SLA passed)
+    seen_sla: list[float] = []
+
+    async def _slow_runner(_cmd: list[str], sla: float) -> str:
+        seen_sla.append(sla)
+        raise TimeoutError(f"simulated tool_agent timeout after {sla}s")
 
     cfg.decisions.judges["policy-judge"].timeout_seconds = 1.0
     slow_engine = DecisionEngine(cfg, tool_runner=_slow_runner, prompts_dir=PROMPTS_ROOT)
@@ -467,9 +468,11 @@ async def test_tool_agent_policy_judge_approvals_and_ask_cited_rule_guard() -> N
             title="Slow check",
         )
     )
+    assert seen_sla == [1.0]
     assert ev_timeout.auto_resolved is False
     assert ev_timeout.verdict is not None
     assert ev_timeout.verdict.decision == "escalate_human"
+    assert "timed out" in ev_timeout.verdict.reason.lower()
     assert len(audit_db.rows) == 3
 
 

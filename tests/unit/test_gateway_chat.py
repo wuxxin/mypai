@@ -538,7 +538,7 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
         name="principal-chat",
         kind="chat",
         cwd=tmp_path,
-        unload_on_idle=0.15,
+        unload_on_idle=0.06,
     )
     ctrl_idle = PrincipalChatController(
         cfg_idle,
@@ -549,7 +549,10 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
     )
     await ctrl_idle.handle_turn(ChatTurnInput(source_channel="messenger", text="hi USE_NOTIFY"))
     assert ctrl_idle.state == "active"
-    await asyncio.sleep(0.35)
+    for _ in range(30):
+        if ctrl_idle.state == "idle":
+            break
+        await asyncio.sleep(0.015)
     assert ctrl_idle.state == "idle"
     assert ctrl_idle.status()["lifecycle"] == "idle"
     await ctrl_idle.stop()
@@ -570,10 +573,15 @@ async def test_chat_controller_steer_follow_up_abort_idle_and_crash(tmp_path: Pa
         await ctrl_crash.handle_turn(
             ChatTurnInput(source_channel="messenger", text="trigger crash")
         )
-        await asyncio.sleep(0.1)
         crash_events = []
-        while not crash_q.empty():
-            crash_events.append(crash_q.get_nowait())
+        for _ in range(20):
+            while not crash_q.empty():
+                crash_events.append(crash_q.get_nowait())
+            if any(
+                ev.topic == "chat" and ev.data.get("type") == "chat_error" for ev in crash_events
+            ):
+                break
+            await asyncio.sleep(0.01)
     assert ctrl_crash.state == "idle"
     assert ctrl_crash.status()["lifecycle"] == "crashed"
     assert ch_crash.sent == []
@@ -1776,7 +1784,7 @@ async def test_chat_turn_timeout_surfaces_actionable_delegation_message(tmp_path
     hanging_script = tmp_path / "hanging_chat_rpc.py"
     hanging_script.write_text(
         """#!/usr/bin/env python3
-import json, sys, time
+import json, select, sys
 print(json.dumps({"type": "ready", "protocolVersion": 1}), flush=True)
 for line in sys.stdin:
     if not line.strip():
@@ -1784,14 +1792,16 @@ for line in sys.stdin:
     req = json.loads(line)
     if req.get("type") == "abort":
         print(json.dumps({"type": "aborted"}), flush=True)
+        print(json.dumps({"type": "agent_end"}), flush=True)
     elif req.get("type") == "prompt":
-        time.sleep(10)
+        # Stay silent until abort/EOF arrives on stdin instead of blocking stop() for 10s
+        select.select([sys.stdin], [], [], 10.0)
 """,
         encoding="utf-8",
     )
     hanging_script.chmod(0o755)
 
-    cfg = GatewayConfig(chat_turn_timeout_seconds=0.4)
+    cfg = GatewayConfig(chat_turn_timeout_seconds=0.2)
     spec = NamedSessionConfig(
         name="principal-chat",
         kind="chat",
@@ -1799,7 +1809,7 @@ for line in sys.stdin:
         start="on_demand",
         cwd=tmp_path,
         preamble="test preamble",
-        turn_timeout_seconds=0.4,
+        turn_timeout_seconds=0.2,
     )
     ctrl = PrincipalChatController(
         cfg,
