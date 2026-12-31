@@ -1,12 +1,12 @@
-# MyPAI User Guide (WebUI 50/50, Quake Dropdown & Signal Companion)
+# MyPAI User Guide (2D Spatial Console, Unified `mypai@mypai` & Zero-Wait Signal)
 
-Everything you need to run MyPAI day to day across **Whole-WebUI 50/50 (`:22085/ui`)**, the **`<30 ms` GNOME 51 Quake Dropdown (`Super+Shift+Y`)**, and the **Signal Companion** — unified onto one continuous conversation timeline with zero LLM calls on routine controls and kernel-enforced privacy isolation for personal LifeOS and PIM data.
+Everything you need to run MyPAI day to day across the **2D Spatial Console & Half/Full Svelte 5 WebUI (`:22085/ui`)**, the **`<30 ms` unified `mypai@mypai` GNOME Shell 51 extension & Quake Console (`Super+Shift+<`)**, and the **Zero-Wait Signal Companion** — unified onto one continuous conversation timeline with zero LLM calls on routine controls, decoupled `0`-LLM BioFeedback + Bodyscale, and kernel-enforced privacy isolation for personal LifeOS and PIM data.
 
 ```mermaid
 flowchart LR
-    WEB["Whole-WebUI 50/50 (:22085/ui)"]
-    QKE["GNOME 51 Quake Dropdown (Super+Shift+Y)"]
-    SIG["Signal Companion (Phone / Desktop)"]
+    WEB["2D Spatial Console (Half / Full :22085/ui)"]
+    QKE["GNOME 51 mypai@mypai (Super+Shift+<)"]
+    SIG["Zero-Wait Signal Companion"]
     GW["Principal Gateway (:22085)"]
     CHT["session:principal-chat"]
     BRD["Work Board & Dagu (25 DAGs)"]
@@ -20,40 +20,53 @@ flowchart LR
 
 ## 1. The Three Daily Surfaces
 
-Milestone 21 consolidated all Principal interaction into three zero-clutter surfaces sharing **one chronological conversation stream** (`webui`, `gnome-webview`, `signal`) and identical zero-LLM state transitions:
+All Principal interaction shares **one chronological conversation stream** (`webui`, `gnome-webview`, `signal`) and identical zero-LLM state transitions:
 
 | Surface | Best For | Access |
 | :--- | :--- | :--- |
-| **GNOME 51 Quake Dropdown** | Instant `<30 ms` keyboard-first chat, triage, screen capture, voice notes & top-bar LED awareness from any workspace | `Super+Shift+Y` (or left-click top-bar `MP` indicator) |
-| **Whole-WebUI 50/50** | Fullscreen/half-screen Unified Chat, Work Board Pipeline & Diff Inspector, PIM + Bio-Feedback, Sessions Live/Steer & 2-Year Weekly Rollups, Host & Presence | `http://127.0.0.1:22085/ui` (UI password cookie) |
-| **Signal Companion** | Mobile & away-from-desk triage (`/update`, `/approve`, `/askme`), 1-tap emoji reactions, deterministic `1,2,4` multi-select swipe-replies, Priority-0 `xxx` emergency stop & voice notes | Allowlisted `SIGNAL_OWNER_UUID` only |
+| **GNOME 51 `mypai@mypai` Quake Console** | Instant `<30 ms` keyboard-first right-docked `50%` Half-GUI / `100%` Full-GUI console, live top-bar `myinfo` + agent cluster & `Super+Shift+<` toggle from any workspace | `Super+Shift+<` (or click right-side `MP` cluster) |
+| **2D Spatial Console (`:22085/ui`)** | Fullscreen/half-screen 5-row grid (`Sessions ↑ Chat ↓ Board ↓ PIM+Bio ↓ Host`), zero-flat-input Work Board modals, searchable `/hotkeys` (`?`), Call-Tree & ROI telemetry, and `0`-LLM BioFeedback + Bodyscale | `http://127.0.0.1:22085/ui` (UI password cookie) |
+| **Zero-Wait Signal Companion** | Instant `0ms` `✓✓`+typing → `3s` `⏳` → edit-in-place `(edited)` replies, `/update`, `/approve`, `/askme`, `0`-LLM `/bio` polls & shorthand, 1-tap emoji reactions, `1,2,4` swipe-replies & Priority-0 `xxx` stop | Allowlisted `SIGNAL_OWNER_UUID` only |
 
 ---
 
-## 2. GNOME 51 Quake Dropdown & Top-Bar Indicator
+## 2. Unified `mypai@mypai` GNOME Shell 51 Extension & Quake Console
 
-`bin/mypai-dropdown` (`mypai-dropdown.service`) keeps a single borderless, square-corner GTK4 + ephemeral `WebKitGTK 6.0` window permanently preloaded on `http://127.0.0.1:22085/ui#/chat?surface=dropdown` across the full monitor width flush beneath the GNOME top bar:
+`desktop/gnome-extension/mypai@mypai/` unifies the Quake Console and top-bar telemetry into **one** native GNOME Shell 51 extension (replacing legacy SNI `tray.py` and `mypai-dropdown@mypai`):
 
-- **Zero disk cookie leakage:** Authenticates via host-only `token:desktop-bridge` → one-time `/v1/ui/tickets` → in-memory ephemeral `HttpOnly` cookie (`WebKit.NetworkSession.new_ephemeral()`). External links open via `xdg-open`; microphone capture is granted strictly for loopback `http://127.0.0.1:22085`.
-- **GNOME Shell 51 Companion Extension (`mypai-dropdown@mypai`):** Renders the native top-bar **`MP`** indicator with a colored live **LED dot** and non-PII numeric badge(s) driven over `org.mypai.DesktopBridge` (zero message text or titles cross into GNOME Shell JS):
+- **Left-aligned `myinfo` hardware telemetry strip (`show-myinfo: true`, `myinfo-position: 'left'`):** Displays CPU/GPU temps, **reclaimable-free RAM** (`MemAvailable + ZFS ARC reclaimable`), iGPU/dGPU remaining GiB colored by **inverse remaining-%** (`>30%` calm teal/neutral, `15–30%` amber, `<=10%` rose), optional monochrome Net/Disk rates (`show-net-disk: true`), and configurable hideable GNOME Overview/Activities button (`hide-activities-button: true`). Kernel sysfs/proc polling auto-pauses cleanly on screen lock.
+- **Right-side MyPAI agent status cluster (`mypai-position: 'right'`):** Renders **`MP LED · live tok/s · active agents · AP/AK` badges** driven over `org.mypai.DesktopBridge` — strictly zero-PII (zero message text or titles enter GNOME Shell JS):
 
   - **LED priority:** **Indigo** (Voice / Recording) > **Rose** (Urgent / High-Risk / Stalled) > **Amber** (Pending Action / DND) > **Emerald** (Working / Streaming) > **Dim Neutral** (Idle).
-  - **Left-click** (or **`Super+Shift+Y`**) toggles the Quake dropdown on the active monitor.
-  - **Right-click** opens a compact menu for 4-mode routing (`Auto | Desktop | Mobile | DND`), Dictate / Voice Note, Screen Capture, Capture UI Wish (`FB-`), and Open Full Browser.
+  - **Left-click** (or **`Super+Shift+<`**) toggles the Quake Console on the active monitor; **`Super+Shift+Y`** toggles Half (`50%`) ↔ Full (`100%`) geometry.
+  - **Native `Main.messageTray` call detector:** Checks only `gsconnect` app/source ID + `muteCall` boolean action to suppress alerts during incoming calls (`ReportPhoneCallState`).
+- **Zero disk cookie leakage (`mypai-dropdown.service`):** Authenticates via host-only `token:desktop-bridge` → single-use `/v1/ui/tickets` → ephemeral `HttpOnly` cookie (`WebKit.NetworkSession.new_ephemeral()`). External links open via `xdg-open`; microphone capture is granted strictly for loopback `http://127.0.0.1:22085`.
 
-![GNOME 51 Quake Dropdown — Dark](images/phase21/05-gnome-quake-dropdown-dark.png)
+![Milestone 22 — 2D Spatial Console Full-GUI & Unified mypai@mypai Top Bar (Dark)](images/phase22/01-m22-console-2d-full-gnome-dark.png)
 
-![GNOME 51 Quake Dropdown — Light](images/phase21/06-gnome-quake-dropdown-light.png)
+![Milestone 22 — 2D Spatial Console Full-GUI & Unified mypai@mypai Top Bar (Light)](images/phase22/01-m22-console-2d-full-gnome-light.png)
+
+![Milestone 22 — Half-GUI Console, Zero-Flat-Input Modals & Searchable /hotkeys (Dark)](images/phase22/02-m22-console-half-modals-hotkeys-dark.png)
+
+![Milestone 22 — Half-GUI Console, Zero-Flat-Input Modals & Searchable /hotkeys (Light)](images/phase22/02-m22-console-half-modals-hotkeys-light.png)
 
 ---
 
-## 3. Whole-WebUI 50/50 (`http://127.0.0.1:22085/ui`)
+## 3. 2D Spatial Console & Keyboard-First WebUI (`http://127.0.0.1:22085/ui`)
 
-Sign in with your KeePassXC entry (`mypai@gateway-ui.localhost`). Every screen shares one uniform **zero-top-chrome `100dvh` 50/50 shell** anchored by a single `~28–30 px` **Fused Bottom Dock** (`MP · Chat | Board | PIM | Sess` · center live status pill · right `AP/AK/IN`, `Auto·Desk ▾`, `Host ●`).
+Sign in with your KeePassXC entry (`mypai@gateway-ui.localhost`). Every screen sits on **5 vertically stacked 2D spatial rows** with GPU-composited `translate3d` slides and **zero top chrome** (anchored by the compact `BottomDock`):
 
-- **Consistent vertical ergonomics:** **Upper half = passive streams & history**, **Lower half = active controls** anchored directly above the bottom dock.
-- **Responsive adaptation:** Wide viewports (`>= 1180 px` and `aspect >= 1.15`) display side-by-side 50/50 panes; half-screen windows swap cleanly with **`Alt+S`**; deep right-pane inspectors expand to **`⤢ Fullscreen`** with **`Alt+F`** (`Esc` steps back).
-- **Zero-value & zero-plumbing hygiene:** Zero counts (`0 unread`, `0 errors`, `rev 0`), healthy contact totals, and internal filenames/endpoints stay hidden until actionable.
+- **Row order:** **`1 · Sessions`** ↑ **`2 · Chat` (home)** ↓ **`3 · Board`** ↓ **`4 · PIM+Bio`** ↓ **`5 · Host`** *(inline row, no floating drawer)*.
+- **Half (`50%`) ↔ Full (`100%`) mode toggle (`Alt+Shift+F` or `f`):** Right-docked `50%` monitor width shows 1 half-page (drilling deeper flips right; `Esc` steps left); `100%` Full-GUI shows 2 adjacent half-pages side-by-side.
+- **Focus Halo (`Alt+Shift+H`):** Configurable high-contrast ring following keyboard selection (`↑`/`↓`, `w`/`s`, `j`/`k`).
+- **Searchable `/hotkeys` modal (`?` or `/hotkeys`):** Always available from any slide/view, auto-focused to filter all 7 global desktop hotkeys and all in-app chords/descriptions (`Esc` closes cleanly).
+- **Zero stray flat inputs:** Search focuses only on `/` (or click). All Work Board note-bearing actions pop `BoardActionModal.svelte` (`Enter` confirms with optional note, `Esc` cancels): `Verify Still Applicable` (`v`/`Shift+V`), `Replan Fresh` vs. `Extend on Branch` (`r`), and `Merge Target ↔ Source` swap (`m`). Board card detail sub-tabs (`1..5`) stay remembered across cards.
+- **Recursive Call-Tree & Hook ROI (`#/sessions`):** Drill down any turn via `GET /ui/telemetry/tree/{call_id}`, inspect the Hook & Guard ROI strip (`GET /ui/telemetry/roi`), filter by `root_session_class` chips, and scan weekly anomaly pills alongside 2-year ISO-week rollups.
+- **Decoupled `0`-LLM BioFeedback & Bodyscale (`#/bio`):** Native 14-day inline SVG trend strip (`All | Mind | Body | Scale`), 1-keystroke `±3` Mind ramp (zero excluded), `0–5` Body/Pain selector + region chips, and Bodyscale quick-log (`kg`, `fat%`, `muscle%`) writing directly to `$LIFEOS_CWD/USER/STATE/body.jsonl`.
+
+![Milestone 22 — Decoupled 0-LLM BioFeedback & Bodyscale (Signal & WebUI Dark)](images/phase22/04-m22-biofeedback-signal-webui-dark.png)
+
+![Milestone 22 — Decoupled 0-LLM BioFeedback & Bodyscale (Signal & WebUI Light)](images/phase22/04-m22-biofeedback-signal-webui-light.png)
 
 ### 3.1 Unified Chat (`#/chat` — Default Landing Route)
 
@@ -172,12 +185,25 @@ Gateway indexes message references across all `principal_chat_turns` so reaction
 - **1-step Board revision (`0` LLM):** Swipe-reply directly on a Work Board review card with **`adjust: <note>`**, **`extend: <note>`**, or **`replan: <note>`** to skip the `👎` prompt and trigger `request-changes` immediately.
 - **Voice notes:** Send any Signal audio clip for free-text chat, swipe-reply discussion, or deny/revision feedback notes — Gateway transcribes locally with CPU `sherpa-onnx` (`:20090`) and never guesses structured multi-select option numbers from audio.
 
-### 4.4 `✓✓` Read Receipts, Priority-0 `xxx` Stop, Working State & Starters
+### 4.4 Zero-Wait Signal Choreography, `✓✓` Receipts, Priority-0 `xxx` Stop & Starters
 
-- **`✓✓` Read Receipts & Unread-Timeout Auto-Cancel:** Reading a message in Signal silently records `read_at`, auto-cancels pending unread-timeout escalations, closes redundant GNOME desktop banners, and publishes SSE `chat_read_receipt` to open WebUI / Quake tabs.
-- **Priority-0 `xxx` (or `/stop`) Instant Queue-Purge Stop:** Immediately aborts the active `session:principal-chat` turn, cancels coalescer/grace timers, purges queued steers and outbound `SignalChannel._queue` messages, and replies `"ok, stopped, cleared pending sends too, waiting for you."`
-- **Calm Working Indicator:** Uses Signal's native typing indicator for turns `< 5 s` and at most **one editable `⏳ Working…`** progress bubble for longer tool runs (zero message spam). Any new message mid-turn steers live (`👀`).
+- **Zero-Wait Response Timeline (`0ms` plain text; `1.5s` grace strictly for bare attachment-only drops):**
+
+  - **`0ms`:** Send `✓✓` read receipt + native typing indicator + start turn immediately (legacy `2.5s`/`8s` coalescer deleted).
+  - **`3.0s`:** Send **one minimal editable `⏳` bubble** (no `"Working…"` text).
+  - **`8.0s`** (extended reasoning without tool call): Edit in-place → **`⏳ Thinking…`**.
+  - **Tool execution:** Edit in-place → **`⏳ <tool>: <concise target>`** (throttled `>= 2.0s`).
+  - **Mid-turn steer:** Instant **`👀`** reaction on your steer message; keeps editing the **same** `⏳` bubble.
+  - **Completion:** Edit the final reply **in-place (`(edited)`)** directly onto the `⏳` bubble (`0 DELETED`; chunks only past `SIGNAL_EDIT_MAX_CHARS = 3500`).
+  - **Quiet Pending-Decisions Micro-Notice:** When unread `AP-`/`AK-`/Board gates exist after a reply finishes, sends ONE `noUrgent` 1-line notice (`📋 Waiting: ... — /update or /approve`), throttled on count-change or `15m`.
+- **`✓✓` Read Receipts, `editMessage`/`remoteDelete` & Unread-Timeout Auto-Cancel:** Reading a message in Signal silently records `read_at`, auto-cancels pending unread-timeout escalations, closes redundant GNOME desktop banners, and publishes SSE `chat_read_receipt`.
+- **Priority-0 `xxx` (or `/stop`) Instant Queue-Purge Stop:** Immediately aborts the active `session:principal-chat` turn, cancels grace timers, purges queued steers and outbound `SignalChannel._queue` messages, and replies `"ok, stopped, cleared pending sends too, waiting for you."`
+- **Decoupled `0`-LLM `/bio` & Bodyscale Voice Auto-Log:** Send `/bio` for 1-tap polls or shorthand (`/bio +2 b1 neck slept well`), or a voice note (`"weight 78.4 fat 14.2"`) logged directly to `USER/STATE/body.jsonl`.
 - **Proactive `ConversationStarter` (`2h` Continuity):** Rituals like `morning-brief` and `evening-review` call `POST /v1/chat/starters`, persisting a `STARTER` bubble in the shared stream and routing to whichever surface you used within the last `2 hours` (or `preferred_if_unsure` when away, respecting DND and silent hours).
+
+![Milestone 22 — Zero-Wait Signal Choreography, Steer & Edit-In-Place (Dark)](images/phase22/03-m22-signal-choreography-steer-dark.png)
+
+![Milestone 22 — Zero-Wait Signal Choreography, Steer & Edit-In-Place (Light)](images/phase22/03-m22-signal-choreography-steer-light.png)
 
 ### 4.5 Signal FigCraft Mockup Boards (All 4 Boards — Dark & Light)
 
@@ -216,7 +242,8 @@ All chat surfaces share one deterministic registry (`src/mypai/gateway/slash_com
 | `/help [cmd]` | — | Categorized command overview or single-command usage |
 | `/status` | `/update` | Live digest of open approvals, board gates, questions, unread notices & status |
 | `/wish <note>` | — | File a `FB-<uuidv7>` visual UI wish directly to the shared wish queue |
-| `/bio` | — | Trigger an on-demand `(Bio)-Feedback` check-in (`POST /v1/biofeedback/checkin`) |
+| `/hotkeys [filter]` | `/keys` | Open the searchable Hotkeys modal or filter shortcut reference |
+| `/bio [+2 b1 neck note \| weight 78.4 fat 14.2 muscle 61.5]` | — | `0`-LLM BioFeedback & Bodyscale logging (`body.jsonl`) or 1-tap Signal poll |
 | `/mode [auto\|desktop\|mobile\|dnd [dur]]` | `/dnd` | View or switch 4-mode presence routing (e.g. `/dnd 30m`) |
 | `/new` | — | Close active session cleanly and prepare a fresh `session:principal-chat` |
 | `/close` | — | Summarize (`tiny`) and return `session:principal-chat` to `standby` (`0 MiB`) |
@@ -227,7 +254,7 @@ All chat surfaces share one deterministic registry (`src/mypai/gateway/slash_com
 | `/ok [id] [note]` | `/approve` | 0-arg interactive `/approve` stepper, or direct approval by handle/`AP-` ID |
 | `/no <id> [note]` | `/deny` | Deny a pending request by short handle or `AP-` ID |
 | `/askme` | — | Interactive step-through of all waiting `AK-` questions |
-| `/board [list\|add\|promote\|ok\|ship\|changes\|merge\|park\|resume ...]` | — | Inspect or transition Work Board cards |
+| `/board [list\|add\|promote\|ok\|ship\|changes\|merge\|verify\|park\|resume ...]` | — | Inspect, verify applicability, or transition Work Board cards |
 | `/ps` | — | List live gateway sessions, `omp` mesh peers, and running Dagu workflows |
 | `/steer <target> <msg>` | — | Send live steer/follow-up into `session:<name>`, `pid:<N>`, or `self` (audit-logged) |
 | `/run [dag] [args]` | `/workflow`, `/workflows` | List Dagu workflows or trigger a run |
@@ -235,35 +262,36 @@ All chat surfaces share one deterministic registry (`src/mypai/gateway/slash_com
 
 ---
 
-## 6. Left-Hand German QWERTZ Keyboard Map & 3-Mode Voice
+## 6. Conflict-Free German ISO QWERTZ Keyboard Map & 3-Mode Voice
 
-Engineered around the left-hand German QWERTZ cluster (`a y s w x e d c` + `1 2 3 4` + `Ctrl+Alt+Space`) — zero right-hand `0`, zero `Q`, and zero browser conflicts.
+Engineered around the left-hand German ISO QWERTZ cluster (`< a y s w x e d c` + `1–5` + `Ctrl+Alt+Space`) — zero right-hand `0`, zero `Q`, and zero LibreWolf/browser/readline conflicts (`Alt+1..8`, `Alt+D`, `Alt+←/→`, `Alt+F`).
 
-### 6.1 Global Desktop Shortcuts (`mypai-desktop-bridge` + `mypai-hotkey-setup --install`)
+### 6.1 7 Locked Global Desktop Hotkeys (native `mypai@mypai` & `shortcuts.py`)
+
+Legacy browser-opening globals (`Super+Shift+{W,D,X}`) are retired cleanly:
 
 | Shortcut | Action |
 | :--- | :--- |
-| **`Super + Shift + Y`** | Toggle **GNOME 51 Quake Unified Chat Dropdown** (same as top-bar `MP` click) |
-| **`Super + Shift + A`** | Open Quake Dropdown focused on **Approvals & Actionable Inbox** |
-| **`Super + Shift + D`** | Open/focus full-browser **Unified Chat** (`#/chat`) |
-| **`Super + Shift + W`** | Open **Work Board** (`#/board`) |
+| **`Super + Shift + <`** | **Central MyPAI Key:** Toggle `<30 ms` Quake Console (last state; bound as `<Super>greater` / `<Super><Shift>less`) |
+| **`Super + Shift + A`** | Open Quake Console focused on **Attention Inbox** |
+| **`Super + Shift + Y`** | Toggle **Half (`50%`) ↔ Full (`100%`)** Quake Console geometry |
 | **`Super + Shift + S`** | Interactive GNOME portal **Screen Capture** (`mypai-capture` → attaches `AT-*`) |
-| **`Super + Shift + X`** | Open **Sessions & Telemetry** (`#/sessions`) |
 | **`Ctrl + Alt + Space`** | **Voice Mode 1 — Dictate, Clean & Paste** (MPRIS pause + PipeWire mute → `sherpa-onnx` STT → `tiny` cleanup → Wayland `Ctrl+V` paste + unconditional restore) |
-| **`Super + Shift + E`** | **Voice Mode 2 — Inbound Voice Note** (`VoiceNoteRouter` → `board \| wish \| note \| chat`; auto-pops Quake Dropdown if routed to `chat`) |
-| **`Super + Shift + C`** | **Voice Mode 3 — Live Voice Chat / Audio Dock** (opens Quake Dropdown with inline `ChatAudioDock` active over `WS /ui/voice/realtime`) |
+| **`Super + Shift + E`** | **Voice Mode 2 — Quick Voice Note** (`VoiceNoteRouter` → `bodyscale \| board \| wish \| note \| chat`; auto-pops Quake on `chat`) |
+| **`Super + Shift + C`** | **Voice Mode 3 — Live Voice / Audio Dock** (opens Quake Console with inline `ChatAudioDock` over `WS /ui/voice/realtime`) |
 
-### 6.2 In-App WebUI & Quake Shortcuts
+### 6.2 Conflict-Free In-App Console & WebUI Shortcuts
 
 | Scope | Shortcut | Behavior |
 | :--- | :--- | :--- |
-| **Primary Views** | `Alt+Shift+1` / `2` / `3` / `4` | Switch between **Chat** / **Work Board** / **PIM+Bio** / **Sessions** |
-| **Global Shell** | `Alt+R` / `Alt+F` / `Alt+S` | Toggle **Host & Presence** / Toggle **`⤢ Fullscreen` Inspector** / Swap **Half-Screen** panes (rotates Chat lower dual-slot) |
-| **Chat Focus** | `Alt+Y` / `Alt+W` / `Alt+A` / `Alt+E` | Focus Composer / Toggle Right 50% pane / Toggle `Tools\|Thinking` / Toggle inline **Audio Dock** |
-| **Chat Quick Actions** | `Alt+C` / `Alt+D` / `Alt+X` | Screen Capture / Discuss selected item / **Abort** active turn |
-| **Context Tabs** | `Alt+1`–`Alt+5` | Jump between active view tabs (Chat `Inbox/Questions/Notices/Decisions`, Board `1..5`, Sessions `Telemetry/Weekly/Live`, Host `1..5`) |
-| **Card Actions** | `w`/`s` (or `↑`/`↓`), `1`–`4`, `a`/`x`/`e`/`d`/`c` | Navigate items; pick options; Approve (`2-step` on `HIGH-RISK`), Deny/Dismiss, Open Overlay, Discuss, Mark Read |
-| **Layered `Esc`** | `Esc` | Close Overlay/Host → Dismiss `/` shelf → Exit `⤢ Fullscreen` → Focus Composer → Retract Quake Dropdown (when input empty) |
+| **2D Spatial Grid** | `Alt+Shift+W/S` *(or `Alt+Shift+↑/↓`)* | Slide vertically across `Sessions ↑ Chat (home) ↓ Board ↓ PIM+Bio ↓ Host` |
+| **Horizontal Depth** | `Alt+Shift+A/D` *(or `Alt+Shift+←/→`)* | Slide horizontal depth (`Main → Detail → Fullscreen`) or focus |
+| **Direct Row Jump** | `Alt+Shift+1..5` | `1` Sessions · `2` Chat · `3` Board · `4` PIM+Bio · `5` Host |
+| **Viewport & Halo** | `Alt+Shift+F` *(or `f`)* / `Alt+Shift+H` | Toggle Half (`50%`) ↔ Full (`100%`) / Toggle **Focus Halo** ON/OFF |
+| **Focus & Discovery** | `Tab` / `/` / `?` *(or `/hotkeys`)* / `i` | Left↔Right pane focus / Search / **Searchable Hotkeys modal** / Focus Chat composer |
+| **Halo & Sub-Tabs** | `↑`/`↓`, `w`/`s`, `j`/`k`, `1..5` | Move Focus Halo; jump remembered Board sub-tabs or pick Ask option |
+| **Card Actions** | **`a`** / `x` / `e` / `d` / `v` (`Shift+V`) / `m` / `p` / `r` | Unified **Approve/Promote/Ship** / Deny / Edit / Discuss / **Verify (All)** / **Merge** / Park·Resume / **Replan** |
+| **Layered `Esc`** | `Esc` | Close open modal → Clear search / close `/hotkeys` → Step horizontal depth back ← |
 
 ---
 
@@ -273,7 +301,7 @@ Engineered around the left-hand German QWERTZ cluster (`a y s w x e d c` + `1 2 
 - **Morning Brief (`08:30`) & Evening Review (`21:30`):** Deterministic DAGs assemble `local-pim recap --no-refresh`, Mind/Body state, OpenLoops, and Work Board summaries, then deliver via `POST /v1/chat/starters` (`2h` surface continuity).
 - **Quick troubleshooting:**
 
-  - **Quake Dropdown does not toggle on `Super+Shift+Y`:** Verify `systemctl --user is-active mypai-dropdown.service` and `gnome-extensions info mypai-dropdown@mypai` (`STATE: ACTIVE`).
+  - **Quake Console does not toggle on `Super+Shift+<`:** Verify `systemctl --user is-active mypai-dropdown.service` and `gnome-extensions info mypai@mypai` (`STATE: ACTIVE`).
   - **Missing PIM entries:** Run `local-pim doctor --json` inside `local-lifeos` (or via `session:lifeos-ops`) to check credentials and snapshot freshness.
   - **No inline Steer bar in `#/sessions` Live View:** Only server-verified steerable targets (`session:principal-chat`, `session:lifeos-ops`, live `omp` `pid:*`) expose inline Steer; `dagu:*`, `agy:*`, and `pulse` intentionally display `READ-ONLY`.
   - **Backlog `↑`/`↓` arrows disabled in `#/board`:** Clear search/scope filters and return sort to Priority/Rank.

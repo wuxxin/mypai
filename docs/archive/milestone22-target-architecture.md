@@ -64,7 +64,7 @@ Curated status summaries refreshed in `submodules/aur-packages/research/*-status
 
 ### Seam 1 — Zero-Polling Contract, Exception Register & Inline Lifecycle Cleanup
 
-- **Zero Unmarked Polling Rule:** No new steady-state `while True` / `asyncio.sleep` / `setInterval` polling loop may be introduced without an entry in the canonical **Polling Exception Register** in [Naming & Contracts SSOT](naming-and-contracts.md).
+- **Zero Unmarked Polling Rule:** No new steady-state `while True` / `asyncio.sleep` / `setInterval` polling loop may be introduced without an entry in the canonical **Polling Exception Register** in [Naming & Contracts SSOT](../naming-and-contracts.md).
 - **14 Eliminated Polling Loops (Event-Driven Replacements in M22):**
   - `desktop/bridge.py`: D-Bus `NameOwnerChanged` (`org.mpris.MediaPlayer2`) + `PropertiesChanged` (`org.mpris.MediaPlayer2.Player`) replacing the `15s` MPRIS poll *(already landed in Wave 0 quick-fix)*; pre-bind UDS socket (`chmod 0o600` before `uvicorn`) eliminating the `0.1s` chmod loop.
   - `gateway/hitl_bridge.py` (`10s`) & `gateway/board_dispatcher.py` (`10s`): Dagu `handler_on.{success,failure,exit}` & pre-gate callbacks (`POST /internal/workflows/hitl/wake`, `POST /internal/board/wake`) + per-run `loop.call_at` stage-timeout `TimerHandle`s.
@@ -198,7 +198,7 @@ Curated status summaries refreshed in `submodules/aur-packages/research/*-status
    - Speed up the CI/local gate in `Makefile`: enable parallel `pytest -n auto` (`115.6s` → `46.1s` out of the box, `<15s` target after fixing slow tests), disable unused system-site-packages pytest plugins on startup, and skip redundant `buildenv` reinstalls inside `make docs` when `.venv/bin/mkdocs` already exists (`~17s` → `~4.4s`).
 3. **Tier 2 Read-Only `security-arch-auditor` Gate:** Audits isolated `session:agy-ops` sandbox (zero private mounts), zero-PII `mypai@mypai` GNOME extension & notification call check, Auto-Decision `high`-risk floor, Zero-Polling Exception Register compliance, clean naming & file placement, and full legacy deletion.
 4. Live upgrade via Principal Gateway `POST /v1/system/upgrade` (`target="all"`), live field verification of `Super+Shift+<`, `myinfo` toggle, 2D Console, Signal `⏳` choreography, and cumulative **`Milestones 0 → 22`** regression gate.
-5. Deep Documentation Update & Restructure Run consuming & deleting `docs/milestone22-changes.md`, archiving this spec to `docs/archive/`, updating [History](history.md) & [Backlog & TODO](todo.md), and verifying remote GitHub Actions CI green.
+5. Deep Documentation Update & Restructure Run consuming & deleting `docs/milestone22-changes.md`, archiving this spec to `docs/archive/`, updating [History](../history.md) & [Backlog & TODO](../todo.md), and verifying remote GitHub Actions CI green.
 
 ---
 
@@ -222,6 +222,6 @@ Every item below MUST be deleted cleanly inside its replacing track (zero backwa
 
 - `make all && make docs` passes with `0` errors and `0` MkDocs warnings.
 - Tier 2 `security-arch-auditor` returns `PASS` with `0` open `P0`/`P1` findings.
-- Zero unmarked polling loops remain; every remaining timer is listed in [Naming & Contracts SSOT](naming-and-contracts.md).
+- Zero unmarked polling loops remain; every remaining timer is listed in [Naming & Contracts SSOT](../naming-and-contracts.md).
 - Work Board `DELETE`, `merge`, `ship`, `scope-change`, and `Replan Fresh` leave **zero** orphaned worktrees, branches, or `<work_root>/<card_id>/` directories.
 - Live verification confirms `Super+Shift+<` toggles `<30 ms` right-docked Half-GUI Console, `Alt+Shift+F` toggles Full-GUI, `mypai@mypai` displays reclaimable-free RAM + inverse-colored iGPU/dGPU GiB + live tok/s, Signal replies execute at `0ms` with minimal `⏳` at `3s` → edit-in-place `(edited)` answer + quiet pending-decisions notice, and `/bio` logs to `body.jsonl` with `0` LLM calls.

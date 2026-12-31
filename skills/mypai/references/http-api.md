@@ -1,4 +1,4 @@
-# MyPAI Raw HTTP API Reference (Milestone 21)
+# MyPAI Raw HTTP API Reference (Milestone 22)
 
 On-demand reference for raw `curl` calls and endpoint inventories behind the unified role-gated `mypai` MCP server (`bin/mypai-mcp`, 35 tools) in [../SKILL.md](../SKILL.md). Prefer native `mypai` MCP tools whenever available.
 
@@ -95,7 +95,7 @@ curl -sf -X POST http://127.0.0.1:22085/v1/presence/routing \
 - `GET/POST /v1/asks`, `GET/DELETE /v1/asks/{ask_id}`, `POST /v1/asks/{ask_id}/answer` (`token:desktop-bridge`).
 - `POST /v1/reactions`, `POST /v1/attachments`, `GET /v1/attachments/{attachment_id}`, `POST /v1/voice-notes`.
 - `GET /v1/pim/summary` — non-PII counts/status only (`configured`, `stale`, `today_event_count`, `unread_count`, `in_meeting`, `next_event_in_minutes`). Full Agenda/Inbox is cookie-only `GET /ui/pim`.
-- `GET /v1/biofeedback/summary` — non-PII `(Bio)-Feedback` status; `POST /v1/biofeedback/checkin` — trigger an on-demand `(Bio)-Feedback` `AK-` A2UI check-in card.
+- `GET /v1/biofeedback/summary` — non-PII `(Bio)-Feedback` status; `POST /v1/biofeedback/checkin` — trigger an on-demand `(Bio)-Feedback` `AK-` A2UI check-in card; `POST /v1/biofeedback/log` — `0`-LLM log to `body.jsonl` returning **strictly non-PII `summary`** (full `snapshot` is cookie-only on `POST /ui/biofeedback/log`).
 - `POST /v1/desktop/dismissed`, `POST /v1/ui/tickets` — `token:desktop-bridge` host endpoints (used by `mypai-desktop-bridge` and `mypai-dropdown`).
 
 ### Work Board (`/v1/board/*` & `/internal/board/*`)
@@ -104,7 +104,7 @@ curl -sf -X POST http://127.0.0.1:22085/v1/presence/routing \
 - `GET/PATCH/DELETE /v1/board/cards/{card_id}`.
 - Lifecycle actions (`POST`): `promote`, `approve-plan`, `ship`, `request-changes`, `replan`, `park`, `resume`, `privacy-scope`, `merge`.
 - Read artifacts & telemetry (`GET`): `plan`, `artifacts`, `artifacts/{name:path}`, `run`, `evidence`, `evidence/{pack_id}`, `evidence/{pack_id}/diff.html`, `events`.
-- Stage callbacks (internal): `POST /internal/board/cards/{card_id}/authorize-stage`, `POST /internal/board/cards/{card_id}/stage-complete`.
+- Stage callbacks & zero-polling wakes (internal): `POST /internal/board/cards/{card_id}/authorize-stage`, `POST /internal/board/cards/{card_id}/stage-complete`, `POST /internal/board/wake`, `POST /internal/workflows/hitl/wake`.
 
 #### Work Board Quick Reference
 
@@ -158,18 +158,19 @@ curl -sf -X POST http://127.0.0.1:22085/v1/board/cards \
 
 ### Turn Telemetry, Sessions, Unified Chat & Cookie-Only WebUI / Proxies
 
-- `GET /v1/telemetry/turns[?limit=50&source=...&parent_call_id=...&since=ISO8601]` — query durable `principal_turn_telemetry` (`CL-<uuidv7>`).
+- `GET /v1/telemetry/turns[?limit=50&source=...&parent_call_id=...&root_session_class=...&since=ISO8601]` — query durable `principal_turn_telemetry` (`CL-<uuidv7>`).
+- `GET /v1/telemetry/tree/{call_id}` & `GET /v1/telemetry/roi` — recursive Call-Tree (`WITH RECURSIVE` + router join) and Hook & Guard ROI (`omp v19.9.1` `get_context_breakdown`).
 - `POST /v1/telemetry/turns` — upsert numeric counters and non-secret metadata (`call_id`, `parent_call_id`, `caller_type`, `session_id`, `title`, `harness_call`, `session_size_bytes`, `input_tokens`, `cached_input_tokens`, `output_tokens`, `duration_ms`, `resolved_model`, `cost_usd`, `status`). NEVER send raw prompts or private text.
 - `GET /v1/sessions`, `GET /v1/sessions/{name}`, `POST /v1/sessions/{name}/{start,stop,send,abort}`, `GET /v1/sessions/{name}/turns`, `GET /v1/sessions/{name}/turns/{turn_id}` — named sessions (`principal-chat`, `lifeos-ops`, `agy-ops`; formal `SessionLifecycleState` + `SessionStallWatchdog`; `send` returns `202 Accepted` on timeout without aborting; `start`/`stop`/`abort` require `token:admin` or `token:coordinator`):
   - `POST /v1/sessions/{name}/send` (`SessionSendRequest`): **required** non-empty `message`, `mode` (`prompt | steer | follow_up`, default `prompt`), `wait_reply` (`bool`, default `true`), `timeout_seconds` (`int` `5..1800`, default `120`), optional `sender` (`<= 160` chars; also read from `X-MyPAI-Peer-Sender`).
   - **422 / 403 gotchas:** timeout field is `timeout_seconds` (`5..1800`) on `/v1/sessions/{name}/send` vs. `timeout_s` (default `60`) on `POST /v1/peers/send` (and MCP `send_peer`). Any `sender` (body or `X-MyPAI-Peer-Sender`) with reserved prefix `principal:` is rejected with HTTP `403` unless authenticated with `token:desktop-bridge` (`principal_verified=True`).
 - `GET/POST /v1/chat/turns`, `POST /v1/chat/starters` (`ConversationStarter` with `2h` inactivity continuity, `preferred_if_unsure`, DND/silent-hours respect), `GET /v1/chat/stream`, `GET /v1/chat/commands` — Principal Chat turns (canonical `source_channel`: `webui | gnome-webview | signal`, `kind`: `chat|slash_command|starter|action_resolution|inform_ack|media_inbound`), proactive starters, stream, and slash command catalog.
 - **Cookie-only WebUI routes & single-origin proxies** (Bearer returns `401`/`403`):
-  - `GET /ui/telemetry/summary`, `GET /ui/telemetry/turns/{call_id}/requests` — KPI pricing and drill-down into linked `local-router` HTTP sub-calls.
-  - `GET /ui/telemetry/weekly?weeks=1..104` — 2-year ISO-week (`Mo–So`, `Europe/Berlin`) Gateway + fail-soft `local-router` rollup series for `#/sessions`.
+  - `GET /ui/telemetry/summary`, `GET /ui/telemetry/turns/{call_id}/requests`, `GET /ui/telemetry/tree/{call_id}`, `GET /ui/telemetry/roi` — KPI pricing, linked `local-router` HTTP sub-calls, recursive Call-Tree, and Hook/Guard ROI.
+  - `GET /ui/telemetry/weekly?weeks=1..104` — 2-year ISO-week (`Mo–So`, `Europe/Berlin`) Gateway + fail-soft `local-router` rollup series for `#/sessions` (incl. `anomalies` & `by_root_session_class`).
   - `GET /ui/sessions/live/dagu/{dag_name}/{run_id}` — live Dagu run status and step stdout/stderr tail (zero stop/retry/approve controls).
   - `GET /ui/sessions/live/rpc/{session_name}` — bounded `redact_trace_preview()`-scrubbed live RPC thinking/tool trace (paired with SSE topic `"session_live"`; zero input/abort/send controls).
-  - `POST /ui/sessions/steer`, `POST /ui/sessions/abort`, `POST /ui/host/media`, `GET/POST /ui/chat/settings` (`friction_capture_enabled`), `POST /ui/biofeedback/checkin`, `POST /ui/voice-notes`, `POST /ui/board/reorder` — CSRF-protected WebUI mutations.
+  - `POST /ui/sessions/steer`, `POST /ui/sessions/abort`, `POST /ui/host/media`, `GET/POST /ui/chat/settings` (`friction_capture_enabled`), `POST /ui/biofeedback/{checkin,log}` (`log` returns full `snapshot`), `POST /ui/voice-notes`, `POST /ui/board/{reorder,verify-all}`, `POST /ui/board/cards/{card_id}/{verify-applicable,replan,merge}` — CSRF-protected WebUI mutations.
   - `GET /ui/overview`, `GET /ui/attention`, `GET /ui/pim`, `GET /ui/biofeedback`, `GET /ui/events` (SSE), `WS /ui/voice/realtime`.
   - `/pulse/*` (HTTP + WS + SSE reverse proxy to `:31337` with server-side `X-Pulse-Token`, forced `Host: 127.0.0.1:31337`, stripped forwarding headers, `120s` idle timeout) and `/dagu/*` (Principal-only Dagu backhatch).
 

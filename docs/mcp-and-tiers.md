@@ -63,10 +63,10 @@ flowchart LR
 
 | Tier | Entrypoints | Isolation & Telemetry Contract |
 | :--- | :--- | :--- |
-| **Interactive TUI / GUI** | `omp`, `lifeos`, `agy`, `antigravity` | Full `mypai` MCP (`token:admin`). `omp-call --local --lifeos` rejects `--cloud --lifeos`. Interactive `agy` fires unified `bin/agy-hook` on `SessionStart` / `PreInvocation` / `Stop` (numeric `PLANNER_RESPONSE` counters only). |
+| **Interactive TUI / GUI** | `omp`, `lifeos`, `agy`, `antigravity` | Full `mypai` MCP (`token:admin`). `omp-call --local --lifeos` rejects `--cloud --lifeos`. Interactive `agy` fires unified `bin/agy-hook` on `SessionStart` / `PreInvocation` / `Stop` (session root `CL-<cid>` + per-turn child spans `CL-<cid>-t<N>`, numeric `PLANNER_RESPONSE` counters only). |
 | **Tier A — Stateless CLIs & Adapters** | `llm-call`, `local-media`, `codex-shim` | `llm-call` enforces `--local \| --cloud`, canonical `--json-schema`, and explicit role-aware `max_tokens`. `local-media` wraps local STT/TTS/embed/image/`xberg`. `codex-shim` routes `Review.ts` weekly/monthly runs onto isolated fail-local `omp -p`. *(LifeOS `Inference.ts` now calls `local-router :21080/v1/chat/completions` directly — no legacy CLI shim.)* |
 | **Tier B — Ephemeral / Workflow Runners** | `omp-call --ephemeral/--workflow`, `agy-call --ephemeral/--workflow`, `board-stage`, `lifeos-signal-harvest` | Aligned flags across `omp-call` and `agy-call` (`--ephemeral`, `--workflow`, `--probe`/`--probe-timeout`, `-m`/`--model`, `--json-schema`, `--quiet`, `--max-tokens`), `memory: off`, `HISTFILE=/dev/null`, `OMP_EPHEMERAL=1` / `AGY_EPHEMERAL=1`, `--only-mcp=mypai` capped to `token:limited` (9 tools). `agy-call` backfills resolved model/tokens from `stream-json` + `transcript.jsonl`. |
-| **Tier C — Steerable Named Sessions** | `session:principal-chat` (`coordinator`), `session:lifeos-ops` (`peer`, caller-switch & `>32k` auto-reset) | Managed via `rpc_session_base.py` over `OmpRpcProcess` (`daemon.sock`), tracked `TN-` turns, Two-Stage Stall Watchdog, and `MYPAI_PARENT_CALL_ID` propagation. *(`session:agy-ops` stays disabled in `config/gateway.yml` until hosted in an isolated non-private sandbox.)* |
+| **Tier C — Steerable Named Sessions** | `session:principal-chat` (`coordinator`), `session:lifeos-ops` (`peer`, caller-switch & `>32k` auto-reset), `session:agy-ops` (`peer`, isolated non-private `mypai-agy-ops.service`, `0600` UDS) | `principal-chat` and `lifeos-ops` run via `rpc_session_base.py` over `OmpRpcProcess` (`daemon.sock`), tracked `TN-` turns, Two-Stage Stall Watchdog, and `MYPAI_PARENT_CALL_ID` propagation; `agy-ops` connects over `RemoteSocketSession` (`sessions[].socket_path`, zero `mounts.private`). |
 
 ---
 
@@ -74,7 +74,7 @@ flowchart LR
 
 - **Uniform flags & `CL-<uuidv7>`:** All wrappers accept `--source` and `--parent-call-id`, emit non-blocking `POST /v1/telemetry/turns` (`start`/`finish`, `<= 1 s` timeout, fail-open), and export `MYPAI_CALL_ID` / `MYPAI_PARENT_CALL_ID` to children.
 - **Explicit `caller_type` resolution:** `resolve_caller_type()` resolves deterministically to `hook` (`LIFEOS_HOOK_NAME`), `workflow` (`DAG_RUN_ID`), `interactive-terminal` (TTY), else `headless-harness`, scrubbing stale inherited `MYPAI_CALLER_TYPE=interactive-gui`.
-- **Repeatable cost & latency profiler:** `tools/benchmarks/bench_pipeline_cost.py` (`--dry-run`, `--mock-fixture`, `--json-out`, `--markdown-out`) profiles wall-clock latency, tokens, cache-hit %, and hook/subcall overhead across harnesses, named sessions, and Dagu stages.
+- **Repeatable cost, latency & ROI profiler:** `tools/benchmarks/bench_pipeline_cost.py` (`--dry-run`, `--mock-fixture`, `--json-out`, `--markdown-out`) profiles wall-clock latency, tokens, cache-hit %, and **`hook_roi`** (Hook & Guard Cost-vs-Catch) overhead across harnesses, named sessions, and Dagu stages.
 - **Full `:21080` `X-Client-Id` + `X-MyPAI-Call-Id` attribution:**
 
 | Client ID | Callers |

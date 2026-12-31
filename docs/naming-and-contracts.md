@@ -1,8 +1,8 @@
 # Naming & Contracts SSOT
 
-> **Status:** Authoritative post-Milestone-21 contract table matching merged implementation (`main`). Every subsystem doc links back here as the single source of truth.
+> **Status:** Authoritative post-Milestone-22 contract table matching merged implementation (`main`). Every subsystem doc links back here as the single source of truth.
 
-This document defines the canonical MyPAI systemd units, binaries, single role-gated `mypai` MCP surface, 6 role-bound tokens, HTTP `/v1` ↔ `/ui` routes, 19 unified slash commands, Dagu `v2.32.1` HITL endpoints & 25 DAGs, entity ID prefixes, logical model-class aliases, environment variables, prompt SSOT paths, pricing SSOT, and unified `DecisionEngine` schemas.
+This document defines the canonical MyPAI systemd units, binaries, **Polling Exception Register**, single role-gated `mypai` MCP surface, 6 role-bound tokens, HTTP `/v1` ↔ `/ui` routes, **20 unified slash commands**, **German ISO QWERTZ keymap (7 global + conflict-free in-app)**, Dagu `v2.32.1` HITL endpoints & 25 DAGs, entity ID prefixes, logical model-class aliases, environment variables, prompt SSOT paths, pricing SSOT, and unified `DecisionEngine` schemas.
 
 ---
 
@@ -10,26 +10,38 @@ This document defines the canonical MyPAI systemd units, binaries, single role-g
 
 | Service Unit | Binary (`bin/*`) | Purpose |
 | :--- | :--- | :--- |
-| `mypai-gateway.service` | `bin/mypai-gateway` | Unified Principal Gateway, `RoleBearerAuthMiddleware`, `GatewayMeshHub`, `/pulse/*` & `/dagu/*` proxies, Work Board engine, `DecisionEngine`, `HitlBridge`, `SessionStallWatchdog`, `slash_commands.py`, WebUI host |
-| `mypai-desktop-bridge.service` | `bin/mypai-desktop-bridge` | Host GNOME desktop notification, SNI symbolic tray (`tray.py`), XDG `GlobalShortcuts` (`shortcuts.py`), local dictation (`dictation.py`), voice notes (`voice_note.py`), MPRIS/audio, LED D-Bus state, privileged ephemeral worker broker (`system_ops.py`) & presence bridge |
-| `mypai-dropdown.service` | `bin/mypai-dropdown` | Persistent host GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Quake Dropdown (`org.mypai.Dropdown`, `token:desktop-bridge` → `/v1/ui/tickets`, loopback-only nav & mic) |
+| `mypai-gateway.service` | `bin/mypai-gateway` | Unified Principal Gateway, `RoleBearerAuthMiddleware`, `GatewayMeshHub`, `/pulse/*` & `/dagu/*` proxies, zero-polling wake routes & min-heap lifecycle, Auto-Decision Work Board, `DecisionEngine`, `HitlBridge`, `SessionStallWatchdog`, recursive Call-Tree & ROI telemetry, `slash_commands.py` (20 commands), `0`-LLM BioFeedback (`body.jsonl`), WebUI host |
+| `mypai-agy-ops.service` | `bin/mypai-agy-ops` | Isolated non-private cloud `session:agy-ops` daemon under `mypai-core.{slice,target}` (zero `mounts.private`, `dbus-secrets.sock`, `token:peer`, pre-bound `0600` UDS `agy-ops.sock`) |
+| `mypai-desktop-bridge.service` | `bin/mypai-desktop-bridge` | Host GNOME desktop notification, pre-bound `0600` UDS (`/v1/indicator`, `/v1/host-metrics`), `org.mypai.DesktopBridge` paired with unified `mypai@mypai` GNOME Shell 51 extension (replacing SNI `tray.py` & `mypai-dropdown@mypai`), XDG `GlobalShortcuts` (`shortcuts.py`, 7 locked hotkeys), local dictation (`dictation.py`), voice notes (`voice_note.py`), event-driven Tauon-priority MPRIS/audio, privileged ephemeral worker broker (`system_ops.py`) & presence bridge |
+| `mypai-dropdown.service` | `bin/mypai-dropdown` | Persistent host GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Half/Full Quake Console (`org.mypai.Dropdown`: `ToggleHalfFull`, `SetGeometryMode`, `FocusConsole`, `GeometryMode`, `--toggle-mode`, `--mode {half,full}`, `token:desktop-bridge` → `/v1/ui/tickets`, loopback-only nav & mic) |
 | `mypai-dbus-secrets-proxy.service` | `bin/mypai-dbus-secrets-proxy` | Filtered D-Bus secrets proxy (`org.freedesktop.Secret.*`) |
 | `mypai-dagu.service` | `dagu` | Durable workflow server (`v2.32.1`, held before `v3.0`) and `/dagu/mcp` backend |
 | `mypai-dagu-local.service` | `dagu` | Local-queue worker (`intake-local`, `exec-local`, `lifeos=true`) |
 | `mypai-dagu-cron.service` | `dagu` | Cron & serial-ship worker (`cron-local`, `ship-serial`, `lifeos=true`) |
 | `mypai-pulse.service` | `pulse` | LifeOS HTTP guard hooks (`/hooks/*`) and observability server (`:31337`, proxied at `:22085/pulse/*`) |
 | `mypai-signal-cli.service` | `signal-cli` | Signal JSON-RPC + SSE daemon (`:20888`, `libsignal-client 0.109.2`) |
-| `local-router.service` | `bin/local-router` | Loopback OpenAI-compatible router, SSOT `pricing.yml` consumer, 2-year weekly rollups & logical model resolver |
+| `local-router.service` | `bin/local-router` | Loopback OpenAI-compatible router, ASGI `http.disconnect`, systemd D-Bus watcher, dirty-flag debounced save (`30s`), SQLite retention (`request_events` 30d / `daily_aggregates` 90d), SSOT `pricing.yml` consumer, 2-year weekly rollups & logical model resolver |
 
 See [Sandbox & Host Topology](sandbox-and-topology.md) for layering, ports, and the [Installed-Files Single Source of Truth Map](sandbox-and-topology.md#installed-files-single-source-of-truth-map).
 
-### Consolidated Daily & Adapter CLIs (34 Binaries / 14 Python Launchers)
+### Consolidated Daily & Adapter CLIs (35 Binaries / 14 Python Launchers)
 
 - **Single MCP & Principal I/O (incl. Dagu callbacks via `--from-dagu --step NAME`):** `bin/mypai-mcp`, `bin/principal-inform`, `bin/principal-approval`, `bin/principal-ask`
-- **LLM, Media, PIM, Pricing & Board:** `bin/llm-call` (`--json-schema`, explicit role-aware `max_tokens`), `bin/omp-call` & `bin/agy-call` (aligned `--ephemeral`, `--workflow`, `--probe`/`--probe-timeout`, `-m`/`--model`, `--json-schema`, `--quiet`, `--max-tokens`), `bin/agy-hook` (`SessionStart` / `PreInvocation` / `Stop`), `bin/local-media`, `bin/local-pim` (`init-templates`, `doctor`, `status`, `sync [--skip-missing-secrets]`, `snapshot [--sync-error]`, `recap [--no-refresh]`, `mail`, `cal`, `contacts`), `python3 -m mypai.pricing check [--fetch] [--report-gateway]`, `bin/board-stage` (`_ensure_build_worktree()`, `--heartbeat-seconds`, `list-ideas`, `dedup-ideas`, `verify-audit` with `VERIFY_STOP_REASONS`), `bin/render-diff-html`, `bin/lifeos-signal-harvest`, `bin/lifeos-state-prune`
-- **Desktop, Sandbox & Inference Helpers:** `bin/sandbox-ctl` (`run --secret` transient privileged workers), `bin/mypai-dropdown`, `bin/mypai-capture`, `bin/mypai-feedback` (`FB-<uuidv7>` visual wish queue), `bin/mypai-hotkey-setup` (9-key left-hand German QWERTZ fallback), `bin/mypai-ui-open`, `bin/signal-ctl`, `bin/local-router`, `bin/strata-launcher`, `bin/strata-sleep-hook`, `bin/sherpa-stt-ctl`, `bin/kokoro-ctl`, `bin/local-download`
+- **LLM, Media, PIM, Pricing & Board:** `bin/llm-call` (`--json-schema`, explicit role-aware `max_tokens`), `bin/omp-call` & `bin/agy-call` (aligned `--ephemeral`, `--workflow`, `--probe`/`--probe-timeout`, `-m`/`--model`, `--json-schema`, `--quiet`, `--max-tokens`), `bin/agy-hook` (`SessionStart` / `PreInvocation` / `Stop`, session root `CL-<cid>` + per-turn child spans `CL-<cid>-t<N>`), `bin/local-media`, `bin/local-pim` (`init-templates`, `doctor`, `status`, `sync [--skip-missing-secrets]`, `snapshot [--sync-error]`, `recap [--no-refresh]`, `mail`, `cal`, `contacts`), `python3 -m mypai.pricing check [--fetch] [--report-gateway]`, `bin/board-stage` (`_ensure_build_worktree()`, `--heartbeat-seconds`, `list-ideas`, `dedup-ideas`, `verify-audit` with `VERIFY_STOP_REASONS`, `verify-all`, `wake`), `bin/render-diff-html`, `bin/lifeos-signal-harvest`, `bin/lifeos-state-prune`
+- **Desktop, Sandbox & Inference Helpers:** `bin/sandbox-ctl` (`run --secret` transient privileged workers), `bin/mypai-agy-ops`, `bin/mypai-dropdown`, `bin/mypai-capture`, `bin/mypai-feedback` (`FB-<uuidv7>` visual wish queue), `bin/mypai-hotkey-setup` (7 locked German ISO QWERTZ globals fallback), `bin/mypai-ui-open`, `bin/signal-ctl`, `bin/local-router`, `bin/strata-launcher`, `bin/strata-sleep-hook`, `bin/sherpa-stt-ctl`, `bin/kokoro-ctl`, `bin/local-download`
 - **Thin Interactive Wrappers & External Adapters:** `bin/omp`, `bin/lifeos`, `bin/agy`, `bin/codex-shim`
-- **Historical retirements:** Recorded in [History & Decisions](history.md) (all superseded Milestone 17–21 binaries deleted cleanly on cutover).
+- **Historical retirements:** Recorded in [History & Decisions](history.md) (all superseded Milestone 17–22 binaries/extensions deleted cleanly on cutover, incl. `src/mypai/desktop/tray.py` and `desktop/gnome-extension/mypai-dropdown@mypai/`).
+
+### Polling Exception Register (Zero-Polling Policy)
+
+No new steady-state `while True` / `asyncio.sleep` / `setInterval` polling loop may be introduced without matching one of these **4 documented, bounded exception classes**:
+
+| Class | Scope & Examples | Bound / Auto-Pause Rule |
+| :--- | :--- | :--- |
+| **1. Wall-clock rituals & retention crons** | `morning-brief`, `evening-review`, `weekly-review`, `monthly-review`, nightly `lifeos-{memory-consolidation,state-log-pruning,proposal-gc,security-hygiene,cost-aggregation}`, `assay-evals`, `pricing-check`, `board-dedup-triage`, hourly/nightly Gateway & `local-router` SQLite TTL retention | Scheduled strictly on calendar/cron boundaries via Dagu `cron-local`/`exec-local` or bounded DB TTL pruners |
+| **2. External protocols lacking push** | `pim-sync-local` (`30m`), Signal typing keepalive (`10s` strictly while turn active), SSE `: keepalive` (`25s`), WebUI `ClockStore` (`30s`, auto-paused when tab hidden), transient KeePassXC boot unlock wait (`120s` cap) | Bounded timeout, active-only, or hidden-tab auto-paused |
+| **3. Startup-only crash-safety nets** | Boot sweep of dead-PID `mypai-rpc-turns/*`, `.tts-tmp`/`*.tmp`, orphaned attachment files, `agy-hook/*.json > 24h`, orphaned chat summaries | Executes once at startup only; zero steady-state loop |
+| **4. Active-only kernel sysfs/proc metrics** | `myinfo` top-bar strip (`/proc/meminfo`, `/proc/spl/kstat/zfs/arcstats`, `/sys/class/drm/...`) and `HostPanel` metrics (`myinfo-refresh-seconds`, default `2s`) | Runs strictly while `show-myinfo` is enabled or `HostPanel` is open; auto-paused on screen lock |
 
 ---
 
@@ -46,8 +58,9 @@ Both `omp/agent/mcp.json` and `gemini/config/mcp_config.json` register exactly *
 
 Two non-MCP internal tokens complete the 6-token roster:
 
-- **`token:dagu-internal`:** Protects `/internal/board/*` Proof-of-Dispatch callbacks and `POST /internal/privileged/run`.
-- **`token:desktop-bridge`:** Sole Bearer token with `principal_verified=True`; mints `/v1/ui/tickets`, resolves approvals/asks, posts desktop/mobile presence, and executes approved host ops.
+- **`token:dagu-internal`:** Protects `/internal/board/*` Proof-of-Dispatch callbacks, `/internal/workflows/hitl/wake`, `/internal/board/wake`, and `POST /internal/privileged/run` (20 MCP tools when calling `GET /v1/mcp/capabilities`).
+- **`token:desktop-bridge`:** Sole Bearer token with `principal_verified=True`; mints `/v1/ui/tickets`, resolves approvals/asks, posts desktop/mobile presence, and executes approved host ops (9 MCP tools).
+- **Isolated `session:agy-ops`:** `mypai-agy-ops.service` carries strictly `token:peer` (zero `mounts.private`, pre-bound `0600` `agy-ops.sock`).
 
 > **Optional dev-only plugin (outside the runtime `mypai` MCP):** `gemini/config/plugins/mypai-ui-reviewer/` provides the dev-only `aux_pane` visual feedback reviewer. Never registered in `omp/agent/mcp.json` or ephemeral workers.
 
@@ -71,12 +84,17 @@ See [Unified MCP & Execution Tiers](mcp-and-tiers.md) for full calling tiers and
   - `ANY /pulse/{path:path}` — HTTP + WS + SSE reverse proxy to `127.0.0.1:31337` injecting `X-Pulse-Token`, forcing `Host: 127.0.0.1:31337`, stripping forwarding headers, rewriting Next.js `basePath: "/pulse"` (`120 s` idle timeout)
   - `ANY /dagu/{path:path}` — Principal-only Dagu debug backhatch to `127.0.0.1:22080/dagu/*` injecting Basic Auth server-side
 
-- **Unified Chat, Starters, Settings & 19 Slash Commands (`src/mypai/gateway/slash_commands.py`):**
+- **Unified Chat, Starters, Settings & 20 Slash Commands (`src/mypai/gateway/slash_commands.py`):**
 
-  - `GET /{v1,ui}/chat/commands` returns `{"commands": [SlashCommandSpec...]}`; `GET/POST /{v1,ui}/chat/turns` supports canonical `source_channel` (`webui | gnome-webview | signal`) and `kind` (`chat | slash_command | starter | action_resolution | inform_ack | media_inbound`) with `ref_entity_id`.
+  - `GET /{v1,ui}/chat/commands` returns `{"commands": [SlashCommandSpec...]}`; `GET/POST /{v1,ui}/chat/turns` supports canonical `source_channel` (`webui | gnome-webview | signal`) and `kind` (`chat | slash_command | starter | action_resolution | inform_ack | media_inbound`) with `ref_entity_id`; `/` slash commands route immediately even when `delivery_mode` is `steer` or `follow_up`.
   - `POST /v1/chat/starters` (`ConversationStarter` with `2h` inactivity continuity, `preferred_if_unsure`, DND/silent-hours respect, desktop toast only).
   - `GET/POST /ui/chat/settings` (cookie + CSRF; persists `friction_capture_enabled`, default `false`).
-  - **19 canonical slash commands:** `/help`, `/status` (`/update`), `/wish`, `/bio`, `/mode` (`/dnd`), `/new`, `/close`, `/abort` (`/stop`), `/queue`, `/friction`, `/approvals`, `/ok` (`/approve`), `/no` (`/deny`), `/askme`, `/board`, `/ps`, `/steer`, `/run` (`/workflow`, `/workflows`), `/system`.
+  - **20 canonical slash commands:** `/help`, `/status` (`/update`), `/wish`, `/hotkeys [filter]` (`/keys`), `/bio [+2 b1 neck note | weight 78.4 fat 14.2 muscle 61.5]`, `/mode` (`/dnd`), `/new`, `/close`, `/abort` (`/stop`), `/queue`, `/friction`, `/approvals`, `/ok` (`/approve`), `/no` (`/deny`), `/askme`, `/board [list|add|promote|ok|ship|changes|merge|verify|park|resume ...]`, `/ps`, `/steer`, `/run` (`/workflow`, `/workflows`), `/system`.
+
+- **Zero-Polling Internal Wake Routes (`/internal/*`, `token:dagu-internal` / `token:desktop-bridge`):**
+
+  - `POST /internal/workflows/hitl/wake` — wakes `HitlBridge` on Dagu `handler_on` & pre-gate `hitl-smoke` events (`board-stage wake`).
+  - `POST /internal/board/wake` — wakes `BoardDispatcher` on all 8 Work Board stage DAG `handler_on.{success,exit}` callbacks (`board-stage wake`).
 
 - **Sessions, Live Views, Steer, Abort & Host Media (Cookie-Only, `401` on Bearer):**
 
@@ -84,17 +102,25 @@ See [Unified MCP & Execution Tiers](mcp-and-tiers.md) for full calling tiers and
   - `POST /ui/sessions/steer` & `POST /ui/sessions/abort` — UI cookie + `X-CSRF-Token` + Same-Origin; strictly validates server-steerable live targets (`session:*`, `omp` `pid:*`) and audit-logs to `principal_gateway_events`.
   - `POST /ui/host/media` — UI cookie + CSRF proxy for inline MPRIS playback controls (`play_pause`, `next`, `previous`).
 
-- **Telemetry, 2-Year ISO-Week Rollups & SSOT Pricing (`config/pricing.yml`):**
+- **Telemetry, Recursive Call-Tree, ROI, 2-Year ISO-Week Rollups & SSOT Pricing (`config/pricing.yml`):**
 
-  - `GET /ui/telemetry/summary?range=24h|7d|30d`, `GET /ui/telemetry/turns/{call_id}/requests`, and **`GET /ui/telemetry/weekly?weeks=1..104`** (cookie-only, `401` on Bearer; ISO weeks `Monday–Sunday`, `Europe/Berlin`, combining Gateway rollups with fail-soft `local-router` `/v1/usage/weekly`).
+  - `GET /{v1,ui}/telemetry/tree/{call_id}` — recursive PostgreSQL `WITH RECURSIVE` Call-Tree (cycle-guarded) joined fail-soft with `local-router` `/v1/usage/requests` (`ui` cookie-only, `401` on Bearer).
+  - `GET /{v1,ui}/telemetry/roi` — Hook & Guard Cost-vs-Catch ROI breakdown plus `omp v19.9.1` `get_context_breakdown` telemetry (`ui` cookie-only, `401` on Bearer).
+  - `GET /v1/telemetry/turns?root_session_class=...` — filters turns across the 4 root session classes (`interactive-terminal | workflow | chat | realtime-audio`).
+  - `GET /ui/telemetry/summary?range=24h|7d|30d`, `GET /ui/telemetry/turns/{call_id}/requests`, and **`GET /ui/telemetry/weekly?weeks=1..104`** (cookie-only, `401` on Bearer; ISO weeks `Monday–Sunday`, `Europe/Berlin`, combining Gateway rollups with fail-soft `local-router` `/v1/usage/weekly`, weekly `anomalies`, and `by_root_session_class`).
   - `local-router` (`:21080`): `GET /v1/usage/requests`, `GET /v1/usage/audit` (with `service`/`exclude_service` filters + `1000` cap), and **`GET /v1/usage/weekly?weeks=1..104`**.
 
-- **Principal I/O, Presence, PIM, Voice Notes & Bio-Feedback:**
+- **Principal I/O, Presence, PIM, Voice Notes & `0`-LLM BioFeedback:**
 
-  - `GET/POST /v1/{informs,approvals,asks}`, `GET /v1/attention`, `POST /{v1,ui}/presence/{routing,dnd}` (`auto | desktop | mobile | dnd`), `GET /v1/pim/summary` (non-PII + `degraded`/`error_sources`), `GET /ui/pim` (cookie-only), `GET /ui/biofeedback` (cookie-only), `GET /v1/biofeedback/summary` (non-PII), `POST /{v1,ui}/biofeedback/checkin`, `POST /{v1,ui}/voice-notes` (`400` on `audio_path`).
+  - `GET/POST /v1/{informs,approvals,asks}`, `GET /v1/attention`, `POST /{v1,ui}/presence/{routing,dnd}` (`auto | desktop | mobile | dnd`), `GET /v1/pim/summary` (non-PII + `degraded`/`error_sources`), `GET /ui/pim` (cookie-only), `GET /ui/biofeedback` (cookie-only, incl. `trend_14d` & `latest_scale`), `GET /v1/biofeedback/summary` (non-PII), `POST /{v1,ui}/biofeedback/checkin`, **`POST /v1/biofeedback/log`** (Bearer returns non-PII `summary` only), **`POST /ui/biofeedback/log`** (cookie+CSRF returns full `snapshot`; writes `$LIFEOS_CWD/USER/STATE/body.jsonl`), `POST /{v1,ui}/voice-notes` (`400` on `audio_path`; auto-logs bodyscale transcripts).
   - `token:desktop-bridge` (`principal_verified=True`) callbacks: `/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`.
 
-- **Work Board (`/v1` ↔ `/ui` parity):** `plan`, `artifacts`, `evidence/{pack_id}/diff.html`, `run`, `merge` (`409` on `private_required -> non_private`), `request-changes` (`adjust | extend | replan`), `reorder`, plus write-boundary `work_redact.py` on non-private/hybrid cards.
+- **Work Board (`/v1` ↔ `/ui` parity):** `plan`, `artifacts`, `evidence/{pack_id}/diff.html`, `run`, **`POST /{v1,ui}/board/verify-all`**, **`POST /{v1,ui}/board/cards/{card_id}/verify-applicable`**, **`POST /{v1,ui}/board/cards/{card_id}/replan`** (`{mode: "fresh"|"extend", note?}` from `planned | review | approved_to_ship`), **`POST /{v1,ui}/board/cards/{card_id}/merge`** (`{source_id, swap}`, `409` on `private_required -> non_private`), `request-changes` (`adjust | extend | replan`, accepting `approved_to_ship`), `park` (`someday | blocked | paused-in-review | obsolete`), `reorder`, plus write-boundary `work_redact.py` on non-private/hybrid cards.
+
+### German ISO QWERTZ Keymap (7 Locked Globals + Conflict-Free In-App)
+
+- **7 Global Desktop Hotkeys (native `mypai@mypai` `Main.wm.addKeybinding` & `shortcuts.py` mirror; retiring `Super+Shift+{W,D,X}`):** `Super+Shift+<` (`<Super>greater` / `<Super><Shift>less`, central Console toggle), `Super+Shift+A` (Attention Inbox), `Super+Shift+Y` (Half↔Full mode), `Super+Shift+S` (Screen Capture), `Ctrl+Alt+Space` (Dictate), `Super+Shift+E` (Quick Voice Note), `Super+Shift+C` (Live Voice / Audio Dock).
+- **Conflict-Free In-App Console & WebUI Chords:** `Alt+Shift+W/S` or `Alt+Shift+↑/↓` (vertical rows: `Sessions ↑ Chat ↓ Board ↓ PIM+Bio ↓ Host`), `Alt+Shift+A/D` or `Alt+Shift+←/→` (horizontal depth), `Alt+Shift+1..5` (direct row jump), `Alt+Shift+F`/`f` (Half↔Full), `Alt+Shift+H` (Focus Halo), `Tab` (Left↔Right pane), `/` (search), `?`/`/hotkeys` (searchable Hotkeys modal), `i` (composer), `1..5` (remembered sub-tabs / Ask options), `a` (unified Approve/Promote/Ship), `x` (Deny/Dismiss), `e` (Detail/Edit), `d` (Discuss), `v`/`Shift+V` (Verify / Verify All), `m` (Merge), `p` (Park/Resume), `r` (Replan), layered `Esc`.
 
 See [Gateway & Work Board](gateway-and-board.md) for complete route tables and schemas.
 
@@ -114,8 +140,8 @@ Loopback Basic-Auth REST calls in `DaguClient` (`src/mypai/http_clients.py`; str
 
 **Path A Orchestration Split (25 DAGs total under `workflows/dagu/dags/`):**
 
-- **Work Board (`BoardDispatcher` + `BoardService` — 8 stage DAGs):** `intake-local`, `{plan,build,verify}-{local,cloud}`, `ship-serial` (`verify-*` uses measured-keep + `VERIFY_STOP_REASONS`: `plateau | target | budget | abort | reviewed`).
-- **Scheduled, On-Demand, Optimization & HITL (17 DAGs):** `lifeos-{vigil-tick,cost-aggregation,memory-consolidation,state-log-pruning,proposal-gc,security-hygiene}`, `pim-sync-local`, `pricing-check`, **`board-dedup-triage`** (daily `07:15` on `cron-local` emitting non-destructive `AK-` merge proposals), **`hillclimb-local`** (`exec-local`, `lifeos=true`, submitting winning held diffs as Gateway `AP-` approvals), `morning-brief` (`08:30`, `POST /v1/chat/starters`), `evening-review` (`21:30`, `POST /v1/chat/starters`), `weekly-review`, `monthly-review`, `assay-evals`, `multimodal-ingest`, `hitl-smoke`.
+- **Work Board (`BoardDispatcher` + `BoardService` — 8 stage DAGs):** `intake-local`, `{plan,build,verify}-{local,cloud}`, `ship-serial` (all carry `handler_on.{success,exit}` `board-stage wake` callbacks; `verify-*` uses measured-keep + `VERIFY_STOP_REASONS`: `plateau | target | budget | abort | reviewed`).
+- **Scheduled, On-Demand, Optimization & HITL (17 DAGs):** `lifeos-{vigil-tick,memory-consolidation,state-log-pruning,proposal-gc,security-hygiene}`, `lifeos-cost-aggregation` (nightly `15 3 * * *` / on-demand), `pim-sync-local`, `pricing-check`, **`board-dedup-triage`** (daily `07:15` on `cron-local` running Verify-Before-Merge applicability check before emitting non-destructive `AK-` merge proposals), **`hillclimb-local`** (`exec-local`, `lifeos=true`, submitting winning held diffs as Gateway `AP-` approvals), `morning-brief` (`08:30`, `POST /v1/chat/starters`), `evening-review` (`21:30`, `POST /v1/chat/starters`), `weekly-review`, `monthly-review`, `assay-evals`, `multimodal-ingest`, `hitl-smoke` (pre-gate `board-stage wake`).
 
 ---
 
@@ -188,6 +214,7 @@ Loaded fail-closed via `mypai.prompts.load_prompt_asset()` / `render_prompt_asse
 - `voice-assistant.md` — unified voice assistant instructions
 - `dictation-cleanup.md` — STT dictation cleanup template
 - `board-privacy-classifier.md` — fail-closed Work Board intake privacy classifier
+- `board-verify-applicable.md` — read-only `policy-judge` applicability verifier (`valid | partially_valid | obsolete`, `llguidance` `json_schema` on local Strata)
 - `board-planner.md` — Work Board planner prompt
 - `board-verifier.md` — independent Evidence Pack verifier prompt
 - `signal-harvester.md` — nightly signal harvester prompt
@@ -203,7 +230,7 @@ Loaded fail-closed via `mypai.prompts.load_prompt_asset()` / `render_prompt_asse
 
 Configured under `decisions:` in `config/gateway.yml` (implemented in `src/mypai/gateway/decisions.py`, audited in `decision_audit`):
 
-- **Kinds:** `approval` | `ask` | `dagu_hitl` | `board_triage` *(Work Board `plan_review` & `ship_review` use `kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`)*
+- **Kinds:** `approval` | `ask` | `dagu_hitl` | `board_triage` *(Work Board `plan_review` & `ship_review` use `kind: approval`, `origin_type: board`, `step_name: plan_review|ship_review`; applicability uses `verify_applicable` with `llguidance` `json_schema` `response_format` on local Strata)*
 - **Origin types:** `session` | `terminal_escalate` | `mcp` | `workflow` | `board`
 - **Risk levels:** `low` | `normal` | `high` *(hard Python floor: `high` can never run in `delegate` mode)*
 - **Policy modes:** `human_only` | `advisory` | `delegate` *(incl. AFK/DND `policy-judge` delegation on non-high-risk `terminal_escalate` & `dagu_hitl`)*

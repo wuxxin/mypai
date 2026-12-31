@@ -1,9 +1,9 @@
 ---
 name: mypai
-description: Authoritative MCP-first operational guide to manage and use MyPAI across local omp, LifeOS, and cloud Antigravity harnesses — unified role-gated mypai MCP server (bin/mypai-mcp, 35 tools), 6 role-bound Gateway tokens (MYPAI_GATEWAY_TOKEN), tool-first recipes, architecture and ports, Unified Chat, Signal receipts/reactions/xxx stop, mypai-dropdown GNOME 51 Quake console, slash commands, 25 Dagu DAGs, 2-year weekly rollups, 4-mode routing, SNI tray, 9 German QWERTZ shortcuts, daily CLIs, cost profiler, privacy boundaries, and SSOT deployment. Use when administering MyPAI services, invoking MyPAI MCP tools or CLIs, or verifying privacy and deployment rules.
+description: Authoritative MCP-first operational guide to manage and use MyPAI across local omp, LifeOS, and cloud Antigravity harnesses — unified role-gated mypai MCP server (bin/mypai-mcp, 35 tools), 6 role-bound Gateway tokens (MYPAI_GATEWAY_TOKEN), tool-first recipes, architecture and ports, 2D Spatial Console & Half/Full WebUI, zero-wait Signal choreography, mypai-dropdown + unified mypai@mypai GNOME 51 extension, 20 slash commands, 25 Dagu DAGs (board-stage wake), 2-year weekly rollups, 4-mode routing, 7 locked German QWERTZ shortcuts (Super+Shift+<), isolated mypai-agy-ops, 0-LLM BioFeedback (body.jsonl), daily CLIs, cost/ROI profiler, privacy boundaries, and SSOT deployment. Use when administering MyPAI services, invoking MyPAI MCP tools or CLIs, or verifying privacy and deployment rules.
 ---
 
-# MyPAI Operational Guide (`mypai` — Milestone 21)
+# MyPAI Operational Guide (`mypai` — Milestone 22)
 
 <system-conventions>
 RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` and `AVOID` MUST be interpreted as aliases for `MUST NOT` and `SHOULD NOT` respectively.
@@ -76,21 +76,21 @@ All local services bind loopback `127.0.0.1`. For Signal/Desktop links, ALWAYS u
 
 | Port | Service / Unit | Role |
 | ---: | :--- | :--- |
-| `22085` | `mypai-gateway.service` (`mypai-io.slice`) | Principal Gateway: GNOME/Signal/WebUI I/O, 50/50 `/ui` SPA (`BottomDock`, `#/chat` + `ChatRightPane` + `ChatAudioDock` + `?surface=dropdown`, `#/board` + `BoardInspectorPane`, `#/pim` & `#/bio`, `#/sessions` + 2-year ISO-week rollups + `SessionLivePane`, `HostPanel`), unified `slash_commands.py` (`GET /{v1,ui}/chat/commands`), `POST /v1/chat/starters`, `POST /v1/biofeedback/checkin`, `/dagu/*` & `/pulse/*` cookie-only proxies, `GatewayMeshHub`, `SessionStallWatchdog`, Work Board + `WorkRedact`, `OpenLoops`, Turn Telemetry + `config/pricing.yml` |
-| `21080` | `local-router.service` (`local-inference.slice`) | OpenAI-compatible router: chat/vision, embeddings, FIM (`429` fast-shed on saturated FIM queue, `504` timeout / `499` disconnect slot release), STT/TTS, `/v1/audio/dictations`, `X-MyPAI-Call-Id` / `X-MyPAI-Parent-Call-Id`, SSOT `config/pricing.yml`, `/v1/usage/{requests,audit,weekly}`, `/v1/events` SSE, `WS /v1/realtime` |
-| `20080` | `local-chat-strata.service` | Resident dGPU MoE (`chat`, Strata `v0.2.44`, `concurrency=1`, S3 sleep `SIGUSR1` `CLEAR_CACHE`) |
-| `20081` | `local-tiny.service` | iGPU `Vulkan0` `tiny` (`reasoning_budget=0`, lightweight hooks, `chat.summary_model`, `intake-local`, `board-dedup-triage`) |
+| `22085` | `mypai-gateway.service` (`mypai-io.slice`) | Principal Gateway: GNOME/Signal/WebUI I/O, 2D Spatial Console & Half/Full `/ui` SPA (`Sessions ↑ Chat ↓ Board ↓ PIM+Bio ↓ Host`, searchable `/hotkeys`, `BoardActionModal`, `#/bio` 14d SVG ramp, `#/sessions` Call-Tree/ROI + 2-year ISO-week rollups), 20 unified `slash_commands.py` commands, `POST /v1/chat/starters`, `POST /{v1,ui}/biofeedback/{checkin,log}`, zero-polling `/internal/{workflows/hitl,board}/wake`, `/dagu/*` & `/pulse/*` cookie-only proxies, `GatewayMeshHub`, `SessionStallWatchdog`, Auto-Decision Work Board + `WorkRedact`, `OpenLoops`, Call-Tree/ROI Telemetry + `config/pricing.yml` |
+| `21080` | `local-router.service` (`local-inference.slice`) | OpenAI-compatible router: chat/vision, embeddings, FIM (`429` fast-shed, `504` timeout, ASGI `http.disconnect` `499`), systemd D-Bus watcher, dirty-flag debounced save (`30s`), SQLite retention (`request_events` 30d / `daily_aggregates` 90d), STT/TTS, `/v1/audio/dictations`, `X-MyPAI-Call-Id` / `X-MyPAI-Parent-Call-Id`, SSOT `config/pricing.yml`, `/v1/usage/{requests,audit,weekly}`, `/v1/events` SSE, `WS /v1/realtime` |
+| `20080` | `local-chat-strata.service` | Resident dGPU MoE (`chat`, Strata `v0.2.48` + `python-llguidance 1.11.0`, `concurrency=1`, S3 sleep `SIGUSR1` `CLEAR_CACHE`, resettable idle-clear timer) |
+| `20081` | `local-tiny.service` | iGPU `Vulkan0` `tiny` (`ggml 1.3.0` / `llama-cpp 1.2.0`, `reasoning_budget=0`, lightweight hooks, `chat.summary_model`, `intake-local`, `board-dedup-triage`) |
 | `20082` | `local-embedding.service` | iGPU `Vulkan0` `embedding` (1024-dim) |
 | `20083` | `local-fim.service` | iGPU `Vulkan0` `fim` (Zed FIM `"subtle"` mode) |
 | `20090` | `local-stt.service` | CPU `sherpa-onnx` `stt` (`parakeet-tdt-0.6b-v3-int8`) |
 | `20095` | `local-tts.service` | CPU `kokoro-onnx` `tts` (DE `df_victoria`, EN `af_heart`) |
-| `22080` | `mypai-dagu.service` + `-local` / `-cron` | Dagu `v2.32.1` (`/dagu`, `/dagu/mcp`, gRPC `:50055`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`), **25 canonical DAGs** (incl. `pricing-check`, `morning-brief`, `evening-review`, `pim-sync-local`, `hitl-smoke`, `hillclimb-local`, `board-dedup-triage`, 8 Work Board stage DAGs) |
+| `22080` | `mypai-dagu.service` + `-local` / `-cron` | Dagu `v2.32.1` (`/dagu`, `/dagu/mcp`, gRPC `:50055`), 7 queues (`cron-local`, `intake-local`, `exec-local`, `plan-cloud`, `build-cloud`, `verify-cloud`, `ship-serial`), **25 canonical DAGs** (incl. `pricing-check`, `morning-brief`, `evening-review`, `pim-sync-local`, `hitl-smoke`, `hillclimb-local`, Verify-Before-Merge `board-dedup-triage`, nightly `lifeos-cost-aggregation`, 8 Work Board stage DAGs with `board-stage wake` callbacks) |
 | `31337` | `mypai-pulse.service` (`mypai-core.slice`) | LifeOS HTTP guard hooks (`/hooks/*`) & observability server (fronted behind cookie-only Gateway `/pulse/*`) |
 | `20888` | `mypai-signal-cli.service` (`signal.yml`) | Signal JSON-RPC + SSE daemon (`libsignal-client 0.109.2`) |
 | `8384` / `22000` | `syncthing.service` (`syncthing.yml`) | P2P sync (`~/device/inbox`) |
-| `5432` | PostgreSQL 18 (`mypai_gateway`) | Durable Gateway DB (`pgvector` + `pgroonga`; `principal_role_tokens`, `principal_chat_turns`, `principal_turn_telemetry`, `principal_weekly_{telemetry,activity}_rollups`) |
+| `5432` | PostgreSQL 18 (`mypai_gateway`) | Durable Gateway DB (`001`–`018`; `pgvector` + `pgroonga`; `principal_role_tokens`, `principal_chat_turns`, `principal_signal_ux_state`, `principal_turn_telemetry`, `principal_weekly_{telemetry,activity}_rollups`) |
 
-Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge` (`desktop-bridge.sock` -> `mypai-gateway`, `token:desktop-bridge` via `MYPAI_GATEWAY_TOKEN`; XDG `GlobalShortcuts`, `Ctrl + Alt + Space` dictation, `Super+Shift+E` voice note, MPRIS/sound bridge, LED/badge/tok/s & reclaimable host-metrics state on `org.mypai.DesktopBridge`, privileged ephemeral runner via `sandbox-ctl run --secret`), `mypai-dropdown` (`mypai-dropdown.service`, `org.mypai.Dropdown`, persistent GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Half/Full Quake Console using `token:desktop-bridge` -> `/v1/ui/tickets` + unified GNOME Shell 51 extension `mypai@mypai` replacing SNI tray and `mypai-dropdown@mypai`), and `mypai-dbus-secrets-proxy` (`dbus-secrets.sock` -> `mypai-dagu`, `mypai-agy-ops` & `headless-agy` only).
+Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge` (`desktop-bridge.sock` -> `mypai-gateway`, `token:desktop-bridge` via `MYPAI_GATEWAY_TOKEN`, pre-bound `0600` UDS; XDG `GlobalShortcuts`, `Ctrl + Alt + Space` dictation, `Super+Shift+E` voice note, event-driven Tauon-priority MPRIS/sound bridge, LED/badge/tok/s & reclaimable host-metrics state on `org.mypai.DesktopBridge`, privileged ephemeral runner via `sandbox-ctl run --secret`), `mypai-dropdown` (`mypai-dropdown.service`, `org.mypai.Dropdown`, persistent GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Half/Full Quake Console using `token:desktop-bridge` -> `/v1/ui/tickets` + unified GNOME Shell 51 extension `mypai@mypai` with left `myinfo` reclaimable-free RAM/GPU + native `Main.messageTray` boolean call detector), `mypai-agy-ops` (`mypai-agy-ops.service`, isolated non-private cloud `session:agy-ops`, zero `mounts.private`, `token:peer`, pre-bound `0600` `agy-ops.sock`), and `mypai-dbus-secrets-proxy` (`dbus-secrets.sock` -> `mypai-dagu`, `mypai-agy-ops` & `headless-agy` only).
 
 ### Auth & Privacy Boundaries (Fail-Closed, 6 Role-Bound Tokens)
 
@@ -108,28 +108,27 @@ Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge`
 
 ### Unified Slash Commands, Signal Companion, WebUI 50/50, 4-Mode Routing & Shortcuts
 
-- **Unified Slash Commands (`GET /{v1,ui}/chat/commands`, shared across Signal and WebUI `#/chat` / `mypai-dropdown`):**
-  - Milestone 21 parity additions: `/update` (alias `/status`, concise digest of waiting approvals/gates/questions/unread notices), `/approve` (0-arg interactive stepper through waiting `AP-` & Board gates, or direct ID; alias `/ok`), `/askme` (step through waiting `AK-` questions one-by-one), `/wish <note>` (file `FB-` UI wish), `/bio` (trigger on-demand `(Bio)-Feedback` A2UI check-in), `/friction [on|off]` (toggle session Friction & Issue capture into Work Board `ideas`).
+- **Unified Slash Commands (`GET /{v1,ui}/chat/commands`, 20 commands shared across Signal and WebUI `#/chat` / `mypai-dropdown`):**
+
+  - Milestone 21 parity & Milestone 22 commands: `/update` (alias `/status`), `/approve` (0-arg stepper; alias `/ok`), `/askme`, `/wish <note>`, `/hotkeys [filter]` (`/keys`), `/bio [+2 b1 neck note | weight 78.4 fat 14.2 muscle 61.5]` (`0`-LLM BioFeedback & Bodyscale), `/friction [on|off]`, `/board verify [card_id]`.
   - Core commands: `/help`, `/mode` (`/dnd`), `/new`, `/close`, `/abort` (`/stop`), `/queue`, `/approvals`, `/no` (`/deny`), `/board`, `/ps`, `/steer`, `/run` (`/workflow`, `/workflows`), `/system` (`HIGH-RISK` approval-gated).
-- **Signal Companion (0-LLM deterministic UX):**
-  - `✓✓` read receipts silently set `read_at`, auto-cancel unread-timeout escalations, and publish SSE `chat_read_receipt`.
-  - Actionable reactions on any message: `👍` approve/ship (+ `✅` ack), `👎` 1-line note prompt, `🔍` attach plan/`diff.png`+`diff.html`, `⏸️` park, `⏭️` skip, `❓` elaborate, `📌` save to `ideas`, `👀` silent mark-read, `1️⃣`–`4️⃣` single-select, `↩️` 2m edit.
-  - Swipe-reply parsers (`1,2,4 <note>` multi-select, `adjust:` revision), Priority-0 `xxx` / `/stop` instant queue-purge stop, and native typing indicator + single editable `⏳ Working…` long-turn banner.
-- **Whole-WebUI 50/50 (`http://127.0.0.1:22085/ui`) & `mypai-dropdown` Quake Console:**
-  - `BottomDock` replaces top chrome; `⤢ Fullscreen` (`Alt+F`) + Half-Screen (`Alt+S`) across every route; `HostPanel` (Right-50%: Presence with 7 live signals + inline MPRIS controls via `POST /ui/host/media`, Inference, Procs, Devices, System, theme switcher, `/dagu/` & `/pulse/` links).
-  - `#/chat` (default landing route; `#/attention` redirects to `#/chat?pane=inbox`): folded `action_resolution`/`inform_ack`/`starter` timeline pills, Command Deck `/` autocomplete, inline `ChatAudioDock` (`Alt+E`), Right-50% `ChatRightPane` (`Inbox|Media|Decisions`).
-  - `#/board` (`BoardInspectorPane` 5-tab inspector, search/sort/collapse/quick-actions/`↑`/`↓` reorder, opaque `sandbox="allow-scripts"` `diff.html`), `#/pim` & `#/bio` (Upper passive / Lower interactive + degraded banners), `#/sessions` (formal `SessionLifecycleState` + `SessionStallWatchdog`, `SessionLivePane` server-gated Steer/Abort, `Estimated API Price` KPI + 2-year 104-week `WeeklyRollupsPanel`).
+- **Zero-Wait Signal Companion (0-LLM deterministic UX):**
+
+  - `0ms` `✓✓` read receipts + typing (plain-text coalescer deleted; `1.5s` grace for bare attachment-only drops) -> `3.0s` minimal `⏳` -> `8.0s` `⏳ Thinking…` -> tool edit (`>= 2.0s` throttle) -> steer `👀` -> edit-in-place `(edited)` reply (`0 DELETED`, `SIGNAL_EDIT_MAX_CHARS=3500`) -> quiet `noUrgent` pending-decisions micro-notice (count-change / `15m` throttle).
+  - Durable `principal_signal_ux_state`, inbound `editMessage`/`remoteDelete`, actionable reactions (`👍`+`✅`, `👎`, `🔍`, `⏸️`, `⏭️`, `❓`, `📌`, `👀`, `1️⃣`–`4️⃣`, `↩️`), swipe-reply parsers (`1,2,4 <note>`, `adjust:|extend:|replan:`), and Priority-0 `xxx` / `/stop`.
+- **2D Spatial Console & Half/Full WebUI (`http://127.0.0.1:22085/ui`) & `mypai-dropdown`:**
+
+  - 5 vertical rows (`Sessions ↑ Chat (home) ↓ Board ↓ PIM+Bio ↓ Host`), Half (`50%`) ↔ Full (`100%`) toggle (`Alt+Shift+F`/`f`), Focus Halo (`Alt+Shift+H`), searchable `HotkeysModal.svelte` (`?`/`/hotkeys`), zero-flat-input `BoardActionModal.svelte` (`Verify`, `Replan Fresh`/`Extend`, `Merge` Target↔Source swap, remembered sub-tab), `#/bio` 14-day SVG trend strip + Bodyscale (`body.jsonl`), and `#/sessions` Call-Tree (`/ui/telemetry/tree/{call_id}`), Hook/Guard ROI (`/ui/telemetry/roi`), `root_session_class` chips & weekly anomaly pills.
 - **4-Mode Routing (`auto | desktop | mobile | dnd`):** Persisted via `POST /v1/presence/routing` / `POST /ui/presence/routing` and synced live with the unified `mypai@mypai` GNOME Shell 51 top-bar cluster (`org.mypai.DesktopBridge`).
-- **9 Left-Hand German QWERTZ Global Shortcuts (`mypai-hotkey-setup`):**
-  - `Super+Shift+Y` -> Toggle GNOME Quake Unified Chat (`mypai-dropdown --toggle`)
-  - `Super+Shift+A` -> Open Quake Dropdown on Approvals/Inbox (`mypai-dropdown --show inbox`)
-  - `Super+Shift+D` -> Open/focus full-browser Unified Chat (`#/chat`)
-  - `Super+Shift+W` -> Open Work Board (`#/board`)
+- **7 Locked German ISO QWERTZ Global Shortcuts (`mypai@mypai` & `mypai-hotkey-setup`, retiring `Super+Shift+{W,D,X}`):**
+
+  - `Super+Shift+<` -> Central MyPAI Key: Toggle `<30 ms` Quake Console (last state)
+  - `Super+Shift+A` -> Open Quake Console on Attention Inbox
+  - `Super+Shift+Y` -> Toggle Half (`50%`) ↔ Full (`100%`) Console mode
   - `Super+Shift+S` -> Interactive Screen Capture (`mypai-capture`)
-  - `Super+Shift+X` -> Open Sessions & Telemetry (`#/sessions`)
   - `Ctrl + Alt + Space` -> Voice Mode 1: Dictate, Clean & Paste (`/v1/audio/dictations`)
-  - `Super+Shift+E` -> Voice Mode 2: Inbound Voice Note (auto-pops Quake on `chat`)
-  - `Super+Shift+C` -> Voice Mode 3: Live Voice Chat / Coaching (Quake Audio Dock)
+  - `Super+Shift+E` -> Voice Mode 2: Quick Voice Note (auto-pops Quake on `chat`)
+  - `Super+Shift+C` -> Voice Mode 3: Live Voice / Audio Dock (`WS /ui/voice/realtime`)
 
 ### Raw HTTP API Reference (On-Demand)
 
@@ -139,8 +138,8 @@ For full `/v1/*` and `/ui/*` curl recipes, endpoint inventories, allowlisted res
 
 - **LLM & agent runners (aligned flags `--ephemeral`, `--workflow`, `--probe`/`--probe-timeout`, `-m`/`--model`, `--json-schema`, `--quiet`, `--max-tokens`):** `llm-call --local|--cloud [--role chat|tiny] [--json-schema ...]`, `omp-call --local|--cloud [--lifeos] [--ephemeral|--workflow|--rpc|--rpc-ui]` (`--cloud --lifeos` hard-rejected; `--ephemeral` passes `--only-mcp=mypai` + `AGY_EPHEMERAL=1`), `agy-call [--probe] [--ephemeral|--workflow]` (`stream-json` + `transcript.jsonl` backfill + unified `CL-` `MYPAI_CALL_ID`/`MYPAI_PARENT_CALL_ID`).
 - **Media, models, pricing, benchmarking & local PIM:** `local-media {transcribe,dictate,briefing,speak,embed,image,extract,models}`, `python3 -m mypai.pricing check [--fetch] [--report-gateway]`, `python3 tools/benchmarks/bench_pipeline_cost.py [--dry-run|--mock-fixture] [--json-out ...] [--markdown-out ...]`, `local-pim {init-templates,doctor,status,sync [--skip-missing-secrets],snapshot [--sync-error],recap [--no-refresh],cal,mail,contacts}`, `local-download active-models [--dry-run]`.
-- **Principal, MCP & workflow I/O:** `mypai-gateway`, `mypai-mcp`, `principal-{inform,approval,ask} [--from-dagu --step NAME]`, `board-stage {authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas,dedup-ideas}` (stage transitions/listing only — does **not** create cards; use MCP `board_create` or `POST /v1/board/cards`; `verify-audit` enforces measured-keep + `STOP_REASONS`: `plateau|target|budget|abort|reviewed`).
-- **Host desktop & ops:** `mypai-dropdown [--toggle|--show|--hide|--open-route <hash>]`, `mypai-capture`, `mypai-feedback`, `mypai-hotkey-setup`, `mypai-ui-open`, `signal-ctl {test,status,logs,accounts,link}`.
+- **Principal, MCP & workflow I/O:** `mypai-gateway`, `mypai-agy-ops`, `mypai-mcp`, `principal-{inform,approval,ask} [--from-dagu --step NAME]`, `board-stage {authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas,dedup-ideas,verify-all,wake}` (stage transitions, callbacks & listing only — does **not** create cards; use MCP `board_create` or `POST /v1/board/cards`; `verify-audit` enforces measured-keep + `STOP_REASONS`: `plateau|target|budget|abort|reviewed`).
+- **Host desktop & ops:** `mypai-dropdown [--toggle|--show|--hide|--toggle-mode|--mode {half,full}|--open-route <hash>]`, `mypai-capture`, `mypai-feedback`, `mypai-hotkey-setup`, `mypai-ui-open`, `signal-ctl {test,status,logs,accounts,link}`.
 - **Interactive `agy` telemetry (`agy-hook`):** `SessionStart` / `PreInvocation` / `Stop` numeric-only `PLANNER_RESPONSE` token counters to `:22085/v1/telemetry/turns` (skips `AGY_EPHEMERAL=1`).
 
 ### Consolidated Documentation Map

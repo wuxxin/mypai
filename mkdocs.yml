@@ -49,8 +49,6 @@ nav:
       - Milestone Design Playbook: milestone-playbook.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
-      - "Milestone 22–24 Target Architecture": milestone22-target-architecture.md
-      - "Milestone 22 Change Log (Active)": milestone22-changes.md
   - NotebookLM Packs:
       - Intro Pack (Round 2):
           - Pack Guide: notebooklm/README.md
@@ -65,6 +63,7 @@ nav:
           - "02 · Dev-Infra & Bug Fixes": notebooklm/milestone21-catchup/02-dev-infra-and-bug-fixes.md
           - "03 · User & UX Changes": notebooklm/milestone21-catchup/03-user-and-ux-changes.md
   - Archive:
+      - "Milestone 22–24: Target Architecture": archive/milestone22-target-architecture.md
       - "Milestone 21: Target Architecture": archive/milestone21-target-architecture.md
       - "Milestone 21 (Part 1): Unified Chat & Signal": archive/milestone21-unified-chat-spec.md
       - "Milestone 21 (Part 2): Whole-WebUI 50/50": archive/milestone21-webui-spec.md
