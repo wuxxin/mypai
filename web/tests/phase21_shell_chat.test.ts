@@ -409,6 +409,35 @@ describe('Phase 21 HostPanel 7 presence signals, MPRIS controls & zero VRAM dupl
     expect(infRes.body).toContain('data-host-tab="inference"');
     expect(infRes.body).toContain('RX 7900 XTX');
     expect(infRes.body).toContain('VRAM');
+
+    // Tab 3 System & Processes does NOT duplicate Sign Out
+    const sysRes = render(HostPanel, {
+      props: {
+        initialOpen: true,
+        initialTab: 'system',
+        initialOverview: overview,
+        wide: true,
+      },
+    });
+    expect(sysRes.body).not.toContain('Sign Out');
+
+    // Integrated Console (dropdown surface) hides Sign Out completely (ephemeral auto-ticket session)
+    const { appStore } = await import('../src/lib/store.svelte');
+    const prevDropdown = appStore.isDropdownSurface;
+    appStore.isDropdownSurface = true;
+    try {
+      const ddRes = render(HostPanel, {
+        props: {
+          initialOpen: true,
+          initialTab: 'routing',
+          initialOverview: overview,
+          wide: true,
+        },
+      });
+      expect(ddRes.body).not.toContain('Sign Out');
+    } finally {
+      appStore.isDropdownSurface = prevDropdown;
+    }
   });
 });
 

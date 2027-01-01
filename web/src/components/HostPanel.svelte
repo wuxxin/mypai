@@ -782,21 +782,23 @@
               {/each}
             </div>
 
-            <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2.5 text-[11px] dark:border-slate-800">
-              <div class="text-slate-600 dark:text-slate-400">
-                <span class="font-semibold text-slate-800 dark:text-slate-200">
-                  {appStore.session?.username ?? 'principal'}
-                </span>
-                · Cookie expires {fmtRelativeTime(appStore.session?.expires_at, clockStore.nowMs)}
+            {#if !appStore.isDropdownSurface}
+              <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2.5 text-[11px] dark:border-slate-800">
+                <div class="text-slate-600 dark:text-slate-400">
+                  <span class="font-semibold text-slate-800 dark:text-slate-200">
+                    {appStore.session?.username ?? 'principal'}
+                  </span>
+                  · Cookie expires {fmtRelativeTime(appStore.session?.expires_at, clockStore.nowMs)}
+                </div>
+                <button
+                  type="button"
+                  onclick={() => void appStore.logout()}
+                  class="rounded-md border border-rose-500/45 bg-rose-500/12 px-2.5 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-500/20 dark:text-rose-200"
+                >
+                  Sign Out
+                </button>
               </div>
-              <button
-                type="button"
-                onclick={() => void appStore.logout()}
-                class="rounded-md border border-rose-500/45 bg-rose-500/12 px-2.5 py-1 text-[10px] font-semibold text-rose-700 hover:bg-rose-500/20 dark:text-rose-200"
-              >
-                Sign Out
-              </button>
-            </div>
+            {/if}
           </section>
         </div>
 
@@ -1113,29 +1115,6 @@
               {/if}
             </div>
           {/each}
-
-          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/70">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="text-xs">
-                <div class="font-semibold text-slate-800 dark:text-slate-200">
-                  Signed in as <code class="text-sky-700 dark:text-sky-300">{appStore.session?.username ?? 'principal'}</code>
-                </div>
-                <div class="mt-0.5 text-[10px] text-slate-500">
-                  Auth: {appStore.session?.auth_method ?? 'cookie'} · Expires {fmtRelativeTime(
-                    appStore.session?.expires_at,
-                    clockStore.nowMs,
-                  )}
-                </div>
-              </div>
-              <button
-                type="button"
-                onclick={() => void appStore.logout()}
-                class="rounded-md border border-rose-500/50 bg-rose-500/15 px-3 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-200"
-              >
-                Sign Out
-              </button>
-            </div>
-          </div>
         </div>
 
       <!-- TAB 4: DEVICES (GSConnect Quick Actions) -->
