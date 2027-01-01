@@ -49,7 +49,6 @@
   let settingsWrapEl = $state<HTMLDivElement | null>(null);
   let messagesContainer = $state<HTMLDivElement | null>(null);
   let messagesContentEl = $state<HTMLDivElement | null>(null);
-  let scrollEndEl = $state<HTMLDivElement | null>(null);
   let toolsEl = $state<HTMLDivElement | null>(null);
   let thinkingEl = $state<HTMLPreElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -666,9 +665,6 @@
     const el = messagesContainer;
     if (!el || el.clientHeight <= 0) return;
     lastContainerHeight = el.clientHeight;
-    if (scrollEndEl && typeof scrollEndEl.scrollIntoView === 'function') {
-      scrollEndEl.scrollIntoView({ block: 'end' });
-    }
     setProgrammaticScrollTop(el, el.scrollHeight);
   }
 
@@ -1059,7 +1055,6 @@
         {/if}
       {/if}
       <div
-        bind:this={scrollEndEl}
         data-chat-scroll-end="true"
         style="scroll-initial-target: nearest; overflow-anchor: auto;"
         class="h-px w-full shrink-0"

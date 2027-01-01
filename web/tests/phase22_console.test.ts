@@ -735,5 +735,9 @@ describe('M22 Seam 2: #/sessions Recursive Call-Tree, ROI Strip, Class Filters &
 
     const pimSrc = readFileSync(join(compDir, 'PimView.svelte'), 'utf8');
     expect(pimSrc).toContain('mypai-focus-halo');
+
+    const appSrc = readFileSync(join(import.meta.dir, '..', 'src', 'App.svelte'), 'utf8');
+    expect(appSrc).toContain('overflow-clip');
+    expect((appSrc.match(/inert=\{appStore\.activeView !== '/g) ?? []).length).toBe(5);
   });
 });

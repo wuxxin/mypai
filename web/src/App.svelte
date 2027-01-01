@@ -40,9 +40,18 @@
 
   let stopClock: (() => void) | null = null;
   let resizeListener: (() => void) | null = null;
+  let mainViewportEl = $state<HTMLElement | null>(null);
 
   const trackTransform = $derived(rowTrackTransform(appStore.activeView));
   const activeRowIdx = $derived(spatialRowIndex(appStore.activeView));
+
+  $effect(() => {
+    void appStore.activeView;
+    if (mainViewportEl && (mainViewportEl.scrollTop !== 0 || mainViewportEl.scrollLeft !== 0)) {
+      mainViewportEl.scrollTop = 0;
+      mainViewportEl.scrollLeft = 0;
+    }
+  });
 
   function syncViewport(): void {
     if (typeof window === 'undefined') return;
@@ -273,7 +282,10 @@
     data-spatial-depth={appStore.activeDepth}
     class="flex h-[100dvh] w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100"
   >
-    <main class="relative min-h-0 flex-1 overflow-hidden">
+    <main
+      bind:this={mainViewportEl}
+      class="relative min-h-0 flex-1 overflow-clip"
+    >
       <!-- Pre-rendered 5-Row Vertical Slide Track (GPU translate3d, <16ms switch) -->
       <div
         data-testid="spatial-row-track"
@@ -285,6 +297,7 @@
           class="mypai-spatial-row p-2.5"
           data-row-view="sessions"
           aria-hidden={appStore.activeView !== 'sessions'}
+          inert={appStore.activeView !== 'sessions'}
         >
           <SessionsPane
             wide={appStore.isWide}
@@ -301,6 +314,7 @@
           class="mypai-spatial-row p-2.5"
           data-row-view="chat"
           aria-hidden={appStore.activeView !== 'chat'}
+          inert={appStore.activeView !== 'chat'}
         >
           <ChatView wide={appStore.isWide} />
         </div>
@@ -310,6 +324,7 @@
           class="mypai-spatial-row p-2.5"
           data-row-view="board"
           aria-hidden={appStore.activeView !== 'board'}
+          inert={appStore.activeView !== 'board'}
         >
           <BoardPane
             wide={appStore.isWide}
@@ -326,6 +341,7 @@
           class="mypai-spatial-row p-2.5"
           data-row-view="pim"
           aria-hidden={appStore.activeView !== 'pim'}
+          inert={appStore.activeView !== 'pim'}
         >
           <PimPane
             wide={appStore.isWide}
@@ -341,6 +357,7 @@
           class="mypai-spatial-row p-2.5"
           data-row-view="host"
           aria-hidden={appStore.activeView !== 'host'}
+          inert={appStore.activeView !== 'host'}
         >
           <HostPanel inline={true} wide={appStore.isWide} />
         </div>
