@@ -190,7 +190,13 @@
         return;
       }
     }
-    if (ev.key === 'Enter' && kind !== 'edit' && !ev.shiftKey) {
+    const isEnter =
+      ev.key === 'Enter' ||
+      ev.key === 'Return' ||
+      ev.code === 'Enter' ||
+      ev.code === 'NumpadEnter' ||
+      ev.keyCode === 13;
+    if (isEnter && kind !== 'edit' && !ev.shiftKey) {
       ev.preventDefault();
       submitCurrent();
     }

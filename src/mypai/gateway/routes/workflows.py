@@ -684,9 +684,17 @@ def build_workflow_proxy_routes(
         dispatcher = ctx.board_dispatcher
         woken = False
         if dispatcher is not None:
+            event_kind = str(body.get("event") or "").strip().lower()
             wake_fn = getattr(dispatcher, "wake", None)
             if callable(wake_fn):
                 wake_fn()
+                # handler_on.{exit,success,failure} fires while the finishing DAG still holds its
+                # Dagu queue slot; schedule one short post-exit re-check so queued cards dispatch.
+                if event_kind in ("exit", "success", "failure"):
+                    try:
+                        wake_fn(delay_seconds=2.0)
+                    except TypeError:
+                        pass
                 woken = True
         return JSONResponse(
             {

@@ -151,12 +151,24 @@
       onClose();
     }
   }
+
+  // Portal fixed modal overlay directly to document.body so transformed spatial rows
+  // (App.svelte .mypai-spatial-track translate3d + overflow-clip) never trap/clip it.
+  function portalToBody(node: HTMLElement): () => void {
+    if (typeof document !== 'undefined' && document.body && node.parentNode !== document.body) {
+      document.body.appendChild(node);
+    }
+    return () => {
+      node.remove();
+    };
+  }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
 
 {#if open}
   <div
+    {@attach portalToBody}
     role="dialog"
     aria-modal="true"
     aria-label={ariaLabelledBy ? undefined : ariaLabel}

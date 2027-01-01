@@ -212,10 +212,32 @@ class BoardDispatcher:
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
         self._deadline_handles: dict[str, asyncio.TimerHandle] = {}
+        self._delayed_wake_handle: asyncio.TimerHandle | None = None
 
-    def wake(self) -> None:
-        """Immediately wake the dispatcher loop on card mutations, Dagu callbacks, or deadlines."""
-        self._wake_event.set()
+    def wake(self, *, delay_seconds: float = 0.0) -> None:
+        """Immediately wake the dispatcher loop, or arm a single coalesced delayed wake."""
+        if self._stopping:
+            return
+        if delay_seconds <= 0.0:
+            self._wake_event.set()
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._wake_event.set()
+            return
+        if self._delayed_wake_handle is not None:
+            self._delayed_wake_handle.cancel()
+
+        def _fire_delayed() -> None:
+            self._delayed_wake_handle = None
+            if not self._stopping:
+                self._wake_event.set()
+
+        self._delayed_wake_handle = loop.call_at(
+            loop.time() + float(delay_seconds),
+            _fire_delayed,
+        )
 
     def _schedule_deadline(self, key: str, fire_at: datetime, *, now: datetime) -> None:
         """Arm a per-run ``loop.call_at`` TimerHandle for stage timeouts or backoff expiry."""
@@ -248,6 +270,9 @@ class BoardDispatcher:
         for handle in list(self._deadline_handles.values()):
             handle.cancel()
         self._deadline_handles.clear()
+        if self._delayed_wake_handle is not None:
+            self._delayed_wake_handle.cancel()
+            self._delayed_wake_handle = None
 
     async def start(self) -> None:
         if not self._cfg.board.enabled:
@@ -698,6 +723,9 @@ class BoardDispatcher:
             if item is not None:
                 dispatched.append(item)
                 queue_totals["ship-serial"] = queue_totals.get("ship-serial", 0) + 1
+        elif queue_totals.get("ship-serial", 0) > 0 and active_shipping == 0:
+            if _status_stage_lane_count("approved_to_ship", "LOCAL") > 0:
+                self.wake(delay_seconds=2.5)
 
         # 2. LOCAL stage lane (single-GPU JIT via exec-local; strict priority verify > build > plan)
         if queue_totals.get("exec-local", 0) == 0 and active_local_exec == 0:
@@ -729,6 +757,16 @@ class BoardDispatcher:
             if local_item is not None:
                 dispatched.append(local_item)
                 queue_totals["exec-local"] = queue_totals.get("exec-local", 0) + 1
+        elif queue_totals.get("exec-local", 0) > 0 and active_local_exec == 0:
+            # A finishing stage's handler_on.exit callback calls /internal/board/wake while Dagu
+            # still counts that run in exec-local. Re-check once after 2.5s if local work waits.
+            waiting_local = (
+                _status_stage_lane_count("backlog", "LOCAL")
+                + _status_stage_lane_count("planned", "LOCAL")
+                + _status_stage_lane_count("verifying", "LOCAL")
+            )
+            if waiting_local > 0:
+                self.wake(delay_seconds=2.5)
 
         # 3. CLOUD stage lane (parallel queues with independent WIP caps: verify > build > plan)
         while (

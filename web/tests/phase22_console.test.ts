@@ -739,5 +739,10 @@ describe('M22 Seam 2: #/sessions Recursive Call-Tree, ROI Strip, Class Filters &
     const appSrc = readFileSync(join(import.meta.dir, '..', 'src', 'App.svelte'), 'utf8');
     expect(appSrc).toContain('overflow-clip');
     expect((appSrc.match(/inert=\{appStore\.activeView !== '/g) ?? []).length).toBe(5);
+
+    // Modal.svelte must portal to document.body so transformed spatial rows never clip fixed overlays
+    const modalSrc = readFileSync(join(compDir, 'Modal.svelte'), 'utf8');
+    expect(modalSrc).toContain('{@attach portalToBody}');
+    expect(modalSrc).toContain('document.body.appendChild(node)');
   });
 });

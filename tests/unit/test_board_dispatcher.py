@@ -747,3 +747,35 @@ async def test_null_run_id_stuck_card_and_wall_clock_staleness_reconciler(tmp_pa
     assert after_wait["status"] == "planning"
     assert ("plan-cloud", "wb-wait-hitl") not in wf.stopped
     assert not hasattr(dispatcher, "dispatch_pipeline")
+
+
+@pytest.mark.asyncio
+async def test_board_dispatcher_schedules_delayed_wake_when_exec_local_draining_exit_handler(
+    tmp_path: Path,
+) -> None:
+    """When a finishing DAG's handler_on.exit wakes Gateway while exec-local still reads 1,
+    dispatcher arms a delayed wake so waiting LOCAL backlog cards dispatch once the slot clears.
+    """
+    dispatcher, board, _db, wf = _make_stack(tmp_path)
+    card = await board.create_card(
+        BoardCardCreateRequest(
+            title="Queued private backlog card",
+            description="Should dispatch as soon as exec-local releases",
+            privacy_scope="private_required",
+            status="backlog",
+        )
+    )
+
+    # Simulate handler_on.exit still occupying exec-local while no board card is active
+    wf.queues["exec-local"] = {"running": 1, "queued": 0, "total": 1, "max_concurrency": 1}
+    out_busy = await dispatcher.tick()
+    assert out_busy["dispatched"] == []
+    assert dispatcher._delayed_wake_handle is not None
+
+    # Clean up timer handle and simulate exec-local clearing 100ms later
+    dispatcher._cancel_all_deadlines()
+    wf.queues["exec-local"] = {"running": 0, "queued": 0, "total": 0, "max_concurrency": 1}
+    out_ready = await dispatcher.tick()
+    assert len(out_ready["dispatched"]) == 1
+    assert out_ready["dispatched"][0]["card_id"] == card["id"]
+    assert out_ready["dispatched"][0]["dag"] == "plan-local"
