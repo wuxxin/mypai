@@ -47,6 +47,7 @@ nav:
       - Core Technologies & Pins: core-technologies.md
       - Naming & Contracts SSOT: naming-and-contracts.md
       - Milestone Design Playbook: milestone-playbook.md
+      - "Milestone 23 Design Spec": milestone23-design-spec.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
   - NotebookLM Packs:
