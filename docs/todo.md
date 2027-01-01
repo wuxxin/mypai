@@ -85,6 +85,7 @@ When working through Milestones in Antigravity, **proactively remind the Princip
 
 Live telemetry anomalies, operational quirks, and audit findings spotted during start-of-milestone or end-of-milestone checks (per [Milestone Playbook](milestone-playbook.md)):
 
+- **`send_peer` to external `pid:*` hits `omp daemon mesh disconnected` → HTTP `500` (`2027-01-01`):** `omp_mesh.py:822` delivers the message (receipt succeeds) and then raises unhandled `RuntimeError: omp daemon mesh disconnected` while awaiting `reply_fut`, causing `routes/mcp_bridge.py:364` to return HTTP `500` instead of reconnecting/preserving the reply waiter (`M23 W1-A`).
 - **Missing live visibility for `mypai-gateway` internal LLM/harness calls & Dagu live-view parity gap (`2027-01-01`):** `decisions.py` (`review-judge`), `voice_notes.py`, `biofeedback.py`, and `chat_memory.py` bypass `principal_turn_telemetry` and have no `#/sessions` Roster/Live View presence, while `ui_session_live_dagu` exposes only raw step stdout/stderr tails without live `tools[]`/thinking/tokens or linked `CL-*` Call-Trees (`M23 W1-D` + `W2-A`).
 - **Dagu `local-tiny` (`dagu:nanbeige4.3-3b:tiny`) streaming HTTP `400` rate (`2027-01-01`):** `73/74` streaming calls in 7d (`1/6` in last 24h) failed with HTTP `400`. Trace and fix malformed/over-context payload caller (`M23 W1-D`).
 - **`context_breakdown` ROI samples permanently `0` (`2027-01-01`):** `RpcSessionBase.fetch_context_breakdown()` has zero callers. Wire post-turn invocation (`M23 W1-D`).
