@@ -1907,6 +1907,8 @@ export class MyPaiRuntime {
                 (_proxy, _sender, [mode]) => {
                     const nextMode = normalizeConsoleMode(mode, this._consoleMode);
                     this._consoleMode = nextMode;
+                    if (this._settings && this._settings.get_string('default-console-mode') !== nextMode)
+                        this._settings.set_string('default-console-mode', nextMode);
                     this._mypaiIndicator?.applyConsoleMode(nextMode);
                     this._repositionExistingDropdownWindows(true);
                 }
@@ -1997,6 +1999,8 @@ export class MyPaiRuntime {
     _setGeometryMode(mode, revealIfHidden = false) {
         const nextMode = normalizeConsoleMode(mode, this._consoleMode);
         this._consoleMode = nextMode;
+        if (this._settings && this._settings.get_string('default-console-mode') !== nextMode)
+            this._settings.set_string('default-console-mode', nextMode);
         this._mypaiIndicator?.applyConsoleMode(nextMode);
         this._repositionExistingDropdownWindows(true);
         Gio.DBus.session.call(
@@ -2068,6 +2072,9 @@ export class MyPaiRuntime {
             ];
             this._windowSignals.set(metaWindow, ids);
         }
+        const actor = metaWindow.get_compositor_private?.();
+        if ((actor && actor.visible === false) || metaWindow.minimized)
+            return;
         this._positionDropdownWindow(metaWindow, animate);
     }
 
@@ -2133,6 +2140,9 @@ export class MyPaiRuntime {
 
     _positionDropdownWindow(metaWindow, animate = false) {
         if (!metaWindow)
+            return;
+        const winActor = metaWindow.get_compositor_private?.();
+        if ((winActor && winActor.visible === false) || metaWindow.minimized)
             return;
         const monitors = Main.layoutManager.monitors ?? [];
         const currentIdx = global.display.get_current_monitor();

@@ -1,3 +1,4 @@
+import { notifyDropdownPrefs } from './theme';
 import {
   ApiError,
   AuthRequiredError,
@@ -838,12 +839,18 @@ class AppStore {
   toggleFocusHalo(): void {
     this.focusHaloEnabled = !this.focusHaloEnabled;
     writeFocusHaloPref(this.focusHaloEnabled);
+    if (this.isDropdownSurface) {
+      notifyDropdownPrefs({ focus_halo: this.focusHaloEnabled });
+    }
     this.pushToast(`Focus Halo ${this.focusHaloEnabled ? 'ON' : 'OFF'} (Alt+Shift+H)`, 'info');
   }
 
   setFocusHaloEnabled(enabled: boolean): void {
     this.focusHaloEnabled = enabled;
     writeFocusHaloPref(enabled);
+    if (this.isDropdownSurface) {
+      notifyDropdownPrefs({ focus_halo: enabled });
+    }
   }
 
   setRememberedBoardTab(tab: BoardInspectorTab): void {

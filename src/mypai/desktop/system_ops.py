@@ -773,6 +773,25 @@ class SystemOpsManager:
             f"INFORM={q_inform}\n"
             f"GW={q_gw}\n"
             f"AP={q_ap}\n"
+            "notify_desktop() {\n"
+            '  local urgency="$1" title="$2" body="$3"\n'
+            "  if command -v notify-send >/dev/null 2>&1; then\n"
+            '    notify-send -a "MyPAI" -i mypai -u "$urgency" '
+            "-h string:x-canonical-private-synchronous:mypai-system-ops "
+            '"$title" "$body" >/dev/null 2>&1 || true\n'
+            "  fi\n"
+            "}\n"
+            "wait_gateway_ready() {\n"
+            "  for _ in $(seq 1 30); do\n"
+            "    if command -v curl >/dev/null 2>&1; then\n"
+            '      curl -fsS --max-time 2 "$GW/health" >/dev/null 2>&1 && return 0\n'
+            "    else\n"
+            '      python3 -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2)" "$GW/health" >/dev/null 2>&1 && return 0\n'
+            "    fi\n"
+            "    sleep 1\n"
+            "  done\n"
+            "  return 1\n"
+            "}\n"
             "inform() {\n"
             '  local icon="$1" tier="$2" status="$3" desc="$4"\n'
             "  for _ in 1 2 3 4 5; do\n"
@@ -784,9 +803,11 @@ class SystemOpsManager:
             "    sleep 2\n"
             "  done\n"
             "}\n"
-            'trap \'inform "❌" "alert" "failed" "systemctl --user restart $UNIT failed"\' ERR\n'
+            'trap \'rc=$?; notify_desktop "critical" "MyPAI Restart Failed" "Restart of $UNIT failed (rc=$rc)"; inform "❌" "alert" "failed" "systemctl --user restart $UNIT failed"\' ERR\n'
+            'notify_desktop "low" "MyPAI Restarting…" "Restarting $UNIT…"\n'
             'systemctl --user restart "$UNIT"\n'
-            "sleep 1\n"
+            "wait_gateway_ready || true\n"
+            'notify_desktop "normal" "MyPAI Reload Complete" "Restarted $UNIT — services are ready."\n'
             'inform "✅" "info" "ok" "Restarted $UNIT cleanly."\n'
         )
 
@@ -842,6 +863,25 @@ class SystemOpsManager:
             f"INFORM={q_inform}\n"
             f"GW={q_gw}\n"
             f"AP={q_ap}\n"
+            "notify_desktop() {\n"
+            '  local urgency="$1" title="$2" body="$3"\n'
+            "  if command -v notify-send >/dev/null 2>&1; then\n"
+            '    notify-send -a "MyPAI" -i mypai -u "$urgency" '
+            "-h string:x-canonical-private-synchronous:mypai-system-ops "
+            '"$title" "$body" >/dev/null 2>&1 || true\n'
+            "  fi\n"
+            "}\n"
+            "wait_gateway_ready() {\n"
+            "  for _ in $(seq 1 30); do\n"
+            "    if command -v curl >/dev/null 2>&1; then\n"
+            '      curl -fsS --max-time 2 "$GW/health" >/dev/null 2>&1 && return 0\n'
+            "    else\n"
+            '      python3 -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2)" "$GW/health" >/dev/null 2>&1 && return 0\n'
+            "    fi\n"
+            "    sleep 1\n"
+            "  done\n"
+            "  return 1\n"
+            "}\n"
             "inform() {\n"
             '  local icon="$1" tier="$2" status="$3" desc="$4"\n'
             "  for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
@@ -853,9 +893,11 @@ class SystemOpsManager:
             "    sleep 2\n"
             "  done\n"
             "}\n"
-            'trap \'rc=$?; inform "❌" "alert" "failed" "Upgrade of $TARGET failed (rc=$rc at: $BASH_COMMAND)"\' ERR\n'
+            'trap \'rc=$?; notify_desktop "critical" "MyPAI Upgrade Failed" "Upgrade of $TARGET failed (rc=$rc)"; inform "❌" "alert" "failed" "Upgrade of $TARGET failed (rc=$rc at: $BASH_COMMAND)"\' ERR\n'
+            'notify_desktop "low" "MyPAI Upgrading…" "Installing $TARGET and restarting services…"\n'
             f"{steps_block}\n"
-            "sleep 2\n"
+            "wait_gateway_ready || true\n"
+            'notify_desktop "normal" "MyPAI Reload Complete" "Upgraded $TARGET — services & Console are ready."\n'
             'inform "✅" "info" "ok" "Upgraded $TARGET and restarted services."\n'
         )
 
@@ -869,10 +911,13 @@ class SystemOpsManager:
             "--quiet",
             "--no-block",
         ]
-        # Pass gateway token via key-only --setenv so it is copied from env over D-Bus (never in argv)
+        # Pass gateway token & desktop session env via key-only --setenv (never values in argv)
         for env_key in (
             "MYPAI_TOKEN_DESKTOP_BRIDGE",
             "MYPAI_GATEWAY_TOKEN",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
         ):
             if os.environ.get(env_key, "").strip():
                 cmd.append(f"--setenv={env_key}")

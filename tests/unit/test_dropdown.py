@@ -828,3 +828,56 @@ def test_run_dropdown_daemon_retries_initial_preload_when_gateway_booting(
     assert attempts == 2
     assert loaded_uris == ["http://127.0.0.1:22085/ui/auth?ticket=retry-ok"]
     client.close()
+
+
+def test_console_prefs_autosave_roundtrip_and_bootstrap_js(tmp_path: Any) -> None:
+    from mypai.desktop.dropdown import (
+        ConsolePrefs,
+        build_console_prefs_bootstrap_js,
+        load_console_prefs,
+        save_console_prefs,
+    )
+
+    prefs_file = tmp_path / "mypai" / "console-prefs.json"
+    assert load_console_prefs(prefs_file) == ConsolePrefs()
+
+    # Controller persists geometry mode, theme, zoom, and focus halo cleanly
+    seen_updates: list[ConsolePrefs] = []
+    ctrl = DropdownController(
+        gateway_url="http://127.0.0.1:22085",
+        token="tok-bridge",
+        geometry_mode="half",
+        prefs_path=prefs_file,
+        on_prefs_changed=seen_updates.append,
+    )
+    ctrl.set_geometry_mode("full")
+    ctrl.update_prefs(
+        {
+            "color_scheme": "dark",
+            "font_scale": 117,  # snaps to 115
+            "focus_halo": False,
+        }
+    )
+    reloaded = load_console_prefs(prefs_file)
+    assert reloaded == ConsolePrefs(
+        console_mode="full",
+        color_scheme="dark",
+        font_scale=115,
+        focus_halo=False,
+    )
+    assert seen_updates[-1] == reloaded
+
+    # Bootstrap JS seeds localStorage keys cleanly without any secrets/tokens
+    js = build_console_prefs_bootstrap_js(reloaded)
+    assert '"mypai-console-mode": "full"' in js
+    assert '"mypai-color-scheme": "dark"' in js
+    assert '"mypai-font-scale": "115"' in js
+    assert '"mypai-focus-halo": "off"' in js
+    assert "tok-bridge" not in js
+
+    # Corrupt file falls back gracefully to defaults
+    prefs_file.write_text("{not-json", encoding="utf-8")
+    assert load_console_prefs(prefs_file) == ConsolePrefs()
+    save_console_prefs(reloaded, prefs_file)
+    assert load_console_prefs(prefs_file) == reloaded
+    ctrl.close()

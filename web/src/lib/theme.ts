@@ -151,3 +151,22 @@ export function readSystemPrefersDark(mql?: MediaQueryListLike | null): boolean 
   }
   return false;
 }
+
+export function notifyDropdownPrefs(patch: {
+  console_mode?: 'half' | 'full';
+  color_scheme?: ColorSchemePreference;
+  font_scale?: number;
+  focus_halo?: boolean;
+}): void {
+  if (typeof window === 'undefined') return;
+  const webkitHandlers = (
+    window as Window & {
+      webkit?: {
+        messageHandlers?: {
+          mypaiDropdown?: { postMessage: (payload: Record<string, unknown>) => void };
+        };
+      };
+    }
+  ).webkit?.messageHandlers;
+  webkitHandlers?.mypaiDropdown?.postMessage({ action: 'save_prefs', ...patch });
+}

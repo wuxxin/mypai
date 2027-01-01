@@ -36,6 +36,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -61,8 +62,14 @@ DEFAULT_MAX_CONSECUTIVE_REMINTS = 3
 INITIAL_PRELOAD_RETRY_DELAYS_SECONDS: tuple[int, ...] = (1, 2, 3, 5, 8, 10, 15, 15)
 
 ConsoleGeometryMode = Literal["half", "full"]
+ColorSchemePref = Literal["system", "light", "dark"]
 DEFAULT_DROPDOWN_GEOMETRY_MODE: ConsoleGeometryMode = "half"
 VALID_GEOMETRY_MODES: frozenset[str] = frozenset({"half", "full"})
+VALID_COLOR_SCHEMES: frozenset[str] = frozenset({"system", "light", "dark"})
+DEFAULT_FONT_SCALE = 100
+MIN_FONT_SCALE = 80
+MAX_FONT_SCALE = 140
+FONT_SCALE_STEP = 5
 
 DROPDOWN_GTK_CSS = """
 window.mypai-dropdown-window {
@@ -141,7 +148,16 @@ FOCUS_TARGET_TO_NEXT: dict[str, str] = {
 
 __all__ = [
     "ConsoleGeometryMode",
+    "ConsolePrefs",
+    "ColorSchemePref",
     "DEFAULT_DROPDOWN_GEOMETRY_MODE",
+    "DEFAULT_FONT_SCALE",
+    "build_console_prefs_bootstrap_js",
+    "default_console_prefs_path",
+    "load_console_prefs",
+    "normalize_color_scheme",
+    "normalize_font_scale",
+    "save_console_prefs",
     "DEFAULT_DROPDOWN_HEIGHT_RATIO",
     "DEFAULT_DROPDOWN_NEXT",
     "DEFAULT_MAX_CONSECUTIVE_REMINTS",
@@ -339,6 +355,113 @@ def build_focus_dispatch_js(focus_target: str | None = None) -> str:
     )
 
 
+def normalize_color_scheme(raw: Any, default: ColorSchemePref = "system") -> ColorSchemePref:
+    """Normalize color-scheme preference to ``system``, ``light``, or ``dark``."""
+    val = str(raw or "").strip().lower()
+    if val == "light":
+        return "light"
+    if val == "dark":
+        return "dark"
+    if val == "system":
+        return "system"
+    return default
+
+
+def normalize_font_scale(raw: Any, default: int = DEFAULT_FONT_SCALE) -> int:
+    """Snap and clamp text zoom percentage to 80..140 in 5% steps."""
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if num != num:  # NaN
+        return default
+    snapped = round(num / FONT_SCALE_STEP) * FONT_SCALE_STEP
+    return max(MIN_FONT_SCALE, min(MAX_FONT_SCALE, int(snapped)))
+
+
+@dataclass(frozen=True)
+class ConsolePrefs:
+    """Non-secret, non-PII persistent UI preferences for the ephemeral Console WebView."""
+
+    console_mode: ConsoleGeometryMode = DEFAULT_DROPDOWN_GEOMETRY_MODE
+    color_scheme: ColorSchemePref = "system"
+    font_scale: int = DEFAULT_FONT_SCALE
+    focus_halo: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "console_mode": self.console_mode,
+            "color_scheme": self.color_scheme,
+            "font_scale": self.font_scale,
+            "focus_halo": self.focus_halo,
+        }
+
+
+def default_console_prefs_path(*, env: Mapping[str, str] | None = None) -> Path:
+    """Return host XDG config path for non-PII Console UI preferences."""
+    source = env if env is not None else os.environ
+    xdg = (source.get("XDG_CONFIG_HOME") or "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "mypai" / "console-prefs.json"
+
+
+def load_console_prefs(path: Path) -> ConsolePrefs:
+    """Load and validate Console UI preferences from *path*, falling back cleanly to defaults."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return ConsolePrefs()
+    if not isinstance(raw, Mapping):
+        return ConsolePrefs()
+    raw_halo = raw.get("focus_halo", True)
+    if isinstance(raw_halo, bool):
+        focus_halo = raw_halo
+    elif isinstance(raw_halo, str):
+        focus_halo = raw_halo.strip().lower() not in ("0", "false", "off", "no")
+    else:
+        focus_halo = bool(raw_halo)
+    return ConsolePrefs(
+        console_mode=normalize_geometry_mode(raw.get("console_mode")),
+        color_scheme=normalize_color_scheme(raw.get("color_scheme")),
+        font_scale=normalize_font_scale(raw.get("font_scale")),
+        focus_halo=focus_halo,
+    )
+
+
+def save_console_prefs(prefs: ConsolePrefs, path: Path) -> None:
+    """Atomically write validated non-PII Console UI preferences to *path*."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(prefs.to_dict(), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception as exc:
+        log.warning("Failed to persist Console prefs to %s: %s", path, exc)
+
+
+def build_console_prefs_bootstrap_js(prefs: ConsolePrefs) -> str:
+    """Build a zero-token DOCUMENT_START JS snippet seeding ephemeral localStorage with saved UI prefs."""
+    items = {
+        "mypai-console-mode": prefs.console_mode,
+        "mypai-color-scheme": prefs.color_scheme,
+        "mypai-font-scale": str(prefs.font_scale),
+        "mypai-focus-halo": "on" if prefs.focus_halo else "off",
+    }
+    payload_json = json.dumps(items)
+    return (
+        f"(() => {{"
+        f" try {{"
+        f" const p = {payload_json};"
+        f" for (const [k, v] of Object.entries(p)) {{ window.localStorage.setItem(k, v); }}"
+        f" }} catch (_) {{}}"
+        f"}})()"
+    )
+
+
 def build_geometry_mode_dispatch_js(mode: ConsoleGeometryMode) -> str:
     """Return safe, zero-token JS snippet notifying the SPA of Half (50%) <-> Full (100%) change."""
     eff_mode = normalize_geometry_mode(mode)
@@ -459,16 +582,32 @@ class DropdownController:
         remint_cooldown_seconds: float = DEFAULT_REMINT_COOLDOWN_SECONDS,
         max_consecutive_remints: int = DEFAULT_MAX_CONSECUTIVE_REMINTS,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+        prefs_path: Path | None = None,
+        initial_prefs: ConsolePrefs | None = None,
         on_show: Callable[[str], None] | None = None,
         on_hide: Callable[[], None] | None = None,
         on_navigate: Callable[[str], None] | None = None,
         on_visibility_changed: Callable[[bool], None] | None = None,
         on_geometry_mode_changed: Callable[[ConsoleGeometryMode], None] | None = None,
+        on_prefs_changed: Callable[[ConsolePrefs], None] | None = None,
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
         self._token = token.strip()
         self._height_ratio = clamp_height_ratio(height_ratio)
-        self._geometry_mode: ConsoleGeometryMode = normalize_geometry_mode(geometry_mode)
+        self._prefs_path: Path | None = prefs_path
+        loaded_prefs = (
+            initial_prefs
+            if initial_prefs is not None
+            else (load_console_prefs(prefs_path) if prefs_path is not None else ConsolePrefs())
+        )
+        eff_mode = normalize_geometry_mode(geometry_mode)
+        self._geometry_mode: ConsoleGeometryMode = eff_mode
+        self._prefs: ConsolePrefs = ConsolePrefs(
+            console_mode=eff_mode,
+            color_scheme=loaded_prefs.color_scheme,
+            font_scale=loaded_prefs.font_scale,
+            focus_halo=loaded_prefs.focus_halo,
+        )
         self._timeout = max(1.0, float(timeout))
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
@@ -485,6 +624,7 @@ class DropdownController:
         self._on_navigate = on_navigate
         self._on_visibility_changed = on_visibility_changed
         self._on_geometry_mode_changed = on_geometry_mode_changed
+        self._on_prefs_changed = on_prefs_changed
 
         self._visible: bool = False
         self._focus_target: str = "chat"
@@ -509,6 +649,10 @@ class DropdownController:
         return self._geometry_mode
 
     @property
+    def prefs(self) -> ConsolePrefs:
+        return self._prefs
+
+    @property
     def focus_target(self) -> str:
         return self._focus_target
 
@@ -528,6 +672,7 @@ class DropdownController:
         on_navigate: Callable[[str], None] | None = None,
         on_visibility_changed: Callable[[bool], None] | None = None,
         on_geometry_mode_changed: Callable[[ConsoleGeometryMode], None] | None = None,
+        on_prefs_changed: Callable[[ConsolePrefs], None] | None = None,
     ) -> None:
         if on_show is not None:
             self._on_show = on_show
@@ -539,6 +684,59 @@ class DropdownController:
             self._on_visibility_changed = on_visibility_changed
         if on_geometry_mode_changed is not None:
             self._on_geometry_mode_changed = on_geometry_mode_changed
+        if on_prefs_changed is not None:
+            self._on_prefs_changed = on_prefs_changed
+
+    def _persist_prefs(self) -> None:
+        if self._prefs_path is not None:
+            save_console_prefs(self._prefs, self._prefs_path)
+        if self._on_prefs_changed is not None:
+            with contextlib.suppress(Exception):
+                self._on_prefs_changed(self._prefs)
+
+    def update_prefs(self, patch: Mapping[str, Any]) -> ConsolePrefs:
+        """Validate, apply, and atomically persist allowlisted Console UI preferences."""
+        next_mode = self._prefs.console_mode
+        if "console_mode" in patch:
+            raw_mode = str(patch.get("console_mode") or "").strip().lower()
+            if raw_mode in VALID_GEOMETRY_MODES:
+                next_mode = "half" if raw_mode == "half" else "full"
+        next_scheme = (
+            normalize_color_scheme(patch.get("color_scheme"), self._prefs.color_scheme)
+            if "color_scheme" in patch
+            else self._prefs.color_scheme
+        )
+        next_scale = (
+            normalize_font_scale(patch.get("font_scale"), self._prefs.font_scale)
+            if "font_scale" in patch
+            else self._prefs.font_scale
+        )
+        next_halo = self._prefs.focus_halo
+        if "focus_halo" in patch:
+            raw_halo = patch.get("focus_halo")
+            if isinstance(raw_halo, bool):
+                next_halo = raw_halo
+            elif isinstance(raw_halo, str):
+                next_halo = raw_halo.strip().lower() not in ("0", "false", "off", "no")
+            else:
+                next_halo = bool(raw_halo)
+
+        updated = ConsolePrefs(
+            console_mode=next_mode,
+            color_scheme=next_scheme,
+            font_scale=next_scale,
+            focus_halo=next_halo,
+        )
+        mode_changed = next_mode != self._geometry_mode
+        prefs_changed = updated != self._prefs
+        self._prefs = updated
+        self._geometry_mode = next_mode
+        if prefs_changed:
+            self._persist_prefs()
+        if mode_changed and self._on_geometry_mode_changed is not None:
+            with contextlib.suppress(Exception):
+                self._on_geometry_mode_changed(next_mode)
+        return self._prefs
 
     def _mint_ticket_url(self, next_path: str) -> str:
         """Mint a single-use ``GET /ui/auth?ticket=...`` URL for *next_path*."""
@@ -755,6 +953,14 @@ class DropdownController:
         typed_mode: ConsoleGeometryMode = "half" if norm == "half" else "full"
         changed = typed_mode != self._geometry_mode
         self._geometry_mode = typed_mode
+        if self._prefs.console_mode != typed_mode:
+            self._prefs = ConsolePrefs(
+                console_mode=typed_mode,
+                color_scheme=self._prefs.color_scheme,
+                font_scale=self._prefs.font_scale,
+                focus_halo=self._prefs.focus_halo,
+            )
+            self._persist_prefs()
         if changed and self._on_geometry_mode_changed is not None:
             with contextlib.suppress(Exception):
                 self._on_geometry_mode_changed(typed_mode)
@@ -883,6 +1089,7 @@ def run_dropdown_daemon(
             )
             self._window: Any = None
             self._webview: Any = None
+            self._ucm: Any = None
             self._dbus_conn: Any = None
             self._dbus_reg_id: int = 0
             self._bus_owner_id: int = 0
@@ -1040,8 +1247,25 @@ def run_dropdown_daemon(
                     GLib.Variant("(b)", (bool(visible),)),
                 )
 
+        def _sync_prefs_user_script(self, prefs: ConsolePrefs) -> None:
+            if self._ucm is None:
+                return
+            js = build_console_prefs_bootstrap_js(prefs)
+            with contextlib.suppress(Exception):
+                if hasattr(self._ucm, "remove_all_scripts"):
+                    self._ucm.remove_all_scripts()
+                script = WebKit.UserScript(
+                    js,
+                    WebKit.UserContentInjectedFrames.TOP_FRAME,
+                    WebKit.UserScriptInjectionTime.START,
+                    None,
+                    None,
+                )
+                self._ucm.add_script(script)
+
         def _on_geometry_mode_changed(self, mode: ConsoleGeometryMode) -> None:
             self._apply_monitor_size(force=True)
+            self._sync_prefs_user_script(controller.prefs)
             if self._webview is not None:
                 js = build_geometry_mode_dispatch_js(mode)
                 with contextlib.suppress(Exception):
@@ -1158,6 +1382,8 @@ def run_dropdown_daemon(
                 raw_url = str(payload.get("url") or "").strip()
                 if raw_url:
                     controller.handle_new_window(raw_url)
+            elif action == "save_prefs":
+                controller.update_prefs(payload)
 
         def _on_dbus_method_call(
             self,
@@ -1225,9 +1451,11 @@ def run_dropdown_daemon(
             # Strictly ephemeral network session: zero cookies or cache ever touch disk
             network_session = WebKit.NetworkSession.new_ephemeral()
             ucm = WebKit.UserContentManager()
+            self._ucm = ucm
             with contextlib.suppress(Exception):
                 ucm.register_script_message_handler("mypaiDropdown")
                 ucm.connect("script-message-received::mypaiDropdown", self._on_script_message)
+            self._sync_prefs_user_script(controller.prefs)
 
             webview = WebKit.WebView(
                 network_session=network_session,
@@ -1271,6 +1499,7 @@ def run_dropdown_daemon(
                 on_navigate=self._on_ui_navigate,
                 on_visibility_changed=self._on_visibility_changed,
                 on_geometry_mode_changed=self._on_geometry_mode_changed,
+                on_prefs_changed=self._sync_prefs_user_script,
             )
             self._register_dbus()
 
@@ -1330,8 +1559,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--geometry-mode",
         choices=("half", "full"),
-        default=normalize_geometry_mode(os.environ.get("MYPAI_CONSOLE_MODE")),
-        help=f"Initial daemon geometry mode: half (50%% right-docked) or full (100%%) (default: {DEFAULT_DROPDOWN_GEOMETRY_MODE})",
+        default=None,
+        help=f"Override initial daemon geometry mode: half (50%%) or full (100%%) (default: saved prefs or {DEFAULT_DROPDOWN_GEOMETRY_MODE})",
     )
     parser.add_argument(
         "--start-visible",
@@ -1447,11 +1676,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     token = resolve_dropdown_token(allow_kpxc_fallback=True)
+    prefs_path = default_console_prefs_path()
+    saved_prefs = load_console_prefs(prefs_path)
+    env_mode = (os.environ.get("MYPAI_CONSOLE_MODE") or "").strip().lower()
+    initial_mode = (
+        normalize_geometry_mode(args.geometry_mode)
+        if args.geometry_mode is not None
+        else (
+            normalize_geometry_mode(env_mode)
+            if env_mode in VALID_GEOMETRY_MODES
+            else saved_prefs.console_mode
+        )
+    )
     controller = DropdownController(
         gateway_url=str(args.gateway_url),
         token=token,
         height_ratio=float(args.height_ratio),
-        geometry_mode=normalize_geometry_mode(args.geometry_mode),
+        geometry_mode=initial_mode,
+        prefs_path=prefs_path,
+        initial_prefs=saved_prefs,
     )
     return run_dropdown_daemon(controller, start_visible=bool(args.start_visible))
 

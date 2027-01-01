@@ -266,3 +266,25 @@ def test_system_routes_ignore_spoofed_peers_role_header_and_require_role_token(
         ).status_code
         == 403
     )
+
+
+def test_detached_upgrade_and_restart_scripts_wait_health_and_notify_desktop(
+    tmp_path: Path,
+) -> None:
+    mgr = SystemOpsManager(enabled=True, upgrade_source=tmp_path)
+    up_script = mgr._build_detached_upgrade_script(
+        target="mypai",
+        source_dir=tmp_path,
+        approval_id="AP-NOTIFY-1",
+    )
+    assert "notify-send" in up_script
+    assert "x-canonical-private-synchronous:mypai-system-ops" in up_script
+    assert "wait_gateway_ready" in up_script
+    assert "$GW/health" in up_script
+    assert "MyPAI Reload Complete" in up_script
+    assert "MyPAI Upgrade Failed" in up_script
+
+    rs_script = mgr._build_detached_restart_script("mypai-gateway.service", "AP-NOTIFY-2")
+    assert "notify-send" in rs_script
+    assert "wait_gateway_ready" in rs_script
+    assert "MyPAI Reload Complete" in rs_script

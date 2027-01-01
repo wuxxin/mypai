@@ -7,6 +7,7 @@ import {
   applyFontScaleToDocument,
   clampFontScale,
   cycleColorSchemePreference,
+  notifyDropdownPrefs,
   parseColorSchemePreference,
   readStoredColorScheme,
   readStoredFontScale,
@@ -85,6 +86,7 @@ class ThemeStore {
     const normalized = parseColorSchemePreference(next);
     this.preference = normalized;
     writeStoredColorScheme(normalized);
+    notifyDropdownPrefs({ color_scheme: normalized });
     this.syncDom();
   }
 
@@ -98,6 +100,7 @@ class ThemeStore {
     const clamped = clampFontScale(next);
     this.fontScale = clamped;
     writeStoredFontScale(clamped);
+    notifyDropdownPrefs({ font_scale: clamped });
     applyFontScaleToDocument(clamped);
   }
 
