@@ -17,6 +17,7 @@
     matchesRootSessionClass,
     matchesSessionFilter,
     normalizeApiCallTree,
+    resolveFinishedLiveTarget,
     resolveFormalLifecycleState,
     resolveLiveTarget,
     resolveSessionAbortTarget,
@@ -261,6 +262,7 @@
       fa,
       modelName: fa.resolved_model || fa.model || '',
       eqMini: formatApiEquivMini(fa.api_equiv_usd),
+      liveTarget: resolveFinishedLiveTarget(fa),
     })),
   );
 
@@ -935,36 +937,48 @@
             <p class="py-2 text-center text-[11px] text-slate-500">No recent completed runs.</p>
           {:else}
             <div class="space-y-1">
-              {#each finishedAgentRows as { fa, modelName, eqMini } (fa.call_id ?? fa.agent_id)}
-                <button
-                  type="button"
-                  onclick={() => {
-                    selectedSessionFilter = fa.source || fa.agent_id;
-                    rightTab = 'telemetry';
-                    if (fa.call_id) void toggleExpandTurn(fa.call_id);
-                    if (!wide) setHalfPane('right');
-                  }}
-                  class="grid w-full grid-cols-[minmax(100px,1.4fr)_minmax(70px,0.9fr)_48px_52px_60px_48px] items-center gap-x-1.5 rounded border border-slate-200 bg-white px-2 py-1 text-left font-mono text-[10px] hover:border-sky-500/45 dark:border-slate-800 dark:bg-slate-900/75"
-                >
-                  <span class="truncate font-semibold text-sky-700 dark:text-sky-300" title={fa.harness_call || fa.source}>
-                    {fa.title || fa.source || fa.harness_call}
-                  </span>
-                  <span class="truncate text-slate-500 dark:text-slate-400">
-                    {isUnreportedModel(modelName) ? '(unreported)' : modelName || '—'}
-                  </span>
-                  <span class="text-right tabular-nums text-slate-600 dark:text-slate-300">
-                    {fa.duration_ms !== null ? fmtDuration(fa.duration_ms / 1000) : '—'}
-                  </span>
-                  <span class="text-right tabular-nums text-slate-700 dark:text-slate-200">
-                    {fa.total_tokens !== null ? fmtCompactNumber(fa.total_tokens) : '—'}
-                  </span>
-                  <span class="text-right tabular-nums text-amber-700 dark:text-amber-300">
-                    {eqMini ?? fmtCostUsd(fa.cost_usd, modelName)}
-                  </span>
-                  <span class="text-right text-slate-500">
-                    {fmtRelativeTime(fa.finished_at, clockStore.nowMs)}
-                  </span>
-                </button>
+              {#each finishedAgentRows as { fa, modelName, eqMini, liveTarget: finLive } (fa.call_id ?? fa.agent_id)}
+                <div class="flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[10px] hover:border-sky-500/45 dark:border-slate-800 dark:bg-slate-900/75">
+                  <button
+                    type="button"
+                    onclick={() => {
+                      selectedSessionFilter = fa.session_id || fa.source || fa.agent_id;
+                      rightTab = 'telemetry';
+                      if (fa.call_id) void toggleExpandTurn(fa.call_id);
+                      if (!wide) setHalfPane('right');
+                    }}
+                    class="grid min-w-0 flex-1 grid-cols-[minmax(90px,1.4fr)_minmax(60px,0.9fr)_44px_48px_56px_44px] items-center gap-x-1.5 text-left focus:outline-none"
+                  >
+                    <span class="truncate font-semibold text-sky-700 dark:text-sky-300" title={fa.harness_call || fa.source}>
+                      {fa.title || fa.source || fa.harness_call}
+                    </span>
+                    <span class="truncate text-slate-500 dark:text-slate-400">
+                      {isUnreportedModel(modelName) ? '(unreported)' : modelName || '—'}
+                    </span>
+                    <span class="text-right tabular-nums text-slate-600 dark:text-slate-300">
+                      {fa.duration_ms !== null ? fmtDuration(fa.duration_ms / 1000) : '—'}
+                    </span>
+                    <span class="text-right tabular-nums text-slate-700 dark:text-slate-200">
+                      {fa.total_tokens !== null ? fmtCompactNumber(fa.total_tokens) : '—'}
+                    </span>
+                    <span class="text-right tabular-nums text-amber-700 dark:text-amber-300">
+                      {eqMini ?? fmtCostUsd(fa.cost_usd, modelName)}
+                    </span>
+                    <span class="text-right text-slate-500">
+                      {fmtRelativeTime(fa.finished_at, clockStore.nowMs)}
+                    </span>
+                  </button>
+                  {#if finLive}
+                    <button
+                      type="button"
+                      onclick={() => openLiveTarget(finLive)}
+                      aria-label={`Live view ${fa.title || fa.source || fa.agent_id}`}
+                      class="shrink-0 rounded border border-sky-500/50 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-sky-700 hover:bg-sky-500/25 dark:text-sky-200"
+                    >
+                      Live
+                    </button>
+                  {/if}
+                </div>
               {/each}
             </div>
           {/if}

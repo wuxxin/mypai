@@ -460,6 +460,7 @@ def test_compute_finished_agents_dedupes_named_session_resets_and_sanitize_call_
         {
             "call_id": "CL-plan-1",
             "source": "workflow:plan-local",
+            "session_id": "dagu:plan-local:wb-1",
             "title": "WK-7d4c · plan-local",
             "harness_call": "llm-call --local --role chat",
             "model": "qwen3.8-flash-next",
@@ -505,5 +506,112 @@ def test_compute_finished_agents_dedupes_named_session_resets_and_sanitize_call_
     finished = compute_finished_agents(turns, limit=5)
     assert len(finished) == 2
     assert finished[0]["call_id"] == "CL-plan-1"
+    assert finished[0]["session_id"] == "dagu:plan-local:wb-1"
     assert finished[0]["title"] == "WK-7d4c · plan-local"
     assert finished[1]["call_id"] == "CL-chat-3"
+
+
+def test_turn_telemetry_synthesizes_dagu_session_id_and_title_from_env() -> None:
+    from mypai.cli.telemetry import TurnTelemetry
+
+    tel = TurnTelemetry(
+        runner="llm-call",
+        lane="local",
+        environ={
+            "DAG_NAME": "lifeos-memory-consolidation",
+            "DAG_RUN_ID": "sched-abc-123",
+            "MYPAI_SESSION_TITLE": "Memory Consolidation",
+            "MYPAI_TELEMETRY_DISABLED": "1",
+        },
+    )
+    assert tel.session_id == "dagu:lifeos-memory-consolidation:sched-abc-123"
+    assert tel.title == "Memory Consolidation"
+
+
+@pytest.mark.asyncio
+async def test_build_overview_surfaces_running_workflow_turns_and_enriches_dagu_rows() -> None:
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mypai.gateway.config import GatewayConfig
+    from mypai.gateway.overview import build_overview
+
+    db = MagicMock()
+    db.ping = AsyncMock(return_value=True)
+    db.list_turn_telemetry = AsyncMock(
+        return_value=[
+            {
+                "call_id": "CL-wf-active-1",
+                "source": "workflow:build-local",
+                "caller_type": "workflow",
+                "lane": "local",
+                "runner": "omp-call",
+                "model": "llama.cpp/chat",
+                "resolved_model": "qwen3.8-flash-next",
+                "session_id": "dagu:build-local:wb-11112222-3333",
+                "title": "WK-7d4c · build-local",
+                "status": "running",
+                "started_at": "2027-01-01T02:50:00Z",
+            },
+            {
+                "call_id": "CL-wf-fallback-2",
+                "source": "workflow:verify-local",
+                "caller_type": "workflow",
+                "lane": "local",
+                "runner": "llm-call",
+                "model": "qwen3.8-flash-next",
+                "resolved_model": "qwen3.8-flash-next",
+                "session_id": "dagu:verify-local:wb-99998888-7777",
+                "title": "WK-7d4c · verify-local",
+                "status": "running",
+                "started_at": "2027-01-01T02:55:00Z",
+            },
+        ]
+    )
+    db.list_board_cards = AsyncMock(return_value=[])
+    db.list_decision_audit = AsyncMock(return_value=[])
+
+    approvals = MagicMock()
+    approvals.list_pending = AsyncMock(return_value=[])
+    approvals.list_approvals = AsyncMock(return_value=[])
+
+    workflows = MagicMock()
+    workflows.active_runs = AsyncMock(
+        return_value=[
+            {
+                "name": "build-local",
+                "dagRunId": "wb-11112222-3333",
+                "status": "running",
+                "startedAt": "2027-01-01T02:49:55Z",
+                "labels": ["card_id=wk-01a2ba60-bcad-712b-af4a-0c6322e57d4c"],
+            }
+        ]
+    )
+
+    channel = MagicMock()
+    channel.sse_connected = True
+
+    snap = await build_overview(
+        config=GatewayConfig(),
+        db=db,
+        channel=channel,
+        approvals=approvals,
+        workflows=workflows,
+        started_at=datetime.now(timezone.utc),
+        probe_external=True,
+        include_host=False,
+    )
+    wf_agents = [a for a in snap["agents"] if a.get("type") == "workflow"]
+    assert len(wf_agents) == 2
+    by_sid = {a["session_id"]: a for a in wf_agents}
+    # Enriched active Dagu run (not duplicated!)
+    b = by_sid["dagu:build-local:wb-11112222-3333"]
+    assert b["id"] == "dagu:build-local/wb-11112"
+    assert b["title"] == "WK-7d4c · build-local"
+    assert b["llm"] == "qwen3.8-flash-next"
+    # Running workflow turn surfaced even when Dagu active_runs() omitted it
+    v = by_sid["dagu:verify-local:wb-99998888-7777"]
+    assert v["id"] == "dagu:verify-local/wb-99998"
+    assert v["title"] == "WK-7d4c · verify-local"
+    assert v["status"] == "running"
+    assert v["owner"] == "dagu"

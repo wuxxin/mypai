@@ -13,11 +13,17 @@ import httpx
 
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.media import StagedAttachment
-from mypai.http_clients import DaguClient
+from mypai.http_clients import (
+    DAGU_STATUS_QUEUED,
+    DAGU_STATUS_RUNNING,
+    DAGU_STATUS_WAITING,
+    DaguClient,
+)
 
 log = logging.getLogger(__name__)
 
 ACTIVE_STATUS_LABELS = frozenset({"running", "waiting", "queued"})
+ACTIVE_STATUS_CODES = (DAGU_STATUS_RUNNING, DAGU_STATUS_WAITING, DAGU_STATUS_QUEUED)
 
 
 def parse_dagu_callback_url(url: str) -> tuple[str, str, str] | None:
@@ -229,24 +235,42 @@ class DaguWorkflowTrigger:
         return await self._dagu.list_dag_runs(status=status, name=name, limit=limit)
 
     async def active_runs(self) -> list[dict[str, Any]]:
-        """Return currently running, waiting, or queued DAG runs for /status."""
-        try:
-            runs = await self._dagu.list_dag_runs(limit=20)
-        except httpx.HTTPError as exc:
-            log.debug("Dagu active_runs query failed: %s", exc)
-            return []
+        """Return currently running, waiting, or queued DAG runs for /status and Overview."""
+        batches = await asyncio.gather(
+            *(self._dagu.list_dag_runs(status=code, limit=50) for code in ACTIVE_STATUS_CODES),
+            return_exceptions=True,
+        )
+        runs: list[dict[str, Any]] = []
+        for batch in batches:
+            if isinstance(batch, list):
+                runs.extend(item for item in batch if isinstance(item, dict))
+            elif isinstance(batch, Exception):
+                log.debug("Dagu active_runs status query failed: %s", batch)
 
         active: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
         for item in runs:
             label = str(item.get("statusLabel") or "").lower()
-            if label in ACTIVE_STATUS_LABELS:
-                active.append(
-                    {
-                        "name": str(item.get("name") or ""),
-                        "dagRunId": str(item.get("dagRunId") or ""),
-                        "status": label,
-                    }
-                )
+            if label not in ACTIVE_STATUS_LABELS:
+                continue
+            wf_name = str(item.get("name") or "")
+            run_id = str(item.get("dagRunId") or "")
+            key = (wf_name, run_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry: dict[str, Any] = {
+                "name": wf_name,
+                "dagRunId": run_id,
+                "status": label,
+            }
+            if item.get("startedAt"):
+                entry["startedAt"] = item["startedAt"]
+            if item.get("workerId"):
+                entry["workerId"] = item["workerId"]
+            if isinstance(item.get("labels"), list) and item["labels"]:
+                entry["labels"] = item["labels"]
+            active.append(entry)
         return active
 
     async def resolve_step(

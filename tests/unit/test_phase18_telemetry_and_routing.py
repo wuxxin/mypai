@@ -663,6 +663,7 @@ def test_compute_finished_agents_returns_last_5_distinct_excluding_running() -> 
     first = result[0]
     assert first == {
         "agent_id": "sess-1",
+        "session_id": "sess-1",
         "source": "session:principal-chat",
         "harness_call": "omp --rpc --name principal-chat",
         "title": "Latest Chat",

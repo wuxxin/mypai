@@ -4,6 +4,7 @@ import type {
   AgentSession,
   CallTreeApiNode,
   CallTreeApiResponse,
+  FinishedAgentSummary,
   HookGuardRoiEntry,
   NormalizedTurn,
   OverviewResponse,
@@ -477,6 +478,33 @@ export function resolveLiveTarget(ag: AgentSession): SessionLiveTarget | null {
     }
   }
 
+  return null;
+}
+
+/**
+ * Resolve a Live View target for a `Recent Finished` entry (e.g., completed Dagu workflow
+ * step logs via `/ui/sessions/live/dagu/{dag}/{run_id}`, or named RPC session).
+ */
+export function resolveFinishedLiveTarget(fa: FinishedAgentSummary): SessionLiveTarget | null {
+  const rawSid = typeof fa.session_id === 'string' ? fa.session_id.trim() : '';
+  const rawAid = typeof fa.agent_id === 'string' ? fa.agent_id.trim() : '';
+  const rawSrc = typeof fa.source === 'string' ? fa.source.trim() : '';
+  const displayTitle = typeof fa.title === 'string' && fa.title.trim() ? fa.title.trim() : null;
+
+  if (rawSid.startsWith('dagu:')) {
+    const parsed = parseDaguTarget(rawSid);
+    if (parsed) return { ...parsed, title: displayTitle || parsed.title };
+  }
+  if (rawAid.startsWith('dagu:')) {
+    const parsed = parseDaguTarget(rawAid);
+    if (parsed) return { ...parsed, title: displayTitle || parsed.title };
+  }
+  if (rawSrc.startsWith('session:')) {
+    const name = rawSrc.slice('session:'.length).trim();
+    if (name === 'principal-chat' || name === 'lifeos-ops' || name === 'agy-ops') {
+      return { kind: 'rpc', sessionName: name, title: `session:${name}` };
+    }
+  }
   return null;
 }
 

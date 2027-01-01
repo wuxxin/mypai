@@ -939,6 +939,7 @@ export interface NormalizedTurn {
 
 export interface FinishedAgentSummary {
   agent_id: string;
+  session_id?: string | null;
   source: string;
   harness_call: string | null;
   title: string | null;

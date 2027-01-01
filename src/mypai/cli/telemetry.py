@@ -253,10 +253,14 @@ class TurnTelemetry:
         self.lane: TelemetryLane = lane
         self.runner: str = runner
         self.model: str | None = (model or "").strip() or None
-        self.session_id: str | None = (
-            session_id or env.get("MYPAI_SESSION_ID") or ""
-        ).strip() or None
-        self.title: str | None = title
+        raw_sid = (session_id or env.get("MYPAI_SESSION_ID") or "").strip()
+        if not raw_sid:
+            dag_name = (env.get("DAG_NAME") or "").strip()
+            dag_run_id = (env.get("DAG_RUN_ID") or "").strip()
+            if dag_name and dag_run_id:
+                raw_sid = f"dagu:{dag_name}:{dag_run_id}"
+        self.session_id: str | None = raw_sid or None
+        self.title: str | None = (title or env.get("MYPAI_SESSION_TITLE") or "").strip() or None
         self.harness_call: str | None = harness_call
         self.session_size_bytes: int | None = session_size_bytes
         self.cost_usd: float | None = cost_usd

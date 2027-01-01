@@ -919,6 +919,18 @@ async def build_overview(
         short_id = full_run_id[:8]
         wf_name = str(run.get("name") or "workflow")
         worker_hint = f"{wf_name} {run.get('workerId') or ''}".lower()
+        display_title = wf_name
+        raw_labels = run.get("labels")
+        if isinstance(raw_labels, list):
+            for lbl in raw_labels:
+                if isinstance(lbl, str) and lbl.lower().startswith("card_id="):
+                    card_val = lbl.split("=", 1)[1].strip()
+                    if card_val:
+                        short_card = (
+                            f"WK-{card_val[-4:]}" if len(card_val) >= 4 else card_val.upper()
+                        )
+                        display_title = f"{short_card} · {wf_name}"
+                    break
         agents.append(
             {
                 "id": f"dagu:{wf_name}/{short_id}",
@@ -927,9 +939,9 @@ async def build_overview(
                 "type": "workflow",
                 "llm": "cloud" if "cloud" in worker_hint else "local",
                 "created_at": run.get("startedAt"),
-                "title": wf_name,
+                "title": display_title,
                 "session_id": f"dagu:{wf_name}:{full_run_id}" if full_run_id else None,
-                "session_title": wf_name,
+                "session_title": display_title,
                 "status": str(run.get("status") or "running").lower(),
                 "busy": str(run.get("status") or "").lower() == "running",
                 "cwd": None,
@@ -1125,6 +1137,114 @@ async def build_overview(
             }
         )
 
+    # Surface running workflow turns from db_turns when Dagu active_runs() missed/timed out
+    # or when a workflow ran directly; enrich matching active Dagu roster rows instead of duplicating.
+    seen_workflow_keys: set[str] = set()
+    for ag in agents:
+        if ag.get("type") != "workflow":
+            continue
+        ag_sid = str(ag.get("session_id") or "").strip()
+        if ag_sid:
+            seen_workflow_keys.add(ag_sid)
+        ag_id = str(ag.get("id") or "").strip()
+        if ag_id:
+            seen_workflow_keys.add(ag_id)
+
+    for t in db_turns:
+        if str(t.get("status") or "").lower() != "running":
+            continue
+        ctype = str(t.get("caller_type") or "").lower()
+        src = str(t.get("source") or "").strip()
+        sid = str(t.get("session_id") or "").strip()
+        if (
+            ctype != "workflow"
+            and not src.lower().startswith(("workflow:", "dagu:"))
+            and not sid.startswith("dagu:")
+        ):
+            continue
+
+        cid = str(t.get("call_id") or "").strip()
+        wf_name = ""
+        full_run_id = ""
+        if sid.startswith("dagu:"):
+            rest = sid[len("dagu:") :]
+            if ":" in rest:
+                wf_name, full_run_id = rest.split(":", 1)
+            elif "/" in rest:
+                wf_name, full_run_id = rest.split("/", 1)
+        if not wf_name and src.lower().startswith("workflow:"):
+            wf_name = src.split(":", 1)[1].strip()
+        if not wf_name and src.lower().startswith("dagu:"):
+            wf_name = src.split(":", 1)[1].strip().split("/", 1)[0]
+        wf_name = wf_name.strip() or "workflow"
+
+        model_name = str(t.get("resolved_model") or t.get("model") or "").strip() or None
+        raw_title = str(t.get("title") or "").strip()
+
+        matched_agent: dict[str, Any] | None = None
+        for ag in agents:
+            if ag.get("type") != "workflow":
+                continue
+            if sid and ag.get("session_id") == sid:
+                matched_agent = ag
+                break
+            if not sid and str(ag.get("id") or "").startswith(f"dagu:{wf_name}/"):
+                matched_agent = ag
+                break
+
+        if matched_agent is not None:
+            if raw_title:
+                matched_agent["title"] = raw_title
+                matched_agent["session_title"] = raw_title
+            if model_name:
+                matched_agent["llm"] = model_name
+            continue
+
+        if full_run_id:
+            short_id = full_run_id[:8]
+            agent_id = f"dagu:{wf_name}/{short_id}"
+            session_key = f"dagu:{wf_name}:{full_run_id}"
+            owner = "dagu"
+            start_kind = "dagu"
+            row_source = f"{short_id}/dagu"
+        else:
+            short_id = (cid[-8:] if cid else wf_name) or "run"
+            agent_id = f"workflow:{wf_name}/{short_id}"
+            session_key = sid or cid or src
+            owner = "workflow"
+            start_kind = "workflow"
+            row_source = src or f"workflow:{wf_name}"
+
+        dedupe_key = session_key or agent_id
+        if dedupe_key in seen_workflow_keys or agent_id in seen_workflow_keys:
+            continue
+        seen_workflow_keys.add(dedupe_key)
+        seen_workflow_keys.add(agent_id)
+
+        display_title = raw_title or wf_name
+        agents.append(
+            {
+                "id": agent_id,
+                "pid": None,
+                "source": row_source,
+                "type": "workflow",
+                "llm": model_name or str(t.get("lane") or "local"),
+                "created_at": t.get("started_at"),
+                "title": display_title,
+                "session_id": session_key or None,
+                "session_title": display_title,
+                "status": "running",
+                "busy": True,
+                "cwd": None,
+                "owner": owner,
+                "peers_role": None,
+                "approver": None,
+                "turn_count": None,
+                "idle_remaining_s": None,
+                "start": start_kind,
+            }
+        )
+
     unified_turns = _dedupe_canonical_turns(db_turns)
     finished_agents = compute_finished_agents(db_turns, active_agents=agents, limit=5)
     oneoffs = [
@@ -1296,9 +1416,15 @@ async def build_overview(
         "headless_agy": headless_agy_probe,
     }
 
+    running_workflows_count = sum(
+        1
+        for a in agents
+        if a.get("type") == "workflow"
+        and str(a.get("status") or "").lower() in ("running", "waiting", "queued")
+    )
     status_summary = compute_status_summary(
         agents=agents,
-        running_workflows=len(active_workflow_runs),
+        running_workflows=running_workflows_count,
         unread_informs=len(unread_informs),
         open_approvals=len(open_approvals),
         open_asks=len(open_asks),

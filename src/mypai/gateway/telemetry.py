@@ -387,6 +387,7 @@ def compute_finished_agents(
         finished.append(
             {
                 "agent_id": agent_id,
+                "session_id": session_id,
                 "source": source,
                 "harness_call": turn.get("harness_call"),
                 "title": turn.get("title"),

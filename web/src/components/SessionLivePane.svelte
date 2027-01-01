@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { ApiError, fetchSessionLiveDagu, fetchSessionLiveRpc } from '../lib/api';
   import { clockStore } from '../lib/clock.svelte';
   import { fmtRelativeTime, fmtShortDateTime } from '../lib/format';
@@ -37,6 +37,7 @@
   let error = $state<string | null>(null);
   let autoScroll = $state<boolean>(true);
   let lastTargetKey = $state<string>('');
+  let lastDaguOverviewTs = $state<string>('');
   let thinkingEl = $state<HTMLPreElement | null>(null);
 
   // Optional Inline Steer + Abort Bar state (rendered strictly when server steerable === true)
@@ -159,6 +160,21 @@
       appStore.setSessionLiveSnapshot(target.sessionName, initialRpc);
       return;
     }
+    void loadTarget(target);
+  });
+
+  // Zero-polling live Dagu step-log refresh when SSE overview ticks while a Dagu run is active
+  $effect(() => {
+    const ovTs = appStore.overview?.generated_at ?? '';
+    if (!target || target.kind !== 'dagu' || initialDagu || !ovTs) return;
+    const prevTs = untrack(() => lastDaguOverviewTs);
+    if (ovTs === prevTs) return;
+    const curDagu = untrack(() => daguData);
+    const curLoading = untrack(() => loading);
+    const st = String(curDagu?.status ?? '').toLowerCase();
+    const isActive = !st || st === 'running' || st === 'queued' || st === 'waiting';
+    if (!isActive || curLoading) return;
+    lastDaguOverviewTs = ovTs;
     void loadTarget(target);
   });
 

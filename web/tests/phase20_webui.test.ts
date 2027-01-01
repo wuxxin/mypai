@@ -905,4 +905,54 @@ describe('Phase 20 #/board search, sort, whole-header collapse, quick actions & 
       ),
     ).toBe(true);
   });
+
+  test('resolveFinishedLiveTarget exposes Live View targets for completed Dagu and RPC runs', async () => {
+    const { resolveFinishedLiveTarget } = await import('../src/lib/telemetry');
+    expect(
+      resolveFinishedLiveTarget({
+        agent_id: 'dagu:build-local:wb-01a2cf22-1234',
+        session_id: 'dagu:build-local:wb-01a2cf22-1234',
+        source: 'workflow:build-local',
+        harness_call: 'omp-call --local --lifeos --workflow',
+        title: 'WK-7d4c · build-local',
+        session_size_bytes: 1024,
+        model: 'llama.cpp/chat',
+        resolved_model: 'qwen3.8-flash-next',
+        status: 'done',
+        duration_ms: 12000,
+        finished_at: '2027-01-01T02:56:50Z',
+        total_tokens: 15000,
+        cost_usd: 0,
+        call_id: 'CL-1',
+      }),
+    ).toEqual({
+      kind: 'dagu',
+      dagName: 'build-local',
+      runId: 'wb-01a2cf22-1234',
+      title: 'WK-7d4c · build-local',
+    });
+
+    expect(
+      resolveFinishedLiveTarget({
+        agent_id: 'uuid-1',
+        session_id: 'uuid-1',
+        source: 'session:principal-chat',
+        harness_call: 'lifeos --rpc --name principal-chat',
+        title: 'principal-chat',
+        session_size_bytes: null,
+        model: 'chat',
+        resolved_model: 'chat',
+        status: 'done',
+        duration_ms: 5000,
+        finished_at: '2027-01-01T02:35:00Z',
+        total_tokens: 8000,
+        cost_usd: 0,
+        call_id: 'CL-2',
+      }),
+    ).toEqual({
+      kind: 'rpc',
+      sessionName: 'principal-chat',
+      title: 'session:principal-chat',
+    });
+  });
 });
