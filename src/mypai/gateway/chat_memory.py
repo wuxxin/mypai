@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from mypai.defaults import DEFAULT_HTTP_TIMEOUT_SECONDS
 from mypai.gateway.attachments import is_inline_safe_mime
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
@@ -31,7 +30,8 @@ log = logging.getLogger(__name__)
 
 MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for base64 RPC frames
 DEFAULT_FRICTION_DISTILL_MAX_TOKENS = 2048
-DEFAULT_SESSION_SUMMARY_MAX_TOKENS = 1024
+DEFAULT_SESSION_SUMMARY_MAX_TOKENS = 384
+DEFAULT_SESSION_SUMMARY_TIMEOUT_SECONDS = 90.0
 STATE_KEY_FRICTION_CAPTURE = "chat_friction_capture_enabled"
 
 ChatChannelName = Literal["webui", "gnome-webview", "signal"]
@@ -548,7 +548,7 @@ async def distill_session_friction_and_issues(
                 ],
             },
             headers={"X-Client-Id": "mypai"},
-            timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+            timeout=DEFAULT_SESSION_SUMMARY_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()
         payload = resp.json()
@@ -657,7 +657,7 @@ async def summarize_transcript_via_router(
                 ],
             },
             headers={"X-Client-Id": "mypai"},
-            timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+            timeout=DEFAULT_SESSION_SUMMARY_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()
         payload = resp.json()

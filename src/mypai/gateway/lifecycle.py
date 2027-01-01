@@ -225,7 +225,9 @@ class LifecycleEngine:
         ):
             self._event_bus.add_listener(self._on_bus_event)
             self._bus_listener_attached = True
-        await self.run_startup_cleanup()
+        # Leave orphan chat summarization strictly to PrincipalChatController.start()
+        # (non-blocking background task) so startup neither blocks 30s nor runs it twice.
+        await self.run_startup_cleanup(reconcile_orphans=False)
         self._task = asyncio.create_task(self._scheduler_loop(), name="gateway-lifecycle-scheduler")
         if self._pim is not None and self._cfg.pim.enabled:
             snap_path = getattr(self._pim, "snapshot_path", None)
