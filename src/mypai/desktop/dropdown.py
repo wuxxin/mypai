@@ -1244,8 +1244,13 @@ def run_dropdown_daemon(
             webview.connect("create", self._on_create_webview)
             webview.connect("permission-request", self._on_permission_request)
 
+            with contextlib.suppress(Exception):
+                Gtk.Window.set_default_icon_name("mypai")
+
             window = Gtk.ApplicationWindow(application=self)
             window.set_title("MyPAI Console")
+            with contextlib.suppress(Exception):
+                window.set_icon_name("mypai")
             window.set_decorated(False)
             window.add_css_class("mypai-dropdown-window")
             window.set_child(webview)

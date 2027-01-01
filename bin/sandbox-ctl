@@ -560,6 +560,7 @@ class DesktopEntryConfig:
     mime_types: list[str] = field(default_factory=list)
     no_display: bool = False
     startup_notify: bool = True
+    startup_wm_class: str = ""
 
 
 @dataclass
@@ -982,6 +983,7 @@ def parse_yaml_config(
                     mime_types=[str(m) for m in (g.get("mime_types") or [])],
                     no_display=bool(g.get("no_display", False)),
                     startup_notify=bool(g.get("startup_notify", True)),
+                    startup_wm_class=str(g.get("startup_wm_class") or ""),
                 )
             )
 
@@ -3946,6 +3948,8 @@ def render_desktop_entry(
     lines.append(f"Terminal={'true' if entry.terminal else 'false'}")
     lines.append(f"Categories={entry.categories}")
     lines.append(f"StartupNotify={'true' if entry.startup_notify else 'false'}")
+    if entry.startup_wm_class:
+        lines.append(f"StartupWMClass={entry.startup_wm_class}")
     if entry.mime_types:
         lines.append(f"MimeType={';'.join(entry.mime_types)};")
     if entry.no_display:
