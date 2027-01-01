@@ -2577,6 +2577,16 @@ def build_systemd_properties(
         prefix = "-" if ef.optional else ""
         props.append(f"EnvironmentFile={prefix}{resolved_ef}")
 
+    resolved_private_base = resolve_path(private_basepath) if private_basepath else ""
+    if (
+        not profile.all_access
+        and resolved_private_base
+        and is_under(resolved_private_base, home)
+        and resolved_private_base != home
+        and profile.work_dir != resolved_private_base
+    ):
+        props.append(f"TemporaryFileSystem={resolved_private_base}")
+
     props.append(f"BindPaths={profile.work_dir}:{profile.work_dir}")
 
     if not caps.get("network", True):
@@ -2832,25 +2842,38 @@ def build_bwrap_args(
         "--bind",
         profile.persistent_home,
         home,
-        "--bind",
-        profile.work_dir,
-        profile.work_dir,
-        "--setenv",
-        "HOME",
-        home,
-        "--setenv",
-        "SANDBOX_NAME",
-        profile.sandbox_name_indicator,
-        "--setenv",
-        "SANDBOX_ENGINE",
-        "bwrap",
-        "--setenv",
-        "SANDBOX",
-        profile.app_name,
-        "--setenv",
-        "SANDBOX_CAPS",
-        format_sandbox_caps(profile),
     ]
+    resolved_private_base = resolve_path(private_basepath) if private_basepath else ""
+    if (
+        not profile.all_access
+        and resolved_private_base
+        and is_under(resolved_private_base, home)
+        and resolved_private_base != home
+        and profile.work_dir != resolved_private_base
+    ):
+        args.extend(["--tmpfs", resolved_private_base])
+    args.extend(
+        [
+            "--bind",
+            profile.work_dir,
+            profile.work_dir,
+            "--setenv",
+            "HOME",
+            home,
+            "--setenv",
+            "SANDBOX_NAME",
+            profile.sandbox_name_indicator,
+            "--setenv",
+            "SANDBOX_ENGINE",
+            "bwrap",
+            "--setenv",
+            "SANDBOX",
+            profile.app_name,
+            "--setenv",
+            "SANDBOX_CAPS",
+            format_sandbox_caps(profile),
+        ]
+    )
 
     cur_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin")
     local_bin = f"{home}/.local/bin"

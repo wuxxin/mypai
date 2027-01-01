@@ -663,17 +663,19 @@ describe('Phase 18 Svelte 5 SSR verification', () => {
     expect(body).not.toContain('>Mob<');
   });
 
-  test('HostPanel has 5 tabs (Presence, Inference, Procs, Devices, System) without Sessions', async () => {
+  test('HostPanel fuses System and Procs into 4 tabs (Presence, Inference, System, Devices) with font-scale controls', async () => {
     const src = readFileSync(
       join(import.meta.dir, '..', 'src', 'components', 'HostPanel.svelte'),
       'utf8',
     );
     expect(src).toContain("{ key: 'presence', num: 1, label: 'Presence' }");
     expect(src).toContain("{ key: 'inference', num: 2, label: 'Inference' }");
-    expect(src).toContain("{ key: 'processes', num: 3, label: 'Procs' }");
+    expect(src).toContain("{ key: 'system', num: 3, label: 'System' }");
     expect(src).toContain("{ key: 'devices', num: 4, label: 'Devices' }");
-    expect(src).toContain("{ key: 'system', num: 5, label: 'System' }");
+    expect(src).not.toContain("{ key: 'processes'");
     expect(src).not.toContain("{ key: 'sessions'");
+    expect(src).toContain('Systemd Units &amp; Processes');
+    expect(src).toContain('data-font-scale-controls="true"');
     expect(src).toContain('24h Model → Agent Summary');
   });
 });

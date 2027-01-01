@@ -1,21 +1,35 @@
 import {
   COLOR_SCHEME_STORAGE_KEY,
+  DEFAULT_FONT_SCALE,
+  FONT_SCALE_STEP,
+  FONT_SCALE_STORAGE_KEY,
   applyColorSchemeToDocument,
+  applyFontScaleToDocument,
+  clampFontScale,
   cycleColorSchemePreference,
   parseColorSchemePreference,
   readStoredColorScheme,
+  readStoredFontScale,
   readSystemPrefersDark,
   resolveColorScheme,
   writeStoredColorScheme,
+  writeStoredFontScale,
   type ColorSchemePreference,
   type ResolvedColorScheme,
 } from './theme';
 
+export {
+  DEFAULT_FONT_SCALE,
+  FONT_SCALE_STEP,
+  MAX_FONT_SCALE,
+  MIN_FONT_SCALE,
+} from './theme';
 export type { ColorSchemePreference, ResolvedColorScheme } from './theme';
 
 class ThemeStore {
   preference = $state<ColorSchemePreference>('system');
   systemDark = $state<boolean>(false);
+  fontScale = $state<number>(DEFAULT_FONT_SCALE);
   resolved = $derived<ResolvedColorScheme>(resolveColorScheme(this.preference, this.systemDark));
 
   private initialized = false;
@@ -23,6 +37,7 @@ class ThemeStore {
 
   init(): () => void {
     this.preference = readStoredColorScheme();
+    this.fontScale = readStoredFontScale();
     const mql =
       typeof window !== 'undefined' && typeof window.matchMedia === 'function'
         ? window.matchMedia('(prefers-color-scheme: dark)')
@@ -41,9 +56,13 @@ class ThemeStore {
     };
 
     const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== COLOR_SCHEME_STORAGE_KEY) return;
-      this.preference = parseColorSchemePreference(ev.newValue);
-      this.syncDom();
+      if (ev.key === COLOR_SCHEME_STORAGE_KEY) {
+        this.preference = parseColorSchemePreference(ev.newValue);
+        this.syncDom();
+      } else if (ev.key === FONT_SCALE_STORAGE_KEY) {
+        this.fontScale = clampFontScale(ev.newValue);
+        this.syncDom();
+      }
     };
 
     mql?.addEventListener?.('change', onMediaChange);
@@ -75,9 +94,27 @@ class ThemeStore {
     return next;
   }
 
+  setFontScale(next: number): void {
+    const clamped = clampFontScale(next);
+    this.fontScale = clamped;
+    writeStoredFontScale(clamped);
+    applyFontScaleToDocument(clamped);
+  }
+
+  stepFontScale(deltaSteps: number): number {
+    const next = clampFontScale(this.fontScale + deltaSteps * FONT_SCALE_STEP);
+    this.setFontScale(next);
+    return next;
+  }
+
+  resetFontScale(): void {
+    this.setFontScale(DEFAULT_FONT_SCALE);
+  }
+
   private syncDom(): void {
     const resolved = resolveColorScheme(this.preference, this.systemDark);
     applyColorSchemeToDocument(this.preference, resolved);
+    applyFontScaleToDocument(this.fontScale);
   }
 }
 

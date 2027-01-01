@@ -24,6 +24,7 @@ DEFAULT_PROBE_TIMEOUT_SECONDS = 15.0
 DEFAULT_EPHEMERAL_MAX_OUTPUT_TOKENS = 8192
 
 _AGY_DEFAULT_APP_DATA_DIR = "~/.gemini/antigravity"
+_AGY_CLI_DEFAULT_APP_DATA_DIR = "~/.gemini/antigravity-cli"
 _AGY_UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
@@ -578,6 +579,20 @@ def extract_agy_stream_json_meta(raw_output: str) -> dict[str, Any]:
     }
 
 
+def resolve_agy_app_data_dirs(env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
+    """Return candidate Antigravity app-data dirs (GUI + CLI unless explicitly pinned via env)."""
+    source_env = os.environ if env is None else env
+    explicit = (source_env.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+    if explicit:
+        return (Path(explicit).expanduser(),)
+    dirs: list[Path] = []
+    for raw in (_AGY_DEFAULT_APP_DATA_DIR, _AGY_CLI_DEFAULT_APP_DATA_DIR):
+        p = Path(raw).expanduser()
+        if p not in dirs:
+            dirs.append(p)
+    return tuple(dirs)
+
+
 def resolve_agy_transcript_path(
     *,
     conversation_id: str | None = None,
@@ -585,13 +600,13 @@ def resolve_agy_transcript_path(
     env: Mapping[str, str] | None = None,
 ) -> Path | None:
     """Resolve an Antigravity ``transcript.jsonl`` path confined inside ``<app_data_dir>/brain``."""
-    source_env = os.environ if env is None else env
-    app_data_dir = Path(
-        (source_env.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip() or _AGY_DEFAULT_APP_DATA_DIR
-    ).expanduser()
-    try:
-        brain_root = (app_data_dir / "brain").resolve()
-    except OSError:
+    brain_roots: list[Path] = []
+    for app_data_dir in resolve_agy_app_data_dirs(env):
+        try:
+            brain_roots.append((app_data_dir / "brain").resolve())
+        except OSError:
+            continue
+    if not brain_roots:
         return None
 
     if transcript_path is not None:
@@ -599,20 +614,21 @@ def resolve_agy_transcript_path(
             cand = Path(transcript_path).expanduser().resolve()
         except OSError:
             cand = None
-        if cand is not None and cand.is_relative_to(brain_root) and cand.is_file():
+        if cand is not None and cand.is_file() and any(cand.is_relative_to(r) for r in brain_roots):
             return cand
 
     cid = (conversation_id or "").strip()
     if not cid or not _AGY_UUID_RE.match(cid):
         return None
-    for variant in (cid, cid.lower()):
-        candidate = brain_root / variant / ".system_generated" / "logs" / "transcript.jsonl"
-        try:
-            resolved_cand = candidate.resolve()
-        except OSError:
-            continue
-        if resolved_cand.is_relative_to(brain_root) and resolved_cand.is_file():
-            return resolved_cand
+    for brain_root in brain_roots:
+        for variant in (cid, cid.lower()):
+            candidate = brain_root / variant / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                resolved_cand = candidate.resolve()
+            except OSError:
+                continue
+            if resolved_cand.is_relative_to(brain_root) and resolved_cand.is_file():
+                return resolved_cand
     return None
 
 
@@ -692,26 +708,23 @@ def read_agy_transcript_meta(transcript_path: Path) -> dict[str, Any] | None:
 
 def snapshot_agy_brain_transcripts(env: Mapping[str, str] | None = None) -> dict[Path, float]:
     """Snapshot existing ``brain/<uuid>/.system_generated/logs/transcript.jsonl`` mtimes before a run."""
-    source_env = os.environ if env is None else env
-    app_data_dir = Path(
-        (source_env.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip() or _AGY_DEFAULT_APP_DATA_DIR
-    ).expanduser()
-    brain_dir = app_data_dir / "brain"
-    if not brain_dir.is_dir():
-        return {}
     snap: dict[Path, float] = {}
-    try:
-        for entry in brain_dir.iterdir():
-            if not entry.is_dir() or not _AGY_UUID_RE.match(entry.name):
-                continue
-            tx = entry / ".system_generated" / "logs" / "transcript.jsonl"
-            if tx.is_file():
-                try:
-                    snap[tx] = tx.stat().st_mtime
-                except OSError:
+    for app_data_dir in resolve_agy_app_data_dirs(env):
+        brain_dir = app_data_dir / "brain"
+        if not brain_dir.is_dir():
+            continue
+        try:
+            for entry in brain_dir.iterdir():
+                if not entry.is_dir() or not _AGY_UUID_RE.match(entry.name):
                     continue
-    except OSError:
-        return {}
+                tx = entry / ".system_generated" / "logs" / "transcript.jsonl"
+                if tx.is_file():
+                    try:
+                        snap[tx] = tx.stat().st_mtime
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return snap
 
 

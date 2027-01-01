@@ -18,6 +18,7 @@
   import { isWideViewport } from './lib/router';
   import { rowTrackTransform, spatialRowIndex } from './lib/spatial';
   import { appStore } from './lib/store.svelte';
+  import { themeStore } from './lib/theme.svelte';
   import type { DiscussItemContext } from './lib/types';
 
   interface ShellViewProps {
@@ -79,6 +80,25 @@
       ev.preventDefault();
       appStore.stepSpatialDepth(hDelta);
       return;
+    }
+
+    // Ctrl + / - / 0: Console font size scaling (works everywhere, including inside inputs)
+    if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      if (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd') {
+        ev.preventDefault();
+        themeStore.stepFontScale(1);
+        return;
+      }
+      if (ev.key === '-' || ev.code === 'NumpadSubtract') {
+        ev.preventDefault();
+        themeStore.stepFontScale(-1);
+        return;
+      }
+      if (ev.key === '0' || ev.code === 'Numpad0') {
+        ev.preventDefault();
+        themeStore.resetFontScale();
+        return;
+      }
     }
 
     // Alt+Shift+F: Half <-> Full toggle (works even inside inputs)

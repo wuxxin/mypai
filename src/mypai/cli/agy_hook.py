@@ -48,6 +48,7 @@ AGY_ROOT_SESSION_CLASS = "interactive-terminal"
 HookEvent = Literal["SessionStart", "PreInvocation", "Stop"]
 
 _DEFAULT_APP_DATA_DIR = "~/.gemini/antigravity"
+_DEFAULT_CLI_APP_DATA_DIR = "~/.gemini/antigravity-cli"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_STDIN_BYTES = 65536
 _MAX_TITLE_LEN = 120
@@ -206,13 +207,15 @@ def resolve_hook_context(
         or "Stop"
     )
 
-    raw_dir = (
+    explicit_dir = (
         _non_empty_str(hook_input.get("appDataDir"))
         or _non_empty_str(hook_input.get("app_data_dir"))
         or _non_empty_str(env.get("ANTIGRAVITY_APP_DATA_DIR"))
-        or _DEFAULT_APP_DATA_DIR
     )
-    app_data_dir = Path(raw_dir).expanduser()
+    app_data_dir = Path(explicit_dir or _DEFAULT_APP_DATA_DIR).expanduser()
+    fallback_dirs: tuple[Path, ...] = (
+        () if explicit_dir else (Path(_DEFAULT_CLI_APP_DATA_DIR).expanduser(),)
+    )
 
     raw_tx = _non_empty_str(hook_input.get("transcriptPath")) or _non_empty_str(
         hook_input.get("transcript_path")
@@ -220,7 +223,7 @@ def resolve_hook_context(
     transcript_path = (
         Path(raw_tx).expanduser()
         if raw_tx is not None
-        else transcript_path_for(app_data_dir, raw_cid)
+        else transcript_path_for(app_data_dir, raw_cid, fallback_app_data_dirs=fallback_dirs)
     )
 
     model = (
@@ -266,22 +269,29 @@ def resolve_hook_context(
     }
 
 
-def transcript_path_for(app_data_dir: Path, conversation_id: str) -> Path:
+def transcript_path_for(
+    app_data_dir: Path,
+    conversation_id: str,
+    *,
+    fallback_app_data_dirs: Sequence[Path] = (),
+) -> Path:
     """Return the Antigravity ``transcript.jsonl`` path for *conversation_id*."""
-    candidate = (
+    primary = (
         app_data_dir / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
     )
-    if candidate.is_file() or conversation_id.lower() == conversation_id:
-        return candidate
-    lowered = (
-        app_data_dir
-        / "brain"
-        / conversation_id.lower()
-        / ".system_generated"
-        / "logs"
-        / "transcript.jsonl"
+    variants = (
+        (conversation_id,)
+        if conversation_id.lower() == conversation_id
+        else (conversation_id, conversation_id.lower())
     )
-    return lowered if lowered.is_file() else candidate
+    for base_dir in (app_data_dir, *fallback_app_data_dirs):
+        for variant in variants:
+            candidate = (
+                base_dir / "brain" / variant / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+            if candidate.is_file():
+                return candidate
+    return primary
 
 
 def _non_neg_int(value: Any) -> int:

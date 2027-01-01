@@ -9,7 +9,12 @@
   } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import { computeHostHealth, extractRouterHierarchy } from '../lib/telemetry';
-  import { themeStore, type ColorSchemePreference } from '../lib/theme.svelte';
+  import {
+    MAX_FONT_SCALE,
+    MIN_FONT_SCALE,
+    themeStore,
+    type ColorSchemePreference,
+  } from '../lib/theme.svelte';
   import type {
     GpuTelemetry,
     HostPanelTab,
@@ -36,9 +41,8 @@
   const tabs: Array<{ key: HostPanelTab; num: number; label: string }> = [
     { key: 'presence', num: 1, label: 'Presence' },
     { key: 'inference', num: 2, label: 'Inference' },
-    { key: 'processes', num: 3, label: 'Procs' },
+    { key: 'system', num: 3, label: 'System' },
     { key: 'devices', num: 4, label: 'Devices' },
-    { key: 'system', num: 5, label: 'System' },
   ];
 
   const themeOptions: Array<{ key: ColorSchemePreference; label: string; title: string }> = [
@@ -239,8 +243,8 @@
         target.tagName === 'SELECT' ||
         target.isContentEditable);
     if (!editable && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
-      const idx = ['1', '2', '3', '4', '5'].indexOf(ev.key);
-      if (idx >= 0) {
+      const idx = ['1', '2', '3', '4'].indexOf(ev.key);
+      if (idx >= 0 && tabs[idx]) {
         ev.preventDefault();
         ev.stopPropagation();
         selectTab(tabs[idx].key);
@@ -364,6 +368,47 @@
         </div>
 
         <div class="flex items-center gap-1.5">
+          <!-- Console Font Size Stepper (A- | 100% | A+) -->
+          <div
+            role="group"
+            aria-label="Console font size"
+            data-font-scale-controls="true"
+            class="inline-flex items-center rounded-md border border-slate-300 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-950"
+          >
+            <button
+              type="button"
+              onclick={() => themeStore.stepFontScale(-1)}
+              disabled={themeStore.fontScale <= MIN_FONT_SCALE}
+              aria-label="Decrease font size"
+              title="Decrease font size (Ctrl+-)"
+              class="inline-flex h-5 items-center justify-center rounded px-1 text-[10px] font-semibold text-slate-600 transition hover:bg-white hover:text-slate-900 disabled:opacity-35 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              A−
+            </button>
+            <button
+              type="button"
+              onclick={() => themeStore.resetFontScale()}
+              aria-label={`Reset font size (currently ${themeStore.fontScale}%)`}
+              title="Reset font size to 100% (Ctrl+0)"
+              class="inline-flex h-5 min-w-[34px] items-center justify-center rounded px-1 font-mono text-[10px] font-semibold tabular-nums transition {themeStore.fontScale ===
+              100
+                ? 'text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                : 'bg-white text-sky-700 shadow-xs ring-1 ring-slate-200 dark:bg-slate-800 dark:text-sky-200 dark:ring-slate-700'}"
+            >
+              {themeStore.fontScale}%
+            </button>
+            <button
+              type="button"
+              onclick={() => themeStore.stepFontScale(1)}
+              disabled={themeStore.fontScale >= MAX_FONT_SCALE}
+              aria-label="Increase font size"
+              title="Increase font size (Ctrl++)"
+              class="inline-flex h-5 items-center justify-center rounded px-1 text-[10px] font-semibold text-slate-600 transition hover:bg-white hover:text-slate-900 disabled:opacity-35 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              A+
+            </button>
+          </div>
+
           <!-- 3-state Theme Switcher (Auto | Light | Dark) -->
           <div
             role="group"
@@ -410,7 +455,7 @@
         </div>
       </div>
 
-      <!-- 5 Sub-Tabs (1..5 when Host row is focused) -->
+      <!-- 4 Sub-Tabs (1..4 when Host row is focused) -->
       <div class="mt-2 flex gap-1 overflow-x-auto" role="tablist" aria-label="Host panel sections">
         {#each tabs as tab (tab.key)}
           <button
@@ -900,21 +945,87 @@
           {/if}
         </div>
 
-      <!-- TAB 3: PROCS & SYSTEMD UNITS -->
-      {:else if activeTab === 'processes'}
-        <div class="space-y-3" data-host-tab="processes">
-          <div class="flex items-center gap-1.5 text-xs">
-            {#each ['all', 'mypai', 'inference'] as const as f (f)}
-              <button
-                type="button"
-                onclick={() => (procsFilter = f)}
-                class="rounded-md border px-2 py-0.5 text-[11px] font-medium capitalize {procsFilter === f
-                  ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:text-sky-200'
-                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800'}"
+      <!-- TAB 3: SYSTEM (Control Plane + Systemd Units & Process Trees fused) -->
+      {:else if activeTab === 'system'}
+        <div class="space-y-3" data-host-tab="system">
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {#if daemons}
+              <a
+                href={daemons.dagu.proxy_url || '/dagu/'}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
               >
-                {f}
-              </button>
-            {/each}
+                <div>
+                  <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Dagu Workflows</div>
+                  <div class="text-[10px] text-slate-500">
+                    {daemons.dagu.active_runs ?? 0} active · /dagu/ ↗
+                  </div>
+                </div>
+                <span class="h-2 w-2 rounded-full {daemons.dagu.ok ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
+              </a>
+
+              <a
+                href={daemons.local_router.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
+              >
+                <div>
+                  <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Local Inference Router</div>
+                  <div class="text-[10px] text-slate-500">
+                    {daemons.local_router.models ?? 0} models · :21080 ↗
+                  </div>
+                </div>
+                <span class="h-2 w-2 rounded-full {daemons.local_router.ok ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
+              </a>
+
+              <a
+                href={daemons.pulse.url || '/pulse/'}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
+              >
+                <div>
+                  <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Pulse Scheduler</div>
+                  <div class="text-[10px] text-slate-500">/pulse/ ↗</div>
+                </div>
+                <span class="h-2 w-2 rounded-full {daemons.pulse.ok ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
+              </a>
+
+              <a
+                href={daemons.syncthing.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
+              >
+                <div>
+                  <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Syncthing</div>
+                  <div class="text-[10px] text-slate-500">{daemons.syncthing.url} ↗</div>
+                </div>
+                <span class="h-2 w-2 rounded-full {daemons.syncthing.ok ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
+              </a>
+            {/if}
+          </div>
+
+          <!-- Extended Systemd Units & Process Trees (fused from Procs) -->
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span class="text-[10px] font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
+              Systemd Units &amp; Processes
+            </span>
+            <div class="flex items-center gap-1.5 text-xs">
+              {#each ['all', 'mypai', 'inference'] as const as f (f)}
+                <button
+                  type="button"
+                  onclick={() => (procsFilter = f)}
+                  class="rounded-md border px-2 py-0.5 text-[11px] font-medium capitalize {procsFilter === f
+                    ? 'border-sky-500/60 bg-sky-500/15 text-sky-700 dark:text-sky-200'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800'}"
+                >
+                  {f}
+                </button>
+              {/each}
+            </div>
           </div>
 
           {#each [
@@ -1002,6 +1113,29 @@
               {/if}
             </div>
           {/each}
+
+          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/70">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs">
+                <div class="font-semibold text-slate-800 dark:text-slate-200">
+                  Signed in as <code class="text-sky-700 dark:text-sky-300">{appStore.session?.username ?? 'principal'}</code>
+                </div>
+                <div class="mt-0.5 text-[10px] text-slate-500">
+                  Auth: {appStore.session?.auth_method ?? 'cookie'} · Expires {fmtRelativeTime(
+                    appStore.session?.expires_at,
+                    clockStore.nowMs,
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onclick={() => void appStore.logout()}
+                class="rounded-md border border-rose-500/50 bg-rose-500/15 px-3 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-200"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
         </div>
 
       <!-- TAB 4: DEVICES (GSConnect Quick Actions) -->
@@ -1125,93 +1259,6 @@
               </div>
             {/each}
           {/if}
-        </div>
-
-      <!-- TAB 5: SYSTEM -->
-      {:else if activeTab === 'system'}
-        <div class="space-y-3" data-host-tab="system">
-          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {#if daemons}
-              <a
-                href={daemons.dagu.proxy_url || '/dagu/'}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
-              >
-                <div>
-                  <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Dagu Workflows</div>
-                  <div class="text-[10px] text-slate-500">
-                    {daemons.dagu.active_runs ?? 0} active · /dagu/ ↗
-                  </div>
-                </div>
-                <span class="h-2 w-2 rounded-full {daemons.dagu.ok ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
-              </a>
-
-              <a
-                href={daemons.local_router.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
-              >
-                <div>
-                  <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Local Inference Router</div>
-                  <div class="text-[10px] text-slate-500">
-                    {daemons.local_router.models ?? 0} models · :21080 ↗
-                  </div>
-                </div>
-                <span class="h-2 w-2 rounded-full {daemons.local_router.ok ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
-              </a>
-
-              <a
-                href={daemons.pulse.url || '/pulse/'}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
-              >
-                <div>
-                  <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Pulse Scheduler</div>
-                  <div class="text-[10px] text-slate-500">/pulse/ ↗</div>
-                </div>
-                <span class="h-2 w-2 rounded-full {daemons.pulse.ok ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
-              </a>
-
-              <a
-                href={daemons.syncthing.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3 hover:border-sky-500/50 dark:border-slate-800 dark:bg-slate-950/70"
-              >
-                <div>
-                  <div class="text-xs font-semibold text-slate-900 dark:text-slate-100">Syncthing</div>
-                  <div class="text-[10px] text-slate-500">{daemons.syncthing.url} ↗</div>
-                </div>
-                <span class="h-2 w-2 rounded-full {daemons.syncthing.ok ? 'bg-emerald-400' : 'bg-rose-500'}"></span>
-              </a>
-            {/if}
-          </div>
-
-          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/70">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="text-xs">
-                <div class="font-semibold text-slate-800 dark:text-slate-200">
-                  Signed in as <code class="text-sky-700 dark:text-sky-300">{appStore.session?.username ?? 'principal'}</code>
-                </div>
-                <div class="mt-0.5 text-[10px] text-slate-500">
-                  Auth: {appStore.session?.auth_method ?? 'cookie'} · Expires {fmtRelativeTime(
-                    appStore.session?.expires_at,
-                    clockStore.nowMs,
-                  )}
-                </div>
-              </div>
-              <button
-                type="button"
-                onclick={() => void appStore.logout()}
-                class="rounded-md border border-rose-500/50 bg-rose-500/15 px-3 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-200"
-              >
-                Sign Out
-              </button>
-            </div>
-          </div>
         </div>
       {/if}
     </div>

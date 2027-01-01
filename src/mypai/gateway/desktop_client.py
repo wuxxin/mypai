@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -155,6 +156,27 @@ class DesktopBridgeClient:
     async def close_request(self, request_id: str) -> bool:
         res = await self._post(f"/v1/requests/{request_id}/close", {})
         return res is not None
+
+    async def push_indicator(self, payload: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Push strictly non-PII top-bar indicator counters/state to ``POST /v1/indicator``."""
+        if not self.is_socket_present():
+            return None
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=2.0
+            ) as client:
+                resp = await client.post("/v1/indicator", json=dict(payload))
+                if resp.status_code >= 400:
+                    log.debug(
+                        "Desktop bridge POST /v1/indicator returned HTTP %s",
+                        resp.status_code,
+                    )
+                    return None
+                return resp.json() if resp.content else {"ok": True}
+        except Exception as exc:
+            log.debug("Desktop bridge POST /v1/indicator unavailable: %s", exc)
+            return None
 
     async def _post_with_status(
         self,

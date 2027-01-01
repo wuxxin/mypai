@@ -2,6 +2,11 @@ export type ColorSchemePreference = 'system' | 'light' | 'dark';
 export type ResolvedColorScheme = 'light' | 'dark';
 
 export const COLOR_SCHEME_STORAGE_KEY = 'mypai-color-scheme';
+export const FONT_SCALE_STORAGE_KEY = 'mypai-font-scale';
+export const DEFAULT_FONT_SCALE = 100;
+export const MIN_FONT_SCALE = 80;
+export const MAX_FONT_SCALE = 140;
+export const FONT_SCALE_STEP = 5;
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -12,6 +17,55 @@ export interface MediaQueryListLike {
   matches: boolean;
   addEventListener?: (type: 'change', listener: (ev: { matches: boolean }) => void) => void;
   removeEventListener?: (type: 'change', listener: (ev: { matches: boolean }) => void) => void;
+}
+
+export function clampFontScale(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : Number.NaN;
+  if (!Number.isFinite(num)) return DEFAULT_FONT_SCALE;
+  const snapped = Math.round(num / FONT_SCALE_STEP) * FONT_SCALE_STEP;
+  return Math.max(MIN_FONT_SCALE, Math.min(MAX_FONT_SCALE, snapped));
+}
+
+export function readStoredFontScale(storage?: StorageLike | null): number {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return DEFAULT_FONT_SCALE;
+  try {
+    return clampFontScale(target.getItem(FONT_SCALE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_FONT_SCALE;
+  }
+}
+
+export function writeStoredFontScale(scale: number, storage?: StorageLike | null): void {
+  const target =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!target) return;
+  try {
+    target.setItem(FONT_SCALE_STORAGE_KEY, String(clampFontScale(scale)));
+  } catch {
+    // Ignore storage quota / privacy mode errors; in-memory font scale still applies.
+  }
+}
+
+export function applyFontScaleToDocument(scale: number, doc?: Document | null): void {
+  const target = doc !== undefined ? doc : typeof document !== 'undefined' ? document : null;
+  if (!target) return;
+  const clamped = clampFontScale(scale);
+  const root = target.documentElement;
+  if (root) {
+    root.dataset.fontScale = String(clamped);
+    root.style.fontSize = clamped === DEFAULT_FONT_SCALE ? '' : `${clamped}%`;
+    root.style.setProperty('--mypai-font-scale', String(clamped / 100));
+  }
 }
 
 export function parseColorSchemePreference(raw: unknown): ColorSchemePreference {

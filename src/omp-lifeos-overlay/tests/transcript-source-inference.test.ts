@@ -203,6 +203,23 @@ describe("TranscriptSource 3-format adapter (omp primary, claude/agy fallback)",
         errorCount: 1,
       });
 
+      // Default homeDir discovery picks up both ~/.gemini/antigravity/brain and ~/.gemini/antigravity-cli/brain
+      const homeRoot = join(tmp, "fake-home");
+      const guiId = "11111111-1111-4111-8111-111111111111";
+      const cliId = "22222222-2222-4222-8222-222222222222";
+      writeRel(
+        join(homeRoot, ".gemini", "antigravity", "brain"),
+        `${guiId}/.system_generated/logs/transcript.jsonl`,
+        JSON.stringify({ type: "USER_INPUT", content: "GUI turn" }) + "\n",
+      );
+      writeRel(
+        join(homeRoot, ".gemini", "antigravity-cli", "brain"),
+        `${cliId}/.system_generated/logs/transcript.jsonl`,
+        JSON.stringify({ type: "USER_INPUT", content: "CLI turn" }) + "\n",
+      );
+      const bothAgy = discoverTranscripts({ homeDir: homeRoot, env: {} });
+      expect(bothAgy.map((d) => d.sessionId).sort()).toEqual([guiId, cliId]);
+
       expect(detectTranscriptFormat(['{"type":"session","id":"x"}'])).toBe("omp");
       expect(detectTranscriptFormat(['{"event":"PLANNER_RESPONSE","text":"hi"}'])).toBe("agy");
     } finally {

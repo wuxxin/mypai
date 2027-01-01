@@ -153,6 +153,17 @@
     }
   });
 
+  $effect(() => {
+    const optId = activeSlashOptionId;
+    if (!optId || typeof document === 'undefined') return;
+    void tick().then(() => {
+      const el = document.getElementById(optId);
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  });
+
   // Reset manual trace override when a brand-new turn starts streaming
   $effect(() => {
     if (isChatRunning && manualTraceOpen === false) {
@@ -327,22 +338,42 @@
     return 'border-sky-500/45 bg-sky-500/15 text-sky-700 dark:text-sky-300';
   }
 
-  function commandTakesArgs(cmd: SlashCommandSpec): boolean {
-    return cmd.usage.includes('<') || cmd.usage.includes('[');
+  function commandRequiresArgs(cmd: SlashCommandSpec): boolean {
+    return cmd.usage.includes('<');
   }
 
-  function selectSlashCommand(cmd: SlashCommandSpec, submitIfNoArgs = false): void {
-    const needsArgs = commandTakesArgs(cmd);
-    if (submitIfNoArgs && (!needsArgs || draft.trim().toLowerCase() === cmd.name.toLowerCase())) {
+  function matchesCommandOrAlias(raw: string, cmd: SlashCommandSpec): boolean {
+    const norm = raw.trim().toLowerCase();
+    if (!norm) return false;
+    if (norm === cmd.name.toLowerCase()) return true;
+    return (cmd.aliases ?? []).some((a) => a.toLowerCase() === norm);
+  }
+
+  function isEnterKey(ev: KeyboardEvent): boolean {
+    return (
+      ev.key === 'Enter' ||
+      ev.key === 'Return' ||
+      ev.code === 'Enter' ||
+      ev.code === 'NumpadEnter'
+    );
+  }
+
+  function selectSlashCommand(cmd: SlashCommandSpec, submitIfRunnable = false): void {
+    const requiresArgs = commandRequiresArgs(cmd);
+    if (submitIfRunnable && (!requiresArgs || matchesCommandOrAlias(draft, cmd))) {
       draft = cmd.name;
       autocompleteDismissed = true;
-      void handleSubmit();
+      void handleSubmit(undefined, cmd.name);
       return;
     }
     draft = `${cmd.name} `;
     autocompleteDismissed = true;
     void tick().then(() => {
-      composerEl?.focus();
+      if (composerEl) {
+        composerEl.focus();
+        const len = composerEl.value.length;
+        composerEl.setSelectionRange(len, len);
+      }
     });
   }
 
@@ -351,9 +382,9 @@
     selectedCmdIndex = 0;
   }
 
-  async function handleSubmit(ev?: Event): Promise<void> {
+  async function handleSubmit(ev?: Event, overrideText?: string): Promise<void> {
     if (ev) ev.preventDefault();
-    const text = draft;
+    const text = overrideText !== undefined ? overrideText : draft;
     if (!text.trim() && !appStore.pendingAttachments.length && !appStore.replyInform && !appStore.discussContext) {
       return;
     }
@@ -395,7 +426,7 @@
         if (chosen) selectSlashCommand(chosen, false);
         return;
       }
-      if (ev.key === 'Enter' && !ev.shiftKey) {
+      if (isEnterKey(ev) && !ev.shiftKey) {
         ev.preventDefault();
         ev.stopPropagation();
         const chosen = filteredCommands[effectiveSelectedCmdIndex];
@@ -410,7 +441,7 @@
       }
     }
 
-    if (ev.key === 'Enter' && !ev.shiftKey) {
+    if (isEnterKey(ev) && !ev.shiftKey) {
       ev.preventDefault();
       ev.stopPropagation();
       void handleSubmit();

@@ -303,6 +303,7 @@ class AppStore {
   private toastSeq = 0;
   private hashListener: (() => void) | null = null;
   private dropdownFocusListener: ((ev: Event) => void) | null = null;
+  private geometryModeListener: ((ev: Event) => void) | null = null;
   private visibilityListener: (() => void) | null = null;
 
   pushToast(message: string, tone: ToastItem['tone'] = 'info', durationMs = 4500): void {
@@ -472,6 +473,13 @@ class AppStore {
           }
         };
         window.addEventListener('mypai:dropdown-focus', this.dropdownFocusListener);
+        this.geometryModeListener = (ev: Event) => {
+          const raw = String((ev as CustomEvent<{ mode?: string }>).detail?.mode ?? '').toLowerCase();
+          if (raw === 'half' || raw === 'full') {
+            this.setConsoleMode(raw, { notifyHost: false });
+          }
+        };
+        window.addEventListener('mypai:geometry-mode', this.geometryModeListener);
         this.visibilityListener = () => {
           if (document.visibilityState === 'visible') {
             this.sseHandle?.ensureConnected();
@@ -518,6 +526,10 @@ class AppStore {
     if (typeof window !== 'undefined' && this.dropdownFocusListener) {
       window.removeEventListener('mypai:dropdown-focus', this.dropdownFocusListener);
       this.dropdownFocusListener = null;
+    }
+    if (typeof window !== 'undefined' && this.geometryModeListener) {
+      window.removeEventListener('mypai:geometry-mode', this.geometryModeListener);
+      this.geometryModeListener = null;
     }
     if (typeof document !== 'undefined' && this.visibilityListener) {
       document.removeEventListener('visibilitychange', this.visibilityListener);
@@ -797,12 +809,24 @@ class AppStore {
     }
   }
 
-  setConsoleMode(mode: ConsoleMode): void {
+  setConsoleMode(mode: ConsoleMode, opts?: { notifyHost?: boolean }): void {
     this.consoleModeExplicit = true;
     this.consoleMode = mode;
     writeConsoleModePref(mode);
     if (mode === 'full' && this.activeDepth === 1) {
       this.halfPane = 'right';
+    }
+    if (opts?.notifyHost !== false && this.isDropdownSurface && typeof window !== 'undefined') {
+      const webkitHandlers = (
+        window as Window & {
+          webkit?: {
+            messageHandlers?: {
+              mypaiDropdown?: { postMessage: (payload: Record<string, string>) => void };
+            };
+          };
+        }
+      ).webkit?.messageHandlers;
+      webkitHandlers?.mypaiDropdown?.postMessage({ action: 'set_geometry_mode', mode });
     }
   }
 
@@ -966,7 +990,7 @@ class AppStore {
 
   openDrawer(tab?: DrawerTab, highlightCallId?: string | null): void {
     if (tab) {
-      this.hostPanelTab = tab === 'ops' ? 'system' : tab;
+      this.hostPanelTab = tab === 'ops' || tab === 'processes' ? 'system' : tab;
     }
     if (highlightCallId !== undefined) {
       this.highlightCallId = highlightCallId;
@@ -1754,7 +1778,8 @@ class AppStore {
 
     if (!trimmed && !attachmentIds.length && !informId && !savedDiscuss) return false;
 
-    if (trimmed.toLowerCase() === '/hotkeys' || trimmed === '?') {
+    const lowerTrimmed = trimmed.toLowerCase();
+    if (lowerTrimmed === '/hotkeys' || lowerTrimmed === '/keys' || trimmed === '?') {
       this.openHotkeysModal();
       return true;
     }

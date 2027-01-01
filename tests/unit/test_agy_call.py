@@ -383,3 +383,108 @@ def test_agy_call_parity_flags_quiet_vs_silent_schema_max_tokens_and_ephemeral_t
         agy_call.main(["--workflow", "interrupted workflow"])
     assert len(finish_calls) == 1
     assert finish_calls[0]["status"] == "cancelled"
+
+
+def test_agy_cli_brain_dir_discovery_and_ephemeral_backfill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both ~/.gemini/antigravity/brain and ~/.gemini/antigravity-cli/brain are discovered and backfilled."""
+    from mypai.cli.common import (
+        find_single_updated_agy_transcript,
+        resolve_agy_app_data_dirs,
+        snapshot_agy_brain_transcripts,
+    )
+    from mypai.cli.telemetry import TurnTelemetry
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("ANTIGRAVITY_APP_DATA_DIR", raising=False)
+
+    dirs = resolve_agy_app_data_dirs(env={})
+    assert dirs == (tmp_path / ".gemini" / "antigravity", tmp_path / ".gemini" / "antigravity-cli")
+
+    cli_cid = "453dbe2c-896f-481b-8051-c01191fc79a7"
+    cli_tx = (
+        tmp_path
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / cli_cid
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    before = snapshot_agy_brain_transcripts(env={})
+    assert before == {}
+
+    cli_tx.parent.mkdir(parents=True, exist_ok=True)
+    cli_tx.write_text(
+        json.dumps(
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 21252,
+                "cache_read_tokens": 12000,
+                "output_tokens": 767,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert resolve_agy_transcript_path(conversation_id=cli_cid, env={}) == cli_tx.resolve()
+    assert resolve_agy_transcript_path(transcript_path=cli_tx, env={}) == cli_tx.resolve()
+    detected = find_single_updated_agy_transcript(before, env={})
+    assert detected is not None
+    assert detected[0] == cli_cid
+    assert detected[1].resolve() == cli_tx.resolve()
+
+    # --ephemeral also backfills numeric counters from newly written antigravity-cli transcript
+    fake_agy = _make_fake_agy(tmp_path)
+    monkeypatch.setenv("SANDBOX_NAME", "mypai")
+    monkeypatch.setenv("PI_AGY_PATH", str(fake_agy))
+    ephem_cid = "99999999-8888-4777-8666-555555555555"
+    ephem_tx = (
+        tmp_path
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / ephem_cid
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    finish_calls: list[dict[str, Any]] = []
+    orig_finish = TurnTelemetry.finish
+
+    def _spy_finish(self: TurnTelemetry, **kwargs: Any) -> dict[str, Any]:
+        finish_calls.append(dict(kwargs))
+        return orig_finish(self, **kwargs)
+
+    def _fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        ephem_tx.parent.mkdir(parents=True, exist_ok=True)
+        ephem_tx.write_text(
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 4200,
+                    "cache_read_tokens": 1800,
+                    "output_tokens": 310,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(TurnTelemetry, "finish", _spy_finish)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    assert agy_call.main(["--ephemeral", "-p", "ping"]) == 0
+    assert len(finish_calls) == 1
+    assert finish_calls[0]["status"] == "done"
+    assert finish_calls[0]["model"] == "gemini-4-neon-high"
+    assert finish_calls[0]["session_id"] == ephem_cid
+    assert finish_calls[0]["input_tokens"] == 4200
+    assert finish_calls[0]["cached_input_tokens"] == 1800
+    assert finish_calls[0]["output_tokens"] == 310

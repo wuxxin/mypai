@@ -354,7 +354,10 @@ export function discoverTranscripts(opts: TranscriptDiscoveryOptions = {}): Tran
   const home = opts.homeDir ?? env.HOME ?? homedir();
   const ompDir = opts.ompSessionsDir ?? env.OMP_SESSIONS_DIR ?? join(home, ".omp", "agent", "sessions");
   const claudeDir = opts.claudeProjectsDir ?? env.CLAUDE_PROJECTS_DIR ?? join(home, ".claude", "projects");
-  const agyDir = opts.agySessionsDir ?? env.AGY_SESSIONS_DIR ?? join(home, ".gemini", "antigravity", "brain");
+  const explicitAgyDir = opts.agySessionsDir ?? env.AGY_SESSIONS_DIR;
+  const agyDirs = explicitAgyDir
+    ? [explicitAgyDir]
+    : [join(home, ".gemini", "antigravity", "brain"), join(home, ".gemini", "antigravity-cli", "brain")];
 
   const candidates: TranscriptDescriptor[] = [];
 
@@ -388,9 +391,11 @@ export function discoverTranscripts(opts: TranscriptDiscoveryOptions = {}): Tran
   // 2. Fallback: claude projects/mirrors
   collect(walkJsonlFiles(claudeDir, 4), "claude", claudeDir);
 
-  // 3. Fallback: agy brain logs (transcript.jsonl only, skipping *_full.jsonl duplicates)
-  const agyFiles = walkJsonlFiles(agyDir, 4).filter((p) => basename(p) === "transcript.jsonl");
-  collect(agyFiles, "agy", agyDir);
+  // 3. Fallback: agy GUI + CLI brain logs (transcript.jsonl only, skipping *_full.jsonl duplicates)
+  for (const agyDir of agyDirs) {
+    const agyFiles = walkJsonlFiles(agyDir, 4).filter((p) => basename(p) === "transcript.jsonl");
+    collect(agyFiles, "agy", agyDir);
+  }
 
   // Sort by format priority first for dedup stability, then mtime desc.
   candidates.sort((a, b) => {

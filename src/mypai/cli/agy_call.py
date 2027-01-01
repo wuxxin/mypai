@@ -521,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not resolved_model or tokens_missing:
                 tx_path = resolve_agy_transcript_path(
-                    conversation_id=resolved_conv_id or env.get("ANTIGRAVITY_CONVERSATION_ID"),
+                    conversation_id=resolved_conv_id,
                     transcript_path=meta.get("transcript_path"),
                     env=env,
                 )
@@ -530,6 +530,11 @@ def main(argv: list[str] | None = None) -> int:
                     if detected is not None:
                         detected_cid, tx_path = detected
                         resolved_conv_id = resolved_conv_id or detected_cid
+                if tx_path is None and env.get("ANTIGRAVITY_CONVERSATION_ID"):
+                    tx_path = resolve_agy_transcript_path(
+                        conversation_id=env.get("ANTIGRAVITY_CONVERSATION_ID"),
+                        env=env,
+                    )
                 if tx_path is not None:
                     tx_meta = read_agy_transcript_meta(tx_path)
                     if tx_meta is not None:
@@ -608,12 +613,44 @@ def main(argv: list[str] | None = None) -> int:
             environ=env,
         )
         telemetry.apply_child_env(env)
+        before_transcripts = snapshot_agy_brain_transcripts(env=env)
         telemetry_finished = False
         telemetry.start()
         try:
             proc = subprocess.run(cmd, env=env, check=False)
+            resolved_conv_id: str | None = None
+            resolved_model: str | None = None
+            in_tok: int | None = None
+            cached_tok: int | None = None
+            out_tok: int | None = None
+            tx_path: Path | None = None
+            detected = find_single_updated_agy_transcript(before_transcripts, env=env)
+            if detected is not None:
+                resolved_conv_id, tx_path = detected
+            if tx_path is not None:
+                tx_meta = read_agy_transcript_meta(tx_path)
+                if tx_meta is not None:
+                    if tx_meta.get("model"):
+                        resolved_model = tx_meta["model"]
+                    if (tx_meta.get("input_tokens") or 0) > 0 or (
+                        tx_meta.get("output_tokens") or 0
+                    ) > 0:
+                        in_tok = tx_meta["input_tokens"]
+                        cached_tok = tx_meta["cached_input_tokens"]
+                        out_tok = tx_meta["output_tokens"]
+                    if tx_meta.get("session_size_bytes") is not None:
+                        telemetry.session_size_bytes = int(tx_meta["session_size_bytes"])
+                    if isinstance(tx_meta.get("cost_usd"), (int, float)):
+                        telemetry.cost_usd = float(tx_meta["cost_usd"])
+            final_model = resolved_model or req_model
+            telemetry.resolved_model = final_model
             telemetry.finish(
                 status=exit_code_to_telemetry_status(proc.returncode),
+                model=final_model,
+                session_id=resolved_conv_id,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                output_tokens=out_tok,
                 error_summary=f"agy exited with code {proc.returncode}"
                 if proc.returncode != 0
                 else None,

@@ -945,8 +945,10 @@ def run_dropdown_daemon(
                     self._schedule_preload_retry(focus_target)
             elif self._webview is not None:
                 js = build_focus_dispatch_js(focus_target)
+                mode_js = build_geometry_mode_dispatch_js(controller.geometry_mode)
                 with contextlib.suppress(Exception):
                     self._webview.evaluate_javascript(js, -1, None, None, None, None, None)
+                    self._webview.evaluate_javascript(mode_js, -1, None, None, None, None, None)
             self._window.set_visible(True)
             self._window.present()
 

@@ -188,6 +188,11 @@ def test_mypai_yml_agy_ops_service_zero_private_mounts_and_isolation(
     gw_unit = (u_dir / "mypai-gateway.service").read_text(encoding="utf-8")
 
     assert "agent-private/lifeos" not in agy_unit
+    fake_home = tmp_path / "home"
+    assert f"TemporaryFileSystem={fake_home / 'agent-private'}" in agy_unit
+    assert agy_unit.index(f"TemporaryFileSystem={fake_home / 'agent-private'}") < agy_unit.index(
+        f"BindPaths={fake_home / 'agent-private' / 'mypai'}:"
+    )
     assert "LIFEOS_CWD=" not in agy_unit
     assert "mypai/dbus-secrets" in agy_unit
     assert "mypai/agy-ops" in agy_unit

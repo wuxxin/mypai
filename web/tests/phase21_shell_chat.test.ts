@@ -479,6 +479,17 @@ describe('Phase 21 Unified Chat: FB-01a2aad5 slash popover, folded turns, starte
     expect(chatSrc).toContain('aria-activedescendant={activeSlashOptionId}');
     expect(chatSrc).toContain("ev.key === 'Tab'");
     expect(chatSrc).toContain('ev.stopPropagation()');
+    expect(chatSrc).toContain("function commandRequiresArgs(cmd: SlashCommandSpec): boolean {\n    return cmd.usage.includes('<');");
+    expect(chatSrc).toContain("ev.code === 'NumpadEnter'");
+    expect(chatSrc).toContain('matchesCommandOrAlias(draft, cmd)');
+    expect(chatSrc).toContain('void handleSubmit(undefined, cmd.name)');
+    expect(chatSrc).toContain("scrollIntoView({ block: 'nearest' })");
+
+    const storeSrc = readFileSync(
+      join(import.meta.dir, '..', 'src', 'lib', 'store.svelte.ts'),
+      'utf8',
+    );
+    expect(storeSrc).toContain("lowerTrimmed === '/hotkeys' || lowerTrimmed === '/keys'");
 
     const { default: ChatView } = await import('../src/components/ChatView.svelte');
     // Leading whitespace before `/st` still opens slash shelf cleanly

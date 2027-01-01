@@ -707,3 +707,34 @@ def test_bin_wrapper_end_to_end_and_bare_python(tmp_path: Path) -> None:
     assert final_child.parent_call_id == f"CL-{SAMPLE_UUID}"
     assert final_child.root_session_class == "interactive-terminal"
     assert final_child.status == "done"
+
+
+def test_agy_hook_resolves_antigravity_cli_transcript_when_app_data_dir_omitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When appDataDir/transcriptPath are omitted, agy_hook falls back to ~/.gemini/antigravity-cli/brain."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cli_tx = (
+        tmp_path
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / SAMPLE_UUID
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    cli_tx.parent.mkdir(parents=True, exist_ok=True)
+    cli_tx.write_text(
+        '{"type":"PLANNER_RESPONSE","input_tokens":123,"output_tokens":45}\n',
+        encoding="utf-8",
+    )
+
+    ctx = agy_hook.resolve_hook_context(
+        environ={"ANTIGRAVITY_CONVERSATION_ID": SAMPLE_UUID},
+        stdin=None,
+        argv=["--event", "Stop"],
+    )
+    assert ctx is not None
+    assert ctx["transcript_path"] == cli_tx

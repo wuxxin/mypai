@@ -132,14 +132,13 @@ PIM and Bio-Feedback sit side-by-side without sub-tab switching (`#/bio` focuses
 
 Opens over the Right 50% slot on any view (full-width sheet on half-screen) without obstructing your active Chat, Board, PIM, or Sessions workspace:
 
-- **Header controls:** Live daemon health pill, 3-state **Theme switcher** (`Auto | Light | Dark`), force refresh, and `Esc` close.
-- **5 Tabs (`Alt+1..5`):**
+- **Header controls:** Live daemon health pill, **Console Font Size stepper** (`A− | 100% | A+`, `80%–140%` in `5%` steps, persisted across tabs; also `Ctrl++` / `Ctrl+-` / `Ctrl+0`), 3-state **Theme switcher** (`Auto | Light | Dark`), force refresh, and `Esc` close.
+- **4 Tabs (`1..4` when Host row is focused):**
 
   1. **`1 Presence` (All 7 Live Signals):** 4-mode routing selector (`Auto | Desktop | Mobile | DND`), **Last Chat Interaction** (`<surface> · X min ago` + `2h` starter continuity timer), **Silent Hours** (`Europe/Berlin` active/inactive + countdown), **Desktop DND & Lock/Meeting State**, **Mobile & Call (GSConnect)** (`IN CALL` badge), **Desktop Music (MPRIS)** with inline `[⏸ Pause / ▶ Play]` `[⏭ Next]` controls (`POST /ui/host/media`), and **Microphone Recording** status, plus 5 daemon LEDs and single-origin `/dagu/` & `/pulse/` links.
   2. **`2 Inference`:** GPU/iGPU VRAM & temperature, Strata slot usage, S3 sleep hook status, and 24h `Model → |_ Agent` breakdown.
-  3. **`3 Procs`:** Systemd unit states and slice process trees (`All | MyPAI | Inference`).
+  3. **`3 System`:** Control Plane daemon quick links, fused **Systemd Units & Processes** tables and slice trees (`All | MyPAI | Inference`), and `Sign Out`.
   4. **`4 Devices`:** Paired GSConnect actions (`Ping`, `Ring Phone`, `Pause Media`, `Share URL/Text`).
-  5. **`5 System`:** Detailed daemon diagnostics, single-origin proxy status, and `Sign Out`.
 
 ![Host Debug & Presence Overview Panel — Dark](images/phase21-webui/09-host-presence-debug-dark.png)
 

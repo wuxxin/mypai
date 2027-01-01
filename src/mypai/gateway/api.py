@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +21,7 @@ from mypai.gateway.context import GatewayContext
 from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.decisions import DecisionEngine
-from mypai.gateway.events import UiEventBus
+from mypai.gateway.events import UiEvent, UiEventBus
 from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
@@ -40,6 +43,7 @@ from mypai.gateway.routes import (
     build_voice_routes,
     build_workflow_proxy_routes,
 )
+from mypai.gateway.routes.principal_io import build_attention_queue
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import resolve_session_meta as _resolve_session_meta
 from mypai.gateway.sessions import NamedSessionManager
@@ -50,7 +54,121 @@ if TYPE_CHECKING:
     from mypai.gateway.board import BoardService
     from mypai.gateway.board_dispatcher import BoardDispatcher
 
-__all__ = ["RoleBearerAuthMiddleware", "_resolve_session_meta", "create_http_app"]
+log = logging.getLogger(__name__)
+
+_INDICATOR_TOPICS: frozenset[str] = frozenset(
+    {
+        "attention",
+        "presence",
+        "chat",
+        "telemetry",
+        "sessions",
+        "board",
+        "approval",
+        "ask",
+        "inform",
+    }
+)
+
+__all__ = [
+    "RoleBearerAuthMiddleware",
+    "_compute_non_pii_indicator_payload",
+    "_resolve_session_meta",
+    "create_http_app",
+]
+
+
+async def _compute_non_pii_indicator_payload(ctx: GatewayContext) -> dict[str, Any]:
+    """Compute strictly non-PII numeric/enum indicator state for ``mypai-desktop-bridge``."""
+    ap_count = 0
+    ak_count = 0
+    in_count = 0
+    urgent_count = 0
+    try:
+        queue = await build_attention_queue(ctx, include_informs=True)
+        for item in queue.items:
+            kind = str(item.kind or "").strip().lower()
+            if kind in ("approval", "board_plan", "board_review"):
+                ap_count += 1
+            elif kind == "ask":
+                ak_count += 1
+            elif kind == "inform":
+                in_count += 1
+            if str(item.urgency or "").strip().lower() == "urgent":
+                urgent_count += 1
+    except Exception:
+        log.debug("Could not compute attention counts for indicator push", exc_info=True)
+
+    routing_mode = "auto"
+    preferred_channel = "desktop"
+    if ctx.presence is not None and hasattr(ctx.presence, "snapshot"):
+        try:
+            snap = ctx.presence.snapshot()
+            raw_mode = str(snap.get("routing_mode") or "").strip().lower()
+            if raw_mode in ("auto", "desktop", "mobile", "dnd"):
+                routing_mode = raw_mode
+            elif snap.get("manual_dnd") is True:
+                routing_mode = "dnd"
+            raw_pref = str(snap.get("preferred_channel") or "").strip().lower()
+            if raw_pref:
+                preferred_channel = raw_pref
+        except Exception:
+            pass
+
+    active_agents = 0
+    chat_busy = bool(ctx.chat is not None and getattr(ctx.chat, "is_busy", False))
+    if chat_busy:
+        active_agents += 1
+
+    summary_fn = getattr(ctx.sessions, "status_summary", None) if ctx.sessions is not None else None
+    if callable(summary_fn):
+        try:
+            summary = summary_fn()
+            if isinstance(summary, dict):
+                for name, info in summary.items():
+                    if name == "principal-chat" and chat_busy:
+                        continue
+                    if isinstance(info, dict) and bool(info.get("busy")):
+                        active_agents += 1
+        except Exception:
+            pass
+
+    if ctx.db is not None and hasattr(ctx.db, "list_turn_telemetry"):
+        try:
+            turns = await ctx.db.list_turn_telemetry(limit=50)
+            running_roots: set[str] = set()
+            for row in turns:
+                if not isinstance(row, dict):
+                    continue
+                if str(row.get("status") or "").strip().lower() != "running":
+                    continue
+                parent = str(row.get("parent_call_id") or "").strip()
+                cid = str(row.get("call_id") or "").strip()
+                root_key = parent or cid
+                if root_key:
+                    running_roots.add(root_key)
+            active_agents = max(active_agents, len(running_roots))
+        except Exception:
+            pass
+
+    tok_per_sec = 0.0
+    if ctx.inference_bridge is not None:
+        raw_tps = getattr(ctx.inference_bridge, "live_tok_per_sec", None)
+        if isinstance(raw_tps, (int, float)) and not isinstance(raw_tps, bool) and raw_tps > 0:
+            tok_per_sec = round(float(raw_tps), 1)
+
+    return {
+        "ap_count": ap_count,
+        "ak_count": ak_count,
+        "in_count": in_count,
+        "attention_count": ap_count + ak_count,
+        "urgent_count": urgent_count,
+        "active_agents": active_agents,
+        "tok_per_sec": tok_per_sec,
+        "routing_mode": routing_mode,
+        "preferred_channel": preferred_channel,
+        "working": bool(chat_busy or active_agents > 0 or tok_per_sec > 0.0),
+    }
 
 
 def create_http_app(
@@ -203,7 +321,84 @@ def create_http_app(
             db=db,
         )
     ]
-    app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
+    push_indicator_fn = getattr(eff_desktop_bridge, "push_indicator", None)
+    indicator_debounce_handle: asyncio.TimerHandle | None = None
+    indicator_task: asyncio.Task[Any] | None = None
+    last_pushed_indicator: dict[str, Any] | None = None
+    indicator_closed = False
+
+    async def _flush_indicator(*, force: bool = False) -> None:
+        nonlocal last_pushed_indicator
+        if indicator_closed or not callable(push_indicator_fn):
+            return
+        payload = await _compute_non_pii_indicator_payload(ctx)
+        if not force and payload == last_pushed_indicator:
+            return
+        res = await push_indicator_fn(payload)
+        if res is not None:
+            last_pushed_indicator = payload
+
+    def _schedule_indicator_push(*, force: bool = False) -> None:
+        nonlocal indicator_debounce_handle
+        if indicator_closed or not callable(push_indicator_fn):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if indicator_debounce_handle is not None:
+            if not force:
+                return
+            indicator_debounce_handle.cancel()
+
+        def _kick() -> None:
+            nonlocal indicator_debounce_handle, indicator_task
+            indicator_debounce_handle = None
+            if indicator_closed:
+                return
+            if indicator_task is not None and not indicator_task.done():
+                indicator_task.cancel()
+            indicator_task = loop.create_task(_flush_indicator(force=force))
+
+        indicator_debounce_handle = loop.call_later(0.05 if force else 0.12, _kick)
+
+    if callable(push_indicator_fn):
+
+        def _on_bus_event(ev: UiEvent) -> None:
+            if ev.topic in _INDICATOR_TOPICS:
+                force_push = ev.topic == "presence"
+                _schedule_indicator_push(force=force_push)
+
+        bus.add_listener(_on_bus_event)
+
+    @contextlib.asynccontextmanager
+    async def _wrapped_lifespan(starlette_app: Starlette) -> Any:
+        nonlocal indicator_closed, indicator_debounce_handle, indicator_task
+        if callable(push_indicator_fn):
+            _schedule_indicator_push(force=True)
+        if lifespan is not None:
+            async with lifespan(starlette_app) as state:
+                try:
+                    yield state
+                finally:
+                    indicator_closed = True
+                    if indicator_debounce_handle is not None:
+                        indicator_debounce_handle.cancel()
+                        indicator_debounce_handle = None
+                    if indicator_task is not None and not indicator_task.done():
+                        indicator_task.cancel()
+        else:
+            try:
+                yield
+            finally:
+                indicator_closed = True
+                if indicator_debounce_handle is not None:
+                    indicator_debounce_handle.cancel()
+                    indicator_debounce_handle = None
+                if indicator_task is not None and not indicator_task.done():
+                    indicator_task.cancel()
+
+    app = Starlette(routes=routes, middleware=middleware, lifespan=_wrapped_lifespan)
     app.state.event_bus = bus
     app.state.ui_auth = auth_mgr
     app.state.role_tokens = eff_role_tokens

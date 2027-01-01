@@ -111,7 +111,7 @@ def test_mypai_gschema_defaults_enums_and_7_keybindings() -> None:
 
 
 def test_mypai_extension_activities_restore_lock_pause_and_prefs() -> None:
-    ext_js = (EXT_DIR / "extension.js").read_text(encoding="utf-8")
+    ext_js = (EXT_DIR / "runtime.js").read_text(encoding="utf-8")
     prefs_js = (EXT_DIR / "prefs.js").read_text(encoding="utf-8")
 
     # Activities hide + clean restore on toggle off and disable()
@@ -634,3 +634,77 @@ async def test_desktop_voice_note_controller_host_only_cleanup_and_routing(
     assert notices[-1][0] == "Voice note"
 
     await router_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gateway_event_bus_pushes_non_pii_indicator_payload() -> None:
+    """Gateway computes strictly non-PII indicator counters, routing mode & active agents for desktop-bridge."""
+    from types import SimpleNamespace
+
+    from mypai.gateway.api import _compute_non_pii_indicator_payload
+
+    class _FakeApprovals:
+        async def list_open_approvals(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "AP-1",
+                    "status": "pending",
+                    "risk": "high",
+                    "urgency": "urgent",
+                    "title": "Secret private title that must never leak",
+                }
+            ]
+
+    class _FakeAsks:
+        async def list_open_asks(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "AK-1",
+                    "status": "pending",
+                    "urgency": "normal",
+                    "title": "Question text that must never leak",
+                }
+            ]
+
+    class _FakeDb:
+        async def list_turn_telemetry(self, *, limit: int = 50) -> list[dict[str, Any]]:
+            del limit
+            return [
+                {"call_id": "CL-root", "parent_call_id": None, "status": "running"},
+                {"call_id": "CL-root-t1", "parent_call_id": "CL-root", "status": "running"},
+                {"call_id": "CL-done", "parent_call_id": None, "status": "done"},
+            ]
+
+    class _FakePresence:
+        def snapshot(self) -> dict[str, Any]:
+            return {"routing_mode": "mobile", "preferred_channel": "messenger"}
+
+    ctx = SimpleNamespace(
+        approvals=_FakeApprovals(),
+        asks=_FakeAsks(),
+        informs=None,
+        board=None,
+        db=_FakeDb(),
+        presence=_FakePresence(),
+        chat=None,
+        sessions=None,
+        inference_bridge=SimpleNamespace(live_tok_per_sec=42.6),
+    )
+
+    from typing import cast
+
+    payload = await _compute_non_pii_indicator_payload(cast(Any, ctx))
+    assert payload == {
+        "ap_count": 1,
+        "ak_count": 1,
+        "in_count": 0,
+        "attention_count": 2,
+        "urgent_count": 1,
+        "active_agents": 1,
+        "tok_per_sec": 42.6,
+        "routing_mode": "mobile",
+        "preferred_channel": "messenger",
+        "working": True,
+    }
+    assert "Secret private title" not in str(payload)
+    assert "Question text" not in str(payload)

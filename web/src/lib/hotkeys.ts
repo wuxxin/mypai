@@ -156,6 +156,15 @@ export const IN_APP_HOTKEYS: readonly HotkeyEntry[] = [
     scope: 'in-app',
   },
   {
+    id: 'nav-font-scale',
+    chords: ['Ctrl++', 'Ctrl+-', 'Ctrl+0'],
+    label: 'Adjust Console font size',
+    description: 'Scales Console & WebUI text (80%–140%, 5% steps) or resets to 100% (also in Host header).',
+    category: 'navigation',
+    categoryLabel: HOTKEY_CATEGORY_LABELS.navigation,
+    scope: 'in-app',
+  },
+  {
     id: 'nav-composer',
     chords: ['i'],
     label: 'Focus Chat composer',

@@ -138,3 +138,63 @@
     color: #fb7185;
     font-weight: 700;
 }
+
+/* Compact right-click menu pill rows */
+.mypai-menu-pill-row {
+    padding-top: 3px;
+    padding-bottom: 3px;
+}
+
+.mypai-menu-pill-group {
+    spacing: 4px;
+}
+
+.mypai-menu-pill {
+    font-size: 0.85em;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 7px;
+    color: #cbd5e1;
+    background-color: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.mypai-menu-pill:hover,
+.mypai-menu-pill:focus {
+    color: #ffffff;
+    background-color: rgba(148, 163, 184, 0.28);
+}
+
+.mypai-menu-pill.mypai-pill-primary {
+    color: #e0f2fe;
+    background-color: rgba(14, 165, 233, 0.22);
+    border-color: rgba(56, 189, 248, 0.4);
+}
+
+.mypai-menu-pill.mypai-pill-active {
+    color: #ffffff;
+    background-color: rgba(14, 165, 233, 0.55);
+    border-color: rgba(56, 189, 248, 0.85);
+}
+
+.mypai-menu-pill.mypai-pill-dnd.mypai-pill-active {
+    color: #fffbeb;
+    background-color: rgba(245, 158, 11, 0.55);
+    border-color: rgba(251, 191, 36, 0.85);
+}
+
+.mypai-menu-pill.mypai-pill-recording {
+    color: #eef2ff;
+    background-color: rgba(99, 102, 241, 0.65);
+    border-color: rgba(129, 140, 248, 0.9);
+}
+
+.mypai-menu-count-badge {
+    font-size: 0.78em;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: #fde68a;
+    background-color: rgba(245, 158, 11, 0.25);
+    margin-left: 8px;
+}

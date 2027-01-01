@@ -20,6 +20,7 @@ def test_gnome_extension_metadata_schema_and_stylesheet() -> None:
     meta_path = EXT_DIR / "metadata.json"
     css_path = EXT_DIR / "stylesheet.css"
     js_path = EXT_DIR / "extension.js"
+    runtime_path = EXT_DIR / "runtime.js"
     prefs_path = EXT_DIR / "prefs.js"
     schema_dir = EXT_DIR / "schemas"
     schema_path = schema_dir / "org.gnome.shell.extensions.mypai.gschema.xml"
@@ -27,6 +28,7 @@ def test_gnome_extension_metadata_schema_and_stylesheet() -> None:
     assert meta_path.is_file()
     assert css_path.is_file()
     assert js_path.is_file()
+    assert runtime_path.is_file()
     assert prefs_path.is_file()
     assert schema_path.is_file()
     assert (EXT_DIR / "icons" / "mypai-symbolic.svg").is_file()
@@ -69,15 +71,23 @@ def test_gnome_extension_metadata_schema_and_stylesheet() -> None:
 
 
 def test_gnome_extension_esm_syntax_and_contracts() -> None:
-    js_path = EXT_DIR / "extension.js"
+    loader_path = EXT_DIR / "extension.js"
+    runtime_path = EXT_DIR / "runtime.js"
     prefs_path = EXT_DIR / "prefs.js"
-    js_text = js_path.read_text(encoding="utf-8")
+    loader_text = loader_path.read_text(encoding="utf-8")
+    js_text = runtime_path.read_text(encoding="utf-8")
     prefs_text = prefs_path.read_text(encoding="utf-8")
 
-    # 1. Valid ESM JS syntax via Node.js for both extension.js and prefs.js
+    # 1. Valid ESM JS syntax via Node.js for extension.js, runtime.js, and prefs.js
     node = shutil.which("node")
-    assert node is not None, "node is required to syntax-check extension.js and prefs.js"
-    for name, content in (("extension.js", js_text), ("prefs.js", prefs_text)):
+    assert node is not None, (
+        "node is required to syntax-check extension.js, runtime.js, and prefs.js"
+    )
+    for name, content in (
+        ("extension.js", loader_text),
+        ("runtime.js", js_text),
+        ("prefs.js", prefs_text),
+    ):
         proc = subprocess.run(
             [node, "--input-type=module", "--check"],
             input=content,
@@ -87,9 +97,23 @@ def test_gnome_extension_esm_syntax_and_contracts() -> None:
         )
         assert proc.returncode == 0, f"{name} syntax error:\n{proc.stderr}"
 
-    # 2. GNOME Shell 51 ESM extension structure, Mutter geometry, keybindings, Activities hide & GSConnect call hook
-    assert "resource:///org/gnome/shell/extensions/extension.js" in js_text
-    assert "export default class" in js_text
+    # 2. Thin hot-reload loader in extension.js + zero GType registration in runtime.js
+    assert "resource:///org/gnome/shell/extensions/extension.js" in loader_text
+    assert "export default class" in loader_text
+    assert "runtime.js" in loader_text
+    assert "?rev=" in loader_text
+    assert "createPanelButton" in loader_text
+    assert "export class MyPaiRuntime" in js_text
+    assert "GObject.registerClass" not in js_text, (
+        "runtime.js must compose extension.js createPanelButton() with zero GObject.registerClass calls"
+    )
+    # Loader must have zero timers/polling/file monitors (0% steady-state CPU overhead)
+    for forbidden_loader in ("timeout_add", "monitor_file", "FileMonitor", "setInterval"):
+        assert forbidden_loader not in loader_text, (
+            f"Hot-reload loader extension.js must not poll or watch files ({forbidden_loader!r})"
+        )
+
+    # 3. GNOME Shell 51 ESM runtime contracts: Mutter geometry, keybindings, Activities hide & GSConnect call hook
     assert "org.mypai.Dropdown" in js_text
     assert "org.mypai.DesktopBridge" in js_text
     assert "move_resize_frame" in js_text
@@ -105,7 +129,7 @@ def test_gnome_extension_esm_syntax_and_contracts() -> None:
     assert "ReportPhoneCallState" in js_text
     assert "IndicatorStateChanged" in js_text
 
-    # 3. Right-click menu actions
+    # 4. Right-click menu actions
     for label in (
         "Routing: Auto",
         "Routing: Desktop",
@@ -120,7 +144,8 @@ def test_gnome_extension_esm_syntax_and_contracts() -> None:
     ):
         assert label in js_text, f"Missing right-click menu action {label!r}"
 
-    # 4. Strict zero-PII / zero-token / zero-HTTP boundary inside GNOME Shell JS
+    # 5. Strict zero-PII / zero-token / zero-HTTP boundary across both extension.js and runtime.js
+    combined_js = loader_text + "\n" + js_text
     for forbidden in (
         "MYPAI_GATEWAY_TOKEN",
         "MYPAI_TOKEN_",
@@ -135,8 +160,8 @@ def test_gnome_extension_esm_syntax_and_contracts() -> None:
         "notification.title",
         "notification.body",
     ):
-        assert forbidden not in js_text, (
-            f"Forbidden token/HTTP/PII/legacy ref {forbidden!r} in extension.js"
+        assert forbidden not in combined_js, (
+            f"Forbidden token/HTTP/PII/legacy ref {forbidden!r} in mypai@mypai JS"
         )
 
 
@@ -146,7 +171,7 @@ def test_gnome_extension_pure_helpers_via_node() -> None:
     if not node:
         pytest.skip("node not installed")
 
-    js_text = (EXT_DIR / "extension.js").read_text(encoding="utf-8")
+    js_text = (EXT_DIR / "runtime.js").read_text(encoding="utf-8")
     pure_body = js_text.split("// Pure helper block (unit-tested offline under Node.js)", 1)[
         1
     ].split("// End pure helper block", 1)[0]

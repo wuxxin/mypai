@@ -1,12 +1,20 @@
 import { describe, expect, test } from 'bun:test';
 import {
   COLOR_SCHEME_STORAGE_KEY,
+  DEFAULT_FONT_SCALE,
+  FONT_SCALE_STORAGE_KEY,
+  MAX_FONT_SCALE,
+  MIN_FONT_SCALE,
   applyColorSchemeToDocument,
+  applyFontScaleToDocument,
+  clampFontScale,
   cycleColorSchemePreference,
   parseColorSchemePreference,
   readStoredColorScheme,
+  readStoredFontScale,
   resolveColorScheme,
   writeStoredColorScheme,
+  writeStoredFontScale,
   type StorageLike,
 } from '../src/lib/theme';
 
@@ -100,5 +108,38 @@ describe('Color-scheme theme helpers', () => {
     expect(classes.has('dark')).toBe(true);
     expect(classes.has('light')).toBe(false);
     expect(metaContent).toBe('dark light');
+  });
+
+  test('clamps, persists, and applies Console font scale (80%..140%, 5% steps)', () => {
+    const storage = new MemoryStorage();
+    expect(readStoredFontScale(storage)).toBe(DEFAULT_FONT_SCALE);
+    expect(clampFontScale('bogus')).toBe(100);
+    expect(clampFontScale(50)).toBe(MIN_FONT_SCALE);
+    expect(clampFontScale(200)).toBe(MAX_FONT_SCALE);
+    expect(clampFontScale(113)).toBe(115);
+
+    writeStoredFontScale(115, storage);
+    expect(storage.getItem(FONT_SCALE_STORAGE_KEY)).toBe('115');
+    expect(readStoredFontScale(storage)).toBe(115);
+
+    const props: Record<string, string> = {};
+    const style = {
+      fontSize: '',
+      setProperty(k: string, v: string) {
+        props[k] = v;
+      },
+    };
+    const dataset: Record<string, string> = {};
+    const fakeDoc = { documentElement: { dataset, style } } as unknown as Document;
+
+    applyFontScaleToDocument(115, fakeDoc);
+    expect(dataset.fontScale).toBe('115');
+    expect(style.fontSize).toBe('115%');
+    expect(props['--mypai-font-scale']).toBe('1.15');
+
+    applyFontScaleToDocument(100, fakeDoc);
+    expect(dataset.fontScale).toBe('100');
+    expect(style.fontSize).toBe('');
+    expect(props['--mypai-font-scale']).toBe('1');
   });
 });

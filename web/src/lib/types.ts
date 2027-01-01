@@ -2,10 +2,10 @@ export type RouteView = 'sessions' | 'chat' | 'board' | 'pim' | 'host';
 
 export type RoutingMode = 'auto' | 'desktop' | 'mobile' | 'dnd';
 
-export type HostPanelTab = 'presence' | 'inference' | 'processes' | 'devices' | 'system';
+export type HostPanelTab = 'presence' | 'inference' | 'system' | 'devices';
 
 /** @deprecated Alias kept for compatibility; use HostPanelTab */
-export type DrawerTab = HostPanelTab | 'ops';
+export type DrawerTab = HostPanelTab | 'ops' | 'processes';
 
 export type ChatTraceMode = 'split' | 'merged';
 
