@@ -177,7 +177,7 @@ export const IN_APP_HOTKEYS: readonly HotkeyEntry[] = [
     id: 'nav-list-move',
     chords: ['↑ / ↓', 'w / s', 'j / k'],
     label: 'Move Focus Halo',
-    description: 'Steps the Focus Halo ring across cards, inbox items, and bio options.',
+    description: 'Steps the Focus Halo ring across sessions, turns, board cards, inbox items, and bio options.',
     category: 'navigation',
     categoryLabel: HOTKEY_CATEGORY_LABELS.navigation,
     scope: 'in-app',

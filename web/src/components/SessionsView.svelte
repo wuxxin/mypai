@@ -92,6 +92,9 @@
   let internalFullscreen = $state<boolean>(false);
 
   let selectedSessionFilter = $state<string | null>(null);
+  let focusedAgentId = $state<string | null>(null);
+  let focusedTurnId = $state<string | null>(null);
+  let focusedPane = $state<'left' | 'right'>('left');
   let kindFilter = $state<'all' | 'sessions' | 'hooks' | 'oneoffs'>('all');
   let rootClassFilter = $state<RootSessionClassFilter>('all');
   let expandedCallId = $state<string | null>(null);
@@ -450,6 +453,15 @@
         setFullscreen(false);
         return;
       }
+      if (expandedCallId) {
+        expandedCallId = null;
+        return;
+      }
+      if (selectedSessionFilter) {
+        selectedSessionFilter = null;
+        focusedAgentId = null;
+        return;
+      }
       if (!wide && activeHalfPane === 'right') {
         setHalfPane('left');
       }
@@ -462,19 +474,147 @@
         target.tagName === 'TEXTAREA' ||
         target.tagName === 'SELECT' ||
         target.isContentEditable);
-    if (!editable && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-      if (ev.key === '1') {
+    if (editable || ev.altKey || ev.shiftKey || ev.ctrlKey || ev.metaKey) {
+      return;
+    }
+
+    const key = ev.key.toLowerCase();
+    const onLeftPane = !wide ? activeHalfPane === 'left' : focusedPane === 'left';
+
+    if (ev.key === '1') {
+      ev.preventDefault();
+      rightTab = 'telemetry';
+      focusedPane = 'right';
+      if (!wide) setHalfPane('right');
+      return;
+    }
+    if (ev.key === '2') {
+      ev.preventDefault();
+      rightTab = 'weekly';
+      focusedPane = 'right';
+      if (!wide) setHalfPane('right');
+      return;
+    }
+    if (ev.key === '3') {
+      ev.preventDefault();
+      rightTab = 'live';
+      focusedPane = 'right';
+      if (!wide) setHalfPane('right');
+      return;
+    }
+    if (key === 'r') {
+      ev.preventDefault();
+      void appStore.refreshOverview(true);
+      return;
+    }
+    if (key === 't' && rightTab === 'telemetry') {
+      ev.preventDefault();
+      appStore.sessionsTelemetryView = activeTelemetryView === 'tree' ? 'flat' : 'tree';
+      return;
+    }
+    if (ev.key === 'ArrowLeft' || key === 'a') {
+      ev.preventDefault();
+      focusedPane = 'left';
+      if (!wide) setHalfPane('left');
+      return;
+    }
+    if (ev.key === 'ArrowRight' || key === 'd') {
+      ev.preventDefault();
+      focusedPane = 'right';
+      if (!wide) setHalfPane('right');
+      return;
+    }
+
+    // Focus Halo vertical movement: ↑/↓ + w/s + j/k
+    const moveUp = ev.key === 'ArrowUp' || key === 'w' || key === 'k';
+    const moveDown = ev.key === 'ArrowDown' || key === 's' || key === 'j';
+    if (moveUp || moveDown) {
+      if (onLeftPane) {
+        if (agentViewRows.length === 0) return;
         ev.preventDefault();
-        rightTab = 'telemetry';
-        if (!wide) setHalfPane('right');
-      } else if (ev.key === '2') {
+        const curIdx = agentViewRows.findIndex(
+          (row) => row.ag.id === focusedAgentId || (focusedAgentId === null && row.isSelectedFilter),
+        );
+        const nextIdx = moveDown
+          ? curIdx < 0
+            ? 0
+            : Math.min(agentViewRows.length - 1, curIdx + 1)
+          : curIdx <= 0
+            ? 0
+            : curIdx - 1;
+        const nextRow = agentViewRows[nextIdx];
+        if (nextRow) {
+          focusedAgentId = nextRow.ag.id;
+          selectedSessionFilter = nextRow.filterKey;
+          if (typeof document !== 'undefined') {
+            if (document.activeElement instanceof HTMLElement && document.activeElement.tagName === 'BUTTON') {
+              document.activeElement.blur();
+            }
+            const esc =
+              typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                ? CSS.escape(nextRow.ag.id)
+                : nextRow.ag.id.replace(/["\\]/g, '\\$&');
+            document
+              .querySelector(`[data-session-row-id="${esc}"]`)
+              ?.scrollIntoView({ block: 'nearest' });
+          }
+        }
+      } else if (rightTab === 'telemetry') {
+        const turnIds =
+          activeTelemetryView === 'tree'
+            ? treeDisplayRows.map((entry) => entry.r.call_id)
+            : flatDisplayRows.map((entry) => entry.r.call_id);
+        if (turnIds.length === 0) return;
         ev.preventDefault();
-        rightTab = 'weekly';
-        if (!wide) setHalfPane('right');
-      } else if (ev.key === '3') {
+        const curIdx = focusedTurnId ? turnIds.indexOf(focusedTurnId) : -1;
+        const nextIdx = moveDown
+          ? curIdx < 0
+            ? 0
+            : Math.min(turnIds.length - 1, curIdx + 1)
+          : curIdx <= 0
+            ? 0
+            : curIdx - 1;
+        const nextId = turnIds[nextIdx];
+        if (nextId) {
+          focusedTurnId = nextId;
+          if (typeof document !== 'undefined') {
+            const esc =
+              typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                ? CSS.escape(nextId)
+                : nextId.replace(/["\\]/g, '\\$&');
+            document
+              .querySelector(`[data-turn-row-id="${esc}"]`)
+              ?.scrollIntoView({ block: 'nearest' });
+          }
+        }
+      }
+      return;
+    }
+
+    if (ev.key === 'Enter') {
+      if (target && target.tagName === 'BUTTON' && !target.hasAttribute('data-session-select-btn')) {
+        return;
+      }
+      if (onLeftPane) {
+        const activeRow =
+          agentViewRows.find((row) => row.ag.id === focusedAgentId) ??
+          agentViewRows.find((row) => row.isSelectedFilter) ??
+          agentViewRows[0];
+        if (!activeRow) return;
         ev.preventDefault();
-        rightTab = 'live';
-        if (!wide) setHalfPane('right');
+        focusedAgentId = activeRow.ag.id;
+        if (activeRow.liveTarget) {
+          openLiveTarget(activeRow.liveTarget);
+          focusedPane = 'right';
+        } else {
+          selectedSessionFilter = activeRow.filterKey;
+          rightTab = 'telemetry';
+          focusedPane = 'right';
+          if (!wide) setHalfPane('right');
+        }
+      } else if (rightTab === 'telemetry' && focusedTurnId) {
+        ev.preventDefault();
+        void toggleExpandTurn(focusedTurnId);
       }
     }
   }
@@ -676,9 +816,10 @@
               {#each agentViewRows as { ag, lc, steer, liveTarget: rowLive, abortTarget, ctxMeta, stallReason, filterKey, isStalled, isSelectedFilter, standbyLabel } (ag.id)}
                 <div
                   data-lifecycle-state={lc}
+                  data-session-row-id={ag.id}
                   class="rounded-lg border px-3 py-2 transition {isStalled
                     ? 'border-rose-500/65 bg-rose-500/10 dark:bg-rose-950/35'
-                    : isSelectedFilter
+                    : (focusedPane === 'left' && focusedAgentId === ag.id) || isSelectedFilter
                       ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
                       : lc === 'running'
                         ? 'border-emerald-500/45 bg-emerald-500/[0.04] dark:bg-emerald-950/15'
@@ -687,11 +828,14 @@
                   <div class="flex items-start justify-between gap-2">
                     <button
                       type="button"
+                      data-session-select-btn="true"
                       onclick={() => {
+                        focusedPane = 'left';
+                        focusedAgentId = ag.id;
                         selectedSessionFilter = isSelectedFilter ? null : filterKey;
                         rightTab = 'telemetry';
                       }}
-                      class="min-w-0 flex-1 text-left"
+                      class="min-w-0 flex-1 text-left focus:outline-none"
                     >
                       <div class="flex flex-wrap items-center gap-1.5">
                         <span class="h-1.5 w-1.5 shrink-0 rounded-full {lifecycleDotClass(lc)}"></span>
@@ -1079,7 +1223,10 @@
               {#each treeDisplayRows as { node, isLastChild, hasChildren, isCollapsed, r, rowModel, rowHook, rowEq, isExpanded, subRequests, reqError, totalTok } (node.turn.call_id)}
                 <div
                   data-hook-child={rowHook && node.depth > 0 ? 'true' : 'false'}
-                  class="grid grid-cols-[minmax(140px,1.6fr)_minmax(90px,1fr)_54px_48px_72px_68px] items-center gap-x-2 border-b border-slate-200/75 px-3 py-1.5 text-[11px] hover:bg-slate-50 dark:border-slate-800/70 dark:hover:bg-slate-800/40"
+                  data-turn-row-id={r.call_id}
+                  class="grid grid-cols-[minmax(140px,1.6fr)_minmax(90px,1fr)_54px_48px_72px_68px] items-center gap-x-2 border-b border-slate-200/75 px-3 py-1.5 text-[11px] hover:bg-slate-50 dark:border-slate-800/70 dark:hover:bg-slate-800/40 {focusedPane === 'right' && focusedTurnId === r.call_id
+                    ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
+                    : ''}"
                 >
                   <div class="flex min-w-0 items-center gap-1" style={`padding-left: ${node.depth * 14}px`}>
                     {#if hasChildren}
@@ -1139,7 +1286,10 @@
             {:else}
               {#each flatDisplayRows as { r, rowModel, rowHook, rowEq, isExpanded, subRequests, reqError, totalTok } (r.call_id)}
                 <div
-                  class="grid grid-cols-[minmax(140px,1.6fr)_minmax(90px,1fr)_54px_48px_72px_68px] items-center gap-x-2 border-b border-slate-200/75 px-3 py-1.5 text-[11px] hover:bg-slate-50 dark:border-slate-800/70 dark:hover:bg-slate-800/40"
+                  data-turn-row-id={r.call_id}
+                  class="grid grid-cols-[minmax(140px,1.6fr)_minmax(90px,1fr)_54px_48px_72px_68px] items-center gap-x-2 border-b border-slate-200/75 px-3 py-1.5 text-[11px] hover:bg-slate-50 dark:border-slate-800/70 dark:hover:bg-slate-800/40 {focusedPane === 'right' && focusedTurnId === r.call_id
+                    ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
+                    : ''}"
                 >
                   <button
                     type="button"

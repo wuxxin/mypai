@@ -250,6 +250,17 @@
         selectTab(tabs[idx].key);
         return;
       }
+      const key = ev.key.toLowerCase();
+      if (ev.key === 'ArrowLeft' || key === 'a' || ev.key === 'ArrowRight' || key === 'd') {
+        const curIdx = Math.max(0, tabs.findIndex((t) => t.key === activeTab));
+        const delta = ev.key === 'ArrowRight' || key === 'd' ? 1 : -1;
+        const nextTab = tabs[(curIdx + delta + tabs.length) % tabs.length];
+        if (nextTab) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          selectTab(nextTab.key);
+        }
+      }
     }
   }
 

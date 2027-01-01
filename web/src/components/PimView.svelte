@@ -169,9 +169,27 @@
   }
 
   function handleWindowKeydown(ev: KeyboardEvent): void {
+    if (typeof window !== 'undefined' && appStore.activeView !== 'pim') return;
     if (!wide && ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 's') {
       ev.preventDefault();
       setHalfPane(activeHalfPane === 'left' ? 'right' : 'left');
+      return;
+    }
+    const target = ev.target as HTMLElement | null;
+    const editable =
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable);
+    if (!wide && !editable && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+      if (ev.key === 'ArrowLeft' || ev.key === '1') {
+        ev.preventDefault();
+        setHalfPane('left');
+      } else if (ev.key === 'ArrowRight' || ev.key === '2') {
+        ev.preventDefault();
+        setHalfPane('right');
+      }
     }
   }
 </script>
