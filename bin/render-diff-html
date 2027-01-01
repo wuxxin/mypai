@@ -14,10 +14,10 @@ if [[ -z "${RENDERER_DIR}" ]]; then
         RENDERER_DIR="${XDG_DATA}/mypai/diff-renderer"
     elif [[ -f "/usr/share/mypai/diff-renderer/render.ts" && -d "/usr/share/mypai/diff-renderer/node_modules" ]]; then
         RENDERER_DIR="/usr/share/mypai/diff-renderer"
-    elif [[ -f "${REPO_ROOT}/tools/diff-renderer/render.ts" ]]; then
-        RENDERER_DIR="${REPO_ROOT}/tools/diff-renderer"
+    elif [[ -f "${REPO_ROOT}/src/diff-renderer/render.ts" ]]; then
+        RENDERER_DIR="${REPO_ROOT}/src/diff-renderer"
     else
-        echo "Error: diff-renderer not installed (expected ${XDG_DATA}/mypai/diff-renderer, /usr/share/mypai/diff-renderer, or tools/diff-renderer)" >&2
+        echo "Error: diff-renderer not installed (expected ${XDG_DATA}/mypai/diff-renderer, /usr/share/mypai/diff-renderer, or src/diff-renderer)" >&2
         exit 1
     fi
 fi

@@ -170,8 +170,8 @@ def test_inform_and_unified_schemas_validation() -> None:
         ChatTurnCreateRequest(text="  ")
     turn = ChatTurnCreateRequest(text="hi", source_channel="terminal")  # type: ignore[arg-type]
     assert turn.source_channel == "webui"
-    turn_drop = ChatTurnCreateRequest(text="hi", source_channel="gnome-webview")
-    assert turn_drop.source_channel == "gnome-webview"
+    turn_drop = ChatTurnCreateRequest(text="hi", source_channel="console")
+    assert turn_drop.source_channel == "console"
 
     for valid_mode in ("auto", "desktop", "mobile", "dnd"):
         rm = RoutingModeUpdateRequest.model_validate({"mode": valid_mode})

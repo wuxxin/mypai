@@ -376,7 +376,7 @@ def test_biofeedback_http_routes_cookie_only_and_bearer_summary(
         spawned.append({"source": source, "state_dir": state_dir})
         return True, "Check-in triggered (pid=4242)"
 
-    monkeypatch.setattr("mypai.gateway.routes.ui.spawn_biofeedback_checkin", _fake_spawn)
+    monkeypatch.setattr("mypai.gateway.routes.ui_host.spawn_biofeedback_checkin", _fake_spawn)
     r_checkin = client.post(
         "/ui/biofeedback/checkin",
         headers={

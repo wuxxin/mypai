@@ -15,7 +15,7 @@ All local services bind loopback `127.0.0.1`. For Signal/Desktop links, ALWAYS u
 | `/v1/privileged/run`, `/internal/privileged/run` | `token:peer`+ / `token:dagu-internal` | Pre-declared profiles (`git-push`, `gh-pr-merge`, `web-task`) -> TOCTOU SHA-256 digest -> `HIGH-RISK` `cc_both` approval -> `sandbox-ctl run --secret`. |
 | `/ui/*`, `/dagu/*`, `/pulse/*` | UI session cookie + `X-CSRF-Token` (mutations) + Same-Origin | Bearer receives `401`. `/pulse/*` proxies HTTP, WS, and SSE with server-side `X-Pulse-Token`; `/dagu/*` is the Principal-only Dagu backhatch. |
 | `/ui/sessions/live/*`, `/ui/telemetry/turns/{call_id}/requests`, `/ui/telemetry/weekly` | UI session cookie + Same-Origin (strictly read-only) | Bearer receives `401`/`403`; `session:lifeos-ops` traces never cross `/v1/*`. |
-| Host bridge & Quake dropdown callbacks (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`) | `Authorization: Bearer $MYPAI_GATEWAY_TOKEN` (`token:desktop-bridge`, `principal_verified=True`) | All other role tokens (`admin`, `coordinator`, `peer`, `limited`, `dagu-internal`) rejected (`403`). |
+| Host bridge & Console callbacks (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`) | `Authorization: Bearer $MYPAI_GATEWAY_TOKEN` (`token:desktop-bridge`, `principal_verified=True`) | All other role tokens (`admin`, `coordinator`, `peer`, `limited`, `dagu-internal`) rejected (`403`). |
 
 ## Principal Gateway (`http://127.0.0.1:22085`)
 
@@ -65,7 +65,7 @@ Allowlisted restart units: `mypai.target`, `mypai-{io,core,workflows}.target`, `
 
 ### Presence & 4-Mode Routing
 
-- `GET /v1/presence` — current `PresenceSnapshot` (`routing_mode`, `last_interaction_surface` `webui|gnome-webview|signal`, `messenger_silent_hours.{active,next_change_at}`, `desktop_music`, `mic_recording`).
+- `GET /v1/presence` — current `PresenceSnapshot` (`routing_mode`, `last_interaction_surface` `webui|console|signal`, `messenger_silent_hours.{active,next_change_at}`, `desktop_music`, `mic_recording`).
 - `POST /v1/presence/routing` (`token:admin` | `token:coordinator` | `token:desktop-bridge`) — set explicit routing mode:
 
 ```bash
@@ -96,7 +96,7 @@ curl -sf -X POST http://127.0.0.1:22085/v1/presence/routing \
 - `POST /v1/reactions`, `POST /v1/attachments`, `GET /v1/attachments/{attachment_id}`, `POST /v1/voice-notes`.
 - `GET /v1/pim/summary` — non-PII counts/status only (`configured`, `stale`, `today_event_count`, `unread_count`, `in_meeting`, `next_event_in_minutes`). Full Agenda/Inbox is cookie-only `GET /ui/pim`.
 - `GET /v1/biofeedback/summary` — non-PII `(Bio)-Feedback` status; `POST /v1/biofeedback/checkin` — trigger an on-demand `(Bio)-Feedback` `AK-` A2UI check-in card; `POST /v1/biofeedback/log` — `0`-LLM log to `body.jsonl` returning **strictly non-PII `summary`** (full `snapshot` is cookie-only on `POST /ui/biofeedback/log`).
-- `POST /v1/desktop/dismissed`, `POST /v1/ui/tickets` — `token:desktop-bridge` host endpoints (used by `mypai-desktop-bridge` and `mypai-dropdown`).
+- `POST /v1/desktop/dismissed`, `POST /v1/ui/tickets` — `token:desktop-bridge` host endpoints (used by `mypai-desktop-bridge` and `mypai-console`).
 
 ### Work Board (`/v1/board/*` & `/internal/board/*`)
 
@@ -164,7 +164,7 @@ curl -sf -X POST http://127.0.0.1:22085/v1/board/cards \
 - `GET /v1/sessions`, `GET /v1/sessions/{name}`, `POST /v1/sessions/{name}/{start,stop,send,abort}`, `GET /v1/sessions/{name}/turns`, `GET /v1/sessions/{name}/turns/{turn_id}` — named sessions (`principal-chat`, `lifeos-ops`, `agy-ops`; formal `SessionLifecycleState` + `SessionStallWatchdog`; `send` returns `202 Accepted` on timeout without aborting; `start`/`stop`/`abort` require `token:admin` or `token:coordinator`):
   - `POST /v1/sessions/{name}/send` (`SessionSendRequest`): **required** non-empty `message`, `mode` (`prompt | steer | follow_up`, default `prompt`), `wait_reply` (`bool`, default `true`), `timeout_seconds` (`int` `5..1800`, default `120`), optional `sender` (`<= 160` chars; also read from `X-MyPAI-Peer-Sender`).
   - **422 / 403 gotchas:** timeout field is `timeout_seconds` (`5..1800`) on `/v1/sessions/{name}/send` vs. `timeout_s` (default `60`) on `POST /v1/peers/send` (and MCP `send_peer`). Any `sender` (body or `X-MyPAI-Peer-Sender`) with reserved prefix `principal:` is rejected with HTTP `403` unless authenticated with `token:desktop-bridge` (`principal_verified=True`).
-- `GET/POST /v1/chat/turns`, `POST /v1/chat/starters` (`ConversationStarter` with `2h` inactivity continuity, `preferred_if_unsure`, DND/silent-hours respect), `GET /v1/chat/stream`, `GET /v1/chat/commands` — Principal Chat turns (canonical `source_channel`: `webui | gnome-webview | signal`, `kind`: `chat|slash_command|starter|action_resolution|inform_ack|media_inbound`), proactive starters, stream, and slash command catalog.
+- `GET/POST /v1/chat/turns`, `POST /v1/chat/starters` (`ConversationStarter` with `2h` inactivity continuity, `preferred_if_unsure`, DND/silent-hours respect), `GET /v1/chat/stream`, `GET /v1/chat/commands` — Principal Chat turns (canonical `source_channel`: `webui | console | signal`, `kind`: `chat|slash_command|starter|action_resolution|inform_ack|media_inbound`), proactive starters, stream, and slash command catalog.
 - **Cookie-only WebUI routes & single-origin proxies** (Bearer returns `401`/`403`):
   - `GET /ui/telemetry/summary`, `GET /ui/telemetry/turns/{call_id}/requests`, `GET /ui/telemetry/tree/{call_id}`, `GET /ui/telemetry/roi` — KPI pricing, linked `local-router` HTTP sub-calls, recursive Call-Tree, and Hook/Guard ROI.
   - `GET /ui/telemetry/weekly?weeks=1..104` — 2-year ISO-week (`Mo–So`, `Europe/Berlin`) Gateway + fail-soft `local-router` rollup series for `#/sessions` (incl. `anomalies` & `by_root_session_class`).

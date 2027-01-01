@@ -6,7 +6,7 @@ Most personal AI setups force an uncomfortable trade-off: hand a cloud assistant
 
 **MyPAI** resolves that trade-off around three clear engineering pillars:
 
-1. **Unified Chat & Attention:** One calm, keyboard-first conversation and triage experience spanning a zero-top-chrome 50/50 WebUI, a `<30ms` GNOME 51 Quake Dropdown, and a zero-clutter Signal Companion.
+1. **Unified Chat & Attention:** One calm, keyboard-first conversation and triage experience spanning a zero-top-chrome 50/50 WebUI, a `<30ms` GNOME 51 Console, and a zero-clutter Signal Companion.
 2. **Local-First Modern Hybrid Stack:** Dedicated dGPU, iGPU, and CPU local inference running smoothly without VRAM contention, seamlessly paired with isolated cloud frontier coding agents when extra engineering horsepower helps.
 3. **Lightweight `systemd --user` Architecture:** Every workspace and data file stays a normal user-owned file so humans and agents co-edit effortlessly with zero Docker or UID-mapping friction — while real `$HOME` files, KeePassXC secrets, and private personal state remain strictly protected through Linux mount namespaces, cryptographically role-bound credentials, and ephemeral privileged workers.
 
@@ -30,14 +30,14 @@ Every screen shares a uniform **zero-top-chrome `100dvh` 50/50 grammar** anchore
 - **Sessions & Telemetry (`#/sessions`):** Left 50% packs a 1-line usage KPI bar, formal-lifecycle Active & Named Sessions (`RUNNING`, `IDLE`, `WAITING`, `STANDBY`, `STALLED`, `ABORTED`, `FINISHED`) with Stall Watchdog alerts, and recent runs; Right 50% hosts tabbed `Telemetry` (`Flat | Call Tree`), **`Weekly (2y)`** 104-week ISO-week SVG trend comparisons across both Gateway and local inference, and docked **`Live View`** with an inline CSRF-gated Steer + Abort bar shown strictly on steerable targets.
 - **Host & Presence Panel (`Alt+R` / `Host ●`):** Opens directly in the Right-50% slot over any active view, surfacing **7 live presence signals** (routing mode, last interaction surface & age, silent hours, desktop DND/session, mobile GSConnect & call state, MPRIS music with inline play/pause/next controls, microphone recording), 5 daemon LEDs, a 3-state theme switcher, and single-origin `/dagu/` and `/pulse/` links.
 
-### 2. GNOME 51 Quake-Style Dropdown & Left-Hand QWERTZ Ergonomics
+### 2. GNOME 51 Console-Style Dropdown & Left-Hand QWERTZ Ergonomics
 
-A persistent host daemon (`mypai-dropdown`) keeps an ephemeral `WebKitGTK 6.0` window preloaded on the exact same Unified Chat WebUI, paired with a lightweight GNOME Shell 51 extension (`mypai-dropdown@mypai`):
+A persistent host daemon (`mypai-console`) keeps an ephemeral `WebKitGTK 6.0` window preloaded on the exact same Unified Chat WebUI, paired with a lightweight GNOME Shell 51 extension (`mypai-console@mypai`):
 
 - **`<30ms` instant show/hide:** Full monitor width, flush under the GNOME top bar, borderless with crisp square corners, toggled from any workspace via **`Super+Shift+Y`** or a left-click on the top-bar `MP` indicator.
 - **Non-PII top-bar LED & badge:** Displays only compact counts and a priority LED dot (Indigo = Voice/Recording, Rose = Urgent/Stalled, Amber = Pending/DND, Emerald = Streaming, Dim = Idle) over session D-Bus — zero message text or credentials ever enter GNOME Shell.
 - **Left-hand German QWERTZ global chords:** Every primary shortcut sits comfortably under the left hand (`Super+Shift+{Y,A,D,W,S,X,E,C}` + `Ctrl+Alt+Space`) with zero right-hand reaches or browser conflicts.
-- **Three-mode local desktop voice:** `Ctrl+Alt+Space` pauses music, records locally, transcribes + cleans filler words on local hardware, restores playback, and pastes into any active app; `Super+Shift+E` records an inbound voice note routed via `VoiceNoteRouter` (auto-popping the Quake dropdown if routed to `chat`); `Super+Shift+C` / `Alt+E` opens the inline Audio Dock for realtime voice.
+- **Three-mode local desktop voice:** `Ctrl+Alt+Space` pauses music, records locally, transcribes + cleans filler words on local hardware, restores playback, and pastes into any active app; `Super+Shift+E` records an inbound voice note routed via `VoiceNoteRouter` (auto-popping the Console if routed to `chat`); `Super+Shift+C` / `Alt+E` opens the inline Audio Dock for realtime voice.
 
 ### 3. Zero-Clutter Signal Companion
 
@@ -55,6 +55,6 @@ Away from the workstation, Signal acts as a private, encrypted remote control re
 
 One canonical Gateway command registry serves identical deterministic commands across WebUI `#/chat` and Signal — including `/update` (alias `/status`), `/approve`, `/askme`, `/wish <note>`, `/bio`, `/friction [on|off]`, `/mode`, `/board`, `/ps`, `/steer`, `/run`, `/stop`, and `/system`.
 
-- **Surface-aware `ConversationStarter`:** Daily rituals (`morning-brief`, `evening-review`) invoke `POST /v1/chat/starters` with a 2-hour inactivity continuity window. Active conversations stay on your last surface (`webui`, `gnome-webview`, or `signal`), while idle starters fall back cleanly to your preferred channel (never unsolicitedly auto-popping the Quake dropdown on desktop).
+- **Surface-aware `ConversationStarter`:** Daily rituals (`morning-brief`, `evening-review`) invoke `POST /v1/chat/starters` with a 2-hour inactivity continuity window. Active conversations stay on your last surface (`webui`, `console`, or `signal`), while idle starters fall back cleanly to your preferred channel (never unsolicitedly auto-popping the Console on desktop).
 - **Opt-in Friction & Issue Capture (`/friction on|off`):** Disabled by default to save compute; when enabled, session memory saves distill recurring tool friction or spotted bugs into deduplicated Work Board `ideas` for later human review.
 - **Quiet Presence & Daily Rituals:** Four synchronized modes (`Auto`, `Desktop`, `Mobile`, `DND`), calendar-aware meeting quiet presence with 15-minute reminders, GSConnect phone-call hold, and read-only local PIM recaps keep interruptions calm and relevant.

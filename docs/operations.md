@@ -1,6 +1,6 @@
 # Operations, Live E2E Battery & Troubleshooting
 
-Operational runbook and cumulative live E2E regression gate (**Milestones 0 → 22**) proving MyPAI end-to-end from the Principal's perspective across the **2D Spatial Console & Half/Full Svelte 5 WebUI (`:22085/ui`)**, the **unified `mypai@mypai` GNOME Shell 51 extension & Quake Console (`Super+Shift+<`)**, the **Zero-Wait Signal Companion**, **`omp` `v19.9.1` / `lifeos`**, and **Antigravity (`agy` / `mypai-agy-ops`)**. Includes the **PIM Activation & `local-pim doctor` Guide** and common troubleshooting recipes.
+Operational runbook and cumulative live E2E regression gate (**Milestones 0 → 22**) proving MyPAI end-to-end from the Principal's perspective across the **2D Spatial Console & Half/Full Svelte 5 WebUI (`:22085/ui`)**, the **unified `mypai@mypai` GNOME Shell 51 extension & Console (`Super+Shift+<`)**, the **Zero-Wait Signal Companion**, **`omp` `v19.9.1` / `lifeos`**, and **Antigravity (`agy` / `mypai-agy-ops`)**. Includes the **PIM Activation & `local-pim doctor` Guide** and common troubleshooting recipes.
 
 Offline gates run first (`make all && make docs`); this page covers live verification and day-to-day operations.
 
@@ -13,7 +13,7 @@ Offline gates run first (`make all && make docs`); this page covers live verific
 ```mermaid
 sequenceDiagram
     autonumber
-    actor P as Principal (WebUI 50/50 · Quake · Signal)
+    actor P as Principal (WebUI 50/50 · Console · Signal)
     participant AG as Antigravity GUI (token:admin)
     participant MCP as Single mypai MCP (bin/mypai-mcp)
     participant GW as Gateway :22085
@@ -23,7 +23,7 @@ sequenceDiagram
     AG->>MCP: Parts 1-2 - /v1/mcp/capabilities, role tokens, mount isolation
     AG->>LO: Part 3 - GatewayMeshHub send_peer sync, async, delayed
     AG->>GW: Part 4 - Inform/Ask/Approval + token:desktop-bridge 403
-    GW-->>P: Quake LED, Desktop banner, Signal receipts & reactions
+    GW-->>P: Console LED, Desktop banner, Signal receipts & reactions
     P->>GW: Parts 5-21 - 50/50 UI, 19 / commands, Watchdog, Weekly Rollups
     GW->>DA: 7 queues, 25 DAGs (incl. board-dedup-triage, hillclimb-local)
     DA-->>GW: DecisionEngine, HitlBridge, telemetry + 2y weekly rollups
@@ -33,7 +33,7 @@ sequenceDiagram
 
 ## Prerequisites
 
-1. **Stack up:** `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target mypai-agy-ops.service mypai-desktop-bridge.service mypai-dropdown.service` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-fim.service`, `local-stt.service`, and `local-tts.service`; Row 5 (`Host`) shows all 5 daemon LEDs green.
+1. **Stack up:** `systemctl --user is-active mypai.target mypai-io.target mypai-core.target mypai-workflows.target local-inference.target mypai-agy-ops.service mypai-desktop-bridge.service mypai-console.service` all `active`, including `mypai-dagu-local.service`, `mypai-dagu-cron.service`, `local-router.service`, `local-chat-strata.service`, `local-tiny.service`, `local-embedding.service`, `local-fim.service`, `local-stt.service`, and `local-tts.service`; Row 5 (`Host`) shows all 5 daemon LEDs green.
 2. **GNOME 51 extension & KeePassXC:** `gnome-extensions info mypai@mypai` is `ACTIVE`; KeePassXC unlocked and `signal-ctl test` green.
 3. **Antigravity connected:** Started via `antigravity` wrapper (`mypai` sandbox), single `mypai` MCP (`bin/mypai-mcp`) connected with `token:admin` (`35` tools).
 4. **Live peer & desktop:** A terminal `lifeos` (or `omp`) session open; phone with Signal; desktop unlocked.
@@ -45,10 +45,10 @@ sequenceDiagram
 | Check | Command | Expect |
 | :--- | :--- | :--- |
 | Full CI suite | `make all` | green (`format`, `lint`, `typecheck`, `ts-typecheck`, `web-check`, `web-test`, `test` via `pytest -n auto` ~10s, `bridge-test`) |
-| Isolated Postgres tests | `make test-pg` (`tools/test-pg.sh`) | green against `mypai_gateway_test` (`001`–`018`) |
+| Isolated Postgres tests | `make test-pg` (`tests/test-pg.sh`) | green against `mypai_gateway_test` (`001`–`018`) |
 | Docs + Mermaid gate | `make docs` | `mkdocs build --strict` 0 warnings + `tests/test_docs_mermaid.py` green (`<5s`, all active Mermaid blocks `<= 9`) |
 | Sandbox & confinement | `pytest tests/unit/test_sandbox_ctl.py tests/unit/test_sandbox_confinement.py tests/unit/test_sandbox_manifests.py tests/unit/test_local_router.py` | green |
-| Dagu DAGs | `dagu validate workflows/dagu/dags/*.yaml` | all **25** valid |
+| Dagu DAGs | `dagu validate config/workflows/dags/*.yaml` | all **25** valid |
 | LifeOS overlay | `bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check` and `lifeos-overlay.ts --privacy-scan` | `issues=0`, `0 hits` |
 | Shell | `shellcheck bin/*` | clean |
 
@@ -77,7 +77,7 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
 1. `principal_inform` renders Signal abstract above fold + `||spoiler||`, and clean GNOME two-state banner (Freedesktop symbolic icon, zero color-circle emojis, zero `Inference: <model>` labels).
 2. `principal_inform` with `voice_text` synthesizes DE/EN audio (`:21080/v1/audio/speech`, `kokoro-onnx`) and delivers a playable Signal audio note.
-3. Normal approval resolves once across WebUI/Quake, Desktop banner, Signal `👍`/`👎`, swipe-reply `y`, `/ok <n>`, and `/no <n>`.
+3. Normal approval resolves once across WebUI/Console, Desktop banner, Signal `👍`/`👎`, swipe-reply `y`, `/ok <n>`, and `/no <n>`.
 4. `risk=high` enforces `urgency="urgent"`, `cc_both`, rejects bare `y`, and is never auto-approved by `DecisionEngine`.
 5. `principal_ask_question` (single, `allow_multiple`, free-text) round-trips cleanly.
 6. `mode=async` delivers via `callback_url`; `/dnd` queues normal informs quietly without auto-flush on exit.
@@ -100,7 +100,7 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 ### Part 7: `DecisionEngine`, Routing & Safety Floor
 
 1. `policy-judge` (`tool_agent`, `read,grep,glob` only, tightened schema) and `review-judge` (`max_tokens: 8192`, relaxed schema + retry) return strict JSON verdicts (`approve`, rule-backed `ask`, `escalate_human`, `escalate_high_risk`), persisting in `decision_audit`.
-2. `risk_level="high"` always bypasses `delegate` mode; `when_presence: [afk, dnd]` fails closed on `terminal_escalate` and non-high-risk `dagu_hitl`; judge timeout escalates to Principal.
+2. `risk_level="high"` always bypasses `delegate` mode; `when_presence: [afk, dnd]` fails closed on `terminal_escalate` and non-high-risk `workflow_human_gate`; judge timeout escalates to Principal.
 
 ### Part 8: Services & Suspend/Resume Resilience
 
@@ -135,9 +135,9 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
     - Request a pre-declared profile (`git-push`, `gh-pr-merge`, or `web-task` from `src/mypai/privileged_profiles.py`) via `POST /v1/privileged/run` or `mypai:privileged_run`.
     - Confirm unknown profiles or raw `kpxc://` URIs are rejected (`400`/`403`), valid requests require `HIGH-RISK` `cc_both` approval with SHA-256 TOCTOU digest verification, execution runs inside a transient `mypai-priv-<uuid>.service` unit (valueless `--setenv=KEY`, `ProtectProc=invisible`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `ProtectSystem=strict`), output scrubs secret values, and zero transient files remain after exit.
 
-4. **Legacy GNOME 51 Quake Check (superseded by Part 22 `mypai@mypai` / `Super+Shift+<`):**
+4. **Legacy GNOME 51 Console Check (superseded by Part 22 `mypai@mypai` / `Super+Shift+<`):**
 
-    - Verify `mypai-dropdown.service` authenticates via ephemeral `WebKit.NetworkSession` + `/v1/ui/tickets` (zero Bearer in DOM), loopback-only navigation (`xdg-open` for external links), and loopback-only microphone permission grant.
+    - Verify `mypai-console.service` authenticates via ephemeral `WebKit.NetworkSession` + `/v1/ui/tickets` (zero Bearer in DOM), loopback-only navigation (`xdg-open` for external links), and loopback-only microphone permission grant.
 
 5. **Whole-WebUI 50/50 Consolidation, Formal Watchdog & 2-Year Weekly Rollups:**
 
@@ -152,14 +152,14 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
     - Read an unread Signal message and verify `✓✓` read receipt silently sets `read_at`, cancels unread-timeout escalation, and emits SSE `chat_read_receipt`.
     - Exercise `/update`, 0-arg `/approve` stepper, `/askme`, `/wish`, `/bio`, and `/friction [on|off]`; test actionable reactions (`👍` + `✅` ack, `👎` 1-line note prompt, `🔍` plan/`diff.png`+`diff.html`, `⏸️`, `⏭️`, `❓`, `📌`, `👀`, `1️⃣`–`4️⃣`, `↩️`), deterministic `1,2,4 <note>` & `adjust:` swipe-replies, and Priority-0 `xxx` instant queue-purge stop.
-    - Trigger `morning-brief` or `evening-review` and verify `POST /v1/chat/starters` (`2h` surface continuity, desktop toast only without unsolicited Quake pop).
+    - Trigger `morning-brief` or `evening-review` and verify `POST /v1/chat/starters` (`2h` surface continuity, desktop toast only without unsolicited Console pop).
 
 7. **LifeOS Reconciliation, `local-router` Resilience & Bug Sweep:**
 
     - Verify `LIFEOS/TOOLS/lib/TranscriptSource.ts` reads native `omp` sessions first, `LIFEOS/TOOLS/Inference.ts` calls `:21080/v1/chat/completions` directly (zero `claude` CLI process), `SecretCanary.ts` & `AgentJob.ts` pass `make overlay-test`, and `work_redact.py` strips PII/secrets on non-private Work Board cards.
     - Validate `board-dedup-triage.yaml` (non-destructive `AK-` merge proposal) and `hillclimb-local.yaml` (`exec-local`, `AP-` winning diff submission), plus `VERIFY_STOP_REASONS` in `verify-{local,cloud}.yaml`.
     - Verify `local-router` `:21080`: `GET /v1/usage/weekly?weeks=12`, `GET /v1/usage/audit?exclude_service=fim&limit=200`, `httpx.TimeoutException` -> `504`, client disconnect -> `499`, saturated `fim` fast-shed -> `429`, Zed `"mode": "subtle"`, and `review-judge` `max_tokens: 8192`.
-    - Verify GSConnect call end clears `IN CALL` reliably (`python3 -m mypai.desktop.gsconnect --check`), and run `python3 tools/benchmarks/bench_pipeline_cost.py --dry-run`.
+    - Verify GSConnect call end clears `IN CALL` reliably (`python3 -m mypai.desktop.gsconnect --check`), and run `python3 benchmarks/bench_pipeline_cost.py --dry-run`.
 
 ---
 
@@ -172,7 +172,7 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
 2. **Unified `mypai@mypai` GNOME Shell 51 Top Bar & 7 Locked Global Hotkeys:**
 
-    - Confirm `gnome-extensions info mypai@mypai` is `ACTIVE` (and legacy `mypai-dropdown@mypai` & `tray.py` are absent).
+    - Confirm `gnome-extensions info mypai@mypai` is `ACTIVE` (and legacy `mypai-console@mypai` & `tray.py` are absent).
     - Verify left-aligned `myinfo` displays reclaimable-free RAM (`MemAvailable + ZFS ARC reclaimable`), iGPU/dGPU remaining GiB with inverse remaining-% color ramp, hideable Activities button, and auto-pause on screen lock; verify right-side cluster shows zero-PII `MP LED · live tok/s · active agents · AP/AK` badges and native `Main.messageTray` boolean call detector.
     - Press **`Super+Shift+<`** (central Console toggle, `<30 ms`), **`Super+Shift+Y`** (Half↔Full mode), and verify all 7 locked German ISO QWERTZ globals (confirming `Super+Shift+{W,D,X}` are unbound).
 
@@ -217,7 +217,7 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 2. **Populate provider settings & KeePassXC secrets:**
 
     - Edit the 4 files in `$LIFEOS_CWD/PIM/config/` with your IMAP/CalDAV/CardDAV endpoints.
-    - Store credentials in KeePassXC matching `mypai.yml` (`PIM_IMAP_PASSWORD`, `PIM_CALDAV_PASSWORD`, `PIM_CARDDAV_PASSWORD`). In Dagu, PIM credentials stay scoped **only** inside `workflows/dagu/dags/pim-sync-local.yaml` (`secrets:`), never in `base.yaml`.
+    - Store credentials in KeePassXC matching `mypai.yml` (`PIM_IMAP_PASSWORD`, `PIM_CALDAV_PASSWORD`, `PIM_CARDDAV_PASSWORD`). In Dagu, PIM credentials stay scoped **only** inside `config/workflows/dags/pim-sync-local.yaml` (`secrets:`), never in `base.yaml`.
 
 3. **Run `local-pim doctor` (zero secret echo):**
 
@@ -244,15 +244,15 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
 | Symptom | Check / Cause | Fix |
 | :--- | :--- | :--- |
-| **Quake Console fails to open on `Super+Shift+<`** | `mypai-dropdown.service` inactive or GNOME Shell 51 extension disabled. | Run `systemctl --user status mypai-dropdown.service` and `gnome-extensions enable mypai@mypai`; verify `token:desktop-bridge` ticket mint in journal. |
+| **Console fails to open on `Super+Shift+<`** | `mypai-console.service` inactive or GNOME Shell 51 extension disabled. | Run `systemctl --user status mypai-console.service` and `gnome-extensions enable mypai@mypai`; verify `token:desktop-bridge` ticket mint in journal. |
 | **`session:agy-ops` unreachable** | `mypai-agy-ops.service` inactive or socket permissions mismatched. | Run `systemctl --user status mypai-agy-ops.service` and verify `$XDG_RUNTIME_DIR/mypai/agy-ops/agy-ops.sock` is `0600`. |
-| **`/pulse/*` or `/dagu/*` returns `401`** | Bearer token sent instead of Principal UI session cookie. | Open `:22085/ui` in browser (or Quake Dropdown) and sign in via UI cookie; agents reach Dagu strictly through `bin/mypai-mcp` → `/v1/workflows/*`. |
+| **`/pulse/*` or `/dagu/*` returns `401`** | Bearer token sent instead of Principal UI session cookie. | Open `:22085/ui` in browser (or Console) and sign in via UI cookie; agents reach Dagu strictly through `bin/mypai-mcp` → `/v1/workflows/*`. |
 | **`mypai` MCP missing expected tools** | Sandbox carries a lower-role `MYPAI_GATEWAY_TOKEN` or `AGY_EPHEMERAL=1` is set. | Inspect `GET /v1/mcp/capabilities` with the active token; verify role token assignment in `mypai.yml`. |
 | **`#/pim` shows `Degraded` or `Calendar Error` / `Mail Error`** | Partial sync failure, expired KeePassXC secret, or invalid Himalaya/pimsync config. | Run `local-pim doctor --json` inside `local-lifeos` (or via `session:lifeos-ops`); check `pim-sync-local` logs in Dagu (`/dagu/`). |
 | **`PromptProcessing.hook.ts` slow (`>10 s`)** | Hook hitting dGPU `chat` (`concurrency=1`) instead of iGPU `tiny`. | Confirm `OmpHooksBridge.ts` sets `LIFEOS_HOOK_MODEL="tiny"` / `LIFEOS_TOOLS_MODEL_EFFORT="off"` and `local-tiny.service` (`:20081`) is active. |
-| **Zed FIM returns `429` or `504`** | `local-fim` queue saturated or Zed set to `"eager"`. | Confirm `config/zed/settings.fim.json` uses `"mode": "subtle"` and `local-fim.service` (`:20083`, `f16` KV) is active; inspect `:21080/v1/usage/audit?service=fim`. |
+| **Zed FIM returns `429` or `504`** | `local-fim` queue saturated or Zed set to `"eager"`. | Confirm `config/zed/settings.example.json` uses `"mode": "subtle"` and `local-fim.service` (`:20083`, `f16` KV) is active; inspect `:21080/v1/usage/audit?service=fim`. |
 | **`lifeos-security-hygiene` fails in `secret_canary`** | Single-slot Strata unreachable or tail-case timeout. | Verify `:21080/v1/models` health; confirm `EVAL_CONCURRENCY=1`, `SECRET_CANARY_CASE_TIMEOUT_MS=180000`, `timeout_sec: 1800`. |
-| **`POST /ui/sessions/steer` or `/abort` returns `401` or `403`** | Bearer token sent instead of UI cookie (`401`), or missing `X-CSRF-Token` / cross-origin (`403`). | Call from authenticated same-origin WebUI/Quake session with CSRF token (or use `/steer` on Signal / `#/chat`). |
+| **`POST /ui/sessions/steer` or `/abort` returns `401` or `403`** | Bearer token sent instead of UI cookie (`401`), or missing `X-CSRF-Token` / cross-origin (`403`). | Call from authenticated same-origin WebUI/Console session with CSRF token (or use `/steer` on Signal / `#/chat`). |
 | **`local-router` or `#/sessions` shows stale/unmapped pricing warning** | `config/pricing.yml` `updated_at` older than `90d`, or new cloud model missing a rule. | Run `python3 -m mypai.pricing check --fetch --json`, review proposed diff, update `config/pricing.yml`, and upgrade via Gateway. |
 | **`*-secrets.service` fails after reboot** | KeePassXC locked past `secrets_wait_unlock` (`120s`). | Unlock KeePassXC, then run `sandbox-ctl secret-export mypai --all --refresh` (or restart failed unit). |
 | **Signal silent or disconnected** | `mypai-signal-cli` SSE drop or expired account link. | Run `signal-ctl status`, `signal-ctl test`, and `journalctl --user -u mypai-signal-cli -n 50`. |
@@ -263,4 +263,4 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
 ## Recording Results
 
-Capture timings and anomalies in the commit/PR message, not in ad-hoc handoff files. Baseline reference timings: cold wake `~12.7 s` Turn 1, warm text turns `~3–5 s`, image turn `~17 s`, `/update` `~1.2 s`, lightweight `tiny` hooks `<3 s`, Quake toggle `<30 ms`. Flag regressions greater than `2x` and add a check to this page whenever a live bug is discovered.
+Capture timings and anomalies in the commit/PR message, not in ad-hoc handoff files. Baseline reference timings: cold wake `~12.7 s` Turn 1, warm text turns `~3–5 s`, image turn `~17 s`, `/update` `~1.2 s`, lightweight `tiny` hooks `<3 s`, Console toggle `<30 ms`. Flag regressions greater than `2x` and add a check to this page whenever a live bug is discovered.

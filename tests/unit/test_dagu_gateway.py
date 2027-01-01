@@ -330,7 +330,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     import yaml
 
     repo_root = Path(__file__).resolve().parents[2]
-    dagu_dir = repo_root / "workflows" / "dagu"
+    dagu_dir = repo_root / "config" / "workflows"
     dags_dir = dagu_dir / "dags"
     assert not (dags_dir / "hybrid-coding.yaml").exists()
     assert not (dags_dir / "work-board-pipeline.yaml").exists()

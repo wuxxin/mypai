@@ -65,7 +65,7 @@ from mypai.defaults import (
 )
 
 # Shared Phase 17 DecisionEngine contract literals (SSOT for config.py & decisions.py)
-DecisionKind = Literal["approval", "ask", "dagu_hitl", "board_triage"]
+DecisionKind = Literal["approval", "ask", "workflow_human_gate", "board_triage"]
 DecisionOriginType = Literal["session", "terminal_escalate", "mcp", "workflow", "board"]
 DecisionRiskLevel = Literal["low", "normal", "high"]
 DecisionPolicyMode = Literal["human_only", "advisory", "delegate"]

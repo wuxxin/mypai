@@ -975,7 +975,7 @@ def test_list_ideas_and_local_privacy_llm_guard(
 
 def test_all_eight_work_board_dags_phase12_contracts() -> None:
     for dag_name in BOARD_DAGS:
-        path = REPO_ROOT / "workflows" / "dagu" / "dags" / f"{dag_name}.yaml"
+        path = REPO_ROOT / "config" / "workflows" / "dags" / f"{dag_name}.yaml"
         raw_text = path.read_text(encoding="utf-8")
         doc = yaml.safe_load(raw_text)
         assert isinstance(doc, dict), f"{dag_name}.yaml must parse to a dict"

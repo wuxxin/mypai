@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _load_bench_tts_de() -> Any:
-    script = REPO_ROOT / "tools" / "benchmarks" / "bench_tts_de.py"
+    script = REPO_ROOT / "benchmarks" / "bench_tts_de.py"
     spec = importlib.util.spec_from_file_location("bench_tts_de", script)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

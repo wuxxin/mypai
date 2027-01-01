@@ -74,14 +74,14 @@ flowchart LR
 
 - **Uniform flags & `CL-<uuidv7>`:** All wrappers accept `--source` and `--parent-call-id`, emit non-blocking `POST /v1/telemetry/turns` (`start`/`finish`, `<= 1 s` timeout, fail-open), and export `MYPAI_CALL_ID` / `MYPAI_PARENT_CALL_ID` to children.
 - **Explicit `caller_type` resolution:** `resolve_caller_type()` resolves deterministically to `hook` (`LIFEOS_HOOK_NAME`), `workflow` (`DAG_RUN_ID`), `interactive-terminal` (TTY), else `headless-harness`, scrubbing stale inherited `MYPAI_CALLER_TYPE=interactive-gui`.
-- **Repeatable cost, latency & ROI profiler:** `tools/benchmarks/bench_pipeline_cost.py` (`--dry-run`, `--mock-fixture`, `--json-out`, `--markdown-out`) profiles wall-clock latency, tokens, cache-hit %, and **`hook_roi`** (Hook & Guard Cost-vs-Catch) overhead across harnesses, named sessions, and Dagu stages.
+- **Repeatable cost, latency & ROI profiler:** `benchmarks/bench_pipeline_cost.py` (`--dry-run`, `--mock-fixture`, `--json-out`, `--markdown-out`) profiles wall-clock latency, tokens, cache-hit %, and **`hook_roi`** (Hook & Guard Cost-vs-Catch) overhead across harnesses, named sessions, and Dagu stages.
 - **Full `:21080` `X-Client-Id` + `X-MyPAI-Call-Id` attribution:**
 
 | Client ID | Callers |
 | :--- | :--- |
 | `omp` | Default in `mypai.yml` `general.env`; `omp/agent/models.yml` forwards `x-client-id` |
 | `lifeos` | `omp-call --local --lifeos`, direct `LIFEOS/TOOLS/Inference.ts`, `codex-shim` |
-| `dagu` | `mypai-dagu*`, `workflows/dagu/base.yaml`, `llm-call --local`, `local-media` |
+| `dagu` | `mypai-dagu*`, `config/workflows/base.yaml`, `llm-call --local`, `local-media` |
 | `mypai` | `mypai-gateway` (`media.py`, `chat_memory.py`, `sessions.py`, `decisions.py`) |
 | `pulse` | `VoiceServer/voice.ts` |
 

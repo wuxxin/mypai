@@ -301,21 +301,21 @@ def test_auth_ticket_route_with_role_auth_for_dropdown() -> None:
     )
     client = TestClient(app)
 
-    # token:desktop-bridge mints single-use ticket for mypai-dropdown
+    # token:desktop-bridge mints single-use ticket for mypai-console
     r_mint = client.post(
         "/v1/ui/tickets",
         headers={"Authorization": f"Bearer {TOKENS['desktop-bridge']}"},
-        json={"next": "/ui#/chat?surface=dropdown"},
+        json={"next": "/ui#/chat?surface=console"},
     )
     assert r_mint.status_code == 200
     body = r_mint.json()
     assert body["ok"] is True
-    assert body["next"] == "/ui#/chat?surface=dropdown"
+    assert body["next"] == "/ui#/chat?surface=console"
 
     # Exchange ticket once -> cookie + redirect; replay -> 401
     r_redeem = client.get(f"/ui/auth?ticket={body['ticket']}", follow_redirects=False)
     assert r_redeem.status_code == 303
-    assert r_redeem.headers["location"] == "/ui#/chat?surface=dropdown"
+    assert r_redeem.headers["location"] == "/ui#/chat?surface=console"
     assert "mypai_ui_session=" in r_redeem.headers.get("set-cookie", "")
     assert (
         client.get(f"/ui/auth?ticket={body['ticket']}", follow_redirects=False).status_code == 401
@@ -327,7 +327,7 @@ def test_auth_ticket_route_with_role_auth_for_dropdown() -> None:
             client.post(
                 "/v1/ui/tickets",
                 headers={"Authorization": f"Bearer {TOKENS[role]}"},
-                json={"next": "/ui#/chat?surface=dropdown"},
+                json={"next": "/ui#/chat?surface=console"},
             ).status_code
             == 403
         )

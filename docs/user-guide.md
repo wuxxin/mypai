@@ -1,6 +1,6 @@
 # MyPAI User Guide (2D Spatial Console, Unified `mypai@mypai` & Zero-Wait Signal)
 
-Everything you need to run MyPAI day to day across the **2D Spatial Console & Half/Full Svelte 5 WebUI (`:22085/ui`)**, the **`<30 ms` unified `mypai@mypai` GNOME Shell 51 extension & Quake Console (`Super+Shift+<`)**, and the **Zero-Wait Signal Companion** — unified onto one continuous conversation timeline with zero LLM calls on routine controls, decoupled `0`-LLM BioFeedback + Bodyscale, and kernel-enforced privacy isolation for personal LifeOS and PIM data.
+Everything you need to run MyPAI day to day across the **2D Spatial Console & Half/Full Svelte 5 WebUI (`:22085/ui`)**, the **`<30 ms` unified `mypai@mypai` GNOME Shell 51 extension & Console (`Super+Shift+<`)**, and the **Zero-Wait Signal Companion** — unified onto one continuous conversation timeline with zero LLM calls on routine controls, decoupled `0`-LLM BioFeedback + Bodyscale, and kernel-enforced privacy isolation for personal LifeOS and PIM data.
 
 ```mermaid
 flowchart LR
@@ -20,28 +20,28 @@ flowchart LR
 
 ## 1. The Three Daily Surfaces
 
-All Principal interaction shares **one chronological conversation stream** (`webui`, `gnome-webview`, `signal`) and identical zero-LLM state transitions:
+All Principal interaction shares **one chronological conversation stream** (`webui`, `console`, `signal`) and identical zero-LLM state transitions:
 
 | Surface | Best For | Access |
 | :--- | :--- | :--- |
-| **GNOME 51 `mypai@mypai` Quake Console** | Instant `<30 ms` keyboard-first Half-GUI (`Left \| Middle \| Right` 50% dock) / `100%` Full-GUI console, live top-bar `myinfo` + agent cluster & `Super+Shift+<` toggle from any workspace | `Super+Shift+<` (or click right-side MyPAI icon cluster) |
+| **GNOME 51 `mypai@mypai` Console** | Instant `<30 ms` keyboard-first Half-GUI (`Left \| Middle \| Right` 50% dock) / `100%` Full-GUI console, live top-bar `myinfo` + agent cluster & `Super+Shift+<` toggle from any workspace | `Super+Shift+<` (or click right-side MyPAI icon cluster) |
 | **2D Spatial Console (`:22085/ui`)** | Fullscreen/half-screen 5-row grid (`Sessions ↑ Chat ↓ Board ↓ PIM+Bio ↓ Host`), zero-flat-input Work Board modals, searchable `/hotkeys` (`?`), Call-Tree & ROI telemetry, and `0`-LLM BioFeedback + Bodyscale | `http://127.0.0.1:22085/ui` (UI password cookie) |
 | **Zero-Wait Signal Companion** | Instant `0ms` `✓✓`+typing → `3s` `⏳` → edit-in-place `(edited)` replies, `/update`, `/approve`, `/askme`, `0`-LLM `/bio` polls & shorthand, 1-tap emoji reactions, `1,2,4` swipe-replies & Priority-0 `xxx` stop | Allowlisted `SIGNAL_OWNER_UUID` only |
 
 ---
 
-## 2. Unified `mypai@mypai` GNOME Shell 51 Extension & Quake Console
+## 2. Unified `mypai@mypai` GNOME Shell 51 Extension & Console
 
-`desktop/gnome-extension/mypai@mypai/` unifies the Quake Console and top-bar telemetry into **one** native GNOME Shell 51 extension (replacing legacy SNI `tray.py` and `mypai-dropdown@mypai`):
+`src/gnome-extension/` unifies the Console and top-bar telemetry into **one** native GNOME Shell 51 extension (replacing legacy SNI `tray.py` and `mypai-console@mypai`):
 
 - **Left-aligned `myinfo` hardware telemetry strip (`show-myinfo: true`, `myinfo-position: 'left'`):** Displays CPU/GPU temps, **reclaimable-free RAM** (`MemAvailable + ZFS ARC reclaimable`), iGPU/dGPU remaining GiB colored by **inverse remaining-%** (`>30%` calm teal/neutral, `15–30%` amber, `<=10%` rose), optional monochrome Net/Disk rates (`show-net-disk: true`), and configurable hideable GNOME Overview/Activities button (`hide-activities-button: true`). Kernel sysfs/proc polling auto-pauses cleanly on screen lock.
 - **Right-side MyPAI agent status cluster (`mypai-position: 'right'`):** Renders the canonical monochrome MyPAI emblem (`mypai-symbolic.svg`) + **LED · live tok/s · active agents · AP/AK** badges driven event-driven over `org.mypai.DesktopBridge` (`POST /v1/indicator`) — strictly zero-PII (zero message text or titles enter GNOME Shell JS):
 
   - **LED priority:** **Indigo** (Voice / Recording) > **Rose** (Urgent / High-Risk / Stalled) > **Amber** (Pending Action / DND) > **Emerald** (Working / Streaming) > **Dim Neutral** (Idle).
-  - **Left-click** (or **`Super+Shift+<`**) toggles the Quake Console on the active monitor; **`Super+Shift+Y`** toggles Half (`50%`) ↔ Full (`100%`) geometry; the right-click menu & `prefs.js` switch the **3-way Half-GUI dock** (`Left 0–50%` | `Middle 25–75%` | `Right 50–100%`).
+  - **Left-click** (or **`Super+Shift+<`**) toggles the Console on the active monitor; **`Super+Shift+Y`** toggles Half (`50%`) ↔ Full (`100%`) geometry; the right-click menu & `prefs.js` switch the **3-way Half-GUI dock** (`Left 0–50%` | `Middle 25–75%` | `Right 50–100%`).
   - **Native `Main.messageTray` call detector:** Checks only `gsconnect` app/source ID + `muteCall` boolean action to suppress alerts during incoming calls (`ReportPhoneCallState`).
   - **Wayland hot-reload & silent upgrades:** `extension.js` + cache-busted `runtime.js` reloads cleanly on `gateway_system_upgrade` without logout, never steals focus or flashes a hidden Console, and posts replacing GNOME banners (`Upgrading…` → `Reload Complete` / `Failed`) once Gateway `/health` is back.
-- **Zero disk cookie leakage, Overview icon & autosaved preferences (`mypai-dropdown.service`):** Authenticates via host-only `token:desktop-bridge` → single-use `/v1/ui/tickets` → ephemeral `HttpOnly` cookie (`WebKit.NetworkSession.new_ephemeral()`). `org.mypai.Dropdown.desktop` (`StartupWMClass=org.mypai.Dropdown`) renders the `mypai.svg` icon cleanly in GNOME Overview and Dash. UI preferences (`half`/`full`, `light`/`dark`, text zoom `80%–140%`, Focus Halo) autosave to `0600` `~/.config/mypai/console-prefs.json` and seed at `DOCUMENT_START` with zero theme flash. External links (`↗`, `target="_blank"`, `↗ Full`, `/dagu`, `/pulse`) mint tickets for Gateway routes, open in the default browser via `xdg-open`, and auto-hide the Console; Sign Out is hidden inside the integrated Console (shown once in Host Panel Tab 3 in regular browser sessions).
+- **Zero disk cookie leakage, Overview icon & autosaved preferences (`mypai-console.service`):** Authenticates via host-only `token:desktop-bridge` → single-use `/v1/ui/tickets` → ephemeral `HttpOnly` cookie (`WebKit.NetworkSession.new_ephemeral()`). `org.mypai.Console.desktop` (`StartupWMClass=org.mypai.Console`) renders the `mypai.svg` icon cleanly in GNOME Overview and Dash. UI preferences (`half`/`full`, `light`/`dark`, text zoom `80%–140%`, Focus Halo) autosave to `0600` `~/.config/mypai/console-prefs.json` and seed at `DOCUMENT_START` with zero theme flash. External links (`↗`, `target="_blank"`, `↗ Full`, `/dagu`, `/pulse`) mint tickets for Gateway routes, open in the default browser via `xdg-open`, and auto-hide the Console; Sign Out is hidden inside the integrated Console (shown once in Host Panel Tab 3 in regular browser sessions).
 
 ![Milestone 22 — 2D Spatial Console Full-GUI & Unified mypai@mypai Top Bar (Dark)](images/phase22/01-m22-console-2d-full-gnome-dark.png)
 
@@ -175,7 +175,7 @@ Gateway indexes message references across all `principal_chat_turns` so reaction
 
 ---
 
-## 5. Unified `/` Slash Commands (WebUI, Quake & Signal)
+## 5. Unified `/` Slash Commands (WebUI, Console & Signal)
 
 All chat surfaces share one deterministic registry (`src/mypai/gateway/slash_commands.py`, exposed at `GET /{v1,ui}/chat/commands`, zero LLM calls):
 
@@ -214,13 +214,13 @@ Legacy browser-opening globals (`Super+Shift+{W,D,X}`) are retired cleanly:
 
 | Shortcut | Action |
 | :--- | :--- |
-| **`Super + Shift + <`** | **Central MyPAI Key:** Toggle `<30 ms` Quake Console (last state; bound as `<Super>greater` / `<Super><Shift>less`) |
-| **`Super + Shift + A`** | Open Quake Console focused on **Attention Inbox** |
-| **`Super + Shift + Y`** | Toggle **Half (`50%`) ↔ Full (`100%`)** Quake Console geometry |
+| **`Super + Shift + <`** | **Central MyPAI Key:** Toggle `<30 ms` Console (last state; bound as `<Super>greater` / `<Super><Shift>less`) |
+| **`Super + Shift + A`** | Open Console focused on **Attention Inbox** |
+| **`Super + Shift + Y`** | Toggle **Half (`50%`) ↔ Full (`100%`)** Console geometry |
 | **`Super + Shift + S`** | Interactive GNOME portal **Screen Capture** (`mypai-capture` → attaches `AT-*`) |
 | **`Ctrl + Alt + Space`** | **Voice Mode 1 — Dictate, Clean & Paste** (MPRIS pause + PipeWire mute → `sherpa-onnx` STT → `tiny` cleanup → Wayland `Ctrl+V` paste + unconditional restore) |
-| **`Super + Shift + E`** | **Voice Mode 2 — Quick Voice Note** (`VoiceNoteRouter` → `bodyscale \| board \| wish \| note \| chat`; auto-pops Quake on `chat`) |
-| **`Super + Shift + C`** | **Voice Mode 3 — Live Voice / Audio Dock** (opens Quake Console with inline `ChatAudioDock` over `WS /ui/voice/realtime`) |
+| **`Super + Shift + E`** | **Voice Mode 2 — Quick Voice Note** (`VoiceNoteRouter` → `bodyscale \| board \| wish \| note \| chat`; auto-pops Console on `chat`) |
+| **`Super + Shift + C`** | **Voice Mode 3 — Live Voice / Audio Dock** (opens Console with inline `ChatAudioDock` over `WS /ui/voice/realtime`) |
 
 ### 6.2 Conflict-Free In-App Console & WebUI Shortcuts
 
@@ -243,7 +243,7 @@ Legacy browser-opening globals (`Super+Shift+{W,D,X}`) are retired cleanly:
 - **Morning Brief (`08:30`) & Evening Review (`21:30`):** Deterministic DAGs assemble `local-pim recap --no-refresh`, Mind/Body state, OpenLoops, and Work Board summaries, then deliver via `POST /v1/chat/starters` (`2h` surface continuity).
 - **Quick troubleshooting:**
 
-  - **Quake Console does not toggle on `Super+Shift+<`:** Verify `systemctl --user is-active mypai-dropdown.service` and `gnome-extensions info mypai@mypai` (`STATE: ACTIVE`).
+  - **Console does not toggle on `Super+Shift+<`:** Verify `systemctl --user is-active mypai-console.service` and `gnome-extensions info mypai@mypai` (`STATE: ACTIVE`).
   - **Missing PIM entries:** Run `local-pim doctor --json` inside `local-lifeos` (or via `session:lifeos-ops`) to check credentials and snapshot freshness.
   - **No inline Steer bar in `#/sessions` Live View:** Only server-verified steerable targets (`session:principal-chat`, `session:lifeos-ops`, live `omp` `pid:*`) expose inline Steer; `dagu:*`, `agy:*`, and `pulse` intentionally display `READ-ONLY`.
   - **Backlog `↑`/`↓` arrows disabled in `#/board`:** Clear search/scope filters and return sort to Priority/Rank.

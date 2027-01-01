@@ -3,7 +3,7 @@
 Covers:
 1. Unified Chat timeline fold-in (`action_resolution`, `inform_ack`, canonical `source_channel`, SSE `chat` delta).
 2. Passive `<gateway-context>` injection & auto-marking explicitly referenced `IN-` read.
-3. Exact surface presence tracking (`webui` | `gnome-webview` | `signal`).
+3. Exact surface presence tracking (`webui` | `console` | `signal`).
 4. First-class `ConversationStarter` (`POST /v1/chat/starters`) 2h routing, DND/silent hours, and DAG migration.
 5. Switchable Friction & Issue capture (`GET/POST /ui/chat/settings`, `/friction [on|off]`, `chat_memory.py`).
 6. All 6 new canonical slash commands (`/update`, `/approve` 0-arg stepper, `/askme`, `/wish`, `/bio`, `/friction`).
@@ -515,11 +515,11 @@ async def test_timeline_fold_in_for_approvals_asks_board_and_informs(tmp_path: P
     ap = await approvals.create_approval(
         source="omp", title="Run migration", summary="Apply 017", deliver=False
     )
-    await approvals.resolve_approval(ap["id"], decision="approved", resolved_by="gnome-webview:ui")
+    await approvals.resolve_approval(ap["id"], decision="approved", resolved_by="console:ui")
     ap_turns = [t for t in db.chat_turns if t["ref_entity_id"] == ap["id"]]
     assert len(ap_turns) == 1
     assert ap_turns[0]["kind"] == "action_resolution"
-    assert ap_turns[0]["source_channel"] == "gnome-webview"
+    assert ap_turns[0]["source_channel"] == "console"
     assert "APPROVED" in ap_turns[0]["content"]
 
     # 2. Ask resolution -> action_resolution turn + SSE chat delta
@@ -645,14 +645,12 @@ async def test_passive_gateway_context_and_auto_mark_referenced_inform_read(tmp_
         lifeos_cmd_override=[sys.executable, str(mock_script), str(rpc_log), "normal"],
     )
     try:
-        await ctrl.submit_surface_turn(text="Hello", source_channel="gnome-webview")
-        assert pres.last_interaction_surface == "gnome-webview"
+        await ctrl.submit_surface_turn(text="Hello", source_channel="console")
+        assert pres.last_interaction_surface == "console"
         still_unread = await informs.get_inform(inf_id)
         assert still_unread is not None and still_unread["read_at"] is None
 
-        await ctrl.submit_surface_turn(
-            text=f"Explain {inf_short} please", source_channel="gnome-webview"
-        )
+        await ctrl.submit_surface_turn(text=f"Explain {inf_short} please", source_channel="console")
         now_read = await informs.get_inform(inf_id)
         assert now_read is not None and now_read["read_at"] is not None
 
@@ -684,8 +682,8 @@ async def test_conversation_starter_2h_routing_dnd_and_http_route(tmp_path: Path
         now=base_now,
     )
 
-    # 1. Active within 2h on gnome-webview -> routes to gnome-webview
-    pres.record_interaction("gnome-webview", now=base_now - timedelta(minutes=20))
+    # 1. Active within 2h on console -> routes to console
+    pres.record_interaction("console", now=base_now - timedelta(minutes=20))
     surf, reason, notify = resolve_starter_surface(
         pres,
         preferred_if_unsure="signal",
@@ -693,10 +691,10 @@ async def test_conversation_starter_2h_routing_dnd_and_http_route(tmp_path: Path
         urgency="normal",
         now=base_now,
     )
-    assert (surf, reason, notify) == ("gnome-webview", "active_surface", True)
+    assert (surf, reason, notify) == ("console", "active_surface", True)
 
     # 2. Inactive >2h -> falls back to preferred_if_unsure="signal", muted by silent hours for normal urgency
-    pres.record_interaction("gnome-webview", now=base_now - timedelta(hours=3))
+    pres.record_interaction("console", now=base_now - timedelta(hours=3))
     surf2, reason2, notify2 = resolve_starter_surface(
         pres,
         preferred_if_unsure="signal",
@@ -730,8 +728,8 @@ async def test_conversation_starter_2h_routing_dnd_and_http_route(tmp_path: Path
     bus = UiEventBus()
     desktop = _FakeDesktopBridge()
     pres_http = PrincipalPresenceState(cfg.presence, db=db)
-    # Recent desktop interaction (<2h) -> routes to gnome-webview, sends desktop toast only (no Signal)
-    pres_http.record_interaction("gnome-webview")
+    # Recent desktop interaction (<2h) -> routes to console, sends desktop toast only (no Signal)
+    pres_http.record_interaction("console")
 
     app = create_http_app(
         config=cfg,
@@ -767,7 +765,7 @@ async def test_conversation_starter_2h_routing_dnd_and_http_route(tmp_path: Path
     body = resp.json()
     assert body["ok"] is True
     assert body["kind"] == "starter"
-    assert body["source_channel"] == "gnome-webview"
+    assert body["source_channel"] == "console"
     assert body["delivered_desktop_toast"] is True
     assert body["delivered_signal"] is False
     assert len(ch.sent) == 0
@@ -1556,7 +1554,7 @@ def test_morning_evening_dags_and_principal_chat_legacy_deletion() -> None:
         ("morning-brief.yaml", "morning-brief"),
         ("evening-review.yaml", "evening-review"),
     ):
-        dag_path = REPO_ROOT / "workflows" / "dagu" / "dags" / dag_name
+        dag_path = REPO_ROOT / "config" / "workflows" / "dags" / dag_name
         raw = dag_path.read_text(encoding="utf-8")
         doc = yaml.safe_load(raw)
         assert isinstance(doc, dict)

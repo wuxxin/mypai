@@ -4,7 +4,7 @@
 
 ### Why MyPAI — Three Architectural USPs
 
-- **Natural yet structured Principal ↔ Agent communication, anywhere & natively integrated:** One continuous timeline across the `<30 ms` native GNOME Shell 51 Quake Console (`mypai@mypai`, `Super+Shift+<`, 3-way Half-GUI dock), the keyboard-first 2D Spatial Console (`:22085/ui`), the **Zero-Wait Signal Companion** (`0 ms` `✓✓` → `3 s` `⏳` → edit-in-place, 1-tap reactions, swipe grammars), voice/dictation, and CLI/IDE harnesses — with zero LLM calls on routine triage, 20 slash commands, and `0`-LLM BioFeedback.
+- **Natural yet structured Principal ↔ Agent communication, anywhere & natively integrated:** One continuous timeline across the `<30 ms` native GNOME Shell 51 Console (`mypai@mypai`, `Super+Shift+<`, 3-way Half-GUI dock), the keyboard-first 2D Spatial Console (`:22085/ui`), the **Zero-Wait Signal Companion** (`0 ms` `✓✓` → `3 s` `⏳` → edit-in-place, 1-tap reactions, swipe grammars), voice/dictation, and CLI/IDE harnesses — with zero LLM calls on routine triage, 20 slash commands, and `0`-LLM BioFeedback.
 - **Local-first sovereignty by design:** Local dGPU/iGPU/CPU inference, local read-only PIM & `0`-LLM BioFeedback (`body.jsonl`), zero-polling event-driven runtime, and kernel-enforced `sandbox-ctl` isolation keeping `~/agent-private/lifeos` unmounted and `:ro` tmpfs-masked in non-private/cloud sandboxes, while allowing selective, redacted cloud leverage via **6 role-bound tokens** and **one role-gated `mypai` MCP (`bin/mypai-mcp`)**.
 - **Automated Judge & Principal Decision Automation:** Constrained-decoding `DecisionEngine` (`review-judge` + strictly read-only `--no-tools` `policy-judge`), Auto-Decision Work Board (`Verify Still Applicable` → `Verify-Before-Merge`, `Replan Fresh`/`Extend`), and risk-tiered policy delegation remove routine babysitting while preserving a hard Python safety floor on `high`-risk actions (`HIGH-RISK` Principal approval + TOCTOU ephemeral privileged workers).
 
@@ -14,7 +14,7 @@
 
 ```mermaid
 flowchart LR
-    U["Principal (WebUI 50/50 · Quake · Signal)"]
+    U["Principal (WebUI 50/50 · Console · Signal)"]
     GW["Principal Gateway (:22085)"]
     MCP["Unified mypai MCP (Role-Gated)"]
     INF["Local Inference (:21080)"]
@@ -102,7 +102,7 @@ For ongoing upgrades after repo edits, trigger `/system upgrade [target]` (or `g
 | :--- | :--- |
 | `omp` / `lifeos` / `agy` | Thin interactive wrappers (`omp-call --local`, `omp-call --local --lifeos`, `agy-call`) |
 | `mypai-mcp` | Single role-gated stdio MCP server (`GET /v1/mcp/capabilities`: 35/33/27/9 tools by token role) |
-| `mypai-dropdown` | Persistent GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Half/Full Quake Console (`Super+Shift+<`, `mypai@mypai`) |
+| `mypai-console` | Persistent GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Half/Full Console (`Super+Shift+<`, `mypai@mypai`) |
 | `mypai-agy-ops` | Isolated non-private cloud `session:agy-ops` daemon (`mypai-agy-ops.service`, zero `mounts.private`, `0600` UDS) |
 | `principal-inform` / `principal-approval` / `principal-ask` | Unified Gateway I/O CLIs (`--from-dagu --step NAME` for Dagu provenance) |
 | `local-pim [doctor\|init-templates\|status\|sync\|snapshot\|cal\|mail\|contacts\|recap]` | Strictly read-only local PIM CLI inside `$LIFEOS_CWD/PIM/` |
@@ -128,7 +128,7 @@ curl -sf http://127.0.0.1:21080/health | jq
 
 ```bash
 make all           # format + lint + typecheck + ts-typecheck + web-check + web-test + pytest (-n auto, ~10s) + bridge-test
-make test-pg       # isolated Postgres live_db tests (tools/test-pg.sh -> mypai_gateway_test)
+make test-pg       # isolated Postgres live_db tests (tests/test-pg.sh -> mypai_gateway_test)
 make web-build     # build Svelte 5 SPA via Vite 8 Rolldown into ~/.local/share/mypai/web-dist/
 make bridge-test   # hermetic OmpHooksBridge, PrincipalIoExtension & LoopGuard bun tests
 make bridge-smoke  # live headless hook audit probe
@@ -140,7 +140,7 @@ make docs          # Mermaid <= 9-block + link CI gate + strict MkDocs build (--
 ## Documentation Map
 
 - **[docs/index.md](docs/index.md)** — Platform overview, install quickstart, and site map.
-- **[docs/user-guide.md](docs/user-guide.md)** — Daily user guide: 2D Spatial Console & Half/Full Svelte 5 WebUI, unified `mypai@mypai` GNOME Shell 51 top bar + Quake Console (`Super+Shift+<`), 7 locked German ISO QWERTZ hotkeys + searchable `/hotkeys` modal, **Zero-Wait Signal Companion guide**, 20 unified `/` commands, voice/dictation, and PIM + `0`-LLM BioFeedback + Bodyscale.
+- **[docs/user-guide.md](docs/user-guide.md)** — Daily user guide: 2D Spatial Console & Half/Full Svelte 5 WebUI, unified `mypai@mypai` GNOME Shell 51 top bar + Console (`Super+Shift+<`), 7 locked German ISO QWERTZ hotkeys + searchable `/hotkeys` modal, **Zero-Wait Signal Companion guide**, 20 unified `/` commands, voice/dictation, and PIM + `0`-LLM BioFeedback + Bodyscale.
 - **[docs/architecture.md](docs/architecture.md)** — Whole-system design pillars, isolated non-private `mypai-agy-ops` sandbox, zero-PII `mypai@mypai` extension, zero-polling architecture, 6 role-bound tokens & secret lifecycle, security boundary matrix, and compact Mermaid schematics (`<= 9` blocks each).
 - **[docs/gateway-and-board.md](docs/gateway-and-board.md)** — Principal Gateway (`:22085`), `RoleBearerAuthMiddleware`, `/pulse/*` & `/dagu/*` cookie-only proxies, Zero-Polling internal wake routes & min-heap lifecycle, Auto-Decision Work Board (`Verify Still Applicable`, `Replan Fresh`/`Extend`, `Merge` swap, `_cleanup_card_resources()`), recursive Call-Tree & ROI telemetry, 20 slash commands, durable Signal UX state, `0`-LLM BioFeedback (`body.jsonl`), and Postgres `001`–`018` schema.
 - **[docs/mcp-and-tiers.md](docs/mcp-and-tiers.md)** — Single role-gated `mypai` MCP (`bin/mypai-mcp`, 35/33/27/9 tools), 6 role-bound tokens, Tier A/B/C execution contract, and `X-Client-Id` / `CL-` call-tree telemetry.

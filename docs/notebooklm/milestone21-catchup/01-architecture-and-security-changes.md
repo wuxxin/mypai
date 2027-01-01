@@ -27,7 +27,7 @@ Before building Milestone 21 features, every core dependency was upgraded togeth
 - Introduced PostgreSQL migration `017_phase21_m0.sql` (`principal_role_tokens`) and `RoleBearerAuthMiddleware` + `RoleTokenRegistry` (`src/mypai/gateway/role_auth.py`), enforcing DB-level invariants (`token_id = 'token:' || role` and `principal_verified = (token_id = 'token:desktop-bridge')`).
 - Six role-bound tokens (`admin`, `coordinator`, `peer`, `limited`, `dagu-internal`, `desktop-bridge`) are stored solely in host KeePassXC and injected per sandbox/service as a single scoped `MYPAI_GATEWAY_TOKEN`.
 - Added `sanitize_child_gateway_env()` to strip `MYPAI_TOKEN_*` variables from spawned child processes.
-- `token:desktop-bridge` is the **sole Bearer identity** with `principal_verified=True` — exclusively authorized to mint single-use `/v1/ui/tickets` for `mypai-dropdown`, resolve approvals/asks, post presence, and execute approved host ops.
+- `token:desktop-bridge` is the **sole Bearer identity** with `principal_verified=True` — exclusively authorized to mint single-use `/v1/ui/tickets` for `mypai-console`, resolve approvals/asks, post presence, and execute approved host ops.
 
 ---
 

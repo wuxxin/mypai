@@ -1375,13 +1375,13 @@ async def test_multi_surface_routing_sse_events_and_inform_handoff(tmp_path: Pat
             assert presence.last_interaction_channel == "desktop"
             assert (inform_id, "webui") in informs.marked_read
 
-            # 2. Quake dropdown / legacy terminal turn -> NEVER sends to Signal
+            # 2. Console / legacy terminal turn -> NEVER sends to Signal
             res_term = await ctrl.submit_surface_turn(
                 text="Check status from dropdown",
-                source_channel="gnome-webview",
+                source_channel="console",
             )
             assert res_term["ok"] is True
-            assert res_term["source_channel"] == "gnome-webview"
+            assert res_term["source_channel"] == "console"
             assert ch.sent == []
             assert presence.last_interaction_channel == "desktop"
 
@@ -1423,8 +1423,8 @@ async def test_multi_surface_routing_sse_events_and_inform_handoff(tmp_path: Pat
         assert channels == [
             ("principal", "webui"),
             ("assistant", "webui"),
-            ("principal", "gnome-webview"),
-            ("assistant", "gnome-webview"),
+            ("principal", "console"),
+            ("assistant", "console"),
             ("principal", "signal"),
             ("assistant", "signal"),
         ]

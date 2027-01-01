@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test omp/agent/extensions/tests/ src/omp-lifeos-overlay/tests/overlay-tools.test.ts src/omp-lifeos-overlay/tests/transcribe.test.ts src/omp-lifeos-overlay/tests/State.signed.test.ts"
+    "test": "bun test tests/ts/omp-extensions/ tests/ts/omp-lifeos-overlay/overlay-tools.test.ts tests/ts/omp-lifeos-overlay/transcribe.test.ts tests/ts/omp-lifeos-overlay/State.signed.test.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.3.12",

@@ -34,7 +34,7 @@ DEFAULT_SESSION_SUMMARY_MAX_TOKENS = 384
 DEFAULT_SESSION_SUMMARY_TIMEOUT_SECONDS = 90.0
 STATE_KEY_FRICTION_CAPTURE = "chat_friction_capture_enabled"
 
-ChatChannelName = Literal["webui", "gnome-webview", "signal"]
+ChatChannelName = Literal["webui", "console", "signal"]
 ChatTurnKind = Literal[
     "chat",
     "slash_command",
@@ -68,10 +68,10 @@ _FRICTION_DISTILL_SYSTEM_PROMPT = (
 
 
 def normalize_source_channel(raw: str | None) -> ChatChannelName:
-    """Normalize surface channel names to the DB CHECK allowlist (webui|gnome-webview|signal)."""
+    """Normalize surface channel names to the DB CHECK allowlist (webui|console|signal)."""
     clean = (raw or "").strip().lower()
-    if clean == "gnome-webview":
-        return "gnome-webview"
+    if clean == "console":
+        return "console"
     if clean in ("webui", "ui", "terminal"):
         return "webui"
     if clean in ("signal", "messenger"):

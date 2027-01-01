@@ -1918,7 +1918,7 @@ async def test_plan_review_loads_plan_inline_and_separates_completeness_floor(
                 "goal": "Document exact Work Board schema",
                 "acceptance_criteria": ["SKILL.md includes exact enums and 1-shot curl"],
                 "files_to_touch": ["skills/mypai/SKILL.md"],
-                "test_commands": ["pytest tests/test_skill_mypai_contracts.py"],
+                "test_commands": ["pytest tests/contracts/test_skill_mypai_contracts.py"],
             }
         ),
         encoding="utf-8",

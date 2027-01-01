@@ -10,7 +10,7 @@ Every inbound event passes through deterministic zero-LLM fast paths first. Only
 
 ```mermaid
 flowchart LR
-    IN["Inbound (WebUI · Quake · Signal · mypai MCP)"]
+    IN["Inbound (WebUI · Console · Signal · mypai MCP)"]
     AUTH["RoleBearerAuth / UI Cookie + CSRF"]
     CMD["Slash Commands & Fast Paths (0 LLM)"]
     PR["Presence, 4-Mode Router & Watchdog"]
@@ -38,7 +38,7 @@ flowchart LR
 `RoleBearerAuthMiddleware` (`src/mypai/gateway/role_auth.py`) and `UiAuthManager` (`src/mypai/gateway/ui_auth.py`) enforce strict cryptographic identity boundaries (failing closed with `503` if server-side credentials are unset, `401` on missing auth, `403` on token/role/CSRF/Origin mismatch):
 
 - **Public:** `GET /health` only.
-- **UI Session Cookie (`/ui*`, `/pulse/*`, `/dagu/*`):** Authenticates the human Principal against `PRINCIPAL_GATEWAY_UI_PASSWORD` (or single-use `/v1/ui/tickets` minted by `token:desktop-bridge` for `mypai-dropdown`) via PostgreSQL `principal_ui_sessions` (`mypai_ui_session`, `HttpOnly; SameSite=Strict; Path=/`). Mutating UI routes (including `POST /ui/sessions/steer`, `POST /ui/sessions/abort`, `POST /ui/host/media`, `POST /ui/chat/settings`, and `POST /ui/biofeedback/checkin`) require cookie + constant-time `X-CSRF-Token` + Same-Origin checks (`403` on failure) and audit-log to `principal_gateway_events`. Cookie-only read routes (`/pulse/*`, `/dagu/*`, `/ui/sessions/live/*`, `/ui/telemetry/*`, `/ui/pim`, `/ui/biofeedback`) reject Bearer tokens (`401`) and cross-origin requests (`403`).
+- **UI Session Cookie (`/ui*`, `/pulse/*`, `/dagu/*`):** Authenticates the human Principal against `PRINCIPAL_GATEWAY_UI_PASSWORD` (or single-use `/v1/ui/tickets` minted by `token:desktop-bridge` for `mypai-console`) via PostgreSQL `principal_ui_sessions` (`mypai_ui_session`, `HttpOnly; SameSite=Strict; Path=/`). Mutating UI routes (including `POST /ui/sessions/steer`, `POST /ui/sessions/abort`, `POST /ui/host/media`, `POST /ui/chat/settings`, and `POST /ui/biofeedback/checkin`) require cookie + constant-time `X-CSRF-Token` + Same-Origin checks (`403` on failure) and audit-log to `principal_gateway_events`. Cookie-only read routes (`/pulse/*`, `/dagu/*`, `/ui/sessions/live/*`, `/ui/telemetry/*`, `/ui/pim`, `/ui/biofeedback`) reject Bearer tokens (`401`) and cross-origin requests (`403`).
 - **Six Cryptographically Role-Bound Bearer Tokens (`RoleTokenRegistry`):** Seeded from `MYPAI_TOKEN_*` with SHA-256 digests synced into `principal_role_tokens` (`CHECK (token_id = 'token:' || role)` and `CHECK (principal_verified = (token_id = 'token:desktop-bridge'))`). Every caller carries only its single `MYPAI_GATEWAY_TOKEN`; Gateway derives `(caller_role, principal_verified)` strictly via constant-time digest lookup (zero spoofable role headers):
 
   - `token:admin` (`antigravity-gui`, interactive `local-lifeos`/`omp`) — full 35-tool MCP + `POST /v1/system/{upgrade,restart}` (`HIGH-RISK` Principal-approved).
@@ -46,7 +46,7 @@ flowchart LR
   - **`token:peer` (`session:lifeos-ops`, `session:agy-ops`, standard workers)** — 27-tool MCP (human I/O, board, media, read/send peers, non-admin DAG execute).
   - `token:limited` (`AGY_EPHEMERAL=1`, `omp-call --ephemeral`) — 9-tool minimal inform/ask/health/media surface.
   - `token:dagu-internal` (`mypai-dagu*`) — `/internal/board/*` Proof-of-Dispatch callbacks and `POST /internal/privileged/run`.
-  - `token:desktop-bridge` (`mypai-desktop-bridge` & `mypai-dropdown` ticket mint) — sole Bearer identity with `principal_verified=True` (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`).
+  - `token:desktop-bridge` (`mypai-desktop-bridge` & `mypai-console` ticket mint) — sole Bearer identity with `principal_verified=True` (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`).
 
 - **Single-Origin Proxies:**
 
@@ -61,12 +61,12 @@ flowchart LR
 
 ### Unified Timeline Fold-In, `ConversationStarter` & Friction Capture
 
-- **Canonical `source_channel` & `kind` (`017_phase21_m0.sql`):** `principal_chat_turns` records `source_channel` in `('webui', 'gnome-webview', 'signal')` and `kind` in `('chat', 'slash_command', 'starter', 'action_resolution', 'inform_ack', 'media_inbound')` with indexed `ref_entity_id`.
+- **Canonical `source_channel` & `kind` (`017_phase21_m0.sql`):** `principal_chat_turns` records `source_channel` in `('webui', 'console', 'signal')` and `kind` in `('chat', 'slash_command', 'starter', 'action_resolution', 'inform_ack', 'media_inbound')` with indexed `ref_entity_id`.
 - **`0`-LLM Timeline Fold-In (`append_timeline_fold`):** Resolving `AP-`, `AK-`, Work Board gates, or marking `IN-` read persists a compact inline turn and broadcasts an SSE `chat` delta without waking the LLM. Passive `<gateway-context>` injects recent outcomes and unread `IN-` handles/titles and auto-marks explicitly referenced `IN-` notices read.
-- **`POST /v1/chat/starters` (`ConversationStarter`):** Persists a `kind: "starter"` turn and routes using `2h` (`7200 s`) surface continuity (`last_interaction_surface`), falling back to `preferred_if_unsure` while respecting DND/silent hours and notifying desktop via toast/LED only (never unsolicited Quake auto-pop). Used by `morning-brief.yaml` and `evening-review.yaml`.
+- **`POST /v1/chat/starters` (`ConversationStarter`):** Persists a `kind: "starter"` turn and routes using `2h` (`7200 s`) surface continuity (`last_interaction_surface`), falling back to `preferred_if_unsure` while respecting DND/silent hours and notifying desktop via toast/LED only (never unsolicited Console auto-pop). Used by `morning-brief.yaml` and `evening-review.yaml`.
 - **Friction & Issue Capture (`GET/POST /ui/chat/settings` + `/friction [on|off]`):** Default `false` (`chat.friction_capture_enabled`). When enabled, `chat_memory.py` distills tool/workflow friction and spotted issues during context saves and files deduplicated cards into Work Board `ideas`.
 
-- **Single Slash Command Registry (`src/mypai/gateway/slash_commands.py`):** One canonical registry (`SLASH_COMMANDS`, exposed at `GET /{v1,ui}/chat/commands`) powers Signal (`inbound.py`) and WebUI/Quake `#/chat` (`POST /{v1,ui}/chat/send` / `turns` with capture-phase `/` autocomplete). `/` slash commands execute even when `delivery_mode` is `steer` or `follow_up`. Zero commands use `shell=True`; `/system` stays strictly `HIGH-RISK` approval-gated:
+- **Single Slash Command Registry (`src/mypai/gateway/slash_commands.py`):** One canonical registry (`SLASH_COMMANDS`, exposed at `GET /{v1,ui}/chat/commands`) powers Signal (`inbound.py`) and WebUI/Console `#/chat` (`POST /{v1,ui}/chat/send` / `turns` with capture-phase `/` autocomplete). `/` slash commands execute even when `delivery_mode` is `steer` or `follow_up`. Zero commands use `shell=True`; `/system` stays strictly `HIGH-RISK` approval-gated:
 
 | Command | Aliases | Category | Behavior |
 | :--- | :--- | :--- | :--- |
@@ -118,7 +118,7 @@ Allowlisted, deduplicated inbound Signal events flow through `InboundRouter.hand
 | **`normal`** | Single active channel (`desktop`, or `messenger` if `mobile`/sticky) | Signal (or `in_meeting_deferred` if active non-cancelled/non-free meeting) | Quiet Inbox (no later auto-flush) |
 | **`urgent`** | `cc_both` (Desktop banner + Signal; muted if in GSConnect phone call) | Signal (bypasses silent hours when configured) | Bypass silent hours if `high_risk_bypass_silent_hours: true` |
 
-`PresenceSnapshot` tracks canonical `last_interaction_surface` (`webui | gnome-webview | signal`), `messenger_silent_hours.{enabled,start,end,timezone,active,next_change_at}`, `desktop_music` (MPRIS state + inline `POST /ui/host/media` control), `mic_recording`, and `in_meeting` (with cancelled/free event filtering and stale meeting-state clearing in `pim.py` & `lifecycle.py`).
+`PresenceSnapshot` tracks canonical `last_interaction_surface` (`webui | console | signal`), `messenger_silent_hours.{enabled,start,end,timezone,active,next_change_at}`, `desktop_music` (MPRIS state + inline `POST /ui/host/media` control), `mic_recording`, and `in_meeting` (with cancelled/free event filtering and stale meeting-state clearing in `pim.py` & `lifecycle.py`).
 
 ---
 
@@ -149,7 +149,7 @@ Allowlisted, deduplicated inbound Signal events flow through `InboundRouter.hand
 
   - `review-judge` (`direct_llm`, logical model `chat`, `reasoning_effort: medium`, **`max_tokens: 8192`** up to `32768` cap, `90 s` timeout, `0` tools): dropped `additionalProperties: False` on `REVIEW_JUDGE_JSON_SCHEMA` with automatic schema-relax retry on HTTP `502`/`structured_output_failed` or empty `finish_reason=length`.
   - `policy-judge` (`tool_agent`, `omp-call --local --lifeos --workflow --no-lifeos-prompt --tools read,grep,glob` + `--no-tools`, `60 s` timeout): fail-closed `_assert_read_only_tool_agent_command()` enforces both `--no-tools` (zero MCP, extensions, or hooks) and read-only `--tools`; spawns in a dedicated process group (`start_new_session=True` + `os.killpg` on timeout) with explicit `MYPAI_CALL_ID`, `MYPAI_CALLER_TYPE=workflow`, `MYPAI_CALL_SOURCE`, and `MYPAI_SESSION_TITLE`, streaming live tokens/tools into Active & Named Sessions (`WK-xxxx · verify-applicable`) and marking timed-out turns `status="error"` cleanly.
-- **Policy modes:** `session:lifeos-ops` `low`/`normal` → `delegate` (`policy-judge`); Work Board `plan_review`/`ship_review` `low` → `delegate` (`review-judge`), `normal`/`high` → `advisory`; `terminal_escalate` `low`/`normal` → `delegate` while `afk`/`dnd`, else `human_only`; general `dagu_hitl` `low`/`normal` → **opt-in `delegate` while `afk`/`dnd`** (high-confidence only; `high` risk strictly human-only), else `advisory`.
+- **Policy modes:** `session:lifeos-ops` `low`/`normal` → `delegate` (`policy-judge`); Work Board `plan_review`/`ship_review` `low` → `delegate` (`review-judge`), `normal`/`high` → `advisory`; `terminal_escalate` `low`/`normal` → `delegate` while `afk`/`dnd`, else `human_only`; general `workflow_human_gate` `low`/`normal` → **opt-in `delegate` while `afk`/`dnd`** (high-confidence only; `high` risk strictly human-only), else `advisory`.
 - **General Dagu `HitlBridge` (`hitl_bridge.py`):** Event-driven via `POST /internal/workflows/hitl/wake` callbacks + per-step `loop.call_at` timeouts (no `10s` polling loop) for `waiting` `action: human.task` and `approval` steps (`hitl-smoke.yaml`), evaluating via `DecisionEngine` first before surfacing to Unified Chat & Signal.
 
 ---
@@ -226,7 +226,7 @@ stateDiagram-v2
 | `GET/POST /v1/peers/*` | Role Bearer | Gateway-owned `daemon.sock` mesh (`GatewayMeshHub`) |
 | `POST /v1/workflows/{read,change,execute,watch}` | Role Bearer | Gateway-fronted Dagu API with server-side role & fail-closed cloud privacy guard |
 | `GET /v1/media/models` · `POST /v1/media/{stt,tts,embedding,image,extract-document,desktop-sound,mpris}` | Role Bearer | Local inference media, `xberg`, and desktop-bridge audio/MPRIS |
-| `GET /{v1,ui}/chat/commands` · `GET/POST /{v1,ui}/chat/turns` · `GET /v1/chat/stream` | Role Bearer / Cookie (+CSRF) | 20 slash commands (`/` works during `steer`/`follow_up`), canonical `webui\|gnome-webview\|signal` turns, SSE deltas |
+| `GET /{v1,ui}/chat/commands` · `GET/POST /{v1,ui}/chat/turns` · `GET /v1/chat/stream` | Role Bearer / Cookie (+CSRF) | 20 slash commands (`/` works during `steer`/`follow_up`), canonical `webui\|console\|signal` turns, SSE deltas |
 | `POST /v1/chat/starters` | Role Bearer | `ConversationStarter` (`2h` surface continuity, `preferred_if_unsure`) |
 | `GET /v1/attention` · `POST /ui/actions` · `GET/POST /v1/{informs,approvals,asks}` | Role Bearer / Cookie (+CSRF) | Unified attention queue, informs (`IN-`), approvals (`AP-`), asks (`AK-`) |
 | `POST /v1/approvals/{id}/resolve` · `/v1/asks/{id}/answer` · `/v1/presence/{desktop,mobile}` · `/v1/desktop/dismissed` · `/v1/ui/tickets` | **`token:desktop-bridge`** | Sole `principal_verified=True` Bearer endpoints (`403` to all other tokens) |
@@ -246,7 +246,7 @@ stateDiagram-v2
 - **`001`–`007`:** Core dedup, `principal_approvals`, `principal_chat_turns`, `principal_chat_summaries` (`vector(1024)` HNSW + `pgroonga`), `principal_gateway_events`, `principal_asks` (`ui_surface` JSONB), `session_id`/`session_title`, `principal_ui_sessions`.
 - **`008`–`010`:** `principal_informs`, `principal_attachments`, `principal_message_refs`, `principal_gateway_state`, `principal_turn_telemetry` (`CL-` PK, `parent_call_id`), `board_cards`, `board_evidence_packs`, `board_events`.
 - **`011`–`016`:** `urgency`, `privacy_scope`, `stage_routes` (`chk_private_local_only`), `validity_json`/`validity_calibration`, `workflow_failure_cooldowns`, `decision_audit`, telemetry `title`/`harness_call`/`session_size_bytes`/`cost_usd`/`resolved_model` (with retired `mood_reviews` cleanly dropped in `016`).
-- **`017_phase21_m0.sql`:** Canonicalizes `principal_chat_turns.source_channel` to `('webui', 'gnome-webview', 'signal')`, adds `kind` + indexed `ref_entity_id`, adds `principal_role_tokens` (6 role-bound tokens with DB `CHECK` invariants), and adds `principal_weekly_telemetry_rollups` & `principal_weekly_activity_rollups` (104-week ISO-week retention).
+- **`017_phase21_m0.sql`:** Canonicalizes `principal_chat_turns.source_channel` to `('webui', 'console', 'signal')`, adds `kind` + indexed `ref_entity_id`, adds `principal_role_tokens` (6 role-bound tokens with DB `CHECK` invariants), and adds `principal_weekly_telemetry_rollups` & `principal_weekly_activity_rollups` (104-week ISO-week retention).
 - **`018_phase22_m0.sql`:** Adds `principal_turn_telemetry.root_session_class` + recursive Call-Tree indexes (`idx_turn_telemetry_parent_started`, `idx_turn_telemetry_roots`, `idx_turn_telemetry_root_class`), durable `principal_signal_ux_state` (`stepper | deny_note | edit_window | pending_notice`), `principal_message_refs` `'board_card'` target + created index, `board_cards.{applicability_json,applicability_checked_at,plan_base_commit_sha}` + `park_reason='obsolete'` + `resume_status='approved_to_ship'`, and TTL pruning indexes on `principal_inbound_dedup`, `principal_outbound_dedup`, and `principal_informs`.
 
 ---

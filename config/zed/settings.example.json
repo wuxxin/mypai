@@ -1,0 +1,54 @@
+{
+  "language_models": {
+    "openai_compatible": {
+      "local-inference": {
+        "api_url": "http://127.0.0.1:21080/v1",
+        "available_models": [
+          {
+            "name": "chat",
+            "display_name": "MyPAI Local Chat (Strata)",
+            "max_tokens": 131072,
+            "max_output_tokens": 16384,
+            "capabilities": {
+              "tools": true,
+              "images": true,
+              "parallel_tool_calls": true,
+              "prompt_cache_key": false
+            }
+          },
+          {
+            "name": "tiny",
+            "display_name": "MyPAI Local Tiny (iGPU)",
+            "max_tokens": 16384,
+            "max_output_tokens": 4096,
+            "capabilities": {
+              "tools": true,
+              "images": false,
+              "parallel_tool_calls": false,
+              "prompt_cache_key": false
+            }
+          }
+        ],
+        "extra_headers": {
+          "X-Client-Id": "zed"
+        }
+      }
+    }
+  },
+  "agent": {
+    "default_model": {
+      "provider": "local-inference",
+      "model": "chat"
+    }
+  },
+  "edit_predictions": {
+    "mode": "manual",
+    "provider": "open_ai_compatible_api",
+    "open_ai_compatible_api": {
+      "api_url": "http://127.0.0.1:21080/v1/completions",
+      "model": "fim",
+      "prompt_format": "qwen",
+      "max_output_tokens": 128
+    }
+  }
+}

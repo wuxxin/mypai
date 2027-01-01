@@ -13,7 +13,7 @@ plugins:
   - search
 
 # Active-doc link & anchor integrity (plus <=9 Mermaid blocks) is strictly gated
-# by `tests/test_docs_mermaid.py` in `make docs`; keep historical `docs/archive/`
+# by `tests/contracts/test_docs_mermaid.py` in `make docs`; keep historical `docs/archive/`
 # specs untouched even when they reference pre-consolidation filenames.
 validation:
   links:
@@ -34,7 +34,7 @@ markdown_extensions:
 nav:
   - Overview: index.md
   - Daily Usage:
-      - User Guide (WebUI, Quake & Signal): user-guide.md
+      - User Guide (WebUI, Console & Signal): user-guide.md
   - System Architecture:
       - Architecture & Security: architecture.md
       - Gateway & Work Board: gateway-and-board.md
@@ -48,6 +48,7 @@ nav:
       - Naming & Contracts SSOT: naming-and-contracts.md
       - Milestone Design Playbook: milestone-playbook.md
       - "Milestone 23 Design Spec": milestone23-design-spec.md
+      - "Milestone 23 Changes": milestone23-changes.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
   - NotebookLM Packs:

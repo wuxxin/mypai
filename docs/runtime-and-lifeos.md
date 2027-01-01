@@ -87,7 +87,7 @@ Additional bridge contracts:
 - **Read-only `bash` allowlist discipline:** `omp/agent/prompts/judges/policy-judge.md` and read-only agents (`scout`, `security-reviewer`, `writer`) explicitly forbid calling `bash` outside their tool allowlist.
 - **Recursive `grep`/`find` interceptor steering:** `omp/agent/config.yml` `bashInterceptor.patterns` steers recursive `grep -r` to native `grep(...)` and tree-walking `find` to native `glob(...)`.
 - **Shared skills & plugins (`skills/`, `plugins/`):** Deployed to both `~/.omp/agent/` and `~/.gemini/config/` (`mypai`, `sandbox-ctl`, `academic-deep-research`, `last30days`, `arbor`, `geosphere`, `mantis-*`, `review-work`, `systematic-debugging`, `archlinux-pkgbuild`, `lilac`, `openadapt`, `system-prompts`, `german`; plugins `android-cli-plugin`, `diagram-design-plugin`, `modern-web-guidance-plugin`). Local-only `omp/agent/skills/{local-pim,chat-history-recall}/SKILL.md` are **strictly `omp`-only** (never deployed to `~/.gemini/`).
-- **`omp` TUI slash commands (`omp/agent/commands/`):** `/debug`, `/patch`, `/scout`, `/security-review`, `/source-review`, `/writer`, plus `/bridge-stats on|off`. *(Gateway chat slash commands shared across Signal and WebUI/Quake `#/chat` live canonically in `src/mypai/gateway/slash_commands.py`; see [Gateway & Work Board](gateway-and-board.md).)*
+- **`omp` TUI slash commands (`omp/agent/commands/`):** `/debug`, `/patch`, `/scout`, `/security-review`, `/source-review`, `/writer`, plus `/bridge-stats on|off`. *(Gateway chat slash commands shared across Signal and WebUI/Console `#/chat` live canonically in `src/mypai/gateway/slash_commands.py`; see [Gateway & Work Board](gateway-and-board.md).)*
 
 ---
 
@@ -111,7 +111,7 @@ Maps LifeOS `codex exec` calls (`REVIEW/Review.ts` `weekly-review` / `monthly-re
 - **Deterministic `resolve_caller_type()`:** Resolves `hook` (`LIFEOS_HOOK_NAME`), `workflow` (`DAG_RUN_ID`), `interactive-terminal` (TTY), else `headless-harness`. Never leaks `MYPAI_CALLER_TYPE=interactive-gui` into headless `llm-call` or `codex-shim` runs.
 - **Source & router header propagation:** Normalizes hook sources to `hook:<HookName>`, honors fail-local `LIFEOS_HOOK_MODEL`, and always attaches `X-MyPAI-Call-Id` and `X-MyPAI-Parent-Call-Id` on `local-router` HTTP calls.
 - **`agy-call --workflow` & `agy-hook` attribution:** `extract_agy_stream_json_meta()` parses `stats.models`, `modelName`, `cache_read_tokens`, `candidates`, and `conversation_id`, with numeric-only `transcript.jsonl` `PLANNER_RESPONSE` backfill so `workflow:{plan,build,verify}-cloud` record real model names and token counts. Interactive `bin/agy-hook` emits session root `CL-<conversation_id>` plus per-turn child spans `CL-<conversation_id>-t<N>` (`root_session_class="interactive-terminal"`).
-- **Pipeline cost & ROI profiler:** `tools/benchmarks/bench_pipeline_cost.py` profiles end-to-end latency, tokens, cache-hit %, and **`hook_roi`** (Hook & Guard Cost-vs-Catch) overhead across `omp`, `lifeos`, `agy-call`, named sessions, and Dagu stages.
+- **Pipeline cost & ROI profiler:** `benchmarks/bench_pipeline_cost.py` profiles end-to-end latency, tokens, cache-hit %, and **`hook_roi`** (Hook & Guard Cost-vs-Catch) overhead across `omp`, `lifeos`, `agy-call`, named sessions, and Dagu stages.
 
 ---
 
@@ -167,8 +167,8 @@ Both Gateway's `NamedSessionManager` (`principal-chat`, `lifeos-ops`) and `Princ
 - **Operational tools (run inside `local-lifeos` / `session:lifeos-ops`):**
 
   - `bun ~/.claude/LIFEOS/TOOLS/StartupContext.ts sizes` — Audits byte/token footprint of the 4 startup prompt files (`CONSTITUTION.md`, `PRINCIPAL_IDENTITY.md`, `DA_IDENTITY.md`, `PREFERENCES.md`).
-  - `bun ~/.claude/LIFEOS/REVIEW/Review.ts proofs` — Read-only proof-receipt verification (used by `workflows/dagu/dags/verify-local.yaml`).
-  - **`hillclimb-local` (`workflows/dagu/dags/hillclimb-local.yaml`):** Runs bounded local `HillClimb.ts` experiments (`survey -> start --budget N -> exp/measure -> plateau -> close`) using baseline history from weekly `assay-evals.yaml` and submits winning held diffs as Gateway `AP-` approvals.
+  - `bun ~/.claude/LIFEOS/REVIEW/Review.ts proofs` — Read-only proof-receipt verification (used by `config/workflows/dags/verify-local.yaml`).
+  - **`hillclimb-local` (`config/workflows/dags/hillclimb-local.yaml`):** Runs bounded local `HillClimb.ts` experiments (`survey -> start --budget N -> exp/measure -> plateau -> close`) using baseline history from weekly `assay-evals.yaml` and submits winning held diffs as Gateway `AP-` approvals.
 
 ---
 

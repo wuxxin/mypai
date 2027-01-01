@@ -602,10 +602,10 @@ async def test_terminal_escalate_presence_matching_and_human_only_audit() -> Non
     assert ev_high_afk.policy_mode == "human_only"
     assert ev_high_afk.auto_resolved is False
 
-    # 6. dagu_hitl (low/normal) -> advisory mode with policy-judge (never auto-resolves)
+    # 6. workflow_human_gate (low/normal) -> advisory mode with policy-judge (never auto-resolves)
     ev_hitl = await engine.evaluate(
         DecisionRequest(
-            kind="dagu_hitl",
+            kind="workflow_human_gate",
             source="workflow:hitl-smoke",
             origin_type="workflow",
             dag_name="hitl-smoke",
@@ -836,7 +836,7 @@ async def test_review_judge_max_tokens_schema_relax_retry_and_extra_keys() -> No
 
 @pytest.mark.asyncio
 async def test_policy_judge_strict_schema_and_dagu_hitl_afk_delegation() -> None:
-    """Unlocked #1 + policy-judge strict validation: AFK/DND dagu_hitl delegation & strict JSON checks."""
+    """Unlocked #1 + policy-judge strict validation: AFK/DND workflow_human_gate delegation & strict JSON checks."""
     cfg = _gateway_config_from_repo()
 
     # Strict parser rejects extra keys and non-string cited_rule/checks items, extracts single fenced block
@@ -875,7 +875,7 @@ async def test_policy_judge_strict_schema_and_dagu_hitl_afk_delegation() -> None
     assert bad_type.decision == "escalate_human"
     assert "strict_schema_type_error" in bad_type.checks
 
-    # Unlocked #1: non-high-risk dagu_hitl delegates while AFK/DND, never on high risk or active presence
+    # Unlocked #1: non-high-risk workflow_human_gate delegates while AFK/DND, never on high risk or active presence
     async def _approve_tool(_cmd: list[str], _sla: float) -> str:
         return json.dumps(
             {
@@ -892,7 +892,7 @@ async def test_policy_judge_strict_schema_and_dagu_hitl_afk_delegation() -> None
     for pres_val in ("afk", "dnd"):
         ev_afk = await engine.evaluate(
             DecisionRequest(
-                kind="dagu_hitl",
+                kind="workflow_human_gate",
                 source="workflow:hitl-smoke",
                 origin_type="workflow",
                 dag_name="hitl-smoke",
@@ -905,10 +905,10 @@ async def test_policy_judge_strict_schema_and_dagu_hitl_afk_delegation() -> None
         assert ev_afk.judge_name == "policy-judge"
         assert ev_afk.auto_resolved is True
 
-    # High-risk dagu_hitl while AFK -> NEVER delegates (hard floor -> human_only)
+    # High-risk workflow_human_gate while AFK -> NEVER delegates (hard floor -> human_only)
     ev_high = await engine.evaluate(
         DecisionRequest(
-            kind="dagu_hitl",
+            kind="workflow_human_gate",
             source="workflow:deploy-prod",
             origin_type="workflow",
             dag_name="deploy-prod",
@@ -923,7 +923,7 @@ async def test_policy_judge_strict_schema_and_dagu_hitl_afk_delegation() -> None
     # Stale AFK presence -> falls through to advisory (never auto-resolves)
     ev_stale = await engine.evaluate(
         DecisionRequest(
-            kind="dagu_hitl",
+            kind="workflow_human_gate",
             source="workflow:hitl-smoke",
             origin_type="workflow",
             dag_name="hitl-smoke",

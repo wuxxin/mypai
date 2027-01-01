@@ -13,8 +13,8 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-BENCH_FIM_PATH = REPO_ROOT / "tools" / "benchmarks" / "bench_fim.py"
-ZED_FIM_PATH = REPO_ROOT / "config" / "zed" / "settings.fim.json"
+BENCH_FIM_PATH = REPO_ROOT / "benchmarks" / "bench_fim.py"
+ZED_FIM_PATH = REPO_ROOT / "config" / "zed" / "settings.example.json"
 LOCAL_INFERENCE_YML = REPO_ROOT / "local-inference.yml"
 ROUTER_YML = REPO_ROOT / "config" / "inference" / "router.yml"
 
@@ -31,8 +31,14 @@ def _load_bench_fim() -> Any:
 def test_zed_fim_settings_valid_and_matches_router() -> None:
     assert ZED_FIM_PATH.is_file()
     data = json.loads(ZED_FIM_PATH.read_text(encoding="utf-8"))
+    # Local Chat & Agent settings
+    oai_chat = data["language_models"]["openai_compatible"]["local-inference"]
+    assert oai_chat["api_url"] == "http://127.0.0.1:21080/v1"
+    assert oai_chat["extra_headers"]["X-Client-Id"] == "zed"
+    assert data["agent"]["default_model"] == {"provider": "local-inference", "model": "chat"}
+    # Optional manual-trigger FIM snippet
     ep = data["edit_predictions"]
-    assert ep["mode"] == "subtle"
+    assert ep["mode"] == "manual"
     assert ep["provider"] == "open_ai_compatible_api"
     oai = ep["open_ai_compatible_api"]
     assert oai["api_url"] == "http://127.0.0.1:21080/v1/completions"
@@ -47,7 +53,7 @@ def test_zed_fim_settings_valid_and_matches_router() -> None:
 def test_local_fim_confinement_and_router_backend() -> None:
     manifest = yaml.safe_load(LOCAL_INFERENCE_YML.read_text(encoding="utf-8"))
     fim_svc = manifest["services"]["local-fim"]
-    assert fim_svc["enabled"] is True
+    assert fim_svc["enabled"] is False
     assert fim_svc["cmd"] == "/usr/bin/llama-server"
     args = fim_svc["args"]
     assert "--host" in args and "127.0.0.1" in args
@@ -80,7 +86,7 @@ def test_local_fim_confinement_and_router_backend() -> None:
 
     router_cfg = yaml.safe_load(ROUTER_YML.read_text(encoding="utf-8"))
     fim_backend = router_cfg["backends"]["fim"]
-    assert fim_backend["enabled"] is True
+    assert fim_backend["enabled"] is False
     assert fim_backend["host"] == "127.0.0.1"
     assert fim_backend["port"] == 20083
     assert fim_backend["alias"] == "fim"

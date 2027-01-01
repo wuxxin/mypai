@@ -151,14 +151,14 @@ decisions:
     # General Dagu HITL steps delegate low/normal gates to policy-judge while AFK/DND
     # (high-confidence only; high-risk NEVER delegates via hard safety floor);
     # active, mobile, or unknown/stale presence falls through to advisory notes without auto-completing.
-    - kind: dagu_hitl
+    - kind: workflow_human_gate
       dag_name: "*"
       risk_levels: [low, normal]
       when_presence: [afk, dnd]
       mode: delegate
       judge: policy-judge
       require_high_confidence: true
-    - kind: dagu_hitl
+    - kind: workflow_human_gate
       dag_name: "*"
       risk_levels: [low, normal]
       mode: advisory

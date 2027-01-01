@@ -16,9 +16,9 @@ CallerType = Literal[
 LlmOrigin = Literal["cloud", "local"]
 TargetChannel = Literal["auto", "messenger", "desktop"]
 SourceChannel = Literal[
-    "messenger", "ui", "terminal", "webui", "gnome-webview", "signal", "api", "syncthing"
+    "messenger", "ui", "terminal", "webui", "console", "signal", "api", "syncthing"
 ]
-ChatSourceChannel = Literal["webui", "gnome-webview", "signal"]
+ChatSourceChannel = Literal["webui", "console", "signal"]
 ChatTurnKind = Literal[
     "chat",
     "slash_command",
@@ -27,7 +27,7 @@ ChatTurnKind = Literal[
     "inform_ack",
     "media_inbound",
 ]
-ReadChannel = Literal["desktop", "messenger", "ui", "terminal", "webui", "gnome-webview", "signal"]
+ReadChannel = Literal["desktop", "messenger", "ui", "terminal", "webui", "console", "signal"]
 GatewayTokenRole = Literal[
     "admin",
     "coordinator",
@@ -613,8 +613,8 @@ class ChatTurnCreateRequest(BaseModel):
     @classmethod
     def _normalize_chat_source_channel(cls, v: Any) -> str:
         clean = str(v or "").strip().lower()
-        if clean == "gnome-webview":
-            return "gnome-webview"
+        if clean == "console":
+            return "console"
         if clean in ("webui", "ui", "terminal", ""):
             return "webui"
         if clean in ("signal", "messenger"):
@@ -647,8 +647,8 @@ class ChatStarterCreateRequest(BaseModel):
         clean = str(v).strip().lower()
         if not clean:
             return None
-        if clean in ("gnome-webview", "dropdown", "quake"):
-            return "gnome-webview"
+        if clean in ("console", "dropdown", "console"):
+            return "console"
         if clean in ("webui", "ui", "desktop"):
             return "webui"
         if clean in ("signal", "messenger"):
@@ -723,7 +723,7 @@ class WeeklyActivityRollupRow(BaseModel):
     board_cards_created: int = Field(default=0, ge=0)
     board_cards_shipped: int = Field(default=0, ge=0)
     chat_turns_webui: int = Field(default=0, ge=0)
-    chat_turns_gnome_webview: int = Field(default=0, ge=0)
+    chat_turns_console: int = Field(default=0, ge=0)
     chat_turns_signal: int = Field(default=0, ge=0)
     signal_messages_in: int = Field(default=0, ge=0)
     signal_messages_out: int = Field(default=0, ge=0)

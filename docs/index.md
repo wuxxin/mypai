@@ -4,7 +4,7 @@
 
 ### Core Architectural Focus
 
-- **Natural + structured Principal ↔ Agent communication everywhere:** Deeply integrated into GNOME Shell 51 (`mypai@mypai` `<30 ms` Quake Console & 3-way Half-GUI dock), the 2D Spatial Console (`:22085/ui`), Zero-Wait Signal Companion, 3-mode voice/dictation, and CLI/IDE harnesses on one shared timeline.
+- **Natural + structured Principal ↔ Agent communication everywhere:** Deeply integrated into GNOME Shell 51 (`mypai@mypai` `<30 ms` Console & 3-way Half-GUI dock), the 2D Spatial Console (`:22085/ui`), Zero-Wait Signal Companion, 3-mode voice/dictation, and CLI/IDE harnesses on one shared timeline.
 - **Local-first sovereignty:** Local inference, voice, vision, read-only PIM, and `0`-LLM BioFeedback under kernel-enforced `sandbox-ctl` confinement (`~/agent-private/lifeos` unmounted and `:ro` tmpfs-masked in non-private/cloud sandboxes) with selective redacted cloud delegation.
 - **Automated Judge & Principal Decision Automation:** Constrained-decoding `DecisionEngine` (`review-judge` + strictly read-only `--no-tools` `policy-judge`), `Verify Still Applicable` → `Verify-Before-Merge`, and risk-tiered delegation with a hard Python safety floor on `high`-risk actions.
 
@@ -12,7 +12,7 @@
 
 ```mermaid
 flowchart LR
-    S["WebUI 50/50 · Quake · Signal"]
+    S["WebUI 50/50 · Console · Signal"]
     GW["mypai-gateway (:22085)"]
     PG[("PostgreSQL 18 (:5432)")]
     INF["local-router (:21080)"]
@@ -55,7 +55,7 @@ MyPAI supports two explicit install modes with zero implicit fallback:
 
 ### Start Here
 
-- **[User Guide (WebUI, Quake & Signal)](user-guide.md)** — Daily walkthrough for the 2D Spatial Console & Half/Full Svelte 5 WebUI (`Sessions ↑ Chat ↓ Board ↓ PIM+Bio ↓ Host`), unified `mypai@mypai` GNOME Shell 51 top bar (`Super+Shift+<`), 7 locked German ISO QWERTZ hotkeys + searchable `/hotkeys` modal, Zero-Wait Signal Companion, 20 unified `/` commands, voice & dictation, and PIM + `0`-LLM BioFeedback + Bodyscale.
+- **[User Guide (WebUI, Console & Signal)](user-guide.md)** — Daily walkthrough for the 2D Spatial Console & Half/Full Svelte 5 WebUI (`Sessions ↑ Chat ↓ Board ↓ PIM+Bio ↓ Host`), unified `mypai@mypai` GNOME Shell 51 top bar (`Super+Shift+<`), 7 locked German ISO QWERTZ hotkeys + searchable `/hotkeys` modal, Zero-Wait Signal Companion, 20 unified `/` commands, voice & dictation, and PIM + `0`-LLM BioFeedback + Bodyscale.
 - **[System Architecture](architecture.md)** — Design pillars, isolated non-private `mypai-agy-ops` sandbox, zero-PII `mypai@mypai` extension, zero-polling architecture, 6 cryptographically role-bound tokens, secret birth-to-erasure lifecycle & ephemeral privileged workers, security boundary matrix, local-vs-cloud firewall, and compact Mermaid schematics (`<= 9` blocks each).
 
 ### Core Subsystems

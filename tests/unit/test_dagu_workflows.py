@@ -1,7 +1,7 @@
 """Unit and schema regression tests for Phase 17 Dagu v2.31.1 workflows.
 
 Verifies:
-- All YAML files under ``workflows/dagu/`` parse cleanly and pass ``bash -n`` on shell blocks.
+- All YAML files under ``config/workflows/`` parse cleanly and pass ``bash -n`` on shell blocks.
 - ``base.yaml`` is the single source of truth for ``LIFEOS_*`` env vars and default
   ``principal-inform --from-dagu --urgency normal`` failure handling.
 - Zero references to deleted CLIs (``workflow-inform``, ``workflow-approval``, ``llm-judge``),
@@ -28,7 +28,7 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DAGU_ROOT = REPO_ROOT / "workflows" / "dagu"
+DAGU_ROOT = REPO_ROOT / "config" / "workflows"
 DAGS_DIR = DAGU_ROOT / "dags"
 
 WORK_BOARD_STAGE_DAGS: frozenset[str] = frozenset(

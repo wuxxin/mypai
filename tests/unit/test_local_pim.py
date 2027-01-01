@@ -1192,7 +1192,7 @@ def test_pim_dagu_dags_least_privilege_secrets_and_no_refresh_rituals() -> None:
     import yaml
 
     repo_root = Path(__file__).resolve().parents[2]
-    dagu_root = repo_root / "workflows" / "dagu"
+    dagu_root = repo_root / "config" / "workflows"
 
     base_doc = yaml.safe_load((dagu_root / "base.yaml").read_text(encoding="utf-8"))
     base_secret_names = {s["name"] for s in (base_doc.get("secrets") or []) if isinstance(s, dict)}

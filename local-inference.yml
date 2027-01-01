@@ -77,14 +77,12 @@ services:
         - local-chat-strata.service
         - local-tiny.service
         - local-embedding.service
-        - local-fim.service
         - local-stt.service
         - local-tts.service
       wants:
         - local-chat-strata.service
         - local-tiny.service
         - local-embedding.service
-        - local-fim.service
         - local-stt.service
         - local-tts.service
       part_of:
@@ -295,8 +293,8 @@ services:
       system_call_architectures: native
 
   local-fim:
-    enabled: true
-    description: "Local Fast iGPU Code FIM Server (Qwen2.5-Coder-1.5B, iGPU Vulkan0, :20083)"
+    enabled: false
+    description: "Local Fast iGPU Code FIM Server (Qwen2.5-Coder-1.5B, iGPU Vulkan0, :20083, disabled by default)"
     cmd: /usr/bin/llama-server
     args:
       - "--model"

@@ -33,7 +33,7 @@ def format_resolved_via(resolved_by: str | None) -> str:
     lower = raw.lower()
     if lower in ("ui", "webui") or lower.startswith(("ui:", "webui:")):
         return "via UI"
-    if lower in ("gnome-webview", "dropdown") or lower.startswith("gnome-webview:"):
+    if lower in ("console", "dropdown") or lower.startswith("console:"):
         return "via Dropdown"
     if lower == "desktop" or lower.startswith("desktop:"):
         return "via Desktop"
@@ -52,12 +52,12 @@ def format_resolved_via(resolved_by: str | None) -> str:
 
 
 def surface_from_resolved_by(resolved_by: str | None) -> str:
-    """Map a ``resolved_by`` or ``read_channel`` string to canonical ``webui|gnome-webview|signal``."""
+    """Map a ``resolved_by`` or ``read_channel`` string to canonical ``webui|console|signal``."""
     lower = str(resolved_by or "").strip().lower()
     if lower in ("signal", "messenger") or lower.startswith(("signal:", "messenger:")):
         return "signal"
-    if lower in ("gnome-webview", "dropdown", "quake") or lower.startswith("gnome-webview:"):
-        return "gnome-webview"
+    if lower in ("console", "dropdown", "console") or lower.startswith("console:"):
+        return "console"
     return "webui"
 
 

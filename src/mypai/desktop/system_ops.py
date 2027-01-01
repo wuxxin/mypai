@@ -61,7 +61,7 @@ ALLOWED_RESTART_UNITS: frozenset[str] = frozenset(
         "mypai-dagu-local.service",
         "mypai-dagu-cron.service",
         "mypai-desktop-bridge.service",
-        "mypai-dropdown.service",
+        "mypai-console.service",
         "mypai-dbus-secrets-proxy.service",
         "mypai-signal-cli.service",
         "syncthing.service",

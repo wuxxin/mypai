@@ -298,7 +298,7 @@ def test_build_weekly_telemetry_and_activity_rollups_berlin_tz_and_104w_retentio
             },
             {
                 "created_at": dt.datetime(2026, 12, 22, 11, 5, tzinfo=dt.timezone.utc),
-                "source_channel": "gnome-webview",
+                "source_channel": "console",
             },
             {
                 "created_at": dt.datetime(2026, 12, 22, 11, 10, tzinfo=dt.timezone.utc),
@@ -323,7 +323,7 @@ def test_build_weekly_telemetry_and_activity_rollups_berlin_tz_and_104w_retentio
     assert act["board_cards_created"] == 1
     assert act["board_cards_shipped"] == 1
     assert act["chat_turns_webui"] == 1
-    assert act["chat_turns_gnome_webview"] == 1
+    assert act["chat_turns_console"] == 1
     assert act["chat_turns_signal"] == 1
     assert act["signal_messages_in"] == 1
     assert act["signal_messages_out"] == 2

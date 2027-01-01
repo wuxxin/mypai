@@ -7,8 +7,9 @@ node_modules/
 __pycache__/
 
 dist/
-web/dist/
-web/node_modules/
+src/webui/dist/
+src/webui/node_modules/
+src/diff-renderer/node_modules/
 build/
 scratch/
 

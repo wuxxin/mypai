@@ -44,6 +44,11 @@ from mypai.defaults import (
     default_desktop_bridge_socket,
     normalize_router_base_url,
 )
+from mypai.desktop.console import (
+    DROPDOWN_DBUS_NAME,
+    normalize_geometry_mode,
+    send_dbus_command,
+)
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
 from mypai.desktop.dictation import (
     DBUS_BUS_NAME,
@@ -59,11 +64,6 @@ from mypai.desktop.dictation import (
     MediaMuteController,
     PipeWireAudioRecorder,
     WaylandPasteController,
-)
-from mypai.desktop.dropdown import (
-    DROPDOWN_DBUS_NAME,
-    normalize_geometry_mode,
-    send_dbus_command,
 )
 from mypai.desktop.gsconnect import (
     GSConnectActionError,
@@ -2522,7 +2522,7 @@ class DesktopBridgeService:
         *,
         geometry_mode: str = "",
     ) -> dict[str, Any]:
-        """Invoke ``org.mypai.Dropdown`` over session D-Bus (or injected test hook)."""
+        """Invoke ``org.mypai.Console`` over session D-Bus (or injected test hook)."""
         if self._dropdown_caller is not None:
             arg = geometry_mode if method == "SetGeometryMode" else focus_target
             return await self._dropdown_caller(method, arg)
@@ -2561,36 +2561,36 @@ class DesktopBridgeService:
         return await self.open_control_plane_ui(route)
 
     async def toggle_dropdown(self) -> dict[str, Any]:
-        """Toggle the preloaded GNOME Quake dropdown (``org.mypai.Dropdown.Toggle``)."""
+        """Toggle the preloaded GNOME Console (``org.mypai.Console.Toggle``)."""
         return await self._call_dropdown("Toggle")
 
     async def toggle_dropdown_half_full(self) -> dict[str, Any]:
-        """Toggle the Quake Console between Half-GUI (50%) and Full-GUI (100%)."""
+        """Toggle the Console between Half-GUI (50%) and Full-GUI (100%)."""
         return await self._call_dropdown("ToggleHalfFull")
 
     async def set_dropdown_geometry_mode(self, mode: str) -> dict[str, Any]:
-        """Set the Quake Console geometry mode to ``'half'`` or ``'full'``."""
+        """Set the Console geometry mode to ``'half'`` or ``'full'``."""
         norm = normalize_geometry_mode(mode)
         return await self._call_dropdown("SetGeometryMode", geometry_mode=norm)
 
     async def show_dropdown(self, focus_target: str = "") -> dict[str, Any]:
-        """Show the preloaded GNOME Quake dropdown focused on *focus_target*."""
+        """Show the preloaded GNOME Console focused on *focus_target*."""
         return await self._call_dropdown("Show", focus_target)
 
     async def hide_dropdown(self) -> dict[str, Any]:
-        """Hide the preloaded GNOME Quake dropdown."""
+        """Hide the preloaded GNOME Console."""
         return await self._call_dropdown("Hide")
 
     async def show_wish_modal(self) -> dict[str, Any]:
-        """Open the Quake dropdown directly to the WebUI Capture UI Wish modal."""
+        """Open the Console directly to the WebUI Capture UI Wish modal."""
         return await self._call_dropdown("ShowWishModal", "wish")
 
     async def show_voice_live(self) -> dict[str, Any]:
-        """Open the Quake dropdown directly to the inline Live Voice / Audio Dock."""
+        """Open the Console directly to the inline Live Voice / Audio Dock."""
         return await self._call_dropdown("ShowVoiceLive", "voice_live")
 
     async def open_attention_gui(self) -> dict[str, Any]:
-        """Focus Unified Chat Approvals/Inbox inside the Quake dropdown (replaces retired GTK4 GUI)."""
+        """Focus Unified Chat Approvals/Inbox inside the Console (replaces retired GTK4 GUI)."""
         try:
             launcher = self._attention_launcher
             if callable(launcher):
@@ -2798,7 +2798,7 @@ class DesktopBridgeService:
         *,
         source: str = "tray",
     ) -> dict[str, Any]:
-        """Open the WebUI Capture UI Wish modal inside the Quake dropdown."""
+        """Open the WebUI Capture UI Wish modal inside the Console."""
         try:
             launcher = self._wish_dialog_launcher
             if callable(launcher):

@@ -170,8 +170,8 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
 
         if force_source_channel is not None:
             requested_ch = str(raw_body.get("source_channel") or "").strip().lower()
-            if force_source_channel == "webui" and requested_ch == "gnome-webview":
-                raw_body = {**raw_body, "source_channel": "gnome-webview"}
+            if force_source_channel == "webui" and requested_ch == "console":
+                raw_body = {**raw_body, "source_channel": "console"}
             else:
                 raw_body = {**raw_body, "source_channel": force_source_channel}
 
@@ -203,7 +203,7 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         # (WebUI/Console composers default to mode='steer', which must still execute slash commands).
         if not body.inform_id and match_slash_command(body.text) is not None:
             norm_src = normalize_source_channel(body.source_channel)
-            surface = "ui" if force_source_channel in ("webui", "gnome-webview") else "tty"
+            surface = "ui" if force_source_channel in ("webui", "console") else "tty"
             staged_atts: list[StagedAttachment] = []
             if body.attachment_ids and ctx.attachments is not None:
                 try:

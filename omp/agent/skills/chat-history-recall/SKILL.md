@@ -13,7 +13,7 @@ On idle restart (and warm turns), `mypai-gateway` (`:22085`) injects an ephemera
 
 ## Primary Lookup: Gateway Chat History API
 
-ALWAYS query `GET http://127.0.0.1:22085/v1/chat/turns` first (`limit` 1–200, default 50). It is indexed, interleaved across canonical channels (`webui`, `gnome-webview`, `signal`) and turn kinds (`chat|slash_command|starter|action_resolution|inform_ack|media_inbound` with optional `ref_entity_id`), and free of raw tool bloat:
+ALWAYS query `GET http://127.0.0.1:22085/v1/chat/turns` first (`limit` 1–200, default 50). It is indexed, interleaved across canonical channels (`webui`, `console`, `signal`) and turn kinds (`chat|slash_command|starter|action_resolution|inform_ack|media_inbound` with optional `ref_entity_id`), and free of raw tool bloat:
 
 ```bash
 # Fetch prior session turns
@@ -32,7 +32,7 @@ curl -sS -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
   "http://127.0.0.1:22085/v1/chat/turns?before_id=${NEXT_BEFORE_ID}&limit=50"
 ```
 
-For interactive human browsing, open `#/chat` in WebUI or toggle `mypai-dropdown` (`Super+Shift+Y`).
+For interactive human browsing, open `#/chat` in WebUI or toggle `mypai-console` (`Super+Shift+Y`).
 
 ## Secondary Fallback: `previous_session_file` JSONL (Tool Outputs Only)
 

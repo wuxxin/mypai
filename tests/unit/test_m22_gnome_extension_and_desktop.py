@@ -19,7 +19,7 @@ from dbus_fast._private.marshaller import Marshaller
 from dbus_fast.service import ServiceInterface
 
 from mypai.desktop import bridge as bridge_mod
-from mypai.desktop import dropdown as dd_mod
+from mypai.desktop import console as dd_mod
 from mypai.desktop.bridge import (
     ALLOWED_DBUS_INDICATOR_KEYS,
     BRIDGE_DBUS_NAME,
@@ -29,18 +29,18 @@ from mypai.desktop.bridge import (
     compute_top_bar_led_state,
     create_bridge_app,
 )
-from mypai.desktop.dictation import (
-    DictationTranscriptionClient,
-    MediaMuteController,
-    PipeWireAudioRecorder,
-    SandboxForbiddenError,
-)
-from mypai.desktop.dropdown import (
+from mypai.desktop.console import (
     DropdownController,
     DropdownError,
     build_geometry_mode_dispatch_js,
     compute_dropdown_geometry,
     normalize_geometry_mode,
+)
+from mypai.desktop.dictation import (
+    DictationTranscriptionClient,
+    MediaMuteController,
+    PipeWireAudioRecorder,
+    SandboxForbiddenError,
 )
 from mypai.desktop.gsconnect import GSConnectMonitor
 from mypai.desktop.inspector import (
@@ -57,13 +57,13 @@ from mypai.desktop.voice_note import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EXT_DIR = REPO_ROOT / "desktop" / "gnome-extension" / "mypai@mypai"
+EXT_DIR = REPO_ROOT / "src" / "gnome-extension"
 SCHEMA_PATH = EXT_DIR / "schemas" / "org.gnome.shell.extensions.mypai.gschema.xml"
 
 
 def test_mandatory_legacy_deletions_complete() -> None:
     assert not (REPO_ROOT / "src" / "mypai" / "desktop" / "tray.py").exists()
-    assert not (REPO_ROOT / "desktop" / "gnome-extension" / "mypai-dropdown@mypai").exists()
+    assert not (REPO_ROOT / "desktop").exists()
     bridge_src = inspect.getsource(bridge_mod)
     assert "StatusNotifierTray" not in bridge_src
     assert "_chmod_when_ready" not in bridge_src

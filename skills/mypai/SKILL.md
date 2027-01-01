@@ -1,6 +1,6 @@
 ---
 name: mypai
-description: Authoritative MCP-first operational guide to manage and use MyPAI across local omp, LifeOS, and cloud Antigravity harnesses — unified role-gated mypai MCP server (bin/mypai-mcp, 35 tools), 6 role-bound Gateway tokens (MYPAI_GATEWAY_TOKEN), tool-first recipes, architecture and ports, 2D Spatial Console & Half/Full WebUI, zero-wait Signal choreography, mypai-dropdown + unified mypai@mypai GNOME 51 extension, 20 slash commands, 25 Dagu DAGs (board-stage wake), 2-year weekly rollups, 4-mode routing, 7 locked German QWERTZ shortcuts (Super+Shift+<), isolated mypai-agy-ops, 0-LLM BioFeedback (body.jsonl), daily CLIs, cost/ROI profiler, privacy boundaries, and SSOT deployment. Use when administering MyPAI services, invoking MyPAI MCP tools or CLIs, or verifying privacy and deployment rules.
+description: Authoritative MCP-first operational guide to manage and use MyPAI across local omp, LifeOS, and cloud Antigravity harnesses — unified role-gated mypai MCP server (bin/mypai-mcp, 35 tools), 6 role-bound Gateway tokens (MYPAI_GATEWAY_TOKEN), tool-first recipes, architecture and ports, 2D Spatial Console & Half/Full WebUI, zero-wait Signal choreography, mypai-console + unified mypai@mypai GNOME 51 extension, 20 slash commands, 25 Dagu DAGs (board-stage wake), 2-year weekly rollups, 4-mode routing, 7 locked German QWERTZ shortcuts (Super+Shift+<), isolated mypai-agy-ops, 0-LLM BioFeedback (body.jsonl), daily CLIs, cost/ROI profiler, privacy boundaries, and SSOT deployment. Use when administering MyPAI services, invoking MyPAI MCP tools or CLIs, or verifying privacy and deployment rules.
 ---
 
 # MyPAI Operational Guide (`mypai` — Milestone 22)
@@ -90,7 +90,7 @@ All local services bind loopback `127.0.0.1`. For Signal/Desktop links, ALWAYS u
 | `8384` / `22000` | `syncthing.service` (`syncthing.yml`) | P2P sync (`~/device/inbox`) |
 | `5432` | PostgreSQL 18 (`mypai_gateway`) | Durable Gateway DB (`001`–`018`; `pgvector` + `pgroonga`; `principal_role_tokens`, `principal_chat_turns`, `principal_signal_ux_state`, `principal_turn_telemetry`, `principal_weekly_{telemetry,activity}_rollups`) |
 
-Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge` (`desktop-bridge.sock` -> `mypai-gateway`, `token:desktop-bridge` via `MYPAI_GATEWAY_TOKEN`, pre-bound `0600` UDS; XDG `GlobalShortcuts`, `Ctrl + Alt + Space` dictation, `Super+Shift+E` voice note, event-driven Tauon-priority MPRIS/sound bridge, LED/badge/tok/s & reclaimable host-metrics state on `org.mypai.DesktopBridge`, privileged ephemeral runner via `sandbox-ctl run --secret`), `mypai-dropdown` (`mypai-dropdown.service`, `org.mypai.Dropdown`, persistent GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Half/Full Quake Console using `token:desktop-bridge` -> `/v1/ui/tickets` + unified GNOME Shell 51 extension `mypai@mypai` with left `myinfo` reclaimable-free RAM/GPU + native `Main.messageTray` boolean call detector), `mypai-agy-ops` (`mypai-agy-ops.service`, isolated non-private cloud `session:agy-ops`, zero `mounts.private`, `token:peer`, pre-bound `0600` `agy-ops.sock`), and `mypai-dbus-secrets-proxy` (`dbus-secrets.sock` -> `mypai-dagu`, `mypai-agy-ops` & `headless-agy` only).
+Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge` (`desktop-bridge.sock` -> `mypai-gateway`, `token:desktop-bridge` via `MYPAI_GATEWAY_TOKEN`, pre-bound `0600` UDS; XDG `GlobalShortcuts`, `Ctrl + Alt + Space` dictation, `Super+Shift+E` voice note, event-driven Tauon-priority MPRIS/sound bridge, LED/badge/tok/s & reclaimable host-metrics state on `org.mypai.DesktopBridge`, privileged ephemeral runner via `sandbox-ctl run --secret`), `mypai-console` (`mypai-console.service`, `org.mypai.Console`, persistent GTK4 + ephemeral `WebKitGTK 6.0` GNOME 51 Half/Full Console using `token:desktop-bridge` -> `/v1/ui/tickets` + unified GNOME Shell 51 extension `mypai@mypai` with left `myinfo` reclaimable-free RAM/GPU + native `Main.messageTray` boolean call detector), `mypai-agy-ops` (`mypai-agy-ops.service`, isolated non-private cloud `session:agy-ops`, zero `mounts.private`, `token:peer`, pre-bound `0600` `agy-ops.sock`), and `mypai-dbus-secrets-proxy` (`dbus-secrets.sock` -> `mypai-dagu`, `mypai-agy-ops` & `headless-agy` only).
 
 ### Auth & Privacy Boundaries (Fail-Closed, 6 Role-Bound Tokens)
 
@@ -101,14 +101,14 @@ Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge`
   - `token:peer` (`MYPAI_TOKEN_PEER`) — `session:lifeos-ops`, `session:agy-ops`, standard workers (27 MCP tools).
   - `token:limited` (`MYPAI_TOKEN_LIMITED`) — `AGY_EPHEMERAL=1`, `omp-call --ephemeral` (9 MCP tools: minimal inform/ask/health + media).
   - `token:dagu-internal` (`MYPAI_TOKEN_DAGU_INTERNAL`) — `mypai-dagu`, `mypai-dagu-local`, `mypai-dagu-cron` (20 MCP tools + `/internal/*`).
-  - `token:desktop-bridge` (`MYPAI_TOKEN_DESKTOP_BRIDGE`) — host `mypai-desktop-bridge` & `mypai-dropdown` (sole `principal_verified=True` Bearer token; host-only callbacks `/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`; all other role tokens receive `403`).
+  - `token:desktop-bridge` (`MYPAI_TOKEN_DESKTOP_BRIDGE`) — host `mypai-desktop-bridge` & `mypai-console` (sole `principal_verified=True` Bearer token; host-only callbacks `/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`; all other role tokens receive `403`).
 - **UI Session Cookie + `X-CSRF-Token` + Same-Origin:** `/ui/*` (`POST /ui/sessions/{steer,abort}`, `POST /ui/board/reorder`, `POST /ui/host/media`, `GET/POST /ui/chat/settings`, `POST /ui/biofeedback/checkin`, `GET /ui/chat/commands`), `/dagu/*` (Principal backhatch), and `/pulse/*` (HTTP/WS/SSE proxy with server-side `X-Pulse-Token`). Bearer receives `401`; missing/invalid CSRF or cross-origin receives `403`.
 - **Cookie-only strictly read-only live & rollup views:** `GET /ui/sessions/live/dagu/{dag_name}/{run_id}`, `GET /ui/sessions/live/rpc/{session_name}` (`read_only: true`, zero mutate controls), `GET /ui/telemetry/turns/{call_id}/requests`, `GET /ui/telemetry/weekly?weeks=1..104` (2-year `Mo–So` ISO-week rollups), and `GET /ui/telemetry/summary` (`cost_usd`, `api_equiv_usd`, `pricing_meta`).
 - **Kernel mount boundary:** `~/agent-private/lifeos` (`USER/`, `MEMORY/`, `PIM/`, `private_required` `WORK/<id>/`) is mounted ONLY in `local-lifeos`, `mypai-gateway`, `mypai-pulse`, `mypai-dagu-local`, and `mypai-dagu-cron` — NEVER in `antigravity-gui`, `headless-agy`, or `mypai-dagu`. Zero `DAGU_AUTH_BASIC_*` in agent sandboxes.
 
 ### Unified Slash Commands, Signal Companion, WebUI 50/50, 4-Mode Routing & Shortcuts
 
-- **Unified Slash Commands (`GET /{v1,ui}/chat/commands`, 20 commands shared across Signal and WebUI `#/chat` / `mypai-dropdown`):**
+- **Unified Slash Commands (`GET /{v1,ui}/chat/commands`, 20 commands shared across Signal and WebUI `#/chat` / `mypai-console`):**
 
   - Milestone 21 parity & Milestone 22 commands: `/update` (alias `/status`), `/approve` (0-arg stepper; alias `/ok`), `/askme`, `/wish <note>`, `/hotkeys [filter]` (`/keys`), `/bio [+2 b1 neck note | weight 78.4 fat 14.2 muscle 61.5]` (`0`-LLM BioFeedback & Bodyscale), `/friction [on|off]`, `/board verify [card_id]`.
   - Core commands: `/help`, `/mode` (`/dnd`), `/new`, `/close`, `/abort` (`/stop`), `/queue`, `/approvals`, `/no` (`/deny`), `/board`, `/ps`, `/steer`, `/run` (`/workflow`, `/workflows`), `/system` (`HIGH-RISK` approval-gated).
@@ -116,18 +116,18 @@ Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge`
 
   - `0ms` `✓✓` read receipts + typing (plain-text coalescer deleted; `1.5s` grace for bare attachment-only drops) -> `3.0s` minimal `⏳` -> `8.0s` `⏳ Thinking…` -> tool edit (`>= 2.0s` throttle) -> steer `👀` -> edit-in-place `(edited)` reply (`0 DELETED`, `SIGNAL_EDIT_MAX_CHARS=3500`) -> quiet `noUrgent` pending-decisions micro-notice (count-change / `15m` throttle).
   - Durable `principal_signal_ux_state`, inbound `editMessage`/`remoteDelete`, actionable reactions (`👍`+`✅`, `👎`, `🔍`, `⏸️`, `⏭️`, `❓`, `📌`, `👀`, `1️⃣`–`4️⃣`, `↩️`), swipe-reply parsers (`1,2,4 <note>`, `adjust:|extend:|replan:`), and Priority-0 `xxx` / `/stop`.
-- **2D Spatial Console & Half/Full WebUI (`http://127.0.0.1:22085/ui`) & `mypai-dropdown`:**
+- **2D Spatial Console & Half/Full WebUI (`http://127.0.0.1:22085/ui`) & `mypai-console`:**
 
   - 5 vertical rows (`Sessions ↑ Chat (home) ↓ Board ↓ PIM+Bio ↓ Host`), Half (`50%`) ↔ Full (`100%`) toggle (`Alt+Shift+F`/`f`), Focus Halo (`Alt+Shift+H`), searchable `HotkeysModal.svelte` (`?`/`/hotkeys`), zero-flat-input `BoardActionModal.svelte` (`Verify`, `Replan Fresh`/`Extend`, `Merge` Target↔Source swap, remembered sub-tab), `#/bio` 14-day SVG trend strip + Bodyscale (`body.jsonl`), and `#/sessions` Call-Tree (`/ui/telemetry/tree/{call_id}`), Hook/Guard ROI (`/ui/telemetry/roi`), `root_session_class` chips & weekly anomaly pills.
 - **4-Mode Routing (`auto | desktop | mobile | dnd`):** Persisted via `POST /v1/presence/routing` / `POST /ui/presence/routing` and synced live with the unified `mypai@mypai` GNOME Shell 51 top-bar cluster (`org.mypai.DesktopBridge`).
 - **7 Locked German ISO QWERTZ Global Shortcuts (`mypai@mypai` & `mypai-hotkey-setup`, retiring `Super+Shift+{W,D,X}`):**
 
-  - `Super+Shift+<` -> Central MyPAI Key: Toggle `<30 ms` Quake Console (last state)
-  - `Super+Shift+A` -> Open Quake Console on Attention Inbox
+  - `Super+Shift+<` -> Central MyPAI Key: Toggle `<30 ms` Console (last state)
+  - `Super+Shift+A` -> Open Console on Attention Inbox
   - `Super+Shift+Y` -> Toggle Half (`50%`) ↔ Full (`100%`) Console mode
   - `Super+Shift+S` -> Interactive Screen Capture (`mypai-capture`)
   - `Ctrl + Alt + Space` -> Voice Mode 1: Dictate, Clean & Paste (`/v1/audio/dictations`)
-  - `Super+Shift+E` -> Voice Mode 2: Quick Voice Note (auto-pops Quake on `chat`)
+  - `Super+Shift+E` -> Voice Mode 2: Quick Voice Note (auto-pops Console on `chat`)
   - `Super+Shift+C` -> Voice Mode 3: Live Voice / Audio Dock (`WS /ui/voice/realtime`)
 
 ### Raw HTTP API Reference (On-Demand)
@@ -139,7 +139,7 @@ For full `/v1/*` and `/ui/*` curl recipes, endpoint inventories, allowlisted res
 - **LLM & agent runners (aligned flags `--ephemeral`, `--workflow`, `--probe`/`--probe-timeout`, `-m`/`--model`, `--json-schema`, `--quiet`, `--max-tokens`):** `llm-call --local|--cloud [--role chat|tiny] [--json-schema ...]`, `omp-call --local|--cloud [--lifeos] [--ephemeral|--workflow|--rpc|--rpc-ui]` (`--cloud --lifeos` hard-rejected; `--ephemeral` passes `--only-mcp=mypai` + `AGY_EPHEMERAL=1`), `agy-call [--probe] [--ephemeral|--workflow]` (`stream-json` + `transcript.jsonl` backfill + unified `CL-` `MYPAI_CALL_ID`/`MYPAI_PARENT_CALL_ID`).
 - **Media, models, pricing, benchmarking & local PIM:** `local-media {transcribe,dictate,briefing,speak,embed,image,extract,models}`, `python3 -m mypai.pricing check [--fetch] [--report-gateway]`, `python3 tools/benchmarks/bench_pipeline_cost.py [--dry-run|--mock-fixture] [--json-out ...] [--markdown-out ...]`, `local-pim {init-templates,doctor,status,sync [--skip-missing-secrets],snapshot [--sync-error],recap [--no-refresh],cal,mail,contacts}`, `local-download active-models [--dry-run]`.
 - **Principal, MCP & workflow I/O:** `mypai-gateway`, `mypai-agy-ops`, `mypai-mcp`, `principal-{inform,approval,ask} [--from-dagu --step NAME]`, `board-stage {authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas,dedup-ideas,verify-all,wake}` (stage transitions, callbacks & listing only — does **not** create cards; use MCP `board_create` or `POST /v1/board/cards`; `verify-audit` enforces measured-keep + `STOP_REASONS`: `plateau|target|budget|abort|reviewed`).
-- **Host desktop & ops:** `mypai-dropdown [--toggle|--show|--hide|--toggle-mode|--mode {half,full}|--open-route <hash>]`, `mypai-capture`, `mypai-feedback`, `mypai-hotkey-setup`, `mypai-ui-open`, `signal-ctl {test,status,logs,accounts,link}`.
+- **Host desktop & ops:** `mypai-console [--toggle|--show|--hide|--toggle-mode|--mode {half,full}|--open-route <hash>]`, `mypai-capture`, `mypai-feedback`, `mypai-hotkey-setup`, `mypai-ui-open`, `signal-ctl {test,status,logs,accounts,link}`.
 - **Interactive `agy` telemetry (`agy-hook`):** `SessionStart` / `PreInvocation` / `Stop` numeric-only `PLANNER_RESPONSE` token counters to `:22085/v1/telemetry/turns` (skips `AGY_EPHEMERAL=1`).
 
 ### Consolidated Documentation Map

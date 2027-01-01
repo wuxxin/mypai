@@ -1748,8 +1748,8 @@ _HOTKEYS_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "Global Desktop (German ISO QWERTZ)",
         (
-            ("Super+Shift+< (>)", "Toggle Quake Console (last state)"),
-            ("Super+Shift+A", "Open Quake Console -> Attention Inbox"),
+            ("Super+Shift+< (>)", "Toggle Console (last state)"),
+            ("Super+Shift+A", "Open Console -> Attention Inbox"),
             ("Super+Shift+Y", "Toggle Half (50%) <-> Full (100%) Console"),
             ("Super+Shift+S", "Interactive Screen Capture (mypai-capture)"),
             ("Ctrl+Alt+Space", "Voice 1: Dictate, Clean & Paste"),

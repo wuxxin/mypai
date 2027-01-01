@@ -29,9 +29,9 @@ def test_migration_018_sql_contains_all_m0_contracts() -> None:
     """Offline structural check on 018_phase22_m0.sql."""
     sql = MIGRATION_018.read_text(encoding="utf-8")
 
-    # 1. Recursive Call-Tree Telemetry
+    # 1. Recursive Call-Tree Telemetry (original 4 M22 classes; 019 adds 'gateway')
     assert "root_session_class" in sql
-    for cls in ROOT_SESSION_CLASSES:
+    for cls in ("interactive-terminal", "workflow", "chat", "realtime-audio"):
         assert f"'{cls}'" in sql
     assert "idx_turn_telemetry_parent_started" in sql
     assert "idx_turn_telemetry_roots" in sql
@@ -61,12 +61,13 @@ def test_migration_018_sql_contains_all_m0_contracts() -> None:
 
 
 def test_turn_telemetry_root_session_class_schema_validation() -> None:
-    """Verify the 4 canonical root session classes validate cleanly and reject unknown values."""
+    """Verify the canonical root session classes validate cleanly and reject unknown values."""
     assert ROOT_SESSION_CLASSES == (
         "interactive-terminal",
         "workflow",
         "chat",
         "realtime-audio",
+        "gateway",
     )
     for cls in ROOT_SESSION_CLASSES:
         req = TurnTelemetryUpsertRequest(

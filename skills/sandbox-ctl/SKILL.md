@@ -42,7 +42,7 @@ echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}
 
 | Manifest | `persistent_home` | Layers / Scope |
 | :--- | :--- | :--- |
-| `mypai.yml` | `~/.local/sandbox/mypai` | `mypai.{slice,target}` (`60s` `mypai.timer`), `mypai-{io,core,workflows}`, host helpers (`mypai-desktop-bridge` incl. SNI tray, XDG `GlobalShortcuts`, `Ctrl+Alt+Space` dictation & privileged ephemeral runner; `mypai-dropdown` GNOME Quake console; `mypai-dbus-secrets-proxy`), services (`mypai-{gateway,pulse,dagu,dagu-local,dagu-cron}`), profiles (`antigravity-gui`, `headless-agy`, `local-lifeos`) |
+| `mypai.yml` | `~/.local/sandbox/mypai` | `mypai.{slice,target}` (`60s` `mypai.timer`), `mypai-{io,core,workflows}`, host helpers (`mypai-desktop-bridge` incl. SNI tray, XDG `GlobalShortcuts`, `Ctrl+Alt+Space` dictation & privileged ephemeral runner; `mypai-console` GNOME Console; `mypai-dbus-secrets-proxy`), services (`mypai-{gateway,pulse,dagu,dagu-local,dagu-cron}`), profiles (`antigravity-gui`, `headless-agy`, `local-lifeos`) |
 | `local-inference.yml` | `~/.local/sandbox/local-inference` | `local-inference.{slice,target}` (`local-{router,chat-strata,tiny,embedding,fim,stt,tts}` + disabled `local-{rerank,image}`) |
 | `signal.yml` | `~/.local/sandbox/signal-cli` | `mypai-signal-cli.service` (`:20888` pure JSON-RPC + SSE, `mypai-io.slice`) |
 | `syncthing.yml` | `~/.local/sandbox/syncthing` | `syncthing.service` (`:8384` / `:22000`, `mypai-io.slice`, exact unit name preserved for GNOME applet) |

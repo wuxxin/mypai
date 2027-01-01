@@ -1005,7 +1005,7 @@ class DecisionEngine:
         user_prompt = self.build_user_prompt(
             req,
             include_lifeos_context=(
-                req.kind in ("dagu_hitl", "board_triage") or req.origin_type == "board"
+                req.kind in ("workflow_human_gate", "board_triage") or req.origin_type == "board"
             ),
         )
         base_max_tokens = min(int(judge_cfg.max_tokens), MAX_JUDGE_OUTPUT_TOKENS)
@@ -1486,7 +1486,7 @@ class DecisionEngine:
                         }
                     )
                 elif (
-                    req.kind in ("dagu_hitl", "approval")
+                    req.kind in ("workflow_human_gate", "approval")
                     and req.step_name == "plan_review"
                     and verdict.decision == "approve"
                     and not _passes_plan_review_invariant(
@@ -1507,7 +1507,7 @@ class DecisionEngine:
                         }
                     )
                 elif (
-                    req.kind in ("dagu_hitl", "approval")
+                    req.kind in ("workflow_human_gate", "approval")
                     and req.step_name == "ship_review"
                     and verdict.decision == "approve"
                     and not _passes_ship_review_invariant(

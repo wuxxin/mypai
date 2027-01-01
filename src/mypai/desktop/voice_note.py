@@ -12,8 +12,8 @@ SECURITY INVARIANTS:
   and are unlinked in ``finally:`` immediately after transcription returns.
 - PipeWire sink mute state and previously-playing MPRIS players are restored in
   ``finally:`` on stop, error, safety-cap timeout, or shutdown.
-- When a desktop voice note routes to ``chat`` (``surface="gnome-webview"``),
-  automatically pops open the Quake dropdown console (``mypai-dropdown``) via
+- When a desktop voice note routes to ``chat`` (``surface="console"``),
+  automatically pops open the Console (``mypai-console``) via
   D-Bus if currently closed (Target Architecture §8 zone 4).
 """
 
@@ -37,7 +37,7 @@ from mypai.desktop.dictation import (
 
 log = logging.getLogger("mypai.desktop.voice_note")
 
-VOICE_NOTE_SURFACE = "gnome-webview"
+VOICE_NOTE_SURFACE = "console"
 
 __all__ = [
     "DesktopVoiceNoteController",
@@ -86,8 +86,8 @@ def format_voice_note_receipt(result: VoiceNoteCaptureResult) -> str:
 class DesktopVoiceNoteController:
     """Host-only voice-note recorder reusing PipeWire + MPRIS mute + ``/v1/audio/dictations``.
 
-    When ``POST /v1/voice-notes`` routes to ``chat`` (``surface="gnome-webview"``),
-    invokes ``on_open_dropdown("chat")`` to auto-pop the Quake dropdown console if closed.
+    When ``POST /v1/voice-notes`` routes to ``chat`` (``surface="console"``),
+    invokes ``on_open_dropdown("chat")`` to auto-pop the Console if closed.
     """
 
     def __init__(
@@ -270,7 +270,7 @@ class DesktopVoiceNoteController:
         route = str(resp.get("route") or "").strip().lower()
         ok = bool(resp.get("ok", True))
 
-        # Target Architecture §8 zone 4: auto-pop Quake dropdown when routed to chat
+        # Target Architecture §8 zone 4: auto-pop Console when routed to chat
         dropdown_opened = False
         if ok and route == "chat" and self._on_open_dropdown is not None:
             try:
@@ -281,7 +281,7 @@ class DesktopVoiceNoteController:
                     else open_res is not False
                 )
             except Exception as exc:
-                log.debug("Auto-popping Quake dropdown after chat voice note failed: %s", exc)
+                log.debug("Auto-popping Console after chat voice note failed: %s", exc)
 
         result = VoiceNoteCaptureResult(
             ok=ok,

@@ -130,7 +130,7 @@ def test_render_diff_html_resolution_order(tmp_path: Path) -> None:
     assert res_local.returncode == 0
     assert f"run {local_renderer / 'render.ts'} --title test" in res_local.stdout
 
-    # 2. Without local XDG renderer, falls back to /usr/share/mypai/diff-renderer (if installed) else repo tools/diff-renderer
+    # 2. Without local XDG renderer, falls back to /usr/share/mypai/diff-renderer (if installed) else repo src/diff-renderer
     shutil.rmtree(local_renderer)
     res_repo = subprocess.run(
         [str(REPO_ROOT / "bin" / "render-diff-html"), "--title", "test"],
@@ -142,14 +142,14 @@ def test_render_diff_html_resolution_order(tmp_path: Path) -> None:
     assert res_repo.returncode == 0
     assert (
         "/usr/share/mypai/diff-renderer/render.ts" in res_repo.stdout
-        or str(REPO_ROOT / "tools" / "diff-renderer" / "render.ts") in res_repo.stdout
+        or str(REPO_ROOT / "src" / "diff-renderer" / "render.ts") in res_repo.stdout
     )
 
     # Verify script explicitly checks /usr/share/mypai/diff-renderer between XDG and REPO_ROOT
     script_text = (REPO_ROOT / "bin" / "render-diff-html").read_text(encoding="utf-8")
     idx_xdg = script_text.index("${XDG_DATA}/mypai/diff-renderer/render.ts")
     idx_sys = script_text.index("/usr/share/mypai/diff-renderer/render.ts")
-    idx_repo = script_text.index("${REPO_ROOT}/tools/diff-renderer/render.ts")
+    idx_repo = script_text.index("${REPO_ROOT}/src/diff-renderer/render.ts")
     assert idx_xdg < idx_sys < idx_repo
 
 
@@ -385,7 +385,7 @@ def test_mypai_and_local_inference_render_dual_mode_paths(
     gw_sys = (u_dir / "mypai-gateway.service").read_text(encoding="utf-8")
     gw_sec_sys = (u_dir / "mypai-gateway-secrets.service").read_text(encoding="utf-8")
     dd_desk_sys = (
-        home / ".local" / "share" / "applications" / "org.mypai.Dropdown.desktop"
+        home / ".local" / "share" / "applications" / "org.mypai.Console.desktop"
     ).read_text(encoding="utf-8")
     assert "ExecStart=/usr/bin/mypai-desktop-bridge" in bridge_sys
     assert "--upgrade-source /usr/share/mypai" in bridge_sys
@@ -393,9 +393,9 @@ def test_mypai_and_local_inference_render_dual_mode_paths(
     assert (
         "ExecStart=/usr/bin/sandbox-ctl secret-export mypai --service mypai-gateway" in gw_sec_sys
     )
-    assert "Exec=/usr/bin/mypai-dropdown --toggle" in dd_desk_sys
+    assert "Exec=/usr/bin/mypai-console --toggle" in dd_desk_sys
     assert "Icon=mypai\n" in dd_desk_sys
-    assert "StartupWMClass=org.mypai.Dropdown\n" in dd_desk_sys
+    assert "StartupWMClass=org.mypai.Console\n" in dd_desk_sys
     assert not (home / ".local" / "share" / "applications" / "mypai-attention.desktop").exists()
 
     inf_raw = sctl._yaml_load((REPO_ROOT / "local-inference.yml").read_text(encoding="utf-8"))
@@ -526,7 +526,7 @@ def test_mypai_hooks_system_package_mode_and_dev_missing_bun_fail_fast(tmp_path:
 
     # 4. Dev-repo mode: missing bun fails fast on web-dist build hook (both host_install and install)
     dev_src = tmp_path / "dev-repo"
-    (dev_src / "web").mkdir(parents=True)
+    (dev_src / "src" / "webui").mkdir(parents=True)
     dev_home = tmp_path / "dev-home"
     dev_home.mkdir()
     no_bun_bin = tmp_path / "no-bun-bin"

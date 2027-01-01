@@ -4,8 +4,8 @@ Registers MyPAI's 7 locked German ISO QWERTZ global shortcuts via
 ``org.freedesktop.portal.GlobalShortcuts`` over the host session D-Bus
 (mirroring native ``Main.wm.addKeybinding`` inside ``mypai@mypai``):
 
-- ``Super+Shift+<`` (``mypai-console-toggle``) -> Central MyPAI Key: Toggle Quake Console
-- ``Super+Shift+A`` (``mypai-inbox-dropdown``) -> Open Quake Console -> Attention Inbox
+- ``Super+Shift+<`` (``mypai-console-toggle``) -> Central MyPAI Key: Toggle Console
+- ``Super+Shift+A`` (``mypai-inbox-dropdown``) -> Open Console -> Attention Inbox
 - ``Super+Shift+Y`` (``mypai-console-mode``) -> Toggle Half (50%) <-> Full (100%) Console
 - ``Super+Shift+S`` (``mypai-capture``) -> Interactive Screen Capture (``mypai-capture``)
 - ``Ctrl+Alt+Space`` (``mypai-dictation``) -> Voice 1: Dictate, Clean & Paste
@@ -76,7 +76,7 @@ class PortalShortcutSpec:
 LOCKED_SHORTCUTS: tuple[PortalShortcutSpec, ...] = (
     PortalShortcutSpec(
         shortcut_id=SHORTCUT_ID_CONSOLE_TOGGLE,
-        description="MyPAI Toggle Quake Console",
+        description="MyPAI Toggle Console",
         preferred_trigger="LOGO+SHIFT+less",
         gsettings_binding="<Super>greater",
         human_label="Super+Shift+<",

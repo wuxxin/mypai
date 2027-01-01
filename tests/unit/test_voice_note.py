@@ -53,18 +53,18 @@ def _make_fake_spawner() -> Any:
 def test_voice_note_module_has_zero_gtk_or_attention_gui_dependencies() -> None:
     assert "mypai.desktop.attention_gui" not in sys.modules
     assert "gi.repository.Gtk" not in sys.modules
-    assert VOICE_NOTE_SURFACE == "gnome-webview"
+    assert VOICE_NOTE_SURFACE == "console"
     assert "Unified Chat" in format_voice_note_receipt(
         VoiceNoteCaptureResult(ok=True, transcript="hello", route="chat")
     )
 
 
 @pytest.mark.asyncio
-async def test_voice_note_chat_route_auto_pops_quake_dropdown(
+async def test_voice_note_chat_route_auto_pops_console_dropdown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Target Architecture §8 zone 4: voice note routed to chat auto-pops Quake console."""
+    """Target Architecture §8 zone 4: voice note routed to chat auto-pops Console."""
     monkeypatch.delenv("SANDBOX", raising=False)
     monkeypatch.delenv("SANDBOX_NAME", raising=False)
 
@@ -125,8 +125,8 @@ async def test_voice_note_chat_route_auto_pops_quake_dropdown(
     assert not wav_path.exists()
     assert dropdown_opens == ["chat"]
     assert submitted[0]["source"] == "desktop"
-    assert submitted[0]["surface"] == "gnome-webview"
-    assert submitted[0]["metadata"]["surface"] == "gnome-webview"
+    assert submitted[0]["surface"] == "console"
+    assert submitted[0]["metadata"]["surface"] == "console"
     assert "Unified Chat (CT-101)" in notices[-1][1]
 
     await router_client.aclose()

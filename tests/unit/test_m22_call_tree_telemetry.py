@@ -244,6 +244,7 @@ def test_four_canonical_root_session_classes_inference() -> None:
         "workflow",
         "chat",
         "realtime-audio",
+        "gateway",
     )
     assert infer_root_session_class(source="agy:interactive", caller_type="interactive-gui") == (
         "interactive-terminal"
@@ -724,7 +725,7 @@ def test_weekly_anomaly_detection_and_ui_weekly_surfacing() -> None:
 
 
 def test_hook_guard_roi_grades_and_bench_pipeline_cost_roi(tmp_path: Path) -> None:
-    bench_path = REPO_ROOT / "tools" / "benchmarks" / "bench_pipeline_cost.py"
+    bench_path = REPO_ROOT / "benchmarks" / "bench_pipeline_cost.py"
     spec = importlib.util.spec_from_file_location("bench_pipeline_cost_m22", bench_path)
     assert spec is not None and spec.loader is not None
     bench = importlib.util.module_from_spec(spec)

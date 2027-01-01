@@ -242,7 +242,7 @@ def test_gateway_yml_models_yml_and_cost_aggregation_dag(
 
     # lifeos-cost-aggregation.yaml moved off */15 polling to nightly + on-demand params
     dag_doc = yaml.safe_load(
-        (REPO_ROOT / "workflows" / "dagu" / "dags" / "lifeos-cost-aggregation.yaml").read_text(
+        (REPO_ROOT / "config" / "workflows" / "dags" / "lifeos-cost-aggregation.yaml").read_text(
             "utf-8"
         )
     )

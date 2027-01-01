@@ -27,9 +27,9 @@ Every caller authenticates to the **Principal Gateway** (`mypai-gateway` on `127
 | **`peer`** | `session:lifeos-ops`, `session:agy-ops`, standard workers | `false` | Inform/ask/approval, board, media, read-only peers; cannot start/stop peers or request system ops |
 | **`limited`** | Ephemeral one-shot workers | `false` | Minimal inform/ask/media only; zero workflow or peer mutations |
 | **`dagu-internal`** | Dagu coordinator and workers | `false` | Internal Work Board/HITL callbacks and structured privileged-worker requests |
-| **`desktop-bridge`** | Host `mypai-desktop-bridge` only | **`true`** | Sole Bearer identity allowed to mint single-use `/v1/ui/tickets` for `mypai-dropdown`, resolve approvals/asks, post presence, and broker approved host ops |
+| **`desktop-bridge`** | Host `mypai-desktop-bridge` only | **`true`** | Sole Bearer identity allowed to mint single-use `/v1/ui/tickets` for `mypai-console`, resolve approvals/asks, post presence, and broker approved host ops |
 
-Browser sessions and the preloaded GNOME Quake Dropdown (`mypai-dropdown`, running an **ephemeral in-memory `WebKit.NetworkSession`**) never hold any Bearer credential in DOM or JS. They authenticate strictly via `HttpOnly; SameSite=Strict` cookies + constant-time `X-CSRF-Token` + Same-Origin checks. Sensitive read-only routes (live session traces, telemetry drill-downs, PIM, Bio-Feedback) and single-origin backhatch proxies explicitly reject Bearer credentials with HTTP `401`.
+Browser sessions and the preloaded GNOME Console (`mypai-console`, running an **ephemeral in-memory `WebKit.NetworkSession`**) never hold any Bearer credential in DOM or JS. They authenticate strictly via `HttpOnly; SameSite=Strict` cookies + constant-time `X-CSRF-Token` + Same-Origin checks. Sensitive read-only routes (live session traces, telemetry drill-downs, PIM, Bio-Feedback) and single-origin backhatch proxies explicitly reject Bearer credentials with HTTP `401`.
 
 ---
 

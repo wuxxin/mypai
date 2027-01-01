@@ -10,12 +10,12 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-EXT_DIR = REPO_ROOT / "desktop" / "gnome-extension" / "mypai@mypai"
-LEGACY_EXT_DIR = REPO_ROOT / "desktop" / "gnome-extension" / "mypai-dropdown@mypai"
+EXT_DIR = REPO_ROOT / "src" / "gnome-extension"
+LEGACY_EXT_DIR = REPO_ROOT / "desktop"
 
 
 def test_gnome_extension_metadata_schema_and_stylesheet() -> None:
-    assert not LEGACY_EXT_DIR.exists(), "Legacy mypai-dropdown@mypai directory must be deleted"
+    assert not LEGACY_EXT_DIR.exists(), "Legacy desktop/ directory must be deleted"
 
     meta_path = EXT_DIR / "metadata.json"
     css_path = EXT_DIR / "stylesheet.css"
@@ -117,7 +117,7 @@ def test_gnome_extension_esm_syntax_and_contracts() -> None:
         )
 
     # 3. GNOME Shell 51 ESM runtime contracts: Mutter geometry, keybindings, Activities hide & GSConnect call hook
-    assert "org.mypai.Dropdown" in js_text
+    assert "org.mypai.Console" in js_text
     assert "org.mypai.DesktopBridge" in js_text
     assert "move_resize_frame" in js_text
     assert "make_above" in js_text
@@ -186,7 +186,7 @@ def test_gnome_extension_pure_helpers_via_node() -> None:
         "const PANEL_POSITIONS = ['left', 'center', 'right'];\n"
         "const CONSOLE_MODES = ['half', 'full'];\n"
         "const HALF_CONSOLE_POSITIONS = ['left', 'center', 'right'];\n"
-        "const DROPDOWN_APP_ID = 'org.mypai.Dropdown';\n"
+        "const DROPDOWN_APP_ID = 'org.mypai.Console';\n"
         "const GIB = 1024 * 1024 * 1024;\n"
         "const WHOLE_DISK_RE = /^(?:nvme\\d+n\\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|mmcblk\\d+)$/;\n"
         "const IGNORED_NET_PREFIXES = ['lo', 'veth', 'docker', 'br-', 'virbr'];\n"

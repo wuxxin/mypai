@@ -43,7 +43,7 @@ backends:
   fim:
     host: 127.0.0.1
     port: 20083
-    enabled: true
+    enabled: false
     timeout_seconds: 30.0
     alias: fim
     physical_model: qwen2.5-coder-fim

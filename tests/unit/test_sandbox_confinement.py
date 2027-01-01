@@ -554,8 +554,8 @@ def test_local_pim_secret_skill_and_mount_confinement() -> None:
         assert sctl.SecretResolver.is_optional_uri(uri)
         assert sctl.SecretResolver.normalize_uri(uri).startswith("kpxc://")
 
-    # 3. Zero new sandbox mounts added for PIM (inherits mounts.private: [lifeos])
-    assert local_lifeos_prof.mounts.private == ["lifeos"]
+    # 3. Symmetric Private Tier mounts (lifeos, pim, workboard) stay confined to local-lifeos
+    assert local_lifeos_prof.mounts.private == ["lifeos", "pim", "workboard"]
     for item in local_lifeos_prof.mounts.extra:
         assert "PIM" not in str(item) and "pim" not in str(item).lower()
 
@@ -570,9 +570,9 @@ def test_local_pim_secret_skill_and_mount_confinement() -> None:
     )
 
     # 5. morning-brief.yaml & evening-review.yaml replace daily-digest.yaml with zero legacy --lane
-    assert not (REPO_ROOT / "workflows" / "dagu" / "dags" / "daily-digest.yaml").exists()
+    assert not (REPO_ROOT / "config" / "workflows" / "dags" / "daily-digest.yaml").exists()
     for ritual in ("morning-brief.yaml", "evening-review.yaml"):
-        ritual_text = (REPO_ROOT / "workflows" / "dagu" / "dags" / ritual).read_text(
+        ritual_text = (REPO_ROOT / "config" / "workflows" / "dags" / ritual).read_text(
             encoding="utf-8"
         )
         assert "--lane" not in ritual_text, f"Legacy --lane flag must be purged from {ritual}"

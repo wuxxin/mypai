@@ -3,7 +3,7 @@
 Event-driven bridge woken by Dagu ``handler_on.{success,failure,exit}`` and pre-gate
 callbacks (``POST /internal/workflows/hitl/wake``) plus per-step ``loop.call_at``
 expiry timers (zero steady-state polling). Routes newly detected waiting steps
-(status ``7`` / ``Waiting``) through ``DecisionEngine`` (``kind="dagu_hitl"``),
+(status ``7`` / ``Waiting``) through ``DecisionEngine`` (``kind="workflow_human_gate"``),
 auto-resolves eligible ``delegate`` verdicts via Dagu REST API with optimistic
 concurrency, surfaces ``human_only`` / ``advisory`` / ``escalate_human`` steps via
 ``PrincipalRoutingEngine.route_approval(...)`` (falling back to
@@ -463,7 +463,7 @@ class HitlBridge:
     async def _handle_waiting_step(self, step: WaitingHitlStep) -> str:
         risk_level = step.risk_level
         req = build_decision_request(
-            kind="dagu_hitl",
+            kind="workflow_human_gate",
             source=f"dagu:{step.dag_name}",
             origin_type="workflow",
             risk_level=risk_level,
@@ -710,7 +710,7 @@ class HitlBridge:
             self._event_bus.publish(
                 "approvals",
                 {
-                    "action": "dagu_hitl_waiting",
+                    "action": "workflow_human_gate_waiting",
                     "dag_name": step.dag_name,
                     "dag_run_id": step.dag_run_id,
                     "step_id": step.step_id,

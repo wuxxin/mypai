@@ -63,8 +63,10 @@ general:
   mounts:
     extra:
       - ~/agent-shared:agent-shared
-      - /data/download:download
-      - ~/public:public
+      - src: /data/public/machine-learning
+        dst: /data/public/machine-learning
+        ro: true
+        optional: true
   env:
     OPENAI_BASE_URL: http://127.0.0.1:21080/v1
     LOCAL_ROUTER_BASE_URL: http://127.0.0.1:21080/v1
@@ -118,10 +120,10 @@ helpers:
       restart_sec: 5
       timeout_stop_sec: 15
 
-  mypai-dropdown:
+  mypai-console:
     enabled: true
-    description: "MyPAI GNOME Quake Dropdown WebView Daemon (Preloaded Unified Chat)"
-    cmd: ${LAUNCHER_BIN_DIR}/mypai-dropdown
+    description: "MyPAI GNOME Console WebView Daemon (Preloaded Unified Chat)"
+    cmd: ${LAUNCHER_BIN_DIR}/mypai-console
     args:
       - "--gateway-url"
       - "http://127.0.0.1:22085"
@@ -184,7 +186,14 @@ services:
     mounts:
       private:
         - lifeos
+        - pim
+        - workboard
       extra:
+        - ~/private:private
+        - ~/public:public
+        - ~/picture:picture
+        - ~/document:document
+        - ~/download:download
         - ~/device:device
         - src: $XDG_RUNTIME_DIR/mypai/agy-ops
           dst: $XDG_RUNTIME_DIR/mypai/agy-ops
@@ -247,6 +256,15 @@ services:
     mounts:
       private:
         - lifeos
+        - pim
+        - workboard
+      extra:
+        - ~/private:private
+        - ~/public:public
+        - ~/picture:picture
+        - ~/document:document
+        - ~/download:download
+        - ~/device:device
     secrets:
       GH_TOKEN: null
       HF_TOKEN: null
@@ -283,6 +301,7 @@ services:
       - mypai-dbus-secrets-proxy
     mounts:
       extra:
+        - ~/public:public:ro
         - src: $XDG_RUNTIME_DIR/mypai/agy-ops
           dst: $XDG_RUNTIME_DIR/mypai/agy-ops
           ro: false
@@ -342,6 +361,9 @@ services:
     slice: mypai-workflows.slice
     helpers:
       - mypai-dbus-secrets-proxy
+    mounts:
+      extra:
+        - ~/public:public:ro
     env:
       DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock"
       MYPAI_ROUTER_CLIENT_ID: dagu
@@ -403,6 +425,15 @@ services:
     mounts:
       private:
         - lifeos
+        - pim
+        - workboard
+      extra:
+        - ~/private:private
+        - ~/public:public
+        - ~/picture:picture
+        - ~/document:document
+        - ~/download:download
+        - ~/device:device
     env:
       MYPAI_ROUTER_CLIENT_ID: dagu
     secrets:
@@ -457,6 +488,15 @@ services:
     mounts:
       private:
         - lifeos
+        - pim
+        - workboard
+      extra:
+        - ~/private:private
+        - ~/public:public
+        - ~/picture:picture
+        - ~/document:document
+        - ~/download:download
+        - ~/device:device
     env:
       MYPAI_ROUTER_CLIENT_ID: dagu
     secrets:
@@ -496,7 +536,9 @@ profiles:
       hardware: true
       ipc_share: true
       pid_share: true
-    mounts: {}
+    mounts:
+      extra:
+        - ~/public:public:ro
     env:
       BROWSER: librewolf
       MYPAI_CALLER_TYPE: interactive-gui
@@ -507,6 +549,9 @@ profiles:
   headless-agy:
     helpers:
       - mypai-dbus-secrets-proxy
+    mounts:
+      extra:
+        - ~/public:public:ro
     env:
       DBUS_SESSION_BUS_ADDRESS: "unix:path=$XDG_RUNTIME_DIR/mypai/dbus-secrets/dbus-secrets.sock"
     secrets:
@@ -519,6 +564,15 @@ profiles:
     mounts:
       private:
         - lifeos
+        - pim
+        - workboard
+      extra:
+        - ~/private:private
+        - ~/public:public
+        - ~/picture:picture
+        - ~/document:document
+        - ~/download:download
+        - ~/device:device
     env: {}
     secrets:
       MYPAI_GATEWAY_TOKEN: "kpxc://mypai/mypai@gateway-token-admin.localhost"
@@ -529,29 +583,29 @@ profiles:
 hooks:
   run_uninstall_before_install: true
   host_uninstall:
-    - 'rm -f "$HOME/.local/bin/"{claude,omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,codex,render-diff-html,board-stage,lifeos-signal-harvest,mypai-attention,mypai-desktop-bridge,mypai-dropdown,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-capture,mypai-feedback,mypai-hotkey-setup,signal-ctl,principal-inform,principal-approval,principal-ask,principal-chat,principal-mood,principal-mcp,peers-mcp,workflow-mcp,local-tools-mcp}'
-    - 'if command -v gnome-extensions >/dev/null 2>&1; then gnome-extensions disable mypai-dropdown@mypai >/dev/null 2>&1 || true; gnome-extensions disable mypai@mypai >/dev/null 2>&1 || true; fi; rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$HOME/.local/share/mypai/web-dist" "$HOME/.local/share/gnome-shell/extensions/mypai-dropdown@mypai" "$HOME/.local/share/gnome-shell/extensions/mypai@mypai"'
+    - 'rm -f "$HOME/.local/bin/"{claude,omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,codex,render-diff-html,board-stage,lifeos-signal-harvest,mypai-attention,mypai-desktop-bridge,mypai-console,mypai-dropdown,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-capture,mypai-feedback,mypai-hotkey-setup,signal-ctl,principal-inform,principal-approval,principal-ask,principal-chat,principal-mood,principal-mcp,peers-mcp,workflow-mcp,local-tools-mcp}'
+    - 'if command -v gnome-extensions >/dev/null 2>&1; then gnome-extensions disable mypai-dropdown@mypai >/dev/null 2>&1 || true; gnome-extensions disable mypai@mypai >/dev/null 2>&1 || true; fi; rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$HOME/.local/share/mypai/web-dist" "$HOME/.local/share/gnome-shell/extensions/mypai-dropdown@mypai" "$HOME/.local/share/gnome-shell/extensions/mypai@mypai" "$HOME/.local/share/applications/org.mypai.Dropdown.desktop"'
   host_install:
     - 'mkdir -p "$HOME/.local/bin"'
     - 'mkdir -p "$HOME/.codex" && [ -e "$HOME/.codex/auth.json" ] || { printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"; }'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]; then for w in omp agy; do cp -f "${SRC}/wrappers/$w" "$HOME/.local/bin/$w" && chmod +x "$HOME/.local/bin/$w"; done && ln -sfn /usr/bin/codex-shim "$HOME/.local/bin/codex"; else mkdir -p "$HOME/.local/share/mypai/src" && rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${SRC}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +; fi'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then if [ -d "${SRC}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${SRC}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi; fi'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ ! -d "${SRC}/web-dist" ] && [ -d "${SRC}/web" ]; then command -v bun >/dev/null 2>&1 || { echo "Error: bun is required to build web-dist from source" >&2; exit 1; }; stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${SRC}/web/$f" "$stage/$f"; done && cp -rf "${SRC}/web/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then cp -f "${SRC}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex" && for s in omp agy lifeos omp-call agy-call agy-hook llm-call local-media local-pim render-diff-html board-stage lifeos-signal-harvest mypai-desktop-bridge mypai-dropdown mypai-dbus-secrets-proxy mypai-ui-open mypai-capture mypai-feedback mypai-hotkey-setup signal-ctl principal-inform principal-approval principal-ask; do cp -f "${SRC}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done; fi'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if command -v gnome-extensions >/dev/null 2>&1; then gnome-extensions disable mypai-dropdown@mypai >/dev/null 2>&1 || true; fi; rm -rf "$HOME/.local/share/gnome-shell/extensions/mypai-dropdown@mypai"; ext_src=""; if [ -d "${SRC}/desktop/gnome-extension/mypai@mypai" ]; then ext_src="${SRC}/desktop/gnome-extension/mypai@mypai"; elif [ -d "${SRC}/gnome-extension/mypai@mypai" ]; then ext_src="${SRC}/gnome-extension/mypai@mypai"; fi; if [ -n "$ext_src" ]; then ext_dst="$HOME/.local/share/gnome-shell/extensions/mypai@mypai"; rm -rf "$ext_dst" && mkdir -p "$ext_dst" && cp -rf "$ext_src/." "$ext_dst/" && if [ -f "${SRC}/assets/icons/mypai-symbolic.svg" ]; then mkdir -p "$ext_dst/icons" && cp -f "${SRC}/assets/icons/mypai-symbolic.svg" "$ext_dst/icons/mypai-symbolic.svg"; fi && if [ -d "$ext_dst/schemas" ] && command -v glib-compile-schemas >/dev/null 2>&1; then glib-compile-schemas --strict "$ext_dst/schemas"; fi && if command -v gnome-extensions >/dev/null 2>&1; then gnome-extensions disable mypai@mypai >/dev/null 2>&1 || true; gnome-extensions enable mypai@mypai >/dev/null 2>&1 || true; fi; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]; then for w in omp agy; do cp -f "${SRC}/wrappers/$w" "$HOME/.local/bin/$w" && chmod +x "$HOME/.local/bin/$w"; done && ln -sfn /usr/bin/codex-shim "$HOME/.local/bin/codex"; else mkdir -p "$HOME/.local/share/mypai/src" && rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${SRC}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d \( -name __pycache__ -o -name tests \) -exec rm -rf {} +; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then if [ -d "${SRC}/src/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${SRC}/src/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ ! -d "${SRC}/web-dist" ] && [ -d "${SRC}/src/webui" ]; then command -v bun >/dev/null 2>&1 || { echo "Error: bun is required to build web-dist from source" >&2; exit 1; }; stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${SRC}/src/webui/$f" "$stage/$f"; done && cp -rf "${SRC}/src/webui/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then cp -f "${SRC}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex" && for s in omp agy lifeos omp-call agy-call agy-hook llm-call local-media local-pim render-diff-html board-stage lifeos-signal-harvest mypai-desktop-bridge mypai-console mypai-dbus-secrets-proxy mypai-ui-open mypai-capture mypai-feedback mypai-hotkey-setup signal-ctl principal-inform principal-approval principal-ask; do cp -f "${SRC}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if command -v gnome-extensions >/dev/null 2>&1; then gnome-extensions disable mypai-dropdown@mypai >/dev/null 2>&1 || true; fi; rm -rf "$HOME/.local/share/gnome-shell/extensions/mypai-dropdown@mypai"; ext_src=""; if [ -d "${SRC}/src/gnome-extension" ]; then ext_src="${SRC}/src/gnome-extension"; elif [ -d "${SRC}/gnome-extension/mypai@mypai" ]; then ext_src="${SRC}/gnome-extension/mypai@mypai"; fi; if [ -n "$ext_src" ]; then ext_dst="$HOME/.local/share/gnome-shell/extensions/mypai@mypai"; rm -rf "$ext_dst" && mkdir -p "$ext_dst" && cp -rf "$ext_src/." "$ext_dst/" && if [ -f "${SRC}/assets/icons/mypai-symbolic.svg" ]; then mkdir -p "$ext_dst/icons" && cp -f "${SRC}/assets/icons/mypai-symbolic.svg" "$ext_dst/icons/mypai-symbolic.svg"; fi && if [ -d "$ext_dst/schemas" ] && command -v glib-compile-schemas >/dev/null 2>&1; then glib-compile-schemas --strict "$ext_dst/schemas"; fi && if command -v gnome-extensions >/dev/null 2>&1; then gnome-extensions disable mypai@mypai >/dev/null 2>&1 || true; gnome-extensions enable mypai@mypai >/dev/null 2>&1 || true; fi; fi'
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ -f "${SRC}/assets/icons/mypai.svg" ]; then mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps" "$HOME/.local/share/icons/hicolor/scalable/status" && cp -f "${SRC}/assets/icons/mypai.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/mypai.svg" && if [ -f "${SRC}/assets/icons/mypai-symbolic.svg" ]; then cp -f "${SRC}/assets/icons/mypai-symbolic.svg" "$HOME/.local/share/icons/hicolor/scalable/status/mypai-symbolic.svg"; fi && if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true; fi; fi; if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true; fi'
   uninstall:
-    - 'rm -f "$HOME/.local/bin/"{claude,codex,omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,mypai-attention,mypai-mcp,mypai-gateway,mypai-agy-ops,mypai-principal-gateway,mypai-desktop-bridge,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-feedback,principal-inform,principal-approval,principal-ask,principal-chat,principal-mood,principal-mcp,peers-mcp,workflow-mcp,local-tools-mcp,workflow-approval,workflow-inform}'
+    - 'rm -f "$HOME/.local/bin/"{claude,codex,omp,agy,lifeos,omp-call,agy-call,agy-hook,agy-telemetry-hook,llm-call,llm-judge,local-media,local-pim,render-diff-html,board-stage,lifeos-signal-harvest,lifeos-state-prune,mypai-attention,mypai-mcp,mypai-gateway,mypai-agy-ops,mypai-principal-gateway,mypai-desktop-bridge,mypai-dropdown,mypai-dbus-secrets-proxy,mypai-ui-open,mypai-feedback,principal-inform,principal-approval,principal-ask,principal-chat,principal-mood,principal-mcp,peers-mcp,workflow-mcp,local-tools-mcp,workflow-approval,workflow-inform}'
     - 'rm -rf "$HOME/.local/share/mypai/src" "$HOME/.local/share/mypai/diff-renderer" "$HOME/.local/share/mypai/web-dist" "$OMP_PYTHON_VENV"'
   install:
     - 'mkdir -p "$HOME/.local/bin" "$HOME/.omp/agent" "$HOME/.gemini/config" "$HOME/.gemini/antigravity" "$HOME/.config/dagu/dags" "$HOME/.config/mypai"'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then mkdir -p "$HOME/.local/share/mypai/src" && rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${SRC}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d -name __pycache__ -exec rm -rf {} +; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then mkdir -p "$HOME/.local/share/mypai/src" && rm -rf "$HOME/.local/share/mypai/src/mypai" && cp -rf "${SRC}/src/mypai" "$HOME/.local/share/mypai/src/mypai" && find "$HOME/.local/share/mypai/src/mypai" -type d \( -name __pycache__ -o -name tests \) -exec rm -rf {} +; fi'
     - '[ ! -L "$HOME/.claude" ] && [ ! -e "$HOME/.claude" ] && ln -sfn .omp "$HOME/.claude" || true'
     - '[ -e "$HOME/.claude/.env" ] || printf "# no keys on disk: secrets via kpxc (mypai.yml general.secrets), inference/TTS local\n" > "$HOME/.claude/.env"'
-    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" ]; then [ -f "$HOME/.zshrc" ] && mv -f "$HOME/.zshrc" "$HOME/.zshrc.bak"; cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/.zshrc" "$HOME/.zshrc"; fi'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/shell/zshrc" ]; then [ -f "$HOME/.zshrc" ] && mv -f "$HOME/.zshrc" "$HOME/.zshrc.bak"; cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/shell/zshrc" "$HOME/.zshrc"; fi'
     - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/.omp/agent/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
     - 'for d in agents commands prompts rules; do src="${LAUNCHER_INSTALL_SOURCE:-.}/omp/agent/$d"; dst="$HOME/.omp/agent/$d"; if [ -d "$src" ]; then mkdir -p "$dst"; cp -rf "$src/." "$dst/"; rm -f "$dst/.gitkeep"; fi; done'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; ext_src=""; if [ -d "${SRC}/omp-extensions" ]; then ext_src="${SRC}/omp-extensions"; elif [ -d "${SRC}/src/omp-extensions" ]; then ext_src="${SRC}/src/omp-extensions"; fi; if [ -n "$ext_src" ]; then rm -rf "$HOME/.omp/agent/extensions" && mkdir -p "$HOME/.omp/agent/extensions" && cp -rf "$ext_src/." "$HOME/.omp/agent/extensions/"; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; ext_src=""; if [ -d "${SRC}/omp-extensions" ]; then ext_src="${SRC}/omp-extensions"; elif [ -d "${SRC}/src/omp-extensions" ]; then ext_src="${SRC}/src/omp-extensions"; fi; if [ -n "$ext_src" ]; then rm -rf "$HOME/.omp/agent/extensions" && mkdir -p "$HOME/.omp/agent/extensions" && cp -rf "$ext_src/." "$HOME/.omp/agent/extensions/" && find "$HOME/.omp/agent/extensions" -type d -name tests -exec rm -rf {} +; fi'
     - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/gemini/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; dst="$HOME/.gemini/$(basename "$f")"; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
     - 'for f in "${LAUNCHER_INSTALL_SOURCE:-.}/gemini/config/"*; do [ -f "$f" ] && [ ! -L "$f" ] || continue; base="$(basename "$f")"; dst="$HOME/.gemini/config/$base"; if [ "$base" = "config.json" ] && [ -f "$dst" ]; then continue; fi; [ -f "$dst" ] && mv -f "$dst" "$dst.bak"; cp -f "$f" "$dst"; done'
     - 'for d in skills plugins; do src="${LAUNCHER_INSTALL_SOURCE:-.}/$d"; if [ -d "$src" ]; then for base in "$HOME/.omp/agent" "$HOME/.gemini/config"; do mkdir -p "$base/$d"; cp -rf "$src/." "$base/$d/"; done; fi; done'
@@ -565,13 +619,13 @@ hooks:
     - 'uv pip install --python "$OMP_PYTHON_VENV/bin/python" "openadapt[browser,capture]" "arbor-agent[mcp]"'
     - 'mkdir -p "$HOME/.codex" && printf "%s\n" "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"local-router\"}}" > "$HOME/.codex/auth.json" && chmod 0600 "$HOME/.codex/auth.json"'
     - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]; then for w in omp agy; do cp -f "${SRC}/wrappers/$w" "$HOME/.local/bin/$w" && chmod +x "$HOME/.local/bin/$w"; done && ln -sfn /usr/bin/codex-shim "$HOME/.local/bin/codex"; else cp -f "${SRC}/bin/codex-shim" "$HOME/.local/bin/codex" && chmod +x "$HOME/.local/bin/codex" && for s in omp agy lifeos omp-call agy-call agy-hook llm-call local-media local-pim render-diff-html board-stage lifeos-signal-harvest lifeos-state-prune mypai-mcp mypai-gateway mypai-agy-ops mypai-desktop-bridge mypai-dbus-secrets-proxy mypai-ui-open mypai-feedback principal-inform principal-approval principal-ask; do cp -f "${SRC}/bin/$s" "$HOME/.local/bin/$s" && chmod +x "$HOME/.local/bin/$s"; done; fi'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then if [ -d "${SRC}/tools/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${SRC}/tools/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi; fi'
-    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ ! -d "${SRC}/web-dist" ] && [ -d "${SRC}/web" ]; then command -v bun >/dev/null 2>&1 || { echo "Error: bun is required to build web-dist from source" >&2; exit 1; }; stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${SRC}/web/$f" "$stage/$f"; done && cp -rf "${SRC}/web/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if ! ([ -d "${SRC}/web-dist" ] && [ -d "${SRC}/wrappers" ]); then if [ -d "${SRC}/src/diff-renderer" ]; then rm -rf "$HOME/.local/share/mypai/diff-renderer" && mkdir -p "$HOME/.local/share/mypai/diff-renderer" && for f in package.json bun.lock render.ts; do cp -f "${SRC}/src/diff-renderer/$f" "$HOME/.local/share/mypai/diff-renderer/$f"; done && if command -v bun >/dev/null 2>&1; then (cd "$HOME/.local/share/mypai/diff-renderer" && bun install --frozen-lockfile); fi; fi; fi'
+    - 'SRC="${LAUNCHER_INSTALL_SOURCE:-.}"; if [ ! -d "${SRC}/web-dist" ] && [ -d "${SRC}/src/webui" ]; then command -v bun >/dev/null 2>&1 || { echo "Error: bun is required to build web-dist from source" >&2; exit 1; }; stage="$HOME/.local/share/mypai/.web-build" && rm -rf "$stage" "$HOME/.local/share/mypai/web-dist" && mkdir -p "$stage" && for f in package.json bun.lock index.html svelte.config.js tsconfig.json vite.config.ts; do cp -f "${SRC}/src/webui/$f" "$stage/$f"; done && cp -rf "${SRC}/src/webui/src" "$stage/src" && (cd "$stage" && bun install --frozen-lockfile && bun run build) && cp -rf "$stage/dist" "$HOME/.local/share/mypai/web-dist" && rm -rf "$stage"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/gateway.yml" "$HOME/.config/mypai/gateway.yml"; fi'
     - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/pricing.yml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/pricing.yml" "$HOME/.config/mypai/pricing.yml"; fi'
-    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
-    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
-    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags" ]; then rm -rf "$HOME/.config/dagu/dags" && mkdir -p "$HOME/.config/dagu/dags" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/workflows/dagu/dags/." "$HOME/.config/dagu/dags/"; fi'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/workflows/config.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/workflows/config.yaml" "$HOME/.config/dagu/config.yaml"; fi'
+    - 'if [ -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/workflows/base.yaml" ]; then cp -f "${LAUNCHER_INSTALL_SOURCE:-.}/config/workflows/base.yaml" "$HOME/.config/dagu/base.yaml"; fi'
+    - 'if [ -d "${LAUNCHER_INSTALL_SOURCE:-.}/config/workflows/dags" ]; then rm -rf "$HOME/.config/dagu/dags" && mkdir -p "$HOME/.config/dagu/dags" && cp -rf "${LAUNCHER_INSTALL_SOURCE:-.}/config/workflows/dags/." "$HOME/.config/dagu/dags/"; fi'
     - 'if [ -f "$HOME/.claude/package.json" ]; then cd "$HOME/.claude" && bun install; fi'
 
 wrapper:
@@ -605,13 +659,13 @@ desktop:
     categories: "Utility;System;"
     terminal: false
     startup_notify: false
-  - id: org.mypai.Dropdown
+  - id: org.mypai.Console
     name: "MyPAI Console"
-    comment: "Toggle the MyPAI GNOME Quake Console"
-    exec: "${LAUNCHER_BIN_DIR}/mypai-dropdown --toggle"
-    try_exec: "${LAUNCHER_BIN_DIR}/mypai-dropdown"
+    comment: "Toggle the MyPAI GNOME Console"
+    exec: "${LAUNCHER_BIN_DIR}/mypai-console --toggle"
+    try_exec: "${LAUNCHER_BIN_DIR}/mypai-console"
     icon: mypai
-    startup_wm_class: "org.mypai.Dropdown"
+    startup_wm_class: "org.mypai.Console"
     categories: "Utility;System;"
     terminal: false
     startup_notify: false

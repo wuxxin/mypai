@@ -46,7 +46,7 @@ from mypai.inference import router as router_mod
 from mypai.inference import strata_launcher
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DAGU_ROOT = REPO_ROOT / "workflows" / "dagu"
+DAGU_ROOT = REPO_ROOT / "config" / "workflows"
 
 
 class _DummyChannel:

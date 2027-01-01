@@ -413,7 +413,7 @@ def test_local_media_briefing_solo_and_dialogue_and_dag_wiring(
     assert tts_requests[-1]["response_format"] == "opus"
 
     # 3. Verify Dagu multimodal-ingest.yaml wires MODE=briefing / SPEAK=true to local-media briefing (zero podcastfy)
-    dag_text = (REPO_ROOT / "workflows" / "dagu" / "dags" / "multimodal-ingest.yaml").read_text(
+    dag_text = (REPO_ROOT / "config" / "workflows" / "dags" / "multimodal-ingest.yaml").read_text(
         encoding="utf-8"
     )
     assert "local-media briefing" in dag_text

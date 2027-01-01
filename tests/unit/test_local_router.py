@@ -67,7 +67,7 @@ def test_canonical_router_yml_loads_all_backends(monkeypatch: pytest.MonkeyPatch
         "chat": True,
         "tiny": True,
         "embedding": True,
-        "fim": True,
+        "fim": False,
         "rerank": False,
         "stt": True,
         "tts": True,

@@ -31,7 +31,7 @@ log = logging.getLogger(__name__)
 InformTarget = Literal["desktop", "messenger", "cc_both", "attention_queue"]
 InteractiveTarget = Literal["desktop", "messenger", "cc_both", "attention_queue"]
 InteractionChannel = Literal["desktop", "messenger"]
-SurfaceChannel = Literal["webui", "gnome-webview", "signal"]
+SurfaceChannel = Literal["webui", "console", "signal"]
 MusicStatus = Literal["playing", "paused", "stopped"]
 MicRecordingMode = Literal["idle", "dictation", "voice_note", "live_voice", "passive_coach"]
 
@@ -152,10 +152,10 @@ def _parse_minutes(hhmm: str) -> int:
 
 
 def normalize_surface_channel(surface: str | None) -> SurfaceChannel:
-    """Canonicalize surface names to ``webui | gnome-webview | signal``."""
+    """Canonicalize surface names to ``webui | console | signal``."""
     clean = (surface or "").strip().lower()
-    if clean in ("gnome-webview", "dropdown", "quake"):
-        return "gnome-webview"
+    if clean in ("console", "dropdown", "console"):
+        return "console"
     if clean in ("signal", "messenger"):
         return "signal"
     # Legacy 'ui', 'terminal', 'desktop', and default map to 'webui'
@@ -515,7 +515,7 @@ class PrincipalPresenceState:
         *,
         now: datetime | None = None,
     ) -> SurfaceChannel:
-        """Record a real principal interaction (webui | gnome-webview | signal, mapping legacy names)."""
+        """Record a real principal interaction (webui | console | signal, mapping legacy names)."""
         cur = self._now(now)
         norm_surface = normalize_surface_channel(surface)
         norm_channel = _surface_to_interaction_channel(norm_surface)

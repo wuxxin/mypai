@@ -111,7 +111,7 @@ def resolve_starter_surface(
         if (
             inactivity_s is not None
             and inactivity_s <= float(inactivity_threshold_seconds)
-            and last_surface in ("webui", "gnome-webview", "signal")
+            and last_surface in ("webui", "console", "signal")
         ):
             surface = last_surface
             reason = "active_surface"
@@ -1338,9 +1338,9 @@ class PrincipalChatController(BaseRpcSession):
         """Multi-surface HTTP entrypoint (``POST /v1/chat/turns`` and ``POST /ui/chat/turns``).
 
         Cross-surface reply routing:
-        - Always live-syncs to WebUI (``/ui``) and Quake dropdown via ``event_bus`` ``"chat"``.
+        - Always live-syncs to WebUI (``/ui``) and Console via ``event_bus`` ``"chat"``.
         - Sends reply over Signal ONLY when ``source_channel == "signal"``.
-          ``webui`` and ``gnome-webview`` turns NEVER buzz Signal.
+          ``webui`` and ``console`` turns NEVER buzz Signal.
         """
         norm_src = normalize_source_channel(source_channel)
         staged, att_records = await self._resolve_surface_attachments(

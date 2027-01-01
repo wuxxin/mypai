@@ -5,13 +5,13 @@ Idempotently registers MyPAI GNOME custom shortcuts inside
 using ``gsettings`` as a scripted fallback when native ``mypai@mypai`` / XDG
 ``GlobalShortcuts`` bindings are unavailable, without clobbering existing user shortcuts:
 
-- ``Super+Shift+<`` (``<Super>greater``) -> ``~/.local/bin/mypai-dropdown --toggle``
-- ``Super+Shift+A`` (``<Super><Shift>a``) -> ``~/.local/bin/mypai-dropdown --show inbox``
-- ``Super+Shift+Y`` (``<Super><Shift>y``) -> ``~/.local/bin/mypai-dropdown --toggle-mode``
+- ``Super+Shift+<`` (``<Super>greater``) -> ``~/.local/bin/mypai-console --toggle``
+- ``Super+Shift+A`` (``<Super><Shift>a``) -> ``~/.local/bin/mypai-console --show inbox``
+- ``Super+Shift+Y`` (``<Super><Shift>y``) -> ``~/.local/bin/mypai-console --toggle-mode``
 - ``Super+Shift+S`` (``<Super><Shift>s``) -> ``~/.local/bin/mypai-capture``
 - ``Ctrl+Alt+Space`` (``<Control><Alt>space``) -> ``busctl --user call org.mypai.DesktopBridge /org/mypai/DesktopBridge org.mypai.DesktopBridge ToggleDictation``
 - ``Super+Shift+E`` (``<Super><Shift>e``) -> ``busctl --user call org.mypai.DesktopBridge /org/mypai/DesktopBridge org.mypai.DesktopBridge ToggleVoiceNote``
-- ``Super+Shift+C`` (``<Super><Shift>c``) -> ``~/.local/bin/mypai-dropdown --voice-live``
+- ``Super+Shift+C`` (``<Super><Shift>c``) -> ``~/.local/bin/mypai-console --voice-live``
 
 ``Q`` is never bound (zero close risk); legacy desktop browser-launch globals
 (``Super+Shift+{W,D,X}``) are retired.
@@ -39,7 +39,7 @@ CUSTOM_KEYBINDINGS_KEY = "custom-keybindings"
 DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH = (
     "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/mypai-console-toggle/"
 )
-DEFAULT_CONSOLE_TOGGLE_NAME = "MyPAI Toggle Quake Console"
+DEFAULT_CONSOLE_TOGGLE_NAME = "MyPAI Toggle Console"
 DEFAULT_CONSOLE_TOGGLE_BINDING = "<Super>greater"
 
 DEFAULT_ENTRY_PATH = DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH
@@ -191,8 +191,8 @@ class HotkeyStatus:
 
 
 def default_dropdown_command(action_args: str = "--toggle") -> str:
-    """Return the canonical host command for ``mypai-dropdown``."""
-    base = str(Path.home() / ".local" / "bin" / "mypai-dropdown")
+    """Return the canonical host command for ``mypai-console``."""
+    base = str(Path.home() / ".local" / "bin" / "mypai-console")
     clean = action_args.strip()
     return f"{base} {clean}" if clean else base
 
@@ -910,25 +910,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--binding",
         default=default_console_binding,
         help=(
-            "GTK accelerator for Toggle Quake Console "
+            "GTK accelerator for Toggle Console "
             f"(default: ${ENV_CONSOLE_TOGGLE_HOTKEY} or {DEFAULT_CONSOLE_TOGGLE_BINDING})"
         ),
     )
     parser.add_argument(
         "--command",
         default="",
-        help="Command for Toggle Quake Console (default: ~/.local/bin/mypai-dropdown --toggle)",
+        help="Command for Toggle Console (default: ~/.local/bin/mypai-console --toggle)",
     )
     parser.add_argument(
         "--name",
         default=DEFAULT_CONSOLE_TOGGLE_NAME,
-        help=f"GNOME display name for Toggle Quake Console (default: {DEFAULT_CONSOLE_TOGGLE_NAME!r})",
+        help=f"GNOME display name for Toggle Console (default: {DEFAULT_CONSOLE_TOGGLE_NAME!r})",
     )
     parser.add_argument(
         "--path",
         default=DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH,
         help=(
-            "GNOME custom-keybinding dconf subpath for Toggle Quake Console "
+            "GNOME custom-keybinding dconf subpath for Toggle Console "
             f"(default: {DEFAULT_CONSOLE_TOGGLE_ENTRY_PATH})"
         ),
     )

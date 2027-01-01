@@ -56,8 +56,8 @@ from mypai.gateway.decisions import (
 )
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.routes import build_ui_routes
 from mypai.gateway.routes.board import build_board_routes
-from mypai.gateway.routes.ui import build_ui_routes
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.ui_auth import UiAuthManager
 from mypai.ids import short_handle
@@ -805,7 +805,7 @@ async def test_decision_engine_applicability_policy_judge_and_strata_llguidance(
 
 
 def test_board_dedup_triage_dag_runs_verify_all_first() -> None:
-    dag_path = REPO_ROOT / "workflows" / "dagu" / "dags" / "board-dedup-triage.yaml"
+    dag_path = REPO_ROOT / "config" / "workflows" / "dags" / "board-dedup-triage.yaml"
     doc = yaml.safe_load(dag_path.read_text(encoding="utf-8"))
     steps = doc["steps"]
     assert len(steps) >= 3

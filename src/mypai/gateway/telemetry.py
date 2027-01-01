@@ -43,12 +43,13 @@ log = logging.getLogger(__name__)
 
 TurnTelemetryLane = Literal["local", "cloud"]
 TurnTelemetryStatus = Literal["running", "done", "error", "cancelled"]
-RootSessionClass = Literal["interactive-terminal", "workflow", "chat", "realtime-audio"]
+RootSessionClass = Literal["interactive-terminal", "workflow", "chat", "realtime-audio", "gateway"]
 ROOT_SESSION_CLASSES: tuple[RootSessionClass, ...] = (
     "interactive-terminal",
     "workflow",
     "chat",
     "realtime-audio",
+    "gateway",
 )
 TelemetryCallerType = Literal[
     "workflow", "interactive-terminal", "headless-harness", "interactive-gui", "session", "hook"
@@ -1187,10 +1188,10 @@ def _normalize_rollup_lane(raw: Any) -> Literal["local", "cloud", "unknown"]:
     return "unknown"
 
 
-def _normalize_rollup_chat_surface(raw: Any) -> Literal["webui", "gnome-webview", "signal"]:
+def _normalize_rollup_chat_surface(raw: Any) -> Literal["webui", "console", "signal"]:
     cleaned = (_clean_optional_str(raw) or "").lower()
-    if cleaned in ("gnome-webview", "gnome_webview", "dropdown"):
-        return "gnome-webview"
+    if cleaned in ("console", "console", "dropdown"):
+        return "console"
     if cleaned in ("signal", "messenger"):
         return "signal"
     return "webui"
@@ -1379,7 +1380,7 @@ def build_weekly_activity_rollup_rows(
                 "board_cards_created": 0,
                 "board_cards_shipped": 0,
                 "chat_turns_webui": 0,
-                "chat_turns_gnome_webview": 0,
+                "chat_turns_console": 0,
                 "chat_turns_signal": 0,
                 "signal_messages_in": 0,
                 "signal_messages_out": 0,
@@ -1423,8 +1424,8 @@ def build_weekly_activity_rollup_rows(
         if b_turn is None:
             continue
         surface = _normalize_rollup_chat_surface(item.get("source_channel") or item.get("channel"))
-        if surface == "gnome-webview":
-            b_turn["chat_turns_gnome_webview"] += 1
+        if surface == "console":
+            b_turn["chat_turns_console"] += 1
         elif surface == "signal":
             b_turn["chat_turns_signal"] += 1
         else:
@@ -1524,7 +1525,7 @@ def _empty_weekly_activity() -> dict[str, int]:
         "board_cards_created": 0,
         "board_cards_shipped": 0,
         "chat_turns_webui": 0,
-        "chat_turns_gnome_webview": 0,
+        "chat_turns_console": 0,
         "chat_turns_signal": 0,
         "signal_messages_in": 0,
         "signal_messages_out": 0,

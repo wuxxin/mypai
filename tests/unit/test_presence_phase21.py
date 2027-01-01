@@ -23,8 +23,8 @@ def test_surface_channel_canonicalization_and_record_interaction() -> None:
     assert normalize_surface_channel("ui") == "webui"
     assert normalize_surface_channel("terminal") == "webui"
     assert normalize_surface_channel("desktop") == "webui"
-    assert normalize_surface_channel("gnome-webview") == "gnome-webview"
-    assert normalize_surface_channel("dropdown") == "gnome-webview"
+    assert normalize_surface_channel("console") == "console"
+    assert normalize_surface_channel("dropdown") == "console"
     assert normalize_surface_channel("signal") == "signal"
     assert normalize_surface_channel("messenger") == "signal"
 
@@ -43,8 +43,8 @@ def test_surface_channel_canonicalization_and_record_interaction() -> None:
     assert pres.snapshot(t0)["last_interaction_at"] == "2026-12-28T10:00:00Z"
     assert pres.snapshot(t0)["last_interaction_surface"] == "webui"
 
-    assert pres.record_interaction("gnome-webview", now=t1) == "gnome-webview"
-    assert pres.last_interaction_surface == "gnome-webview"
+    assert pres.record_interaction("console", now=t1) == "console"
+    assert pres.last_interaction_surface == "console"
     assert pres.last_interaction_channel == "desktop"
 
     assert pres.record_interaction("messenger", now=t2) == "signal"
@@ -67,14 +67,14 @@ async def test_last_interaction_surface_persists_and_migrates_legacy_state() -> 
 
     t0 = datetime(2026, 12, 28, 11, 30, tzinfo=timezone.utc)
     pres = PrincipalPresenceState(PresenceConfig(), db=_MemDb(), now=t0)
-    pres.record_interaction("gnome-webview", now=t0)
+    pres.record_interaction("console", now=t0)
     await asyncio.sleep(0.02)
-    assert saved["last_interaction_channel"]["surface"] == "gnome-webview"
+    assert saved["last_interaction_channel"]["surface"] == "console"
     assert saved["last_interaction_channel"]["channel"] == "desktop"
 
     reloaded = PrincipalPresenceState(PresenceConfig(), db=_MemDb(), now=t0)
     await reloaded.load_persisted_state()
-    assert reloaded.last_interaction_surface == "gnome-webview"
+    assert reloaded.last_interaction_surface == "console"
     assert reloaded.last_interaction_channel == "desktop"
     assert reloaded.snapshot(t0)["last_interaction_at"] == "2026-12-28T11:30:00Z"
 

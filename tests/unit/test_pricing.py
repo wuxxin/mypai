@@ -15,7 +15,7 @@ from mypai.inference import router as local_router
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 CANONICAL_PRICING_YML = REPO_ROOT / "config" / "pricing.yml"
-PRICING_CHECK_DAG = REPO_ROOT / "workflows" / "dagu" / "dags" / "pricing-check.yaml"
+PRICING_CHECK_DAG = REPO_ROOT / "config" / "workflows" / "dags" / "pricing-check.yaml"
 
 EXPECTED_LOCAL_ROUTER_RATES: dict[str, dict[str, str]] = {
     "chat": {

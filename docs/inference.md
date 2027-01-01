@@ -83,7 +83,7 @@ Configured via `config/inference/strata.json` and 48-row `gfx1100` `hipBLASLt 10
 
 - **`local-tiny` (`:20081`, `Nanbeige4.3-3B-Q4_K_M`):** `--ctx-size 16384 --parallel 2 --cache-type-k q4_0 --cache-type-v q4_0 --jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0`. Powers `omp` utility roles, Gateway idle summaries (`chat.summary_model: tiny`), `intake-local` privacy classification, dictation cleanup, and **lightweight LifeOS hooks** (`PromptProcessing.hook.ts`, lightweight `MicroIntegrity.hook.ts`) — dropping hook stalls from `~18.6 s` dGPU contention to `<2 s` on `Vulkan0`. *Security note: `DecisionEngine` judges stay pinned to `chat` (`medium` reasoning).*
 - **`local-embedding` (`:20082`, `Qwen3-Embedding-0.6B-Q8_0`):** L2-normalized **1024-dim** vectors (`--pooling last --embd-normalize 2`, `iyanello` GGUF with `add_eos_token`). Feeds Postgres `pgvector` RRF recall, Mnemopi, and unified `mypai` MCP `embed_text`.
-- **`local-fim` (`:20083`, `Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV):** **Invariant:** Keep `--cache-type-k f16 --cache-type-v f16` (`q4_0` breaks attention on 2-KV-head GQA). Merge `config/zed/settings.fim.json` into Zed with `"mode": "subtle"`, full `api_url: "http://127.0.0.1:21080/v1/completions"`, `"prompt_format": "qwen"`, and dummy `ZED_OPEN_AI_COMPATIBLE_EDIT_PREDICTION_API_KEY="local-router"`.
+- **`local-fim` (`:20083`, `Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV):** **Invariant:** Keep `--cache-type-k f16 --cache-type-v f16` (`q4_0` breaks attention on 2-KV-head GQA). Merge `config/zed/settings.example.json` into Zed with `"mode": "subtle"`, full `api_url: "http://127.0.0.1:21080/v1/completions"`, `"prompt_format": "qwen"`, and dummy `ZED_OPEN_AI_COMPATIBLE_EDIT_PREDICTION_API_KEY="local-router"`.
 
 ---
 
@@ -96,7 +96,7 @@ Configured via `config/inference/strata.json` and 48-row `gfx1100` `hipBLASLt 10
 
 ```mermaid
 sequenceDiagram
-    participant User as WebUI / Quake Audio Dock
+    participant User as WebUI / Console Audio Dock
     participant Gateway as Gateway WS /ui/voice/realtime
     participant Router as Router WS /v1/realtime
     participant STT as sherpa-stt (:20090)

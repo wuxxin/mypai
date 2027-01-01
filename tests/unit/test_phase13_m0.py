@@ -147,7 +147,7 @@ def test_local_tts_passive_cpu_guardrails_and_fim_routing() -> None:
     assert tts_env["OMP_NUM_THREADS"] == "8"
 
     fim_svc = manifest["services"]["local-fim"]
-    assert fim_svc["enabled"] is True
+    assert fim_svc["enabled"] is False
     assert "20083" in fim_svc["args"]
     assert fim_svc["capabilities"]["hardware"] is True
     assert fim_svc["capabilities"]["ipc_share"] is False

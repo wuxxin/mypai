@@ -30,7 +30,7 @@ from mypai.gateway.presence import (
     STATE_KEY_ROUTING_MODE,
     PrincipalPresenceState,
 )
-from mypai.gateway.routes import ui as ui_routes_mod
+from mypai.gateway.routes import ui_sessions as ui_routes_mod
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.rpc_session_base import SessionLiveTraceBuffer, redact_trace_preview
 from mypai.gateway.sessions import NamedSessionManager

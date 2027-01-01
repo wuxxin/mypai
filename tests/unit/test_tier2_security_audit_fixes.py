@@ -21,7 +21,7 @@ from starlette.testclient import TestClient
 from mypai import privileged_profiles
 from mypai.desktop import system_ops
 from mypai.desktop.bridge import DesktopBridgeService
-from mypai.desktop.dropdown import resolve_open_full_url
+from mypai.desktop.console import resolve_open_full_url
 from mypai.gateway.api import create_http_app
 from mypai.gateway.config import (
     BioFeedbackConfig,
@@ -1027,9 +1027,9 @@ def test_p2_1_and_p2_2_ssot_restart_target_dropdown_route_and_ids_shim_deleted()
     assert dispatch_compute_privileged_digest is privileged_profiles.compute_privileged_digest
     assert system_ops.compute_privileged_digest is privileged_profiles.compute_privileged_digest
 
-    # mypai-dropdown.service in SystemRestartTarget
+    # mypai-console.service in SystemRestartTarget
     restart_targets = set(typing.get_args(SystemRestartTarget))
-    assert "mypai-dropdown.service" in restart_targets
+    assert "mypai-console.service" in restart_targets
 
     # Dropdown open_full route validated via sanitize_next_path
     gw = "http://127.0.0.1:22085"

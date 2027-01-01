@@ -49,36 +49,36 @@ test: ## Run Python unit test suite in parallel (pytest-xdist)
 
 test-pg: ## Run isolated Postgres live_db tests against mypai_gateway_test
 	@echo "==> Running isolated Postgres live_db tests..."
-	@if [ -x tools/test-pg.sh ]; then \
-		$(PYTEST_ENV) tools/test-pg.sh $(PYTEST) $(PYTEST_ASYNC_PLUGINS); \
+	@if [ -x tests/test-pg.sh ]; then \
+		$(PYTEST_ENV) tests/test-pg.sh $(PYTEST) $(PYTEST_ASYNC_PLUGINS); \
 	else \
-		echo "tools/test-pg.sh not installed yet"; \
+		echo "tests/test-pg.sh not installed yet"; \
 		exit 1; \
 	fi
 
 bridge-test: ## Run TypeScript extension & overlay-tool tests (bun test, hermetic fixtures only)
 	@echo "==> Running TypeScript test suite (bun test)..."
-	@bun test src/omp-extensions/tests/ src/omp-lifeos-overlay/tests/overlay-tools.test.ts src/omp-lifeos-overlay/tests/transcribe.test.ts src/omp-lifeos-overlay/tests/State.signed.test.ts src/omp-lifeos-overlay/tests/secret-canary.test.ts src/omp-lifeos-overlay/tests/eval-runner.test.ts src/omp-lifeos-overlay/tests/project-persona.test.ts src/omp-lifeos-overlay/tests/pulse-auth.test.ts src/omp-lifeos-overlay/tests/mypai-vigil-workflows.test.ts src/omp-lifeos-overlay/tests/doctor-voice.test.ts src/omp-lifeos-overlay/tests/transcript-source-inference.test.ts
+	@bun test tests/ts/omp-extensions/ tests/ts/omp-lifeos-overlay/overlay-tools.test.ts tests/ts/omp-lifeos-overlay/transcribe.test.ts tests/ts/omp-lifeos-overlay/State.signed.test.ts tests/ts/omp-lifeos-overlay/secret-canary.test.ts tests/ts/omp-lifeos-overlay/eval-runner.test.ts tests/ts/omp-lifeos-overlay/project-persona.test.ts tests/ts/omp-lifeos-overlay/pulse-auth.test.ts tests/ts/omp-lifeos-overlay/mypai-vigil-workflows.test.ts tests/ts/omp-lifeos-overlay/doctor-voice.test.ts tests/ts/omp-lifeos-overlay/transcript-source-inference.test.ts
 
 ts-typecheck: ## Run TypeScript compiler type checks (tsc --noEmit)
 	@echo "==> Running TypeScript type checks..."
 	@$(TSC) --noEmit
 
-web-build: ## Install frozen deps (when missing/stale) and build Svelte 5 + Tailwind v4 SPA into web/dist
-	@echo "==> Building Svelte 5 SPA (web/)..."
-	@cd web && { [ -d node_modules ] && [ ! bun.lock -nt node_modules ] || bun install --frozen-lockfile; } && bun run build
+web-build: ## Install frozen deps (when missing/stale) and build Svelte 5 + Tailwind v4 SPA into src/webui/dist
+	@echo "==> Building Svelte 5 SPA (src/webui/)..."
+	@cd src/webui && { [ -d node_modules ] && [ ! bun.lock -nt node_modules ] || bun install --frozen-lockfile; } && bun run build
 
-web-check: ## Run svelte-check + production Vite build check for web/
-	@echo "==> Type-checking & building Svelte 5 SPA (web/)..."
-	@cd web && { [ -d node_modules ] && [ ! bun.lock -nt node_modules ] || bun install --frozen-lockfile; } && bun run check && bun run build
+web-check: ## Run svelte-check + production Vite build check for src/webui/
+	@echo "==> Type-checking & building Svelte 5 SPA (src/webui/)..."
+	@cd src/webui && { [ -d node_modules ] && [ ! bun.lock -nt node_modules ] || bun install --frozen-lockfile; } && bun run check && bun run build
 
 web-test: ## Run Svelte 5 SPA unit tests (bun test)
 	@echo "==> Running Svelte 5 SPA unit tests..."
-	@cd web && bun run test
+	@cd src/webui && bun run test
 
 overlay-test: ## Run the LifeOS overlay suites (State signed roster; runs against the live tree)
 	@echo "==> Running overlay tests..."
-	@bun test src/omp-lifeos-overlay/tests/
+	@bun test tests/ts/omp-lifeos-overlay/
 
 bridge-smoke: ## Probe the live LifeOS hooks bridge end-to-end via its audit log (needs omp + registry)
 	@echo "==> Running OmpHooksBridge headless probe..."
@@ -115,7 +115,7 @@ typecheck: ## Run ty type checker across codebase
 docs: ## Verify Mermaid <=9-block & link gate, then build docs strictly for local file:// browsing
 	@if [ ! -x "$(VENV_BIN)/mkdocs" ] || [ ! -x "$(VENV_BIN)/pytest" ]; then $(MAKE) buildenv; fi
 	@echo "==> Running Mermaid <=9-block & internal link gate..."
-	@$(PYTEST_ENV) $(VENV_BIN)/pytest $(PYTEST_ASYNC_PLUGINS) tests/test_docs_mermaid.py -q
+	@$(PYTEST_ENV) $(VENV_BIN)/pytest $(PYTEST_ASYNC_PLUGINS) tests/contracts/test_docs_mermaid.py -q
 	@echo "==> Building MkDocs site strictly for local usage..."
 	@mkdir -p build/docs
 	@NO_MKDOCS_2_WARNING=1 $(VENV_BIN)/mkdocs build --strict --no-directory-urls -d build/docs -f mkdocs.yml
@@ -124,7 +124,7 @@ docs: ## Verify Mermaid <=9-block & link gate, then build docs strictly for loca
 docs-online-build: ## Verify Mermaid <=9-block & link gate, then build docs strictly for HTTP serving
 	@if [ ! -x "$(VENV_BIN)/mkdocs" ] || [ ! -x "$(VENV_BIN)/pytest" ]; then $(MAKE) buildenv; fi
 	@echo "==> Running Mermaid <=9-block & internal link gate..."
-	@$(PYTEST_ENV) $(VENV_BIN)/pytest $(PYTEST_ASYNC_PLUGINS) tests/test_docs_mermaid.py -q
+	@$(PYTEST_ENV) $(VENV_BIN)/pytest $(PYTEST_ASYNC_PLUGINS) tests/contracts/test_docs_mermaid.py -q
 	@echo "==> Building MkDocs site strictly for HTTP serving..."
 	@mkdir -p build/docs-online
 	@NO_MKDOCS_2_WARNING=1 $(VENV_BIN)/mkdocs build --strict -d build/docs-online -f mkdocs.yml

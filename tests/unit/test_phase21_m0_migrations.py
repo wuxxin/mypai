@@ -67,11 +67,11 @@ def test_iso_week_berlin_boundaries_and_retention_cutoff() -> None:
 
 
 def test_chat_surface_channel_normalization_and_schema_validation() -> None:
-    """Verify legacy ui/terminal/messenger normalize cleanly into webui/gnome-webview/signal."""
+    """Verify legacy ui/terminal/messenger normalize cleanly into webui/console/signal."""
     assert normalize_source_channel("webui") == "webui"
     assert normalize_source_channel("ui") == "webui"
     assert normalize_source_channel("terminal") == "webui"
-    assert normalize_source_channel("gnome-webview") == "gnome-webview"
+    assert normalize_source_channel("console") == "console"
     assert normalize_source_channel("signal") == "signal"
     assert normalize_source_channel("messenger") == "signal"
     assert normalize_source_channel(None) == "signal"
@@ -79,10 +79,7 @@ def test_chat_surface_channel_normalization_and_schema_validation() -> None:
     assert ChatTurnCreateRequest(text="hi", source_channel="ui").source_channel == "webui"  # type: ignore[arg-type]
     assert ChatTurnCreateRequest(text="hi", source_channel="terminal").source_channel == "webui"  # type: ignore[arg-type]
     assert ChatTurnCreateRequest(text="hi", source_channel="messenger").source_channel == "signal"  # type: ignore[arg-type]
-    assert (
-        ChatTurnCreateRequest(text="hi", source_channel="gnome-webview").source_channel
-        == "gnome-webview"
-    )
+    assert ChatTurnCreateRequest(text="hi", source_channel="console").source_channel == "console"
 
 
 def test_role_token_schema_enforces_six_identities_and_verified_bridge_only() -> None:
@@ -165,7 +162,7 @@ def test_weekly_rollup_pydantic_models() -> None:
         approvals_created=5,
         approvals_resolved=4,
         chat_turns_webui=10,
-        chat_turns_gnome_webview=3,
+        chat_turns_console=3,
         chat_turns_signal=7,
     )
     assert a_row.board_cards_shipped == 0
@@ -403,10 +400,10 @@ async def live_db() -> Any:
 @pytest.mark.asyncio
 async def test_live_pg_migration_017_chat_tokens_and_rollups(live_db: GatewayDatabase) -> None:
     """Live Postgres verification of 017_phase21_m0.sql constraints and DB methods."""
-    # 1. principal_chat_turns: valid webui / gnome-webview / signal + kind + ref_entity_id
+    # 1. principal_chat_turns: valid webui / console / signal + kind + ref_entity_id
     t1 = await live_db.insert_chat_turn(
         session_id="test:m0-1",
-        source_channel="gnome-webview",
+        source_channel="console",
         role="assistant",
         content="Approved AP-1234",
         kind="action_resolution",
@@ -415,7 +412,7 @@ async def test_live_pg_migration_017_chat_tokens_and_rollups(live_db: GatewayDat
     turns = await live_db.list_chat_turns(session_id="test:m0-1")
     assert len(turns) == 1
     assert turns[0]["id"] == t1
-    assert turns[0]["source_channel"] == "gnome-webview"
+    assert turns[0]["source_channel"] == "console"
     assert turns[0]["kind"] == "action_resolution"
     assert turns[0]["ref_entity_id"] == "AP-01970000-0000-7000-8000-000000001234"
 
@@ -504,7 +501,7 @@ async def test_live_pg_migration_017_chat_tokens_and_rollups(live_db: GatewayDat
         approvals_created=3,
         approvals_resolved=3,
         chat_turns_webui=8,
-        chat_turns_gnome_webview=2,
+        chat_turns_console=2,
         chat_turns_signal=4,
     )
     await live_db.upsert_weekly_activity_rollup(
@@ -520,4 +517,4 @@ async def test_live_pg_migration_017_chat_tokens_and_rollups(live_db: GatewayDat
     remaining_a = [
         r for r in await live_db.list_weekly_activity_rollups() if r["iso_week"] == "2026-W52"
     ]
-    assert len(remaining_a) == 1 and remaining_a[0]["chat_turns_gnome_webview"] == 2
+    assert len(remaining_a) == 1 and remaining_a[0]["chat_turns_console"] == 2

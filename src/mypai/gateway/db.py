@@ -635,7 +635,7 @@ class GatewayDatabase(BoardDatabaseMixin):
         session_id: str | None = None,
         query: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Cursor-paginated interleaved chat timeline across webui/gnome-webview/signal."""
+        """Cursor-paginated interleaved chat timeline across webui/console/signal."""
         clauses: list[str] = ["role <> 'system'"]
         params: list[Any] = []
         if before_id is not None:
@@ -1586,30 +1586,38 @@ class GatewayDatabase(BoardDatabaseMixin):
         role: str,
         token_sha256: str,
         principal_verified: bool,
+        cloud_restricted: bool | None = None,
         capabilities: list[str] | None = None,
         assigned_to: str = "",
     ) -> dict[str, Any]:
-        """Register or rotate one of the 6 role-bound Gateway tokens (stores SHA-256 hash only)."""
+        """Register or rotate one of the 8 role-bound Gateway tokens (stores SHA-256 hash only)."""
+        is_cloud_restricted = (
+            token_id in ("token:admin-cloud", "token:peer-cloud", "token:limited")
+            if cloud_restricted is None
+            else bool(cloud_restricted)
+        )
         row = await self.pool.fetchrow(
             """
             INSERT INTO principal_role_tokens
-                (token_id, role, token_sha256, principal_verified, capabilities, assigned_to, rotated_at, revoked_at)
-            VALUES ($1, $2, $3, $4, $5::jsonb, $6, now(), NULL)
+                (token_id, role, token_sha256, principal_verified, cloud_restricted, capabilities, assigned_to, rotated_at, revoked_at)
+            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, now(), NULL)
             ON CONFLICT (token_id) DO UPDATE
                 SET role = EXCLUDED.role,
                     token_sha256 = EXCLUDED.token_sha256,
                     principal_verified = EXCLUDED.principal_verified,
+                    cloud_restricted = EXCLUDED.cloud_restricted,
                     capabilities = EXCLUDED.capabilities,
                     assigned_to = EXCLUDED.assigned_to,
                     rotated_at = now(),
                     revoked_at = NULL
-            RETURNING token_id, role, token_sha256, principal_verified, capabilities, assigned_to,
+            RETURNING token_id, role, token_sha256, principal_verified, cloud_restricted, capabilities, assigned_to,
                       created_at, rotated_at, last_used_at, revoked_at
             """,
             token_id,
             role,
             token_sha256,
             principal_verified,
+            is_cloud_restricted,
             capabilities or [],
             assigned_to,
         )
@@ -1620,7 +1628,7 @@ class GatewayDatabase(BoardDatabaseMixin):
         """Look up an active (non-revoked) role-bound token record by its SHA-256 hex digest."""
         row = await self.pool.fetchrow(
             """
-            SELECT token_id, role, token_sha256, principal_verified, capabilities, assigned_to,
+            SELECT token_id, role, token_sha256, principal_verified, cloud_restricted, capabilities, assigned_to,
                    created_at, rotated_at, last_used_at, revoked_at
             FROM principal_role_tokens
             WHERE token_sha256 = $1 AND revoked_at IS NULL
@@ -1785,7 +1793,7 @@ class GatewayDatabase(BoardDatabaseMixin):
         board_cards_created: int = 0,
         board_cards_shipped: int = 0,
         chat_turns_webui: int = 0,
-        chat_turns_gnome_webview: int = 0,
+        chat_turns_console: int = 0,
         chat_turns_signal: int = 0,
         signal_messages_in: int = 0,
         signal_messages_out: int = 0,
@@ -1799,7 +1807,7 @@ class GatewayDatabase(BoardDatabaseMixin):
                 approvals_created, approvals_resolved,
                 asks_created, asks_resolved, informs_created,
                 board_cards_created, board_cards_shipped,
-                chat_turns_webui, chat_turns_gnome_webview, chat_turns_signal,
+                chat_turns_webui, chat_turns_console, chat_turns_signal,
                 signal_messages_in, signal_messages_out, updated_at
             ) VALUES (
                 $1, $2, $3, $4,
@@ -1821,7 +1829,7 @@ class GatewayDatabase(BoardDatabaseMixin):
                     board_cards_created = EXCLUDED.board_cards_created,
                     board_cards_shipped = EXCLUDED.board_cards_shipped,
                     chat_turns_webui = EXCLUDED.chat_turns_webui,
-                    chat_turns_gnome_webview = EXCLUDED.chat_turns_gnome_webview,
+                    chat_turns_console = EXCLUDED.chat_turns_console,
                     chat_turns_signal = EXCLUDED.chat_turns_signal,
                     signal_messages_in = EXCLUDED.signal_messages_in,
                     signal_messages_out = EXCLUDED.signal_messages_out,
@@ -1839,7 +1847,7 @@ class GatewayDatabase(BoardDatabaseMixin):
             board_cards_created,
             board_cards_shipped,
             chat_turns_webui,
-            chat_turns_gnome_webview,
+            chat_turns_console,
             chat_turns_signal,
             signal_messages_in,
             signal_messages_out,
@@ -1853,14 +1861,14 @@ class GatewayDatabase(BoardDatabaseMixin):
                    approvals_created, approvals_resolved,
                    asks_created, asks_resolved, informs_created,
                    board_cards_created, board_cards_shipped,
-                   chat_turns_webui, chat_turns_gnome_webview, chat_turns_signal,
+                   chat_turns_webui, chat_turns_console, chat_turns_signal,
                    signal_messages_in, signal_messages_out, updated_at
             FROM (
                 SELECT iso_week, week_start, week_end, timezone,
                        approvals_created, approvals_resolved,
                        asks_created, asks_resolved, informs_created,
                        board_cards_created, board_cards_shipped,
-                       chat_turns_webui, chat_turns_gnome_webview, chat_turns_signal,
+                       chat_turns_webui, chat_turns_console, chat_turns_signal,
                        signal_messages_in, signal_messages_out, updated_at
                 FROM principal_weekly_activity_rollups
                 ORDER BY week_start DESC

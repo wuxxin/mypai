@@ -288,7 +288,7 @@ async def test_hitl_bridge_delegate_auto_completes_and_pushes_back_general_dag(
     assert wf.calls[0][1]["name"] == "hitl-smoke"
     assert wf.calls[0][1]["step_id"] == "review_draft"
     assert wf.calls[0][1]["inputs"]["approved"] is True
-    assert engine.requests[0].kind == "dagu_hitl"
+    assert engine.requests[0].kind == "workflow_human_gate"
     assert engine.requests[0].origin_type == "workflow"
 
     # Delegate revise pushes back with optimistic expected_iteration

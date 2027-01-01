@@ -24,13 +24,13 @@ This document summarizes **strictly what changed** in Milestone 21 for daily hum
 
 ---
 
-## 2. GNOME 51 Quake Dropdown, Top-Bar Extension & Left-Hand German QWERTZ Map
+## 2. GNOME 51 Console, Top-Bar Extension & Left-Hand German QWERTZ Map
 
-- **`<30ms` Preloaded Quake Dropdown (`bin/mypai-dropdown`, `mypai-dropdown.service`):** Persistent host GTK4 + **ephemeral `WebKitGTK 6.0`** daemon rendering Unified Chat (`100%` monitor width, flush below the GNOME top bar, borderless square corners). Authenticates strictly via `token:desktop-bridge` → one-time `/v1/ui/tickets` → in-memory `HttpOnly` cookie, blocks non-loopback navigations, and grants mic access strictly to `http://127.0.0.1:22085`.
-- **GNOME Shell 51 Companion Extension (`mypai-dropdown@mypai`):** Provides Mutter-native positioning/toggling and a native top-bar `MP` indicator with a priority-colored live LED dot (Indigo > Rose > Amber > Emerald > Dim) and compact numeric count badges driven by strictly **non-PII** D-Bus state.
-- **Auto-Pop Inbound Voice Notes (`Super+Shift+E`):** Extracted `DesktopVoiceNoteController` into `src/mypai/desktop/voice_note.py`; voice notes routed to `chat` now automatically drop open the Quake console.
+- **`<30ms` Preloaded Console (`bin/mypai-console`, `mypai-console.service`):** Persistent host GTK4 + **ephemeral `WebKitGTK 6.0`** daemon rendering Unified Chat (`100%` monitor width, flush below the GNOME top bar, borderless square corners). Authenticates strictly via `token:desktop-bridge` → one-time `/v1/ui/tickets` → in-memory `HttpOnly` cookie, blocks non-loopback navigations, and grants mic access strictly to `http://127.0.0.1:22085`.
+- **GNOME Shell 51 Companion Extension (`mypai-console@mypai`):** Provides Mutter-native positioning/toggling and a native top-bar `MP` indicator with a priority-colored live LED dot (Indigo > Rose > Amber > Emerald > Dim) and compact numeric count badges driven by strictly **non-PII** D-Bus state.
+- **Auto-Pop Inbound Voice Notes (`Super+Shift+E`):** Extracted `DesktopVoiceNoteController` into `src/mypai/desktop/voice_note.py`; voice notes routed to `chat` now automatically drop open the Console.
 - **Locked Left-Hand German QWERTZ Shortcuts:**
-  - Global desktop: `Super+Shift+Y` (Quake Chat), `Super+Shift+A` (Quake Inbox), `Super+Shift+D` (Browser Chat), `Super+Shift+W` (Board), `Super+Shift+S` (Screen Capture), `Super+Shift+X` (Sessions), `Ctrl+Alt+Space` (Dictate & Paste), `Super+Shift+E` (Inbound Voice Note), `Super+Shift+C` (Live Voice Dock).
+  - Global desktop: `Super+Shift+Y` (Console Chat), `Super+Shift+A` (Console Inbox), `Super+Shift+D` (Browser Chat), `Super+Shift+W` (Board), `Super+Shift+S` (Screen Capture), `Super+Shift+X` (Sessions), `Ctrl+Alt+Space` (Dictate & Paste), `Super+Shift+E` (Inbound Voice Note), `Super+Shift+C` (Live Voice Dock).
   - In-app WebUI: `Alt+Shift+1..4` (Views), `Alt+R` (Host Panel), `Alt+F` (Fullscreen Expand), `Alt+S` (Half-Screen Swap / Slot Rotate), `Alt+1..5` (Context Tabs), `Alt+E` (Audio Dock), `Alt+X` (Abort).
 
 ---
@@ -49,6 +49,6 @@ All mobile workflows stay native to real Signal mechanics with zero noisy confir
 
 ## 4. Proactive `ConversationStarter`, Friction Capture & Retired Legacy UIs
 
-- **Unified Timeline Fold-In & `ConversationStarter` (`POST /v1/chat/starters`):** Canonicalized `source_channel` to `webui | gnome-webview | signal` and added `kind` (`chat | slash_command | starter | action_resolution | inform_ack | media_inbound`). Starters respect a 2-hour inactivity continuity window, `preferred_if_unsure`, and DND/silent hours — using GNOME toast + top-bar LED on desktop (never unsolicited Quake auto-pop).
+- **Unified Timeline Fold-In & `ConversationStarter` (`POST /v1/chat/starters`):** Canonicalized `source_channel` to `webui | console | signal` and added `kind` (`chat | slash_command | starter | action_resolution | inform_ack | media_inbound`). Starters respect a 2-hour inactivity continuity window, `preferred_if_unsure`, and DND/silent hours — using GNOME toast + top-bar LED on desktop (never unsolicited Console auto-pop).
 - **Switchable Friction & Issue Capture (`GET/POST /ui/chat/settings`, `/friction on|off`):** Default `false`; when toggled on, `chat_memory.py` distills tool friction and spotted issues into deduplicated Work Board `ideas`.
 - **Retired Legacy Surfaces:** Immediately removed `mypai-attention` (GTK4 popup), `principal-chat` (TTY client), `AttentionView.svelte`, `HeaderBar.svelte`, and all 7 redundant modal/drawer Svelte components — leaving one clean, unified interaction model.

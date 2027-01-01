@@ -57,7 +57,7 @@ def test_bug1_and_unlock1_gateway_config_review_judge_and_delegation_policies() 
     cfg.apply_file_config(file_cfg)
     engine = DecisionEngine(cfg, prompts_dir=PROMPTS_ROOT)
 
-    # Unlocked #1: terminal_escalate + non-high-risk dagu_hitl delegate while AFK/DND; high-risk NEVER delegates
+    # Unlocked #1: terminal_escalate + non-high-risk workflow_human_gate delegate while AFK/DND; high-risk NEVER delegates
     mode_term_afk, _ = engine.match_policy(
         DecisionRequest(
             kind="approval",
@@ -71,7 +71,7 @@ def test_bug1_and_unlock1_gateway_config_review_judge_and_delegation_policies() 
 
     mode_hitl_dnd, _ = engine.match_policy(
         DecisionRequest(
-            kind="dagu_hitl",
+            kind="workflow_human_gate",
             source="workflow:review",
             origin_type="workflow",
             dag_name="review",
@@ -83,7 +83,7 @@ def test_bug1_and_unlock1_gateway_config_review_judge_and_delegation_policies() 
 
     mode_hitl_active, _ = engine.match_policy(
         DecisionRequest(
-            kind="dagu_hitl",
+            kind="workflow_human_gate",
             source="workflow:review",
             origin_type="workflow",
             dag_name="review",
@@ -93,7 +93,7 @@ def test_bug1_and_unlock1_gateway_config_review_judge_and_delegation_policies() 
     )
     assert mode_hitl_active == "advisory"
 
-    for kind in ("approval", "ask", "dagu_hitl"):
+    for kind in ("approval", "ask", "workflow_human_gate"):
         mode_high, _ = engine.match_policy(
             DecisionRequest(
                 kind=kind,  # type: ignore[arg-type]
@@ -139,10 +139,12 @@ def test_bug4_and_bug5_explicit_output_budgets_and_no_bare_v1_endpoints() -> Non
         == "http://127.0.0.1:21080/v1/chat/completions"
     )
 
-    # Bug #5: Zed FIM settings must target /v1/completions (never bare /v1) and subtle mode
-    zed_fim = json.loads((REPO_ROOT / "config" / "zed" / "settings.fim.json").read_text("utf-8"))
+    # Bug #5: Zed FIM settings must target /v1/completions (never bare /v1) and manual mode
+    zed_fim = json.loads(
+        (REPO_ROOT / "config" / "zed" / "settings.example.json").read_text("utf-8")
+    )
     ep = zed_fim["edit_predictions"]
-    assert ep["mode"] == "subtle"
+    assert ep["mode"] == "manual"
     assert ep["open_ai_compatible_api"]["api_url"].endswith("/v1/completions")
 
 
@@ -180,8 +182,8 @@ def test_gsconnect_in_call_transitions_and_disconnect_clearing() -> None:
 
 
 def test_unlock3_board_dedup_triage_dag_yaml_and_non_destructive_contract() -> None:
-    """Verify workflows/dagu/dags/board-dedup-triage.yaml schema, bash syntax, and zero silent merge."""
-    dag_path = REPO_ROOT / "workflows" / "dagu" / "dags" / "board-dedup-triage.yaml"
+    """Verify config/workflows/dags/board-dedup-triage.yaml schema, bash syntax, and zero silent merge."""
+    dag_path = REPO_ROOT / "config" / "workflows" / "dags" / "board-dedup-triage.yaml"
     assert dag_path.is_file()
     raw = dag_path.read_text(encoding="utf-8")
     doc: dict[str, Any] = yaml.safe_load(raw)

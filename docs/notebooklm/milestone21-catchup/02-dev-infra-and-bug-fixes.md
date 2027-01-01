@@ -21,7 +21,7 @@ Empirical analysis of `local-router`, `local-chat-strata`, and `mypai-gateway` j
 
 1. **`local-router` FIM `HTTP 500` Storm (7,448 logged errors) & Audit Blindness:**
    - **Root cause:** Zed's `"mode": "eager"` saturated `local-fim --parallel 2`, hitting an uncaught `httpx.ReadTimeout` (`30003ms`) returned as `HTTP 500 (proxy_error)`, while `/v1/usage/audit`'s 200-row cap hid non-FIM errors underneath FIM noise.
-   - **Fix (`src/mypai/inference/router.py`, `config/zed/settings.fim.json`):** Caught `httpx.TimeoutException` cleanly as **`504`**, detected client disconnects as **`499`** with immediate slot release, added fast-shed **`429`** on saturated `fim` queues, switched Zed FIM config to **`"subtle"`**, and added `service` / `exclude_service` filters plus a `1000`-row limit cap on `/v1/usage/{requests,audit}`.
+   - **Fix (`src/mypai/inference/router.py`, `config/zed/settings.example.json`):** Caught `httpx.TimeoutException` cleanly as **`504`**, detected client disconnects as **`499`** with immediate slot release, added fast-shed **`429`** on saturated `fim` queues, switched Zed FIM config to **`"subtle"`**, and added `service` / `exclude_service` filters plus a `1000`-row limit cap on `/v1/usage/{requests,audit}`.
 
 2. **`DecisionEngine` `review-judge` Truncation & `HTTP 502` Schema Failures:**
    - **Root cause:** `review-judge` ran with `max_tokens: 2048` (Strata reserves 75% for thinking, leaving only `512` tokens for JSON output — hitting empty `finish_reason=length` 15+ times) and enforced `additionalProperties: False` (causing `HTTP 502 structured_output_failed` on extra advisory keys like `checks_note`).
@@ -58,7 +58,7 @@ Following a dedicated local audit via `session:lifeos-ops`, overlapping responsi
 ## 4. Harness Parity & Empirical Cost/Latency Profiler
 
 - **Harness & Hook Parity (`omp` ↔ `agy` ↔ `antigravity-gui`):** Aligned wrapper flags (`--ephemeral`, `--workflow`, `--probe`, `--model`, `--json-schema`, `--quiet`), unified `CL-` / `MYPAI_PARENT_CALL_ID` call-tree telemetry, trimmed noisy LifeOS hooks (`followup_model = "off"`, `StartupContext.ts` budget checks), and verified `omp v19.8.15` `steeringTarget` / `ctx.getApprovalMode()` across `OmpHooksBridge.ts` and `PrincipalIoExtension.ts`.
-- **Repeatable Pipeline Profiler (`tools/benchmarks/bench_pipeline_cost.py`):** Measures real wall-clock latency, tokens, cache-hit %, and hook/subcall overhead across `omp`, `lifeos`, `agy-call`, named sessions (`principal-chat`, `lifeos-ops`, `agy-ops`), and Dagu stages.
+- **Repeatable Pipeline Profiler (`benchmarks/bench_pipeline_cost.py`):** Measures real wall-clock latency, tokens, cache-hit %, and hook/subcall overhead across `omp`, `lifeos`, `agy-call`, named sessions (`principal-chat`, `lifeos-ops`, `agy-ops`), and Dagu stages.
 
 ---
 

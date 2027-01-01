@@ -12,8 +12,9 @@
   "include": [
     "bin/*.ts",
     "src/omp-extensions/**/*.ts",
+    "src/omp-extensions/types/**/*.d.ts",
     "src/omp-lifeos-overlay/tools/*.ts",
-    "types/**/*.d.ts"
+    "tests/ts/omp-extensions/**/*.ts"
   ],
   "exclude": [
     "node_modules",
@@ -21,9 +22,12 @@
     "scratch",
     "build",
     ".venv",
+    "src/webui",
+    "src/diff-renderer",
+    "src/gnome-extension",
     "src/omp-lifeos-overlay/LIFEOS",
     "src/omp-lifeos-overlay/hooks",
     "src/omp-lifeos-overlay/skills",
-    "src/omp-lifeos-overlay/tests"
+    "tests/ts/omp-lifeos-overlay"
   ]
 }

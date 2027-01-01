@@ -1,4 +1,4 @@
-"""Hermetic unit tests for ``tools/benchmarks/bench_pipeline_cost.py``."""
+"""Hermetic unit tests for ``benchmarks/bench_pipeline_cost.py``."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-BENCH_SCRIPT = REPO_ROOT / "tools" / "benchmarks" / "bench_pipeline_cost.py"
+BENCH_SCRIPT = REPO_ROOT / "benchmarks" / "bench_pipeline_cost.py"
 
 
 def _load_bench_module() -> Any:
