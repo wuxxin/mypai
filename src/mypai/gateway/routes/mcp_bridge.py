@@ -16,14 +16,14 @@ import logging
 import tempfile
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from mypai.defaults import DEFAULT_TTS_VOICE
+from mypai.defaults import ALLOWED_MPRIS_ACTIONS, DEFAULT_TTS_VOICE, MprisAction
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.mesh_client import (
     GatewayMeshHub,
@@ -56,17 +56,6 @@ from mypai.media_client import (
 )
 
 log = logging.getLogger(__name__)
-
-ALLOWED_MPRIS_ACTIONS: tuple[str, ...] = (
-    "play_pause",
-    "play",
-    "pause",
-    "next",
-    "previous",
-    "status",
-    "rescan",
-)
-MprisAction = Literal["play_pause", "play", "pause", "next", "previous", "status", "rescan"]
 
 
 def _caller_role(request: Request) -> Role:

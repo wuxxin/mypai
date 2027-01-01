@@ -679,4 +679,63 @@ describe('Phase 21 Unified Chat: FB-01a2aad5 slash popover, folded turns, starte
     expect(overlaySrc).toContain('sandbox="allow-scripts"');
     expect(overlaySrc).not.toContain('sandbox="allow-same-origin"');
   });
+
+  test('ChatView renders /new slash reply followed by normal principal turn without duplicate-key errors', async () => {
+    ensureSvelteTestPlugin();
+    const { default: ChatView } = await import('../src/components/ChatView.svelte');
+    const turns: ChatTurn[] = [
+      {
+        id: 669,
+        role: 'principal',
+        source_channel: 'gnome-webview',
+        content: '/new',
+        created_at: '2027-01-01T02:25:35Z',
+        attachments: [],
+        kind: 'slash_command',
+      },
+      {
+        id: 670,
+        role: 'assistant',
+        source_channel: 'gnome-webview',
+        content: '💎 **Ready** for a fresh LifeOS session.',
+        created_at: '2027-01-01T02:25:35Z',
+        attachments: [],
+        kind: 'slash_command',
+        slash_command: '/new',
+      },
+      // Defensive: even if a duplicate ID were ever supplied, turnRows deduplicates keys cleanly
+      {
+        id: 670,
+        role: 'system',
+        source_channel: 'gnome-webview',
+        content: '💎 **Ready** for a fresh LifeOS session.',
+        created_at: '2027-01-01T02:25:35Z',
+        attachments: [],
+        kind: 'slash_command',
+        slash_command: '/new',
+      },
+      {
+        id: 671,
+        role: 'principal',
+        source_channel: 'gnome-webview',
+        content: 'hallo was geht',
+        created_at: '2027-01-01T02:25:41Z',
+        attachments: [],
+        kind: 'chat',
+      },
+    ];
+    const { body } = render(ChatView, {
+      props: { wide: true, initialTurns: turns },
+    });
+    expect(body).toContain('/new');
+    expect(body).toContain('hallo was geht');
+
+    // Verify store.svelte.ts never appends a duplicate persisted slash reply when SSE already delivered assistant_turn_id
+    const storeSrc = readFileSync(
+      join(import.meta.dir, '..', 'src', 'lib', 'store.svelte.ts'),
+      'utf8',
+    );
+    expect(storeSrc).toContain("if (typeof res.assistant_turn_id === 'number') {");
+    expect(storeSrc).toContain('next.chat?.busy === false');
+  });
 });

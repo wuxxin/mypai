@@ -34,9 +34,9 @@ from mypai.defaults import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     DEFAULT_TTS_VOICE,
+    BoardStatus,
+    MprisAction,
 )
-from mypai.gateway.board_schemas import BoardStatus
-from mypai.gateway.routes.mcp_bridge import MprisAction
 from mypai.media_client import (
     DEFAULT_DOCUMENT_MAX_CHARS,
     DEFAULT_LOCAL_EMBED_MODEL,

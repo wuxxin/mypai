@@ -9,6 +9,7 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
+from mypai.defaults import BoardStatus
 from mypai.gateway.work_redact import redact_card_fields
 from mypai.ids import short_handle
 
@@ -40,19 +41,6 @@ ERROR_CLASSES: frozenset[str] = frozenset(
     }
 )
 MERGEABLE_LANES: frozenset[str] = frozenset({"ideas", "blocked", "someday"})
-BoardStatus = Literal[
-    "ideas",
-    "backlog",
-    "planning",
-    "planned",
-    "building",
-    "verifying",
-    "review",
-    "approved_to_ship",
-    "shipping",
-    "done",
-    "parked",
-]
 BoardParkReason = Literal["someday", "blocked", "paused-in-review", "obsolete"]
 BoardResumeStatus = Literal["ideas", "backlog", "planned", "review", "approved_to_ship"]
 BoardReplanMode = Literal["fresh", "extend"]

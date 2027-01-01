@@ -658,10 +658,11 @@ class AppStore {
       if (typeof next.chat?.friction_capture_enabled === 'boolean') {
         this.frictionCaptureEnabled = next.chat.friction_capture_enabled;
       }
-      // Self-heal any stale streaming indicator when Gateway reports principal-chat idle & no send is in flight
+      // Self-heal any stale streaming indicator when Gateway reports principal-chat not busy & no send is in flight
       if (
         this.chatSendInFlight === 0 &&
-        String(next.chat?.state ?? '').toLowerCase() === 'idle' &&
+        (next.chat?.busy === false ||
+          String(next.chat?.state ?? '').toLowerCase() === 'idle') &&
         (this.chatStreamingText || this.chatStreamTone === 'active' || this.liveTraceStreaming)
       ) {
         this.chatStreamingText = '';
@@ -1891,14 +1892,25 @@ class AppStore {
       const isAsyncDispatch =
         res.dispatched === 'steer' || res.dispatched === 'follow_up';
 
-      // Reconcile optimistic principal turn ID (and re-insert if a reload replaced chatTurns)
+      // Reconcile optimistic principal turn ID (match by optimistic flag since Svelte 5 $state proxies break indexOf)
       if (typeof res.turn_id === 'number') {
-        const idx = this.chatTurns.indexOf(optimisticTurn);
-        if (idx >= 0) {
+        const existingIdIdx = this.chatTurns.findIndex((t) => t.id === res.turn_id);
+        const optIdx = this.chatTurns.findIndex(
+          (t) =>
+            t.optimistic &&
+            t.role === 'principal' &&
+            t.content === optimisticTurn.content,
+        );
+        if (existingIdIdx >= 0) {
+          // SSE already reconciled this turn ID; drop any leftover duplicate optimistic copy
+          if (optIdx >= 0 && optIdx !== existingIdIdx) {
+            this.chatTurns = this.chatTurns.filter((_, i) => i !== optIdx);
+          }
+        } else if (optIdx >= 0) {
           const next = this.chatTurns.slice();
-          next[idx] = { ...optimisticTurn, id: res.turn_id, optimistic: false };
+          next[optIdx] = { ...next[optIdx], id: res.turn_id, optimistic: false };
           this.chatTurns = next;
-        } else if (!this.chatTurns.some((t) => t.id === res.turn_id)) {
+        } else {
           this.chatTurns = [
             ...this.chatTurns,
             { ...optimisticTurn, id: res.turn_id, optimistic: false },
@@ -1909,35 +1921,34 @@ class AppStore {
         }
       }
 
-      // If SSE didn't already append assistant turn, append it now
+      // If SSE didn't already append assistant turn, append it now (never duplicate an already-present assistant_turn_id!)
       const isSlashReply =
         res.kind === 'slash_command' ||
         Boolean(res.slash_command) ||
         res.metadata?.kind === 'slash_command' ||
         Boolean(res.metadata?.slash_command);
-      if (
-        typeof res.assistant_turn_id === 'number' &&
-        !this.chatTurns.some((t) => t.id === res.assistant_turn_id)
-      ) {
-        this.chatTurns = [
-          ...this.chatTurns,
-          {
-            id: res.assistant_turn_id,
-            role: isSlashReply ? 'system' : 'assistant',
-            source_channel: res.source_channel ?? sourceChannel,
-            content: res.reply ?? this.chatStreamingText,
-            created_at: new Date().toISOString(),
-            attachments: res.attachments ?? [],
-            kind: res.kind ?? (isSlashReply ? 'slash_command' : 'chat'),
-            slash_command: res.slash_command ?? null,
-            metadata: res.metadata ?? null,
-          },
-        ];
+      if (typeof res.assistant_turn_id === 'number') {
+        if (!this.chatTurns.some((t) => t.id === res.assistant_turn_id)) {
+          this.chatTurns = [
+            ...this.chatTurns,
+            {
+              id: res.assistant_turn_id,
+              role: isSlashReply ? 'system' : 'assistant',
+              source_channel: res.source_channel ?? sourceChannel,
+              content: res.reply ?? this.chatStreamingText,
+              created_at: new Date().toISOString(),
+              attachments: res.attachments ?? [],
+              kind: res.kind ?? (isSlashReply ? 'slash_command' : 'chat'),
+              slash_command: res.slash_command ?? null,
+              metadata: res.metadata ?? null,
+            },
+          ];
+        }
       } else if (isSlashReply && res.reply) {
         this.chatTurns = [
           ...this.chatTurns,
           {
-            id: res.assistant_turn_id ?? null,
+            id: null,
             role: 'system',
             source_channel: res.source_channel ?? sourceChannel,
             content: res.reply,
@@ -1958,7 +1969,15 @@ class AppStore {
       }
       return true;
     } catch (err) {
-      this.chatTurns = this.chatTurns.filter((t) => t !== optimisticTurn);
+      const optIdx = this.chatTurns.findIndex(
+        (t) =>
+          t.optimistic &&
+          t.role === 'principal' &&
+          t.content === optimisticTurn.content,
+      );
+      if (optIdx >= 0) {
+        this.chatTurns = this.chatTurns.filter((_, i) => i !== optIdx);
+      }
       this.pendingAttachments = attachments;
       this.replyInform = savedInform;
       this.discussContext = savedDiscuss;

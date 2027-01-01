@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Literal
 
 # Service hosts, ports, and URLs
 DEFAULT_GATEWAY_HOST = "127.0.0.1"
@@ -58,9 +59,32 @@ DEFAULT_EMBED_MODEL = "embedding"
 DEFAULT_FIM_MODEL = "fim"
 DEFAULT_IMAGE_MODEL = "image"
 
-# Work Board stage defaults
+# Work Board stage defaults & canonical status / MPRIS literals (zero heavy imports for mypai-mcp)
 DEFAULT_BUILD_PRINT_TIMEOUT = "20m"
 DEFAULT_STAGE_GRACE_SECONDS = 120
+BoardStatus = Literal[
+    "ideas",
+    "backlog",
+    "planning",
+    "planned",
+    "building",
+    "verifying",
+    "review",
+    "approved_to_ship",
+    "shipping",
+    "done",
+    "parked",
+]
+ALLOWED_MPRIS_ACTIONS: tuple[str, ...] = (
+    "play_pause",
+    "play",
+    "pause",
+    "next",
+    "previous",
+    "status",
+    "rescan",
+)
+MprisAction = Literal["play_pause", "play", "pause", "next", "previous", "status", "rescan"]
 
 # Default cloud models
 DEFAULT_OMP_CLOUD_MODEL = "deepseek/deepseek-flash"

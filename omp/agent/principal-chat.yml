@@ -23,6 +23,12 @@ compaction:
 tools:
   commands: false
 
+# Wait for local mypai-mcp (~0.6s Python startup + /v1/mcp/capabilities) before Turn 1
+# instead of omp's 250ms default, and keep all 33 mypai tools top-level (never namespaced).
+mcp:
+  startupTimeoutMs: 5000
+  namespaceThreshold: 0
+
 skills:
   enabled: true
   enableSkillCommands: false

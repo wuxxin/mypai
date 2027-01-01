@@ -273,6 +273,9 @@ tools:
   artifactTailBytes: 12
   artifactTailLines: 200
   outputMaxColumns: 512
+mcp:
+  startupTimeoutMs: 5000   # let local mypai-mcp finish /v1/mcp/capabilities before Turn 1 (omp default is 250ms)
+  namespaceThreshold: 0    # keep unified mypai MCP tools directly callable without auto-namespacing above 12 tools
 contextPromotion:
   enabled: false
 extendedContext: false

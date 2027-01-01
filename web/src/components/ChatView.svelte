@@ -303,9 +303,12 @@
     return topic || 'Conversation Starter';
   }
 
-  const turnRows = $derived(
-    turns.map((turn, idx) => {
-      const key = String(turn.id ?? `opt-${idx}`);
+  const turnRows = $derived.by(() => {
+    const seenKeys = new Set<string>();
+    return turns.map((turn, idx) => {
+      const baseKey = String(turn.id ?? `opt-${idx}`);
+      const key = seenKeys.has(baseKey) ? `${baseKey}-dup-${idx}` : baseKey;
+      seenKeys.add(key);
       return {
         turn,
         idx,
@@ -316,8 +319,8 @@
         expanded: Boolean(expandedFoldedIds[key]),
         isPrincipal: turn.role.toLowerCase() === 'principal',
       };
-    }),
-  );
+    });
+  });
 
   function renderAssistantContent(raw: string): string {
     const html = renderSafeMarkdown(raw);

@@ -262,24 +262,29 @@ class OmpRpcTransport:
     async def wait_mcp_settle(
         self,
         *,
-        max_wait: float = 2.5,
+        max_wait: float = 3.0,
         quiet_window: float = 0.45,
+        min_wait_after_initial: float = 1.0,
     ) -> None:
         """Wait briefly after `ready` for async MCP server connections to settle before Turn 1.
 
-        In omp --mode=rpc, each MCP server emits `available_commands_update` as it connects.
-        Waiting until updates go quiet avoids sending Turn 1 before MCP schemas are registered
-        (which otherwise triggers tool misses and busts the prompt KV cache mid-turn).
+        In omp --mode=rpc / --rpc-ui, omp emits an initial `available_commands_update` before
+        deferred MCP discovery finishes connecting `mypai-mcp` (~0.6-1.0s). Waiting past that
+        initial frame (or until a second update goes quiet) ensures MCP schemas are registered
+        before Turn 1 (avoiding undeclared-tool misses and mid-turn KV-cache invalidation).
         """
         if not self.is_running:
             return
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + max_wait
-        # Wait briefly for the first available_commands_update if it hasn't arrived yet
-        if self._cmd_update_count == 0:
+        start_ts = loop.time()
+        deadline = start_ts + max_wait
+        initial_count = self._cmd_update_count
+        # Wait for the first post-ready update (or a brief settle window for deferred MCP connect)
+        first_wait = min(max(min_wait_after_initial, 0.8), max_wait)
+        if self._cmd_update_count <= initial_count:
             self._cmd_update_event.clear()
             try:
-                await asyncio.wait_for(self._cmd_update_event.wait(), timeout=min(0.8, max_wait))
+                await asyncio.wait_for(self._cmd_update_event.wait(), timeout=first_wait)
             except TimeoutError:
                 return
         while self.is_running:
@@ -793,7 +798,9 @@ class OmpRpcProcess:
             # Wait briefly for omp's startup `ready` frame (mock processes may omit it)
             if await self._transport.wait_ready(timeout=2.0) and self._cmd_override is None:
                 # Allow async MCP server connections to settle before dispatching Turn 1
-                await self._transport.wait_mcp_settle(max_wait=2.5, quiet_window=0.45)
+                await self._transport.wait_mcp_settle(
+                    max_wait=3.0, quiet_window=0.45, min_wait_after_initial=1.0
+                )
 
             if proc.returncode is not None or self._transport.proc is not proc:
                 raise RuntimeError(
