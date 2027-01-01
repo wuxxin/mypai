@@ -744,5 +744,13 @@ describe('M22 Seam 2: #/sessions Recursive Call-Tree, ROI Strip, Class Filters &
     const modalSrc = readFileSync(join(compDir, 'Modal.svelte'), 'utf8');
     expect(modalSrc).toContain('{@attach portalToBody}');
     expect(modalSrc).toContain('document.body.appendChild(node)');
+
+    // BoardActionModal and ChatOverlays must key reset effects by primitive ID (never object identity)
+    const actionModalSrc = readFileSync(join(compDir, 'BoardActionModal.svelte'), 'utf8');
+    expect(actionModalSrc).toContain('modalSessionKey');
+    expect(actionModalSrc).toContain('untrack(');
+    const overlaysSrc = readFileSync(join(compDir, 'ChatOverlays.svelte'), 'utf8');
+    expect(overlaysSrc).toContain('reviewItemKey');
+    expect(overlaysSrc).toContain('formItemKey');
   });
 });

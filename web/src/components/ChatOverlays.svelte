@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     boardEvidenceDiffUrl,
     fetchApprovalPlan,
@@ -77,15 +78,21 @@
       : null,
   );
 
+  const reviewItemKey = $derived(reviewItem ? `${reviewItem.kind}:${reviewItem.id}` : null);
+  const formItemKey = $derived(formItem ? `${formItem.kind}:${formItem.id}` : null);
+
   $effect(() => {
-    const item = reviewItem;
-    highRiskArmed = false;
-    revisionNote = '';
-    reviewError = null;
-    boardDetail = null;
-    boardPlan = null;
-    approvalPlan = null;
-    if (!item) return;
+    const key = reviewItemKey;
+    const item = untrack(() => reviewItem);
+    untrack(() => {
+      highRiskArmed = false;
+      revisionNote = '';
+      reviewError = null;
+      boardDetail = null;
+      boardPlan = null;
+      approvalPlan = null;
+    });
+    if (!key || !item) return;
 
     reviewTab = item.kind === 'board_plan' ? 'plan' : item.kind === 'board_review' ? 'diff' : 'summary';
 
@@ -127,9 +134,11 @@
   });
 
   $effect(() => {
-    if (formItem) {
-      selectedOptions = [];
-      freeAnswer = '';
+    if (formItemKey) {
+      untrack(() => {
+        selectedOptions = [];
+        freeAnswer = '';
+      });
     }
   });
 

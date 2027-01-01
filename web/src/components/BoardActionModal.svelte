@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { getEligibleMergeTargets } from '../lib/board';
   import type {
     BoardCard,
@@ -100,33 +101,45 @@
     ),
   );
 
+  const modalSessionKey = $derived(open && kind && card ? `${kind}:${card.id}` : null);
+
+  // Initialize fields and focus ONLY when opening or switching (kind, card.id),
+  // never on background SSE overview refreshes that replace `card`/`allCards` object references.
   $effect(() => {
-    if (!open || !card) return;
-    note = '';
-    replanMode = initialReplanMode;
-    parkReason =
-      initialParkReason ||
-      (card.status === 'review'
-        ? 'paused-in-review'
-        : card.status === 'ideas'
-          ? 'someday'
-          : 'blocked');
-    mergeSwapped = initialMergeSwapped;
-    selectedTargetId =
-      initialMergeTargetId ||
-      getEligibleMergeTargets(card, allCards).find((c) => !c.privacyConflict)?.card.id ||
-      '';
-    editTitle = card.title;
-    editDescription = card.description;
-    editRepoPath = card.repo_path ?? '';
-    editPriority = Number(card.priority ?? 100);
-    editRiskLevel = card.risk_level;
-    editError = null;
+    const key = modalSessionKey;
+    if (!key) return;
+    const currentCard = untrack(() => card);
+    const currentKind = untrack(() => kind);
+    const currentAllCards = untrack(() => allCards);
+    if (!currentCard || !currentKind) return;
+
+    untrack(() => {
+      note = '';
+      replanMode = initialReplanMode;
+      parkReason =
+        initialParkReason ||
+        (currentCard.status === 'review'
+          ? 'paused-in-review'
+          : currentCard.status === 'ideas'
+            ? 'someday'
+            : 'blocked');
+      mergeSwapped = initialMergeSwapped;
+      selectedTargetId =
+        initialMergeTargetId ||
+        getEligibleMergeTargets(currentCard, currentAllCards).find((c) => !c.privacyConflict)?.card.id ||
+        '';
+      editTitle = currentCard.title;
+      editDescription = currentCard.description;
+      editRepoPath = currentCard.repo_path ?? '';
+      editPriority = Number(currentCard.priority ?? 100);
+      editRiskLevel = currentCard.risk_level;
+      editError = null;
+    });
 
     const timer = setTimeout(() => {
-      if (kind === 'edit') {
+      if (currentKind === 'edit') {
         titleInputEl?.focus({ preventScroll: true });
-      } else if (kind !== 'merge') {
+      } else if (currentKind !== 'merge') {
         noteInputEl?.focus({ preventScroll: true });
       }
     }, 0);
