@@ -46,7 +46,8 @@ Authoritative grounding manifest for the next Deep Documentation Update & Restru
     - `omp-call --workflow` streams NDJSON line-by-line via `subprocess.Popen`, pushing live `TurnTelemetry.update()` progress on `message_end` and throttled `tool_execution_end`.
     - `TurnTelemetry` auto-synthesizes `session_id="dagu:{DAG_NAME}:{DAG_RUN_ID}"` and falls back `title` to `MYPAI_SESSION_TITLE` for all CLI runners inside Dagu DAGs.
     - `DaguWorkflowTrigger.active_runs()` queries active status codes (`RUNNING=1`, `WAITING=7`, `QUEUED=5`) in parallel (`limit=50` each) instead of unfiltered `limit=20`, preventing long-running DAGs from being evicted by 5-minute cron ticks, and preserves `startedAt`/`workerId`/`labels`.
-    - `build_overview()` derives `WK-xxxx · <dag>` titles from Dagu labels, enriches active Dagu roster rows with live turn model/title, and surfaces running `workflow` turns from `db_turns` into `agents[]` even when Dagu probes time out.
+    - `build_overview()` derives `WK-xxxx · <dag>` titles from Dagu labels, enriches active Dagu roster rows with live turn model/title, and surfaces running `workflow`, `board:*`, and `decision:*` turns from `db_turns` into `agents[]` even when Dagu probes time out.
+    - `DecisionEngine` `policy-judge` (`Verify (v)` / `board:verify-applicable` and delegated decisions) runs `omp-call --workflow` (`timeout_seconds: 60.0`) with explicit `MYPAI_CALL_ID`, `MYPAI_CALLER_TYPE=workflow`, `MYPAI_CALL_SOURCE`, and `MYPAI_SESSION_TITLE`, streaming live tokens/tools into Active & Named Sessions and marking timed-out turns `status="error"` instead of leaving 15-minute zombie `running` rows.
 
 ### User-Facing & Operational Changes
 

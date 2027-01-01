@@ -48,9 +48,13 @@ from mypai.cli.shim_common import (
     ROUTER_CLIENT_ID_ENV,
 )
 from mypai.cli.telemetry import (
+    CALL_ID_ENV,
+    CALL_SOURCE_ENV,
+    CALLER_TYPE_ENV,
     MAX_OUTPUT_TOKENS_ENV,
     TurnTelemetry,
     propagate_call_env,
+    sanitize_call_id,
 )
 from mypai.defaults import (
     DEFAULT_LOCAL_CHAT_MODEL,
@@ -578,6 +582,9 @@ def _resolve_workflow_prompt(opts: OmpCallOptions) -> tuple[str, list[str]]:
         if item == "--":
             positionals.extend(opts.passthrough[i + 1 :])
             break
+        if item in ("-p", "--print"):
+            i += 1
+            continue
         if item in _OMP_VALUE_FLAGS and i + 1 < n:
             flags.extend([item, opts.passthrough[i + 1]])
             i += 2
@@ -829,11 +836,20 @@ def main(argv: list[str] | None = None) -> int:
         or "-p" in opts.passthrough
         or "--print" in opts.passthrough
     )
-    caller_type = infer_caller_type(workflow=opts.workflow, headless=headless_hint)
-    incoming_source = (env.get("MYPAI_CALLER_SOURCE") or "").strip()
+    incoming_caller_type = (env.get(CALLER_TYPE_ENV) or "").strip()
+    caller_type = (
+        incoming_caller_type
+        if incoming_caller_type
+        else infer_caller_type(workflow=opts.workflow, headless=headless_hint)
+    )
+    incoming_source = (env.get(CALL_SOURCE_ENV) or "").strip() or (
+        env.get("MYPAI_CALLER_SOURCE") or ""
+    ).strip()
     env.update(build_caller_env(harness="omp", caller_type=caller_type, llm=opts.llm_mode))
     if opts.source:
         env["MYPAI_CALLER_SOURCE"] = opts.source
+    elif incoming_source:
+        env["MYPAI_CALLER_SOURCE"] = incoming_source
     telemetry_source = opts.source or incoming_source or env["MYPAI_CALLER_SOURCE"]
     if not (env.get(ROUTER_CLIENT_ID_ENV) or "").strip():
         env[ROUTER_CLIENT_ID_ENV] = "omp"
@@ -925,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
             }
             if effective_max_tokens is not None:
                 telemetry_meta["max_output_tokens"] = effective_max_tokens
+            inherited_call_id = sanitize_call_id(env.get(CALL_ID_ENV))
             telemetry = TurnTelemetry(
                 runner="omp-call",
                 lane="local" if opts.llm_mode == "local" else "cloud",
@@ -938,6 +955,7 @@ def main(argv: list[str] | None = None) -> int:
                 harness_call=" ".join(harness_flags),
                 resolved_model=req_model,
                 metadata=telemetry_meta,
+                call_id=inherited_call_id,
                 environ=env,
             )
             telemetry.apply_child_env(env)

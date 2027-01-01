@@ -44,7 +44,7 @@ from mypai.http_clients import (
     extract_openai_choice_text,
     strip_code_fence,
 )
-from mypai.ids import generate_uuidv7
+from mypai.ids import generate_uuidv7, short_handle
 from mypai.prompts import load_prompt_asset, resolve_prompt_path
 
 if TYPE_CHECKING:
@@ -1141,6 +1141,91 @@ class DecisionEngine:
                 duration_ms=ms,
             )
 
+    async def _run_tool_agent_subprocess(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path | None,
+        sla: float,
+        source: str,
+        title: str,
+        judge_name: str,
+    ) -> str:
+        from datetime import datetime, timezone
+
+        from mypai.cli.telemetry import (
+            CALL_ID_ENV,
+            CALL_SOURCE_ENV,
+            CALLER_TYPE_ENV,
+            mint_call_id,
+        )
+        from mypai.gateway.role_auth import sanitize_child_gateway_env
+
+        call_id = mint_call_id()
+        child_env = sanitize_child_gateway_env(os.environ, role="limited")
+        child_env["MYPAI_ROUTER_CLIENT_ID"] = "mypai"
+        child_env[CALL_ID_ENV] = call_id
+        child_env[CALLER_TYPE_ENV] = "workflow"
+        child_env[CALL_SOURCE_ENV] = source
+        child_env["MYPAI_CALLER_SOURCE"] = source
+        child_env["MYPAI_SESSION_TITLE"] = title
+
+        cwd_str = str(cwd) if (cwd is not None and cwd.is_dir()) else None
+        started_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        t0 = time.monotonic()
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=cwd_str,
+            env=child_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
+        except TimeoutError:
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            # Ensure timed-out/killed tool_agent never leaves a zombie `running` turn in Postgres
+            if self._db is not None and hasattr(self._db, "upsert_turn_telemetry"):
+                try:
+                    from mypai.gateway.telemetry import (
+                        TurnTelemetryService,
+                        TurnTelemetryUpsertRequest,
+                    )
+
+                    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                    dur_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+                    await TurnTelemetryService(self._db).upsert_turn(
+                        TurnTelemetryUpsertRequest(
+                            call_id=call_id,
+                            source=source,
+                            caller_type="workflow",
+                            client_id="mypai",
+                            lane="local",
+                            runner="omp-call",
+                            title=title,
+                            status="error",
+                            duration_ms=dur_ms,
+                            error_summary=f"{judge_name} timed out after {sla:.1f}s",
+                            started_at=started_iso,
+                            finished_at=now_iso,
+                        )
+                    )
+                except Exception:
+                    log.debug("Failed to mark timed-out judge turn %s", call_id, exc_info=True)
+            raise
+        if proc.returncode != 0:
+            err_tail = stderr.decode("utf-8", errors="replace").strip()[-300:]
+            raise RuntimeError(f"{judge_name} exited with code {proc.returncode}: {err_tail}")
+        return stdout.decode("utf-8", errors="replace")
+
     async def _run_tool_agent(
         self,
         judge_name: str,
@@ -1190,35 +1275,15 @@ class DecisionEngine:
                     await asyncio.wait_for(self._tool_runner(cmd, sla), timeout=sla + 1.0)
                 )
             else:
-                from mypai.gateway.role_auth import sanitize_child_gateway_env
-
-                child_env = sanitize_child_gateway_env(os.environ, role="limited")
-                child_env["MYPAI_ROUTER_CLIENT_ID"] = "mypai"
-                cwd_str = (
-                    str(judge_cfg.cwd)
-                    if (judge_cfg.cwd is not None and judge_cfg.cwd.is_dir())
-                    else None
+                step_label = (req.step_name or req.kind or "decision").strip()
+                raw_text = await self._run_tool_agent_subprocess(
+                    cmd,
+                    cwd=judge_cfg.cwd,
+                    sla=sla,
+                    source=f"decision:{judge_name}",
+                    title=f"{judge_name} · {step_label}",
+                    judge_name=judge_name,
                 )
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    cwd=cwd_str,
-                    env=child_env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                try:
-                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
-                except TimeoutError:
-                    proc.kill()
-                    try:
-                        await proc.wait()
-                    except Exception:
-                        pass
-                    raise
-                if proc.returncode != 0:
-                    err_tail = stderr.decode("utf-8", errors="replace").strip()[-300:]
-                    raise RuntimeError(f"tool_agent exited with code {proc.returncode}: {err_tail}")
-                raw_text = stdout.decode("utf-8", errors="replace")
         except TimeoutError:
             ms = int(round((time.monotonic() - t0) * 1000.0))
             log.warning("DecisionEngine tool_agent %s timed out after %.1fs", judge_name, sla)
@@ -1511,37 +1576,15 @@ class DecisionEngine:
                         await asyncio.wait_for(self._tool_runner(cmd, sla), timeout=sla + 1.0)
                     )
                 else:
-                    from mypai.gateway.role_auth import sanitize_child_gateway_env
-
-                    child_env = sanitize_child_gateway_env(os.environ, role="limited")
-                    child_env["MYPAI_ROUTER_CLIENT_ID"] = "mypai"
-                    cwd_str = (
-                        str(effective_cwd)
-                        if (effective_cwd is not None and effective_cwd.is_dir())
-                        else None
+                    card_short = short_handle(card_id) if card_id else "board"
+                    raw_text = await self._run_tool_agent_subprocess(
+                        cmd,
+                        cwd=effective_cwd,
+                        sla=sla,
+                        source="board:verify-applicable",
+                        title=f"{card_short} · verify-applicable",
+                        judge_name=judge_name,
                     )
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        cwd=cwd_str,
-                        env=child_env,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    try:
-                        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
-                    except TimeoutError:
-                        proc.kill()
-                        try:
-                            await proc.wait()
-                        except Exception:
-                            pass
-                        raise
-                    if proc.returncode != 0:
-                        err_tail = stderr.decode("utf-8", errors="replace").strip()[-300:]
-                        raise RuntimeError(
-                            f"policy-judge exited with code {proc.returncode}: {err_tail}"
-                        )
-                    raw_text = stdout.decode("utf-8", errors="replace")
                 ms = int(round((time.monotonic() - t0) * 1000.0))
                 verdict = parse_applicability_verdict(
                     raw_text,

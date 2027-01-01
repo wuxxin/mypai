@@ -1158,7 +1158,7 @@ async def build_overview(
         sid = str(t.get("session_id") or "").strip()
         if (
             ctype != "workflow"
-            and not src.lower().startswith(("workflow:", "dagu:"))
+            and not src.lower().startswith(("workflow:", "dagu:", "board:", "decision:"))
             and not sid.startswith("dagu:")
         ):
             continue
@@ -1172,7 +1172,7 @@ async def build_overview(
                 wf_name, full_run_id = rest.split(":", 1)
             elif "/" in rest:
                 wf_name, full_run_id = rest.split("/", 1)
-        if not wf_name and src.lower().startswith("workflow:"):
+        if not wf_name and src.lower().startswith(("workflow:", "board:", "decision:")):
             wf_name = src.split(":", 1)[1].strip()
         if not wf_name and src.lower().startswith("dagu:"):
             wf_name = src.split(":", 1)[1].strip().split("/", 1)[0]

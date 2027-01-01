@@ -566,6 +566,19 @@ async def test_build_overview_surfaces_running_workflow_turns_and_enriches_dagu_
                 "status": "running",
                 "started_at": "2027-01-01T02:55:00Z",
             },
+            {
+                "call_id": "CL-board-verify-3",
+                "source": "board:verify-applicable",
+                "caller_type": "workflow",
+                "lane": "local",
+                "runner": "omp-call",
+                "model": "llama.cpp/chat",
+                "resolved_model": "llama.cpp/chat",
+                "session_id": None,
+                "title": "WK-7d4c · verify-applicable",
+                "status": "running",
+                "started_at": "2027-01-01T02:56:00Z",
+            },
         ]
     )
     db.list_board_cards = AsyncMock(return_value=[])
@@ -602,7 +615,7 @@ async def test_build_overview_surfaces_running_workflow_turns_and_enriches_dagu_
         include_host=False,
     )
     wf_agents = [a for a in snap["agents"] if a.get("type") == "workflow"]
-    assert len(wf_agents) == 2
+    assert len(wf_agents) == 3
     by_sid = {a["session_id"]: a for a in wf_agents}
     # Enriched active Dagu run (not duplicated!)
     b = by_sid["dagu:build-local:wb-11112222-3333"]
@@ -615,3 +628,18 @@ async def test_build_overview_surfaces_running_workflow_turns_and_enriches_dagu_
     assert v["title"] == "WK-7d4c · verify-local"
     assert v["status"] == "running"
     assert v["owner"] == "dagu"
+    # Running board:verify-applicable policy-judge turn surfaced in Active & Named Sessions
+    bv = by_sid["CL-board-verify-3"]
+    assert bv["title"] == "WK-7d4c · verify-applicable"
+    assert bv["status"] == "running"
+    assert bv["owner"] == "workflow"
+
+    # omp-call --workflow handles -p <prompt> cleanly (used by policy-judge)
+    from mypai.cli.omp_call import _resolve_workflow_prompt, parse_args
+
+    opts = parse_args(
+        ["--local", "--lifeos", "--workflow", "--tools", "read,grep,glob", "-p", "verify card"]
+    )
+    prompt, flags = _resolve_workflow_prompt(opts)
+    assert prompt == "verify card"
+    assert "-p" not in flags

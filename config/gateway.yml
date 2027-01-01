@@ -64,8 +64,7 @@ decisions:
         - omp-call
         - "--local"
         - "--lifeos"
-        - "--ephemeral"
-        - "--silent"
+        - "--workflow"
         - "--no-lifeos-prompt"
         - "--tools"
         - "read,grep,glob"
@@ -75,7 +74,7 @@ decisions:
         - "--no-skills"
         - "--no-context-files"
         - "--no-rules"
-      timeout_seconds: 30.0
+      timeout_seconds: 60.0
       prompt_file: ~/.omp/agent/prompts/judges/policy-judge.md
   policies:
     # Work Board plan_review and ship_review gates attach advisory notes even on normal/high risk (never auto-approve high).
