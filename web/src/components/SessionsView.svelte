@@ -946,8 +946,8 @@
                   }}
                   class="grid w-full grid-cols-[minmax(100px,1.4fr)_minmax(70px,0.9fr)_48px_52px_60px_48px] items-center gap-x-1.5 rounded border border-slate-200 bg-white px-2 py-1 text-left font-mono text-[10px] hover:border-sky-500/45 dark:border-slate-800 dark:bg-slate-900/75"
                 >
-                  <span class="truncate font-semibold text-sky-700 dark:text-sky-300" title={fa.title || fa.source}>
-                    {fa.harness_call || fa.source}
+                  <span class="truncate font-semibold text-sky-700 dark:text-sky-300" title={fa.harness_call || fa.source}>
+                    {fa.title || fa.source || fa.harness_call}
                   </span>
                   <span class="truncate text-slate-500 dark:text-slate-400">
                     {isUnreportedModel(modelName) ? '(unreported)' : modelName || '—'}

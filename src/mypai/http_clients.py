@@ -105,12 +105,17 @@ def _ascii_header_value(value: str) -> str:
     return value.encode("ascii", errors="ignore").decode("ascii").strip()
 
 
+_UNSET_CALL_ID_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"MYPAI_CALL_ID", "MYPAI_PARENT_CALL_ID", "MYPAI_ROUTER_CLIENT_ID"}
+)
+
+
 def sanitize_call_id(raw: str | None) -> str | None:
     """Strictly validate an ASCII call/parent call ID (<=128 chars, ``^[A-Za-z0-9._:-]+$``)."""
     if not isinstance(raw, str):
         return None
     val = raw.strip()
-    if not val or len(val) > MAX_CALL_ID_LENGTH:
+    if not val or len(val) > MAX_CALL_ID_LENGTH or val in _UNSET_CALL_ID_PLACEHOLDERS:
         return None
     if not _CALL_ID_RE.fullmatch(val):
         return None

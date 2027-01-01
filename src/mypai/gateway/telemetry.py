@@ -114,10 +114,15 @@ def _clean_optional_str(value: Any) -> str | None:
     return text or None
 
 
+_UNSET_CALL_ID_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"MYPAI_CALL_ID", "MYPAI_PARENT_CALL_ID", "MYPAI_ROUTER_CLIENT_ID"}
+)
+
+
 def sanitize_call_id(raw: Any) -> str | None:
     """Validate and return a strict ASCII call_id matching ``^[A-Za-z0-9._:-]{1,128}$``."""
     cleaned = _clean_optional_str(raw)
-    if cleaned is None:
+    if cleaned is None or cleaned in _UNSET_CALL_ID_PLACEHOLDERS:
         return None
     if not CALL_ID_RE.match(cleaned):
         return None
@@ -355,12 +360,14 @@ def compute_finished_agents(
         if is_session and source in running_sources:
             continue
 
-        if session_id:
+        if is_session and source:
+            # Collapse multiple /new UUID resets of the same named session (e.g. session:principal-chat)
+            # into at most one Recent Finished entry so real workflow runs are not crowded out.
+            dedupe_key = f"src:{source}"
+            agent_id = session_id or source
+        elif session_id:
             dedupe_key = f"session:{session_id}"
             agent_id = session_id
-        elif is_session and source:
-            dedupe_key = f"src:{source}"
-            agent_id = source
         else:
             root_id = parent_call_id or call_id or source
             dedupe_key = f"call:{root_id}"

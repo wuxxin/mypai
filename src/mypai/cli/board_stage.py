@@ -320,6 +320,31 @@ def _default_work_roots(env: Mapping[str, str]) -> tuple[Path, Path]:
     return default_local_work_root(env=env), default_cloud_work_root(env=env)
 
 
+def _board_stage_telemetry_env(
+    env: Mapping[str, str],
+    *,
+    source: str,
+    card_id: str | None = None,
+) -> dict[str, str]:
+    """Enrich child runner env with Dagu session_id and card-scoped title for live Sessions telemetry."""
+    child_env = dict(env)
+    dag_name = (child_env.get("DAG_NAME") or "").strip()
+    if not dag_name and source.startswith("workflow:"):
+        dag_name = source.split(":", 1)[1].strip()
+    dag_run_id = (child_env.get("DAG_RUN_ID") or "").strip()
+    if dag_name and dag_run_id and not (child_env.get("MYPAI_SESSION_ID") or "").strip():
+        child_env["MYPAI_SESSION_ID"] = f"dagu:{dag_name}:{dag_run_id}"
+    if not (child_env.get("MYPAI_SESSION_TITLE") or "").strip():
+        parts: list[str] = []
+        if card_id:
+            parts.append(short_handle(card_id))
+        if dag_name:
+            parts.append(dag_name)
+        if parts:
+            child_env["MYPAI_SESSION_TITLE"] = " · ".join(parts)
+    return child_env
+
+
 def _run_llm_json(
     *,
     stage_lane: BoardLane,
@@ -333,6 +358,7 @@ def _run_llm_json(
     cwd: Path | None = None,
     local_role: str = "chat",
     local_model: str | None = None,
+    card_id: str | None = None,
 ) -> dict[str, Any]:
     llm_bin = _resolve_bin("llm-call", env, env_override="MYPAI_LLM_CALL_BIN")
     cmd: list[str] = [llm_bin]
@@ -364,7 +390,7 @@ def _run_llm_json(
         capture_output=True,
         text=True,
         cwd=str(cwd) if cwd is not None and cwd.is_dir() else None,
-        env=dict(env),
+        env=_board_stage_telemetry_env(env, source=source, card_id=card_id),
         timeout=timeout + 30.0,
     )
     if proc.returncode != 0:
@@ -838,6 +864,7 @@ def cmd_intake(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str,
             env=env,
             local_role="tiny",
             local_model="tiny",
+            card_id=args.card_id,
         )
     except (BoardStageError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
         classifier_error = str(exc)[:300]
@@ -968,6 +995,7 @@ def cmd_plan(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, A
         timeout=240.0,
         env=env,
         cwd=plan_cwd,
+        card_id=args.card_id,
     )
 
     goal = str(parsed.get("goal") or "").strip()
@@ -1139,6 +1167,7 @@ def _invoke_build_runner(
     env: Mapping[str, str],
     print_timeout: str | None = None,
     heartbeat_seconds: float | None = None,
+    card_id: str | None = None,
 ) -> str:
     source = f"workflow:build-{'local' if stage_lane == 'LOCAL' else 'cloud'}"
     resolved_print_timeout = (
@@ -1189,6 +1218,7 @@ def _invoke_build_runner(
             prompt,
         ]
 
+    child_env = _board_stage_telemetry_env(env, source=source, card_id=card_id)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1196,7 +1226,7 @@ def _invoke_build_runner(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=dict(env),
+            env=child_env,
         )
     except OSError as exc:
         raise BoardStageError(
@@ -1341,6 +1371,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             env=env,
             print_timeout=getattr(args, "print_timeout", None),
             heartbeat_seconds=getattr(args, "heartbeat_seconds", None),
+            card_id=args.card_id,
         )
 
         status_out = _run_git(worktree_dir, ["status", "--porcelain"], env=env).stdout.strip()
@@ -1388,6 +1419,7 @@ def cmd_build(args: argparse.Namespace, *, env: Mapping[str, str]) -> dict[str, 
             env=env,
             print_timeout=getattr(args, "print_timeout", None),
             heartbeat_seconds=getattr(args, "heartbeat_seconds", None),
+            card_id=args.card_id,
         )
         result_file = worktree_dir / "result.md"
         if not result_file.is_file() or not result_file.read_text(encoding="utf-8").strip():
@@ -1887,6 +1919,7 @@ def cmd_verify_audit(args: argparse.Namespace, *, env: Mapping[str, str]) -> dic
         timeout=240.0,
         env=env,
         cwd=work_root / "worktree",
+        card_id=args.card_id,
     )
     goal_payload = GoalEvidencePayload.model_validate(parsed)
     goal_payload.goal_status = _reconcile_goal_status(

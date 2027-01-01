@@ -864,4 +864,45 @@ describe('Phase 20 #/board search, sort, whole-header collapse, quick actions & 
     expect(body).not.toContain('WK-0499');
     expect(body).toContain('Clear search/filters &amp; sort by Priority to reorder');
   });
+
+  test('matchesSessionFilter matches dagu:<dag>:<run_id> roster filter to workflow:<dag> turns', async () => {
+    const { matchesSessionFilter } = await import('../src/lib/telemetry');
+    const base = {
+      call_id: 'CL-1',
+      parent_call_id: null,
+      source: 'workflow:build-local',
+      caller_type: 'workflow',
+      client_id: 'dagu',
+      lane: 'local' as const,
+      runner: 'omp-call',
+      model: 'llama.cpp/chat',
+      resolved_model: 'llama.cpp/chat',
+      session_id: null as string | null,
+      session_name: null,
+      title: 'WK-7d4c · build-local',
+      harness_call: 'omp-call --local --lifeos --workflow',
+      status: 'running' as const,
+      input_tokens: 1200,
+      cached_input_tokens: 900,
+      output_tokens: 120,
+      total_tokens: 1320,
+      duration_ms: 4200,
+      cost_usd: 0,
+      error_summary: null,
+      tool_count: 2,
+      started_at: '2027-01-01T02:44:48Z',
+      finished_at: null,
+      kind: 'oneoff' as const,
+      root_session_class: 'workflow' as const,
+      metadata: {},
+    };
+    expect(matchesSessionFilter(base, 'dagu:build-local:wb-01a2cf22-1234')).toBe(true);
+    expect(matchesSessionFilter(base, 'dagu:plan-local:wb-01a2cf22-1234')).toBe(false);
+    expect(
+      matchesSessionFilter(
+        { ...base, session_id: 'dagu:build-local:wb-01a2cf22-1234' },
+        'dagu:build-local:wb-01a2cf22-1234',
+      ),
+    ).toBe(true);
+  });
 });

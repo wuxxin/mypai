@@ -6,6 +6,8 @@ providers:
     api: openai-completions
     headers:
       x-client-id: MYPAI_ROUTER_CLIENT_ID
+      x-mypai-call-id: MYPAI_CALL_ID
+      x-mypai-parent-call-id: MYPAI_PARENT_CALL_ID
     models:
       - id: chat
         name: chat

@@ -271,13 +271,25 @@ export function computeHostHealth(overview: OverviewResponse | null | undefined)
 
 export function matchesSessionFilter(row: NormalizedTurn, filter: string | null): boolean {
   if (!filter) return true;
-  return (
+  if (
     row.session_id === filter ||
     row.session_name === filter ||
     row.source === filter ||
     (row.session_name !== null && `session:${row.session_name}` === filter) ||
     `session:${row.source}` === filter
-  );
+  ) {
+    return true;
+  }
+  // Match active Dagu roster entries (`dagu:<dag>:<run_id>` or `dagu:<dag>/<short>`)
+  // against workflow turns emitted before session_id tagging (e.g. `workflow:build-local`).
+  if (filter.startsWith('dagu:')) {
+    const rest = filter.slice('dagu:'.length);
+    const dagName = rest.split(/[:/]/, 1)[0]?.trim();
+    if (dagName && row.session_id === null && row.source === `workflow:${dagName}`) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function compareDescTime(a: NormalizedTurn, b: NormalizedTurn): number {

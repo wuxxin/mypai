@@ -440,3 +440,70 @@ def test_ui_telemetry_weekly_route_registered_and_rejects_bearer() -> None:
         headers={"Authorization": "Bearer telemetry-secret"},
     )
     assert r.status_code in (401, 503)
+
+
+def test_compute_finished_agents_dedupes_named_session_resets_and_sanitize_call_id_ignores_placeholders() -> (
+    None
+):
+    from mypai.gateway.telemetry import compute_finished_agents
+    from mypai.gateway.telemetry import sanitize_call_id as gw_sanitize
+    from mypai.http_clients import sanitize_call_id as http_sanitize
+
+    # Literal unset env-var placeholders from omp models.yml must never be treated as call IDs
+    for placeholder in ("MYPAI_CALL_ID", "MYPAI_PARENT_CALL_ID", "MYPAI_ROUTER_CLIENT_ID"):
+        assert http_sanitize(placeholder) is None
+        assert gw_sanitize(placeholder) is None
+    assert http_sanitize("CL-01a2cf22-b896-74bc-a666-e7e6519069b1") is not None
+
+    # Multiple /new UUID resets of session:principal-chat collapse to 1 Recent Finished row
+    turns = [
+        {
+            "call_id": "CL-plan-1",
+            "source": "workflow:plan-local",
+            "title": "WK-7d4c · plan-local",
+            "harness_call": "llm-call --local --role chat",
+            "model": "qwen3.8-flash-next",
+            "status": "done",
+            "finished_at": "2027-01-01T02:44:10Z",
+            "input_tokens": 1000,
+            "output_tokens": 200,
+        },
+        {
+            "call_id": "CL-chat-3",
+            "source": "session:principal-chat",
+            "session_id": "uuid-3",
+            "caller_type": "session",
+            "title": "principal-chat",
+            "status": "done",
+            "finished_at": "2027-01-01T02:35:00Z",
+            "input_tokens": 5000,
+            "output_tokens": 300,
+        },
+        {
+            "call_id": "CL-chat-2",
+            "source": "session:principal-chat",
+            "session_id": "uuid-2",
+            "caller_type": "session",
+            "title": "principal-chat",
+            "status": "done",
+            "finished_at": "2027-01-01T02:25:00Z",
+            "input_tokens": 4000,
+            "output_tokens": 200,
+        },
+        {
+            "call_id": "CL-chat-1",
+            "source": "session:principal-chat",
+            "session_id": "uuid-1",
+            "caller_type": "session",
+            "title": "principal-chat",
+            "status": "done",
+            "finished_at": "2027-01-01T02:16:00Z",
+            "input_tokens": 3000,
+            "output_tokens": 100,
+        },
+    ]
+    finished = compute_finished_agents(turns, limit=5)
+    assert len(finished) == 2
+    assert finished[0]["call_id"] == "CL-plan-1"
+    assert finished[0]["title"] == "WK-7d4c · plan-local"
+    assert finished[1]["call_id"] == "CL-chat-3"

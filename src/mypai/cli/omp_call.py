@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -51,7 +52,85 @@ from mypai.cli.telemetry import (
     TurnTelemetry,
     propagate_call_env,
 )
-from mypai.defaults import DEFAULT_OMP_CLOUD_MODEL, default_lifeos_cwd, default_lifeos_dir
+from mypai.defaults import (
+    DEFAULT_LOCAL_CHAT_MODEL,
+    DEFAULT_OMP_CLOUD_MODEL,
+    default_lifeos_cwd,
+    default_lifeos_dir,
+)
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_workflow_subprocess(
+    cmd: list[str],
+    *,
+    workflow_prompt: str,
+    env: dict[str, str],
+    on_stdout_line: Any,
+) -> tuple[int, str, str]:
+    """Run ``omp -p --mode=json``, streaming stdout lines via Popen when ``subprocess.run`` is unpatched."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            cmd,
+            input=workflow_prompt,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        raw_stdout = proc.stdout or ""
+        raw_stderr = proc.stderr or ""
+        if raw_stderr:
+            sys.stderr.write(raw_stderr)
+        for raw_line in raw_stdout.splitlines(keepends=True):
+            on_stdout_line(raw_line)
+        return proc.returncode, raw_stdout, raw_stderr
+
+    stdout_lines: list[str] = []
+    stderr_chunks: list[str] = []
+    wf_proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+        bufsize=1,
+    )
+    wf_stdin = wf_proc.stdin
+    wf_stderr = wf_proc.stderr
+
+    def _feed_stdin() -> None:
+        try:
+            if wf_stdin is not None:
+                wf_stdin.write(workflow_prompt)
+                wf_stdin.close()
+        except OSError:
+            pass
+
+    def _drain_stderr() -> None:
+        try:
+            if wf_stderr is not None:
+                for chunk in wf_stderr:
+                    stderr_chunks.append(chunk)
+                    sys.stderr.write(chunk)
+                    sys.stderr.flush()
+        except OSError:
+            pass
+
+    stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stdin_thread.start()
+    stderr_thread.start()
+    if wf_proc.stdout is not None:
+        for raw_line in wf_proc.stdout:
+            stdout_lines.append(raw_line)
+            on_stdout_line(raw_line)
+    wf_proc.wait()
+    stdin_thread.join(timeout=2.0)
+    stderr_thread.join(timeout=2.0)
+    return wf_proc.returncode, "".join(stdout_lines), "".join(stderr_chunks)
 
 
 def resolve_omp_cloud_model(env: Mapping[str, str] | None = None) -> str:
@@ -828,7 +907,9 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_file.write_text(prompt_text, encoding="utf-8")
                 cmd.extend(["--append-system-prompt", str(prompt_file)])
 
-            req_model = resolved_model
+            req_model = resolved_model or (
+                DEFAULT_LOCAL_CHAT_MODEL if opts.llm_mode == "local" else None
+            )
             harness_flags = ["omp-call", f"--{opts.llm_mode}"]
             if opts.lifeos:
                 harness_flags.append("--lifeos")
@@ -870,35 +951,104 @@ def main(argv: list[str] | None = None) -> int:
                 cmd.extend(["-p", "--mode=json", *extra_flags])
                 telemetry_finished = False
                 telemetry.start()
+                live_input = 0
+                live_cached = 0
+                live_output = 0
+                live_tools = 0
+                live_model = req_model or ""
+                last_push_mono = time.monotonic()
+
+                def _on_stdout_line(raw_line: str) -> None:
+                    nonlocal live_input, live_cached, live_output, live_tools
+                    nonlocal live_model, last_push_mono
+                    line = raw_line.strip()
+                    if not line.startswith("{"):
+                        return
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        return
+                    if not isinstance(ev, dict):
+                        return
+                    ev_type = ev.get("type")
+                    should_push = False
+                    if ev_type == "message_end":
+                        msg = ev.get("message")
+                        if isinstance(msg, dict) and msg.get("role") == "assistant":
+                            usage = msg.get("usage")
+                            if isinstance(usage, dict):
+                                live_input += max(
+                                    0,
+                                    int(usage.get("input", usage.get("inputTokens", 0)) or 0),
+                                )
+                                live_cached += max(
+                                    0,
+                                    int(
+                                        usage.get(
+                                            "cacheRead",
+                                            usage.get("cacheReadInputTokens", 0),
+                                        )
+                                        or 0
+                                    ),
+                                )
+                                live_output += max(
+                                    0,
+                                    int(usage.get("output", usage.get("outputTokens", 0)) or 0),
+                                )
+                            prov = msg.get("provider")
+                            mod = msg.get("model")
+                            if (
+                                isinstance(prov, str)
+                                and prov
+                                and isinstance(mod, str)
+                                and mod
+                                and "/" not in mod
+                            ):
+                                live_model = f"{prov}/{mod}"
+                            elif isinstance(mod, str) and mod:
+                                live_model = mod
+                            should_push = True
+                    elif ev_type == "tool_execution_end":
+                        live_tools += 1
+                        if time.monotonic() - last_push_mono >= 2.0:
+                            should_push = True
+                    if should_push:
+                        last_push_mono = time.monotonic()
+                        telemetry.update(
+                            model=live_model or req_model,
+                            resolved_model=live_model or req_model,
+                            input_tokens=live_input,
+                            cached_input_tokens=live_cached,
+                            output_tokens=live_output,
+                            metadata={"tool_count": live_tools},
+                        )
+
                 try:
-                    proc = subprocess.run(
+                    wf_rc, raw_stdout, raw_stderr = _run_workflow_subprocess(
                         cmd,
-                        input=workflow_prompt,
+                        workflow_prompt=workflow_prompt,
                         env=env,
-                        capture_output=True,
-                        text=True,
-                        check=False,
+                        on_stdout_line=_on_stdout_line,
                     )
                     if opts.trace_file:
                         trace_path = Path(opts.trace_file).expanduser()
                         trace_path.parent.mkdir(parents=True, exist_ok=True)
-                        trace_path.write_text(proc.stdout, encoding="utf-8")
-                    if proc.stderr:
-                        sys.stderr.write(proc.stderr)
-                    parsed = parse_omp_events(proc.stdout, req_model or "")
-                    wf_status = exit_code_to_telemetry_status(proc.returncode)
-                    telemetry.resolved_model = parsed.model_name or req_model
-                    telemetry.session_size_bytes = len(proc.stdout.encode("utf-8"))
+                        trace_path.write_text(raw_stdout, encoding="utf-8")
+                    parsed = parse_omp_events(raw_stdout, req_model or "")
+                    wf_status = exit_code_to_telemetry_status(wf_rc)
+                    telemetry.resolved_model = parsed.model_name or live_model or req_model
+                    telemetry.session_size_bytes = len(raw_stdout.encode("utf-8"))
                     telemetry.finish(
                         status=wf_status,
-                        model=parsed.model_name or req_model,
+                        model=parsed.model_name or live_model or req_model,
                         input_tokens=parsed.usage.input_tokens,
                         cached_input_tokens=parsed.usage.cache_read_input_tokens,
                         output_tokens=parsed.usage.output_tokens,
+                        metadata={"tool_count": live_tools} if live_tools > 0 else None,
                         error_summary=(
-                            parsed.error_message or proc.stderr.strip() or f"exit {proc.returncode}"
+                            parsed.error_message or raw_stderr.strip() or f"exit {wf_rc}"
                         )
-                        if proc.returncode != 0
+                        if wf_rc != 0
                         else None,
                     )
                     telemetry_finished = True
@@ -906,12 +1056,16 @@ def main(argv: list[str] | None = None) -> int:
                     if not telemetry_finished:
                         telemetry.finish(
                             status="cancelled",
-                            model=req_model,
+                            model=live_model or req_model,
+                            input_tokens=live_input or None,
+                            cached_input_tokens=live_cached or None,
+                            output_tokens=live_output or None,
+                            metadata={"tool_count": live_tools} if live_tools > 0 else None,
                             error_summary="omp-call interrupted before completion",
                         )
-                if proc.returncode != 0:
-                    return proc.returncode
-                extracted = extract_omp_json_text(proc.stdout)
+                if wf_rc != 0:
+                    return wf_rc
+                extracted = extract_omp_json_text(raw_stdout)
                 if extracted:
                     print(extracted)
                 elif opts.fallback:

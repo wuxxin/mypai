@@ -372,6 +372,44 @@ class TurnTelemetry:
         self._dispatch(payload)
         return payload
 
+    def update(
+        self,
+        *,
+        model: str | None = None,
+        resolved_model: str | None = None,
+        session_id: str | None = None,
+        input_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        duration_ms: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Emit an asynchronous in-flight ``status="running"`` progress upsert (never blocks or raises)."""
+        if model and model.strip():
+            self.model = model.strip()
+        if resolved_model and resolved_model.strip():
+            self.resolved_model = resolved_model.strip()
+        if session_id and session_id.strip():
+            self.session_id = session_id.strip()
+        if metadata:
+            self.metadata.update(metadata)
+        elapsed_ms = (
+            max(0, int(duration_ms))
+            if duration_ms is not None
+            else max(0, int(round((time.monotonic() - self._started_monotonic) * 1000.0)))
+        )
+        payload = self._build_payload(
+            status="running",
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            output_tokens=output_tokens,
+            duration_ms=elapsed_ms,
+        )
+        if self._disabled:
+            return payload
+        self._dispatch(payload)
+        return payload
+
     def finish(
         self,
         *,
