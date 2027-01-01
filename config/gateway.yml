@@ -70,6 +70,7 @@ decisions:
         - "read,grep,glob"
       cwd: $LIFEOS_CWD
       extra_args:
+        - "--no-tools"
         - "--no-lsp"
         - "--no-skills"
         - "--no-context-files"

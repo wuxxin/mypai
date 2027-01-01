@@ -213,11 +213,26 @@ class BoardDispatcher:
         self._stopping = False
         self._deadline_handles: dict[str, asyncio.TimerHandle] = {}
         self._delayed_wake_handle: asyncio.TimerHandle | None = None
+        self._drain_retry_counts: dict[str, int] = {}
 
-    def wake(self, *, delay_seconds: float = 0.0) -> None:
+    _DRAIN_RETRY_DELAYS: tuple[float, ...] = (2.5, 5.0)
+
+    def _schedule_bounded_drain_wake(self, queue_name: str) -> bool:
+        """Arm at most len(_DRAIN_RETRY_DELAYS) post-exit re-checks per queue (zero unbounded polling)."""
+        attempt = self._drain_retry_counts.get(queue_name, 0)
+        if attempt >= len(self._DRAIN_RETRY_DELAYS):
+            return False
+        delay = self._DRAIN_RETRY_DELAYS[attempt]
+        self._drain_retry_counts[queue_name] = attempt + 1
+        self.wake(delay_seconds=delay, _internal_drain=True)
+        return True
+
+    def wake(self, *, delay_seconds: float = 0.0, _internal_drain: bool = False) -> None:
         """Immediately wake the dispatcher loop, or arm a single coalesced delayed wake."""
         if self._stopping:
             return
+        if not _internal_drain:
+            self._drain_retry_counts.clear()
         if delay_seconds <= 0.0:
             self._wake_event.set()
             return
@@ -713,6 +728,7 @@ class BoardDispatcher:
 
         # 1. ship-serial (serial deterministic merge/apply; ship stage is always LOCAL/lifeos-local)
         if queue_totals.get("ship-serial", 0) == 0 and active_shipping == 0:
+            self._drain_retry_counts.pop("ship-serial", None)
             item = await self._claim_and_enqueue(
                 stage="ship",
                 from_status="approved_to_ship",
@@ -725,10 +741,11 @@ class BoardDispatcher:
                 queue_totals["ship-serial"] = queue_totals.get("ship-serial", 0) + 1
         elif queue_totals.get("ship-serial", 0) > 0 and active_shipping == 0:
             if _status_stage_lane_count("approved_to_ship", "LOCAL") > 0:
-                self.wake(delay_seconds=2.5)
+                self._schedule_bounded_drain_wake("ship-serial")
 
         # 2. LOCAL stage lane (single-GPU JIT via exec-local; strict priority verify > build > plan)
         if queue_totals.get("exec-local", 0) == 0 and active_local_exec == 0:
+            self._drain_retry_counts.pop("exec-local", None)
             local_item: dict[str, Any] | None = None
             local_item = await self._claim_and_enqueue(
                 stage="verify",
@@ -759,14 +776,23 @@ class BoardDispatcher:
                 queue_totals["exec-local"] = queue_totals.get("exec-local", 0) + 1
         elif queue_totals.get("exec-local", 0) > 0 and active_local_exec == 0:
             # A finishing stage's handler_on.exit callback calls /internal/board/wake while Dagu
-            # still counts that run in exec-local. Re-check once after 2.5s if local work waits.
+            # still counts that run in exec-local. Re-check with a strict retry cap (2.5s -> 5s)
+            # only for truly dispatchable local work (excluding unapproved planned cards).
+            approved_planned_local = sum(
+                1
+                for c in active_cards
+                if c.get("status") == "planned"
+                and bool(c.get("plan_approved"))
+                and not c.get("active_dagu_run_id")
+                and _resolve_card_stage_route(c, "build")[1].lane == "LOCAL"
+            )
             waiting_local = (
                 _status_stage_lane_count("backlog", "LOCAL")
-                + _status_stage_lane_count("planned", "LOCAL")
+                + approved_planned_local
                 + _status_stage_lane_count("verifying", "LOCAL")
             )
             if waiting_local > 0:
-                self.wake(delay_seconds=2.5)
+                self._schedule_bounded_drain_wake("exec-local")
 
         # 3. CLOUD stage lane (parallel queues with independent WIP caps: verify > build > plan)
         while (

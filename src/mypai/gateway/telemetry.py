@@ -17,6 +17,7 @@ from mypai.gateway.schemas import (
     TelemetrySummaryResponse,
     TelemetryUsageBucket,
 )
+from mypai.http_clients import _UNSET_CALL_ID_PLACEHOLDERS
 from mypai.ids import new_call_id, short_handle
 from mypai.iso_week import (
     ROLLUP_TIMEZONE_NAME,
@@ -112,11 +113,6 @@ def _clean_optional_str(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
-
-
-_UNSET_CALL_ID_PLACEHOLDERS: frozenset[str] = frozenset(
-    {"MYPAI_CALL_ID", "MYPAI_PARENT_CALL_ID", "MYPAI_ROUTER_CLIENT_ID"}
-)
 
 
 def sanitize_call_id(raw: Any) -> str | None:

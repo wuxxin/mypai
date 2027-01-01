@@ -580,6 +580,29 @@ async def compute_upgrade_digest(source_dir: Path, manifests: tuple[str, ...]) -
     return _hash_upgrade_files(source_dir, manifests, head_sha, porcelain)
 
 
+_DETACHED_SHELL_HELPERS = (
+    "notify_desktop() {\n"
+    '  local urgency="$1" title="$2" body="$3"\n'
+    "  if command -v notify-send >/dev/null 2>&1; then\n"
+    '    notify-send -a "MyPAI" -i mypai -u "$urgency" '
+    "-h string:x-canonical-private-synchronous:mypai-system-ops "
+    '"$title" "$body" >/dev/null 2>&1 || true\n'
+    "  fi\n"
+    "}\n"
+    "wait_gateway_ready() {\n"
+    "  for _ in $(seq 1 30); do\n"
+    "    if command -v curl >/dev/null 2>&1; then\n"
+    '      curl -fsS --max-time 2 "$GW/health" >/dev/null 2>&1 && return 0\n'
+    "    else\n"
+    '      python3 -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2)" "$GW/health" >/dev/null 2>&1 && return 0\n'
+    "    fi\n"
+    "    sleep 1\n"
+    "  done\n"
+    "  return 1\n"
+    "}\n"
+)
+
+
 @dataclass(slots=True)
 class SystemOpsManager:
     """Opt-in host-side system preflight & detached systemd-run executor."""
@@ -773,25 +796,7 @@ class SystemOpsManager:
             f"INFORM={q_inform}\n"
             f"GW={q_gw}\n"
             f"AP={q_ap}\n"
-            "notify_desktop() {\n"
-            '  local urgency="$1" title="$2" body="$3"\n'
-            "  if command -v notify-send >/dev/null 2>&1; then\n"
-            '    notify-send -a "MyPAI" -i mypai -u "$urgency" '
-            "-h string:x-canonical-private-synchronous:mypai-system-ops "
-            '"$title" "$body" >/dev/null 2>&1 || true\n'
-            "  fi\n"
-            "}\n"
-            "wait_gateway_ready() {\n"
-            "  for _ in $(seq 1 30); do\n"
-            "    if command -v curl >/dev/null 2>&1; then\n"
-            '      curl -fsS --max-time 2 "$GW/health" >/dev/null 2>&1 && return 0\n'
-            "    else\n"
-            '      python3 -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2)" "$GW/health" >/dev/null 2>&1 && return 0\n'
-            "    fi\n"
-            "    sleep 1\n"
-            "  done\n"
-            "  return 1\n"
-            "}\n"
+            f"{_DETACHED_SHELL_HELPERS}"
             "inform() {\n"
             '  local icon="$1" tier="$2" status="$3" desc="$4"\n'
             "  for _ in 1 2 3 4 5; do\n"
@@ -863,25 +868,7 @@ class SystemOpsManager:
             f"INFORM={q_inform}\n"
             f"GW={q_gw}\n"
             f"AP={q_ap}\n"
-            "notify_desktop() {\n"
-            '  local urgency="$1" title="$2" body="$3"\n'
-            "  if command -v notify-send >/dev/null 2>&1; then\n"
-            '    notify-send -a "MyPAI" -i mypai -u "$urgency" '
-            "-h string:x-canonical-private-synchronous:mypai-system-ops "
-            '"$title" "$body" >/dev/null 2>&1 || true\n'
-            "  fi\n"
-            "}\n"
-            "wait_gateway_ready() {\n"
-            "  for _ in $(seq 1 30); do\n"
-            "    if command -v curl >/dev/null 2>&1; then\n"
-            '      curl -fsS --max-time 2 "$GW/health" >/dev/null 2>&1 && return 0\n'
-            "    else\n"
-            '      python3 -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2)" "$GW/health" >/dev/null 2>&1 && return 0\n'
-            "    fi\n"
-            "    sleep 1\n"
-            "  done\n"
-            "  return 1\n"
-            "}\n"
+            f"{_DETACHED_SHELL_HELPERS}"
             "inform() {\n"
             '  local icon="$1" tier="$2" status="$3" desc="$4"\n'
             "  for _ in 1 2 3 4 5 6 7 8 9 10; do\n"

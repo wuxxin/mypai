@@ -771,9 +771,20 @@ async def test_board_dispatcher_schedules_delayed_wake_when_exec_local_draining_
     out_busy = await dispatcher.tick()
     assert out_busy["dispatched"] == []
     assert dispatcher._delayed_wake_handle is not None
+    assert dispatcher._drain_retry_counts.get("exec-local") == 1
 
-    # Clean up timer handle and simulate exec-local clearing 100ms later
+    # Bounded retry cap: 2nd tick arms 2nd retry, 3rd tick stops arming (zero unbounded polling)
     dispatcher._cancel_all_deadlines()
+    await dispatcher.tick()
+    assert dispatcher._delayed_wake_handle is not None
+    assert dispatcher._drain_retry_counts.get("exec-local") == 2
+    dispatcher._cancel_all_deadlines()
+    await dispatcher.tick()
+    assert dispatcher._delayed_wake_handle is None
+
+    # Clean up timer handle and simulate exec-local clearing later -> external wake resets cap
+    dispatcher.wake()
+    assert dispatcher._drain_retry_counts == {}
     wf.queues["exec-local"] = {"running": 0, "queued": 0, "total": 0, "max_concurrency": 1}
     out_ready = await dispatcher.tick()
     assert len(out_ready["dispatched"]) == 1

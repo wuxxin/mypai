@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -127,13 +128,44 @@ def _run_workflow_subprocess(
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     stdin_thread.start()
     stderr_thread.start()
-    if wf_proc.stdout is not None:
-        for raw_line in wf_proc.stdout:
-            stdout_lines.append(raw_line)
-            on_stdout_line(raw_line)
-    wf_proc.wait()
-    stdin_thread.join(timeout=2.0)
-    stderr_thread.join(timeout=2.0)
+
+    def _terminate_child() -> None:
+        if wf_proc.poll() is not None:
+            return
+        try:
+            wf_proc.terminate()
+            wf_proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                wf_proc.kill()
+                wf_proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            _terminate_child()
+            raise SystemExit(143)
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        if wf_proc.stdout is not None:
+            for raw_line in wf_proc.stdout:
+                stdout_lines.append(raw_line)
+                on_stdout_line(raw_line)
+        wf_proc.wait()
+    except BaseException:
+        _terminate_child()
+        raise
+    finally:
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        stdin_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
     return wf_proc.returncode, "".join(stdout_lines), "".join(stderr_chunks)
 
 

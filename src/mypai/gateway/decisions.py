@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import signal
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -160,11 +161,20 @@ def build_llguidance_response_format(
 
 
 def _assert_read_only_tool_agent_command(cmd: list[str]) -> None:
-    """Fail-closed guard ensuring tool_agent applicability checks allow ONLY read/grep/glob."""
+    """Fail-closed guard ensuring tool_agent applicability checks allow ONLY read/grep/glob
+    and disable MCP/extensions/custom tools via ``--no-tools``.
+    """
+    has_tools = False
+    has_no_tools = False
     for idx, arg in enumerate(cmd):
         lower = arg.strip().lower()
-        if lower == "--tools" and idx + 1 < len(cmd):
+        if lower == "--no-tools":
+            has_no_tools = True
+        elif lower == "--tools" and idx + 1 < len(cmd):
             tools = {t.strip().lower() for t in cmd[idx + 1].split(",") if t.strip()}
+            if not tools:
+                raise ValueError("Applicability verifier requires non-empty --tools allowlist")
+            has_tools = True
             disallowed = sorted(tools - set(_READ_ONLY_VERIFIER_TOOLS))
             if disallowed:
                 raise ValueError(
@@ -172,6 +182,9 @@ def _assert_read_only_tool_agent_command(cmd: list[str]) -> None:
                 )
         elif lower.startswith("--tools="):
             tools = {t.strip().lower() for t in lower.split("=", 1)[1].split(",") if t.strip()}
+            if not tools:
+                raise ValueError("Applicability verifier requires non-empty --tools allowlist")
+            has_tools = True
             disallowed = sorted(tools - set(_READ_ONLY_VERIFIER_TOOLS))
             if disallowed:
                 raise ValueError(
@@ -181,6 +194,12 @@ def _assert_read_only_tool_agent_command(cmd: list[str]) -> None:
             raise ValueError(f"Applicability verifier forbids flag: {arg!r}")
         elif lower in _FORBIDDEN_VERIFIER_TOOLS:
             raise ValueError(f"Applicability verifier forbids tool argument: {arg!r}")
+    if not has_tools:
+        raise ValueError("Applicability verifier requires explicit read-only --tools allowlist")
+    if not has_no_tools:
+        raise ValueError(
+            "Applicability verifier requires --no-tools to disable MCP/extensions/custom tools"
+        )
 
 
 ToolAgentRunner = Callable[[list[str], float], Awaitable[str]]
@@ -1179,16 +1198,34 @@ class DecisionEngine:
             env=child_env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
         except TimeoutError:
+            # Signal entire process group so child `omp` process cannot remain orphaned on Strata GPU
             try:
-                proc.terminate()
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
                 await asyncio.wait_for(proc.wait(), timeout=1.5)
             except Exception:
                 try:
-                    proc.kill()
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
                     await proc.wait()
                 except Exception:
                     pass
@@ -1555,7 +1592,6 @@ class DecisionEngine:
                 if not prompt_path.is_file():
                     raise FileNotFoundError(f"Applicability prompt file not found: {prompt_path}")
                 cmd = list(judge_cfg.command)
-                _assert_read_only_tool_agent_command(cmd)
                 cmd.extend(["--append-prompt-file", str(prompt_path)])
                 effective_cwd = (
                     repo_path if (repo_path is not None and repo_path.is_dir()) else judge_cfg.cwd
@@ -1569,6 +1605,7 @@ class DecisionEngine:
                     ]
                 )
                 cmd.extend(judge_cfg.extra_args)
+                _assert_read_only_tool_agent_command(cmd)
                 cmd.extend(["-p", user_prompt])
 
                 if self._tool_runner is not None:

@@ -31,7 +31,10 @@ def test_gnome_extension_metadata_schema_and_stylesheet() -> None:
     assert runtime_path.is_file()
     assert prefs_path.is_file()
     assert schema_path.is_file()
-    assert (EXT_DIR / "icons" / "mypai-symbolic.svg").is_file()
+    assert (REPO_ROOT / "assets" / "icons" / "mypai-symbolic.svg").is_file()
+    assert not (EXT_DIR / "icons" / "mypai-symbolic.svg").exists(), (
+        "Keep assets/icons/mypai-symbolic.svg as SSOT (copied at install time)"
+    )
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta["uuid"] == "mypai@mypai"

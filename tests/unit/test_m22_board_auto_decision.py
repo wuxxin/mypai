@@ -652,6 +652,7 @@ async def test_decision_engine_applicability_policy_judge_and_strata_llguidance(
                 "policy-judge": DecisionJudgeConfig(
                     runner="tool_agent",
                     command=["omp-call", "--local", "--tools", "read,grep,glob"],
+                    extra_args=["--no-tools"],
                     prompt_file=PROMPTS_ROOT / "judges" / "policy-judge.md",
                     timeout_seconds=15.0,
                 )
@@ -674,7 +675,35 @@ async def test_decision_engine_applicability_policy_judge_and_strata_llguidance(
     cmd_str = " ".join(seen_cmds[0])
     assert "board-verify-applicable.md" in cmd_str
     assert "--output-schema" in seen_cmds[0]
+    assert "--no-tools" in seen_cmds[0]
     assert "read,grep,glob" in cmd_str
+
+    # 2a. Fail-closed guard rejects policy-judge missing --no-tools (which would expose MCP/extensions)
+    cfg_no_guard = GatewayConfig(
+        decisions=DecisionsConfig(
+            enabled=True,
+            judges={
+                "policy-judge": DecisionJudgeConfig(
+                    runner="tool_agent",
+                    command=["omp-call", "--local", "--tools", "read,grep,glob"],
+                    prompt_file=PROMPTS_ROOT / "judges" / "policy-judge.md",
+                    timeout_seconds=15.0,
+                )
+            },
+        )
+    )
+    res_no_guard = await DecisionEngine(
+        cfg_no_guard,
+        tool_runner=_fake_tool_runner,
+        prompts_dir=PROMPTS_ROOT,
+    ).evaluate_applicability(
+        {"id": "WK-missing-notools", "title": "Unsafe", "description": "Desc", "risk_level": "low"},
+        precheck={"commits_since_base": 1},
+        repo_path=tmp_path,
+    )
+    assert res_no_guard.status == "valid"
+    assert res_no_guard.confidence == "low"
+    assert "--no-tools" in res_no_guard.reasoning
 
     # 2b. Fail-closed guard rejects any policy-judge configured with write/edit/bash tools
     cfg_unsafe = GatewayConfig(

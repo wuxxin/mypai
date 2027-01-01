@@ -109,7 +109,6 @@ import type {
   ChatTurn,
   DeviceActionRequest,
   DiscussItemContext,
-  DrawerTab,
   HostMediaAction,
   HostPanelTab,
   OverviewResponse,
@@ -1026,17 +1025,6 @@ class AppStore {
       return;
     }
     this.openHostPanel(tab ?? 'presence');
-  }
-
-  openDrawer(tab?: DrawerTab, highlightCallId?: string | null): void {
-    if (tab) {
-      this.hostPanelTab = tab === 'ops' || tab === 'processes' ? 'system' : tab;
-    }
-    if (highlightCallId !== undefined) {
-      this.highlightCallId = highlightCallId;
-    }
-    this.drawerOpen = true;
-    void this.refreshOverview(true);
   }
 
   closeDrawer(): void {

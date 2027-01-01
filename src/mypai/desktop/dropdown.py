@@ -432,12 +432,12 @@ def save_console_prefs(prefs: ConsolePrefs, path: Path) -> None:
     """Atomically write validated non-PII Console UI preferences to *path*."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
+        tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
         tmp.write_text(
             json.dumps(prefs.to_dict(), indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except Exception as exc:
         log.warning("Failed to persist Console prefs to %s: %s", path, exc)

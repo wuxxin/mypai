@@ -2587,7 +2587,13 @@ def build_systemd_properties(
         and resolved_private_base != home
         and profile.work_dir != resolved_private_base
     ):
-        props.append(f"TemporaryFileSystem={resolved_private_base}")
+        has_private_mounts = bool(profile.mounts.private) or any(
+            is_under(resolve_path(item.split(":", 1)[-1], profile.env), resolved_private_base)
+            for item in profile.mounts.extra
+            if ":" in item
+        )
+        tfs_opts = "" if has_private_mounts else ":ro"
+        props.append(f"TemporaryFileSystem={resolved_private_base}{tfs_opts}")
 
     props.append(f"BindPaths={profile.work_dir}:{profile.work_dir}")
 
