@@ -17,8 +17,9 @@ third-party imports. Replaces the retired Stop-only ``agy_telemetry`` hook:
   status (``"done"`` / ``"error"`` / ``"cancelled"``) on both session root
   ``CL-<conversation_id>`` and per-turn child span ``CL-<conversation_id>-t<N>``,
   and optionally emits a ``low``-urgency ``/v1/informs`` notification when a turn
-  exceeded the configurable threshold (default ``>= 60 s``) while the Principal
-  is AFK or mobile.
+  exceeded an opt-in threshold (silent by default, ``DEFAULT_LONG_TURN_SECONDS = 0.0``;
+  enable via ``MYPAI_AGY_LONG_TURN_SECONDS=<seconds>``) while the Principal is AFK or
+  mobile.
 
 Always fails silent (returns ``0``) when ``AGY_EPHEMERAL=1`` or Gateway is
 unreachable.
@@ -42,7 +43,7 @@ from typing import Any, Literal, TextIO
 from mypai.defaults import DEFAULT_GATEWAY_URL
 
 DEFAULT_TIMEOUT_SECONDS = 2.0
-DEFAULT_LONG_TURN_SECONDS = 60.0
+DEFAULT_LONG_TURN_SECONDS = 0.0
 AGY_ROOT_SESSION_CLASS = "interactive-terminal"
 
 HookEvent = Literal["SessionStart", "PreInvocation", "Stop"]

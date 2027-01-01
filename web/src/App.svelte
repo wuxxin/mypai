@@ -174,6 +174,39 @@
     }
   }
 
+  function handleDropdownExternalLinkClick(ev: MouseEvent): void {
+    if (!appStore.isDropdownSurface || typeof window === 'undefined') return;
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
+      return;
+    }
+    const target = ev.target;
+    if (!(target instanceof Element)) return;
+    const anchor = target.closest('a[href]');
+    if (!(anchor instanceof HTMLAnchorElement)) return;
+    const hrefAttr = (anchor.getAttribute('href') || '').trim();
+    if (!hrefAttr || hrefAttr.startsWith('#')) return;
+    const opensNewTab = (anchor.getAttribute('target') || '').trim().toLowerCase() === '_blank';
+    const resolved = anchor.href;
+    const isExternalOrigin =
+      Boolean(resolved) &&
+      (resolved.startsWith('http://') || resolved.startsWith('https://')) &&
+      new URL(resolved).origin !== window.location.origin;
+    if (!opensNewTab && !isExternalOrigin) return;
+
+    const webkitHandlers = (
+      window as Window & {
+        webkit?: {
+          messageHandlers?: {
+            mypaiDropdown?: { postMessage: (payload: Record<string, string>) => void };
+          };
+        };
+      }
+    ).webkit?.messageHandlers;
+    if (!webkitHandlers?.mypaiDropdown) return;
+    ev.preventDefault();
+    webkitHandlers.mypaiDropdown.postMessage({ action: 'open_external', url: resolved });
+  }
+
   onMount(() => {
     syncViewport();
     resizeListener = () => syncViewport();
@@ -193,7 +226,7 @@
   });
 </script>
 
-<svelte:window onkeydown={handleGlobalKeydown} />
+<svelte:window onkeydown={handleGlobalKeydown} onclick={handleDropdownExternalLinkClick} />
 
 {#if appStore.bootstrapping}
   <main class="flex h-[100dvh] items-center justify-center bg-slate-50 p-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100">

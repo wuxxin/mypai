@@ -8,7 +8,10 @@ const PANEL_POSITIONS = ['left', 'center', 'right'];
 const PANEL_POSITION_LABELS = ['Left', 'Center', 'Right'];
 
 const CONSOLE_MODES = ['half', 'full'];
-const CONSOLE_MODE_LABELS = ['Half-GUI (50% right-docked)', 'Full-GUI (100% width)'];
+const CONSOLE_MODE_LABELS = ['Half-GUI (50% docked)', 'Full-GUI (100% width)'];
+
+const HALF_POSITIONS = ['left', 'center', 'right'];
+const HALF_POSITION_LABELS = ['Left (all left · 0–50%)', 'Middle (centered · 25–75%)', 'Right (all right · 50–100%)'];
 
 function bindEnumComboRow(settings, key, comboRow, values) {
     const syncFromSettings = () => {
@@ -129,6 +132,14 @@ export default class MyPaiPreferences extends ExtensionPreferences {
         });
         bindEnumComboRow(settings, 'default-console-mode', consoleModeRow, CONSOLE_MODES);
         consoleGroup.add(consoleModeRow);
+
+        const halfPosRow = new Adw.ComboRow({
+            title: 'Half-GUI Dock Position',
+            subtitle: 'Left (0–50%), Middle (25–75% with left & right quarters), or Right (50–100%)',
+            model: Gtk.StringList.new(HALF_POSITION_LABELS),
+        });
+        bindEnumComboRow(settings, 'half-console-position', halfPosRow, HALF_POSITIONS);
+        consoleGroup.add(halfPosRow);
 
         const hotkeysInfo = [
             ['Super+Shift+<', 'Central MyPAI key: toggle Quake Console'],

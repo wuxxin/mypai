@@ -182,6 +182,7 @@ def test_gnome_extension_pure_helpers_via_node() -> None:
         "const LED_COLORS = ['indigo', 'rose', 'amber', 'emerald', 'slate', 'neutral'];\n"
         "const PANEL_POSITIONS = ['left', 'center', 'right'];\n"
         "const CONSOLE_MODES = ['half', 'full'];\n"
+        "const HALF_CONSOLE_POSITIONS = ['left', 'center', 'right'];\n"
         "const DROPDOWN_APP_ID = 'org.mypai.Dropdown';\n"
         "const GIB = 1024 * 1024 * 1024;\n"
         "const WHOLE_DISK_RE = /^(?:nvme\\d+n\\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|mmcblk\\d+)$/;\n"
@@ -194,13 +195,29 @@ def test_gnome_extension_pure_helpers_via_node() -> None:
         + """
 const assert = await import('node:assert/strict');
 
-// 1. Half (50% right-docked) and Full (100%) console geometry
+// 1. Half (50% left / middle 25-75% / right) and Full (100%) console geometry
 const half = computeConsoleGeometry({x: 0, y: 0, width: 2560, height: 1440}, 32, 'half', 1.0);
 assert.equal(half.x, 1280);
 assert.equal(half.y, 32);
 assert.equal(half.width, 1280);
 assert.equal(half.height, 1408);
 assert.equal(half.mode, 'half');
+assert.equal(half.halfPosition, 'right');
+
+const halfLeft = computeConsoleGeometry({x: 0, y: 0, width: 2560, height: 1440}, 32, 'half', 1.0, 'left');
+assert.equal(halfLeft.x, 0);
+assert.equal(halfLeft.width, 1280);
+assert.equal(halfLeft.halfPosition, 'left');
+
+const halfMid = computeConsoleGeometry({x: 0, y: 0, width: 2560, height: 1440}, 32, 'half', 1.0, 'center');
+assert.equal(halfMid.x, 640);
+assert.equal(halfMid.width, 1280);
+assert.equal(halfMid.halfPosition, 'center');
+
+const mons = [{x: 0, y: 0, width: 1920, height: 1080}, {x: 1920, y: 0, width: 2560, height: 1440}];
+assert.equal(selectConsoleMonitor(mons, 1, 0, 'half', 'left').x, 0);
+assert.equal(selectConsoleMonitor(mons, 1, 0, 'half', 'center').x, 1920);
+assert.equal(selectConsoleMonitor(mons, 0, 0, 'half', 'right').x, 1920);
 
 const full = computeConsoleGeometry({x: 1920, y: 0, width: 2560, height: 1440}, 32, 'full', 1.0);
 assert.equal(full.x, 1920);

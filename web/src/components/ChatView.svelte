@@ -49,6 +49,7 @@
   let settingsWrapEl = $state<HTMLDivElement | null>(null);
   let messagesContainer = $state<HTMLDivElement | null>(null);
   let messagesContentEl = $state<HTMLDivElement | null>(null);
+  let scrollEndEl = $state<HTMLDivElement | null>(null);
   let toolsEl = $state<HTMLDivElement | null>(null);
   let thinkingEl = $state<HTMLPreElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -56,6 +57,9 @@
   let rightPaneRef = $state<{ handleFocusedBoxKey: (ev: KeyboardEvent) => boolean } | null>(null);
   let restoredInitialScroll = false;
   let suppressScrollUntil = 0;
+  let lastContainerHeight = 0;
+  let lastKeydownShift = false;
+  let enterHandledAtMs = 0;
 
   let toolsAutoScroll = $state<boolean>(true);
   let thinkingAutoScroll = $state<boolean>(true);
@@ -354,8 +358,16 @@
       ev.key === 'Enter' ||
       ev.key === 'Return' ||
       ev.code === 'Enter' ||
-      ev.code === 'NumpadEnter'
+      ev.code === 'NumpadEnter' ||
+      ev.keyCode === 13 ||
+      ev.which === 13
     );
+  }
+
+  function isImeComposing(ev: KeyboardEvent): boolean {
+    if (ev.key === 'Process' || ev.keyCode === 229) return true;
+    // WebKitGTK/Wayland IM contexts can leave ev.isComposing stale on Enter (keyCode 13)
+    return Boolean(ev.isComposing) && !isEnterKey(ev);
   }
 
   function selectSlashCommand(cmd: SlashCommandSpec, submitIfRunnable = false): void {
@@ -384,11 +396,14 @@
 
   async function handleSubmit(ev?: Event, overrideText?: string): Promise<void> {
     if (ev) ev.preventDefault();
-    const text = overrideText !== undefined ? overrideText : draft;
+    const text = overrideText !== undefined ? overrideText : draft || composerEl?.value || '';
     if (!text.trim() && !appStore.pendingAttachments.length && !appStore.replyInform && !appStore.discussContext) {
       return;
     }
     draft = '';
+    if (composerEl && composerEl.value) {
+      composerEl.value = '';
+    }
     autocompleteDismissed = false;
     const ok = onSubmitCommand
       ? await onSubmitCommand(text, mode)
@@ -398,12 +413,25 @@
     }
   }
 
+  function executeComposerEnter(): void {
+    enterHandledAtMs = nowMs();
+    if (showSlashPopover && filteredCommands.length > 0) {
+      const chosen = filteredCommands[effectiveSelectedCmdIndex];
+      if (chosen) {
+        selectSlashCommand(chosen, true);
+        return;
+      }
+    }
+    void handleSubmit();
+  }
+
   /**
    * Capture-phase key handler fixing FB-01a2aad5: intercepts Tab/Enter/ArrowUp/ArrowDown/Escape
    * BEFORE browser focus traversal or form handlers can hijack them.
    */
   function handleComposerKeydownCapture(ev: KeyboardEvent): void {
-    if (ev.isComposing) return;
+    lastKeydownShift = ev.shiftKey;
+    if (isImeComposing(ev)) return;
 
     if (showSlashPopover && filteredCommands.length > 0) {
       if (ev.key === 'ArrowDown') {
@@ -426,11 +454,11 @@
         if (chosen) selectSlashCommand(chosen, false);
         return;
       }
-      if (isEnterKey(ev) && !ev.shiftKey) {
+      if (isEnterKey(ev) && !ev.shiftKey && !ev.altKey) {
         ev.preventDefault();
         ev.stopPropagation();
-        const chosen = filteredCommands[effectiveSelectedCmdIndex];
-        if (chosen) selectSlashCommand(chosen, true);
+        if (ev.repeat) return;
+        executeComposerEnter();
         return;
       }
       if (ev.key === 'Escape') {
@@ -441,11 +469,24 @@
       }
     }
 
-    if (isEnterKey(ev) && !ev.shiftKey) {
+    if (isEnterKey(ev) && !ev.shiftKey && !ev.altKey) {
       ev.preventDefault();
       ev.stopPropagation();
-      void handleSubmit();
+      if (ev.repeat) return;
+      executeComposerEnter();
     }
+  }
+
+  /**
+   * WebKitGTK 6.0 / Wayland IM fallback: if Enter commits an `insertLineBreak` / `insertParagraph`
+   * InputEvent without triggering our keydown branch, intercept it and submit cleanly.
+   */
+  function handleComposerBeforeInput(ev: InputEvent): void {
+    if (ev.inputType !== 'insertLineBreak' && ev.inputType !== 'insertParagraph') return;
+    if (lastKeydownShift) return;
+    ev.preventDefault();
+    if (nowMs() - enterHandledAtMs < 80) return;
+    executeComposerEnter();
   }
 
   function handlePaste(ev: ClipboardEvent): void {
@@ -624,6 +665,10 @@
   function scrollMessagesToLatest(): void {
     const el = messagesContainer;
     if (!el || el.clientHeight <= 0) return;
+    lastContainerHeight = el.clientHeight;
+    if (scrollEndEl && typeof scrollEndEl.scrollIntoView === 'function') {
+      scrollEndEl.scrollIntoView({ block: 'end' });
+    }
     setProgrammaticScrollTop(el, el.scrollHeight);
   }
 
@@ -641,6 +686,16 @@
     const el = messagesContainer;
     if (!el || !restoredInitialScroll) return;
     if (el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight) return;
+    // Opening the slash popover (192px) or Tools|Thinking trace (166px) shrinks clientHeight
+    // and fires a layout scroll event; re-pin to latest instead of unpinning the user.
+    if (lastContainerHeight > 0 && el.clientHeight !== lastContainerHeight) {
+      lastContainerHeight = el.clientHeight;
+      if (appStore.chatScrollMemory.pinnedToBottom) {
+        scrollMessagesToLatest();
+      }
+      return;
+    }
+    lastContainerHeight = el.clientHeight;
     if (nowMs() < suppressScrollUntil) return;
     appStore.saveChatScroll(el.scrollTop, el.scrollHeight, el.clientHeight);
   }
@@ -668,6 +723,9 @@
     const loaded = appStore.chatLoaded;
     const len = turns.length;
     const streamLen = appStore.chatStreamingText.length;
+    void appStore.chatScrollPinSeq;
+    void showTracePane;
+    void showSlashPopover;
     const el = messagesContainer;
     if (!el) return;
 
@@ -1001,6 +1059,7 @@
         {/if}
       {/if}
       <div
+        bind:this={scrollEndEl}
         data-chat-scroll-end="true"
         style="scroll-initial-target: nearest; overflow-anchor: auto;"
         class="h-px w-full shrink-0"
@@ -1274,12 +1333,13 @@
           </button>
         </div>
 
-        <!-- Upward-growing 1-row textarea with capture-phase FB-01a2aad5 handler -->
+        <!-- Upward-growing 1-row textarea with capture-phase FB-01a2aad5 + WebKitGTK beforeinput handler -->
         <textarea
           bind:this={composerEl}
           rows="1"
           bind:value={draft}
           oninput={handleDraftInput}
+          onbeforeinput={handleComposerBeforeInput}
           onkeydowncapture={handleComposerKeydownCapture}
           onpaste={handlePaste}
           role="combobox"

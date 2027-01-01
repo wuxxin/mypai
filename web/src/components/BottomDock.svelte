@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { buildHashRoute } from '../lib/router';
   import { appStore } from '../lib/store.svelte';
   import type { RouteView, RoutingMode } from '../lib/types';
 
@@ -210,9 +211,22 @@
   }
 
   function openFullBrowser(): void {
-    if (typeof window !== 'undefined') {
-      window.open('/ui#/chat', '_blank', 'noopener,noreferrer');
+    if (typeof window === 'undefined') return;
+    const route = `/ui${buildHashRoute(curView)}`;
+    const webkitHandlers = (
+      window as Window & {
+        webkit?: {
+          messageHandlers?: {
+            mypaiDropdown?: { postMessage: (payload: Record<string, string>) => void };
+          };
+        };
+      }
+    ).webkit?.messageHandlers;
+    if (dropdown && webkitHandlers?.mypaiDropdown) {
+      webkitHandlers.mypaiDropdown.postMessage({ action: 'open_full', route });
+      return;
     }
+    window.open(route, '_blank', 'noopener,noreferrer');
   }
 
   function handleWindowClick(ev: MouseEvent): void {

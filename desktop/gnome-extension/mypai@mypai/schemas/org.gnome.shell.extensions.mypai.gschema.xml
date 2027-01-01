@@ -11,6 +11,12 @@
     <value nick="full" value="1"/>
   </enum>
 
+  <enum id="org.gnome.shell.extensions.mypai.HalfConsolePosition">
+    <value nick="left" value="0"/>
+    <value nick="center" value="1"/>
+    <value nick="right" value="2"/>
+  </enum>
+
   <schema id="org.gnome.shell.extensions.mypai" path="/org/gnome/shell/extensions/mypai/">
     <key name="show-myinfo" type="b">
       <default>true</default>
@@ -45,7 +51,13 @@
     <key name="default-console-mode" enum="org.gnome.shell.extensions.mypai.ConsoleMode">
       <default>'half'</default>
       <summary>Default Quake Console geometry mode</summary>
-      <description>Initial geometry mode for the MyPAI Quake Console: half (50% right-docked) or full (100% monitor width).</description>
+      <description>Initial geometry mode for the MyPAI Quake Console: half (50% docked) or full (100% monitor width).</description>
+    </key>
+
+    <key name="half-console-position" enum="org.gnome.shell.extensions.mypai.HalfConsolePosition">
+      <default>'right'</default>
+      <summary>Half-GUI Quake Console dock position</summary>
+      <description>Half-screen (50%) dock placement: left (all left, 0-50%), center (middle with left &amp; right quarters, 25-75%), or right (all right, 50-100%).</description>
     </key>
 
     <key name="myinfo-refresh-seconds" type="i">

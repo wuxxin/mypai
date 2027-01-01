@@ -89,6 +89,11 @@ def test_mypai_gschema_defaults_enums_and_7_keybindings() -> None:
     }
     assert enums["org.gnome.shell.extensions.mypai.PanelPosition"] == ["left", "center", "right"]
     assert enums["org.gnome.shell.extensions.mypai.ConsoleMode"] == ["half", "full"]
+    assert enums["org.gnome.shell.extensions.mypai.HalfConsolePosition"] == [
+        "left",
+        "center",
+        "right",
+    ]
 
     schema = root.find("schema")
     assert schema is not None
@@ -100,6 +105,7 @@ def test_mypai_gschema_defaults_enums_and_7_keybindings() -> None:
     assert keys["hide-activities-button"] == "true"
     assert keys["mypai-position"] == "'right'"
     assert keys["default-console-mode"] == "'half'"
+    assert keys["half-console-position"] == "'right'"
 
     assert keys["keybinding-console-toggle"] == "['<Super>greater', '<Super><Shift>less']"
     assert keys["keybinding-inbox-dropdown"] == "['<Super><Shift>a']"
@@ -136,6 +142,7 @@ def test_mypai_extension_activities_restore_lock_pause_and_prefs() -> None:
         "show-net-disk",
         "mypai-position",
         "default-console-mode",
+        "half-console-position",
     ):
         assert key in prefs_js
 

@@ -189,6 +189,7 @@ class AppStore {
   discussContext = $state<DiscussItemContext | null>(null);
   capturingScreen = $state<boolean>(false);
   chatScrollMemory: ChatScrollMemory = { ...DEFAULT_CHAT_SCROLL_MEMORY };
+  chatScrollPinSeq = $state<number>(0);
   chatLiveTrace = $state<ChatLiveTraceState>(createInitialLiveTraceState());
   liveTraceOpen = $state<boolean>(readChatTracePreference());
   liveTraceMode = $state<ChatTraceMode>(readChatTraceModePreference());
@@ -1717,6 +1718,7 @@ class AppStore {
 
   pinChatToLatest(): void {
     this.chatScrollMemory = { ...DEFAULT_CHAT_SCROLL_MEMORY };
+    this.chatScrollPinSeq += 1;
   }
 
   removePendingAttachment(id: string): void {

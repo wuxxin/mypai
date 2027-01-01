@@ -2631,6 +2631,9 @@ class DesktopBridgeService:
         except Exception as exc:
             log.warning("Failed to launch browser via xdg-open: %s", exc)
             return {"ok": False, "error": f"xdg-open failed: {exc}", "url": url}
+        if getattr(self._dbus, "bus", None) is not None:
+            with contextlib.suppress(Exception):
+                await self.hide_dropdown()
         return {"ok": True, "url": url, "expires_in": res.get("expires_in")}
 
     async def capture_screen(self, *, timeout: float = 120.0) -> tuple[int, dict[str, Any]]:

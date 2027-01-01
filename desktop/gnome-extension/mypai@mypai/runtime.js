@@ -29,6 +29,12 @@ const LED_COLORS = ['indigo', 'rose', 'amber', 'emerald', 'slate', 'neutral'];
 const MEM_COLOR_CLASSES = ['calm', 'amber', 'rose', 'neutral'];
 const PANEL_POSITIONS = ['left', 'center', 'right'];
 const CONSOLE_MODES = ['half', 'full'];
+const HALF_CONSOLE_POSITIONS = ['left', 'center', 'right'];
+const HALF_POSITION_SPECS = [
+    ['left', 'Left', 'Half Position: Left (All Left)'],
+    ['center', 'Middle', 'Half Position: Middle (25%–75%)'],
+    ['right', 'Right', 'Half Position: Right (All Right)'],
+];
 
 const ROUTING_MODES = [
     ['auto', 'Auto', 'Routing: Auto'],
@@ -185,6 +191,11 @@ function normalizePanelPosition(value, fallback = 'right') {
 function normalizeConsoleMode(value, fallback = 'half') {
     const norm = String(value ?? '').trim().toLowerCase();
     return CONSOLE_MODES.includes(norm) ? norm : fallback;
+}
+
+function normalizeHalfPosition(value, fallback = 'right') {
+    const norm = String(value ?? '').trim().toLowerCase();
+    return HALF_CONSOLE_POSITIONS.includes(norm) ? norm : fallback;
 }
 
 function classifyRemainingPercent(remainingPct) {
@@ -560,20 +571,73 @@ function isDropdownWindow(metaWindow) {
     return wmClass === DROPDOWN_APP_ID || wmInst === DROPDOWN_APP_ID;
 }
 
-function computeConsoleGeometry(monitor, panelHeight, mode = 'half', heightRatio = DEFAULT_HEIGHT_RATIO) {
+function selectConsoleMonitor(
+    monitors,
+    currentIdx,
+    primaryIdx = 0,
+    mode = 'half',
+    halfPosition = 'right'
+) {
+    if (!Array.isArray(monitors) || monitors.length === 0)
+        return null;
+    const effMode = normalizeConsoleMode(mode, 'half');
+    const effHalfPos = normalizeHalfPosition(halfPosition, 'right');
+    if (effMode === 'half' && effHalfPos === 'left') {
+        return monitors.reduce((best, mon) => {
+            if (!best)
+                return mon;
+            if (mon.x < best.x)
+                return mon;
+            if (mon.x === best.x && mon.y < best.y)
+                return mon;
+            return best;
+        }, null);
+    }
+    if (effMode === 'half' && effHalfPos === 'right') {
+        return monitors.reduce((best, mon) => {
+            if (!best)
+                return mon;
+            const monRight = mon.x + mon.width;
+            const bestRight = best.x + best.width;
+            if (monRight > bestRight)
+                return mon;
+            if (monRight === bestRight && mon.y < best.y)
+                return mon;
+            return best;
+        }, null);
+    }
+    return monitors[currentIdx] ?? monitors[primaryIdx] ?? monitors[0];
+}
+
+function computeConsoleGeometry(
+    monitor,
+    panelHeight,
+    mode = 'half',
+    heightRatio = DEFAULT_HEIGHT_RATIO,
+    halfPosition = 'right'
+) {
     const ratio = clampHeightRatio(heightRatio);
     const effMode = normalizeConsoleMode(mode, 'half');
+    const effHalfPos = normalizeHalfPosition(halfPosition, 'right');
     const effPanel = Math.max(0, Math.round(panelHeight ?? 0));
     const usableHeight = Math.max(240, monitor.height - effPanel);
     const height = Math.max(240, Math.min(usableHeight, Math.round(usableHeight * ratio)));
     if (effMode === 'half') {
         const halfWidth = Math.max(320, Math.round(monitor.width * 0.5));
+        let x;
+        if (effHalfPos === 'left')
+            x = monitor.x;
+        else if (effHalfPos === 'center')
+            x = monitor.x + Math.round((monitor.width - halfWidth) * 0.5);
+        else
+            x = monitor.x + (monitor.width - halfWidth);
         return {
-            x: monitor.x + (monitor.width - halfWidth),
+            x,
             y: monitor.y + effPanel,
             width: halfWidth,
             height,
             mode: 'half',
+            halfPosition: effHalfPos,
         };
     }
     return {
@@ -582,6 +646,7 @@ function computeConsoleGeometry(monitor, panelHeight, mode = 'half', heightRatio
         width: monitor.width,
         height,
         mode: 'full',
+        halfPosition: effHalfPos,
     };
 }
 
@@ -1031,8 +1096,10 @@ class MyPaiTopBarIndicator {
         this._actions = actions;
         this._state = normalizeIndicatorState({});
         this._consoleMode = 'half';
+        this._halfPosition = 'right';
         this._routingButtons = new Map();
         this._modeButtons = new Map();
+        this._halfPosButtons = new Map();
         this._voiceButtons = new Map();
         this._inboxBadgeLabel = null;
 
@@ -1177,6 +1244,22 @@ class MyPaiTopBarIndicator {
         consoleRow.add_child(consoleBox);
         this.menu.addMenuItem(consoleRow);
 
+        // Row 2b: Half-screen dock position switcher (Left | Middle | Right)
+        const halfPosRow = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        halfPosRow.add_style_class_name('mypai-menu-pill-row');
+        const halfPosBox = new St.BoxLayout({style_class: 'mypai-menu-pill-group', x_expand: true});
+        for (const [posKey, shortLabel, fullLabel] of HALF_POSITION_SPECS) {
+            const btn = this._makePillButton(
+                shortLabel,
+                fullLabel,
+                () => this._actions.setHalfPosition(posKey)
+            );
+            halfPosBox.add_child(btn);
+            this._halfPosButtons.set(posKey, btn);
+        }
+        halfPosRow.add_child(halfPosBox);
+        this.menu.addMenuItem(halfPosRow);
+
         // Row 3: Compact Voice bar (Dictate | Note | Live)
         const voiceRow = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         voiceRow.add_style_class_name('mypai-menu-pill-row');
@@ -1237,12 +1320,23 @@ class MyPaiTopBarIndicator {
         this.menu.addMenuItem(prefsItem);
 
         this.applyConsoleMode(this._consoleMode);
+        this.applyHalfPosition(this._halfPosition);
     }
 
     applyConsoleMode(mode) {
         this._consoleMode = normalizeConsoleMode(mode, 'half');
         for (const [m, btn] of this._modeButtons.entries()) {
             if (m === this._consoleMode)
+                btn.add_style_class_name('mypai-pill-active');
+            else
+                btn.remove_style_class_name('mypai-pill-active');
+        }
+    }
+
+    applyHalfPosition(pos) {
+        this._halfPosition = normalizeHalfPosition(pos, 'right');
+        for (const [key, btn] of this._halfPosButtons.entries()) {
+            if (key === this._halfPosition)
                 btn.add_style_class_name('mypai-pill-active');
             else
                 btn.remove_style_class_name('mypai-pill-active');
@@ -1343,6 +1437,10 @@ export class MyPaiRuntime {
         this._consoleMode = normalizeConsoleMode(
             this._settings.get_string('default-console-mode'),
             'half'
+        );
+        this._halfPosition = normalizeHalfPosition(
+            this._settings.get_string('half-console-position'),
+            'right'
         );
 
         this._windowCreatedId = 0;
@@ -1510,6 +1608,15 @@ export class MyPaiRuntime {
                 this._settings.get_string('default-console-mode'),
                 'half'
             );
+            this._mypaiIndicator?.applyConsoleMode(this._consoleMode);
+            this._repositionExistingDropdownWindows(true);
+        });
+        watch('half-console-position', () => {
+            this._halfPosition = normalizeHalfPosition(
+                this._settings.get_string('half-console-position'),
+                'right'
+            );
+            this._mypaiIndicator?.applyHalfPosition(this._halfPosition);
             this._repositionExistingDropdownWindows(true);
         });
     }
@@ -1581,6 +1688,7 @@ export class MyPaiRuntime {
             toggleConsole: () => this._toggleConsole(),
             toggleHalfFull: () => this._toggleHalfFull(true),
             setGeometryMode: mode => this._setGeometryMode(mode, true),
+            setHalfPosition: pos => this._setHalfPosition(pos, true),
             focusInbox: () => this._focusConsole('inbox'),
             setRoutingMode: mode => this._callBridge('SetRoutingMode', new GLib.Variant('(s)', [mode])),
             toggleDictation: () => this._callBridge('ToggleDictation', null),
@@ -1593,6 +1701,7 @@ export class MyPaiRuntime {
         }, logoPath);
         this._mypaiIndicator.applyState(this._lastIndicatorState);
         this._mypaiIndicator.applyConsoleMode(this._consoleMode);
+        this._mypaiIndicator.applyHalfPosition(this._halfPosition);
         const idx = pos === 'left' ? 1 : 0;
         Main.panel.addToStatusArea(`${this.uuid}-status`, this._mypaiIndicator.actor, idx, pos);
     }
@@ -1921,6 +2030,20 @@ export class MyPaiRuntime {
         return this._setGeometryMode(nextMode, revealIfHidden);
     }
 
+    _setHalfPosition(pos, revealIfHidden = false) {
+        const nextPos = normalizeHalfPosition(pos, this._halfPosition);
+        this._halfPosition = nextPos;
+        if (this._settings && this._settings.get_string('half-console-position') !== nextPos)
+            this._settings.set_string('half-console-position', nextPos);
+        this._mypaiIndicator?.applyHalfPosition(nextPos);
+        if (this._consoleMode !== 'half')
+            return this._setGeometryMode('half', revealIfHidden);
+        this._repositionExistingDropdownWindows(true);
+        if (revealIfHidden && !this._hasVisibleDropdownWindow())
+            this._focusConsole('chat');
+        return nextPos;
+    }
+
     _repositionExistingDropdownWindows(animate = false) {
         for (const actor of global.get_window_actors()) {
             const win = actor?.meta_window;
@@ -1969,8 +2092,16 @@ export class MyPaiRuntime {
     _positionDropdownWindow(metaWindow, animate = false) {
         if (!metaWindow)
             return;
-        const monitorIdx = global.display.get_current_monitor();
-        const monitor = Main.layoutManager.monitors[monitorIdx] ?? Main.layoutManager.primaryMonitor;
+        const monitors = Main.layoutManager.monitors ?? [];
+        const currentIdx = global.display.get_current_monitor();
+        const primaryIdx = Main.layoutManager.primaryIndex ?? 0;
+        const monitor = selectConsoleMonitor(
+            monitors,
+            currentIdx,
+            primaryIdx,
+            this._consoleMode,
+            this._halfPosition
+        ) ?? Main.layoutManager.primaryMonitor;
         if (!monitor)
             return;
 
@@ -1981,7 +2112,8 @@ export class MyPaiRuntime {
             monitor,
             panelHeight,
             this._consoleMode,
-            this._heightRatio
+            this._heightRatio,
+            this._halfPosition
         );
 
         try {

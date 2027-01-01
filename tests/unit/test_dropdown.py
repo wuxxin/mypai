@@ -318,6 +318,76 @@ def test_dropdown_rejects_non_loopback_ticket_url_and_missing_token() -> None:
     evil_client.close()
 
 
+def test_dropdown_new_window_mints_ticket_and_hides_console() -> None:
+    ticket_calls: list[tuple[str, dict[str, Any]]] = []
+    external_opened: list[str] = []
+    hide_count = 0
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = httpx.Response(200, content=req.read()).json()
+        ticket_calls.append((req.url.path, body))
+        idx = len(ticket_calls)
+        return httpx.Response(
+            200,
+            json={"url": f"http://127.0.0.1:22085/ui/auth?ticket=nw-{idx}"},
+        )
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://127.0.0.1:22085",
+    )
+
+    def _on_hide() -> None:
+        nonlocal hide_count
+        hide_count += 1
+
+    ctrl = DropdownController(
+        gateway_url="http://127.0.0.1:22085",
+        token="tok-desktop-bridge-secret",
+        http_client=client,
+        external_opener=external_opened.append,
+        on_hide=_on_hide,
+    )
+
+    # Same-origin cookie-gated route (/dagu/, /pulse/, /ui#/chat) mints ticket and hides Console
+    ctrl.show("chat")
+    assert ctrl.handle_new_window("http://127.0.0.1:22085/dagu/") is True
+    assert ctrl.visible is False
+    assert hide_count == 1
+    assert ticket_calls[-1] == ("/v1/ui/tickets", {"next": "/dagu/"})
+    assert external_opened[-1] == "http://127.0.0.1:22085/ui/auth?ticket=nw-1"
+
+    ctrl.show("chat")
+    assert ctrl.handle_new_window("http://127.0.0.1:22085/ui#/board") is True
+    assert ctrl.visible is False
+    assert hide_count == 2
+    assert ticket_calls[-1] == ("/v1/ui/tickets", {"next": "/ui#/board"})
+    assert external_opened[-1] == "http://127.0.0.1:22085/ui/auth?ticket=nw-2"
+
+    # Cross-origin http(s) URL (e.g. Syncthing :8384 or Local Router :21080) opens & hides Console
+    ctrl.show("chat")
+    assert ctrl.handle_new_window("http://127.0.0.1:8384/") is True
+    assert ctrl.visible is False
+    assert hide_count == 3
+    assert external_opened[-1] == "http://127.0.0.1:8384/"
+
+    # Direct external navigation while visible also hides Console
+    ctrl.show("chat")
+    assert ctrl.handle_navigation("http://127.0.0.1:21080/ui") == "open_external"
+    assert ctrl.visible is False
+    assert hide_count == 4
+    assert external_opened[-1] == "http://127.0.0.1:21080/ui"
+
+    # Unsafe schemes are blocked without hiding Console
+    ctrl.show("chat")
+    assert ctrl.handle_new_window("javascript:alert(1)") is False
+    assert ctrl.handle_new_window("file:///etc/passwd") is False
+    assert ctrl.visible is True
+    assert hide_count == 4
+
+    client.close()
+
+
 @pytest.mark.asyncio
 async def test_send_dbus_command_wire_format() -> None:
     sent_msgs: list[Any] = []

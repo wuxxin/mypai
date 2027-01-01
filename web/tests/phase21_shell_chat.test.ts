@@ -481,9 +481,22 @@ describe('Phase 21 Unified Chat: FB-01a2aad5 slash popover, folded turns, starte
     expect(chatSrc).toContain('ev.stopPropagation()');
     expect(chatSrc).toContain("function commandRequiresArgs(cmd: SlashCommandSpec): boolean {\n    return cmd.usage.includes('<');");
     expect(chatSrc).toContain("ev.code === 'NumpadEnter'");
+    expect(chatSrc).toContain('ev.keyCode === 13');
+    expect(chatSrc).toContain('onbeforeinput={handleComposerBeforeInput}');
     expect(chatSrc).toContain('matchesCommandOrAlias(draft, cmd)');
     expect(chatSrc).toContain('void handleSubmit(undefined, cmd.name)');
     expect(chatSrc).toContain("scrollIntoView({ block: 'nearest' })");
+    expect(chatSrc).toContain('lastContainerHeight');
+
+    const appSrc = readFileSync(join(import.meta.dir, '..', 'src', 'App.svelte'), 'utf8');
+    expect(appSrc).toContain('handleDropdownExternalLinkClick');
+    expect(appSrc).toContain("action: 'open_external'");
+
+    const dockSrc = readFileSync(
+      join(import.meta.dir, '..', 'src', 'components', 'BottomDock.svelte'),
+      'utf8',
+    );
+    expect(dockSrc).toContain("action: 'open_full'");
 
     const storeSrc = readFileSync(
       join(import.meta.dir, '..', 'src', 'lib', 'store.svelte.ts'),

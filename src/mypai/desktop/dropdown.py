@@ -540,17 +540,12 @@ class DropdownController:
         if on_geometry_mode_changed is not None:
             self._on_geometry_mode_changed = on_geometry_mode_changed
 
-    def mint_launch_url(self, focus_target: str | None = None) -> str:
-        """Request a single-use launch ticket from ``POST /v1/ui/tickets`` using ``token:desktop-bridge``.
-
-        Returns a validated loopback ``GET /ui/auth?ticket=...`` URL. Never embeds any Bearer
-        token into WebView JS/DOM or returns non-loopback URLs.
-        """
+    def _mint_ticket_url(self, next_path: str) -> str:
+        """Mint a single-use ``GET /ui/auth?ticket=...`` URL for *next_path*."""
         if not self._token:
             raise DropdownAuthError(
                 "Missing MYPAI_TOKEN_DESKTOP_BRIDGE / MYPAI_GATEWAY_TOKEN for dropdown ticket mint"
             )
-        next_path = build_dropdown_next_path(focus_target or self._focus_target)
         try:
             resp = self._client.post(
                 "/v1/ui/tickets",
@@ -579,6 +574,21 @@ class DropdownController:
                 f"Gateway ticket mint returned non-loopback or empty URL: {raw_url!r}"
             )
         return raw_url
+
+    def mint_launch_url(self, focus_target: str | None = None) -> str:
+        """Request a single-use launch ticket from ``POST /v1/ui/tickets`` using ``token:desktop-bridge``.
+
+        Returns a validated loopback ``GET /ui/auth?ticket=...`` URL. Never embeds any Bearer
+        token into WebView JS/DOM or returns non-loopback URLs.
+        """
+        next_path = build_dropdown_next_path(focus_target or self._focus_target)
+        return self._mint_ticket_url(next_path)
+
+    def mint_launch_url_for_path(self, next_path: str) -> str:
+        """Mint a single-use launch ticket for a sanitized ``/ui``, ``/dagu``, or ``/pulse`` path."""
+        from mypai.gateway.ui_auth import sanitize_next_path
+
+        return self._mint_ticket_url(sanitize_next_path(next_path))
 
     def mark_auth_succeeded(self) -> None:
         """Reset 401 re-mint backoff once an authenticated loopback UI response succeeds."""
@@ -637,8 +647,43 @@ class DropdownController:
         """Apply strict loopback navigation policy, opening external http(s) links via xdg-open."""
         decision = decide_navigation_action(url, gateway_url=self._gateway_url)
         if decision == "open_external":
-            self._external_opener(url)
+            opened = self._external_opener(url)
+            if opened is not False and self._visible:
+                self.hide()
         return decision
+
+    def handle_new_window(self, url: str) -> bool:
+        """Open a ``target="_blank"`` / ``window.open`` / ``open_full`` URL in the host browser and hide Console.
+
+        For cookie-gated loopback gateway routes (``/ui``, ``/dagu``, ``/pulse``), attempts to
+        mint a single-use launch ticket so the external browser opens already authenticated.
+        """
+        cleaned = str(url or "").strip()
+        origin = _canonical_origin(cleaned)
+        if origin is None or origin[0] not in ("http", "https"):
+            return False
+
+        target_url = cleaned
+        if is_allowed_loopback_url(cleaned, gateway_url=self._gateway_url) and self._token:
+            parsed = urlparse(cleaned)
+            path = parsed.path or "/ui"
+            if (
+                path in ("/ui", "/dagu", "/pulse") or path.startswith(("/ui/", "/dagu/", "/pulse/"))
+            ) and not path.startswith(("/ui/auth", "/ui/login")):
+                rel = path
+                if parsed.query:
+                    rel = f"{rel}?{parsed.query}"
+                if parsed.fragment:
+                    rel = f"{rel}#{parsed.fragment}"
+                with contextlib.suppress(DropdownAuthError):
+                    target_url = self.mint_launch_url_for_path(rel)
+
+        opened = self._external_opener(target_url)
+        if opened is False:
+            return False
+        if self._visible:
+            self.hide()
+        return True
 
     def handle_permission_request(
         self,
@@ -951,6 +996,9 @@ def run_dropdown_daemon(
                     self._webview.evaluate_javascript(mode_js, -1, None, None, None, None, None)
             self._window.set_visible(True)
             self._window.present()
+            if self._webview is not None and hasattr(self._webview, "grab_focus"):
+                with contextlib.suppress(Exception):
+                    self._webview.grab_focus()
 
         def _on_ui_hide(self) -> None:
             if self._window is not None:
@@ -995,10 +1043,16 @@ def run_dropdown_daemon(
             decision: Any,
             decision_type: Any,
         ) -> bool:
-            if decision_type in (
-                WebKit.PolicyDecisionType.NAVIGATION_ACTION,
-                WebKit.PolicyDecisionType.NEW_WINDOW_ACTION,
-            ):
+            if decision_type == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION:
+                action = decision.get_navigation_action()
+                req = action.get_request() if action is not None else None
+                uri = str(req.get_uri() or "") if req is not None else ""
+                if uri and uri != "about:blank":
+                    controller.handle_new_window(uri)
+                decision.ignore()
+                return True
+
+            if decision_type == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
                 action = decision.get_navigation_action()
                 req = action.get_request() if action is not None else None
                 uri = str(req.get_uri() or "") if req is not None else ""
@@ -1026,6 +1080,17 @@ def run_dropdown_daemon(
                 decision.use()
                 return True
             return False
+
+        def _on_create_webview(self, _webview: Any, navigation_action: Any) -> Any:
+            req = (
+                navigation_action.get_request()
+                if navigation_action is not None and hasattr(navigation_action, "get_request")
+                else None
+            )
+            uri = str(req.get_uri() or "") if req is not None else ""
+            if uri and uri != "about:blank":
+                controller.handle_new_window(uri)
+            return None
 
         def _on_permission_request(self, webview: Any, request: Any) -> bool:
             origin_url = str(webview.get_uri() or "")
@@ -1063,12 +1128,16 @@ def run_dropdown_daemon(
                 with contextlib.suppress(DropdownError):
                     controller.set_geometry_mode(str(payload.get("mode") or ""))
             elif action == "open_full":
-                open_external_url(
+                controller.handle_new_window(
                     resolve_open_full_url(
                         payload.get("route"),
                         gateway_url=controller.gateway_url,
                     )
                 )
+            elif action == "open_external":
+                raw_url = str(payload.get("url") or "").strip()
+                if raw_url:
+                    controller.handle_new_window(raw_url)
 
         def _on_dbus_method_call(
             self,
@@ -1152,6 +1221,7 @@ def run_dropdown_daemon(
                 settings.set_enable_write_console_messages_to_stdout(False)
 
             webview.connect("decide-policy", self._on_decide_policy)
+            webview.connect("create", self._on_create_webview)
             webview.connect("permission-request", self._on_permission_request)
 
             window = Gtk.ApplicationWindow(application=self)

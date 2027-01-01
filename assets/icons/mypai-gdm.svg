@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <mask id="mypai-orbit-cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <rect width="256" height="256" fill="#ffffff"/>
+      <circle cx="201.89" cy="54.11" r="40.7" fill="#000000"/>
+    </mask>
+  </defs>
+  <circle cx="128" cy="128" r="104.5" stroke="#38bdf8" stroke-width="22" mask="url(#mypai-orbit-cutout)"/>
+  <circle cx="128" cy="128" r="35.75" fill="#f8fafc"/>
+  <circle cx="201.89" cy="54.11" r="28.6" fill="#34d399"/>
+</svg>

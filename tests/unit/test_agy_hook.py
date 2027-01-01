@@ -529,6 +529,54 @@ def test_stop_afk_long_turn_inform_gates_on_threshold_and_presence(tmp_path: Pat
     assert len(posted) == 2
 
 
+def test_stop_turn_complete_inform_is_silent_by_default(tmp_path: Path) -> None:
+    """Turn completion emits telemetry only by default; informs require explicit opt-in."""
+    assert agy_hook.DEFAULT_LONG_TURN_SECONDS == 0.0
+    tx_path = _default_transcript_path(tmp_path)
+    _write_transcript(
+        tx_path,
+        [
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 400,
+                "cache_read_tokens": 100,
+                "output_tokens": 90,
+                "created_at": "2026-12-24T10:00:00Z",
+            }
+        ],
+    )
+    env = {
+        **_base_env(tmp_path),
+        "ANTIGRAVITY_CONVERSATION_TITLE": "Long research turn",
+    }
+    posted: list[tuple[str, dict[str, Any]]] = []
+    presence_called = False
+
+    def _fail_get(_u: str, _t: str, _to: float) -> dict[str, Any]:
+        nonlocal presence_called
+        presence_called = True
+        return {
+            "routing_mode": "mobile",
+            "preferred_channel": "messenger",
+            "desktop_available": False,
+            "desktop_locked": True,
+        }
+
+    rc = agy_hook.run_hook(
+        environ=env,
+        stdin=io.StringIO(json.dumps({"conversationId": SAMPLE_UUID, "durationMs": 180_000})),
+        argv=["--event", "Stop"],
+        post_fn=lambda u, p, _t, _to: posted.append((u, dict(p))) or True,
+        get_fn=_fail_get,
+        now_epoch=1250.0,
+    )
+    assert rc == 0
+    assert presence_called is False
+    assert len(posted) == 2
+    assert all(url.endswith("/v1/telemetry/turns") for url, _ in posted)
+
+
 @pytest.mark.parametrize(
     ("raw_url", "expected_base"),
     [
