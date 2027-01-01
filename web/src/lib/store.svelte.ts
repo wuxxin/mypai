@@ -1503,7 +1503,7 @@ class AppStore {
     }
   }
 
-  async deleteCard(cardId: string): Promise<void> {
+  async deleteCard(cardId: string): Promise<boolean> {
     try {
       await deleteBoardCard(cardId);
       if (this.selectedBoardCardId === cardId) {
@@ -1511,8 +1511,10 @@ class AppStore {
       }
       this.pushToast('Card deleted', 'info');
       await Promise.all([this.refreshOverview(false), this.refreshAttention()]);
+      return true;
     } catch (err) {
       this.pushToast(this.formatError(err, 'Failed to delete card'), 'bad');
+      return false;
     }
   }
 

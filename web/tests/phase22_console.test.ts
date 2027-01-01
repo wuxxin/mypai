@@ -410,7 +410,29 @@ describe('M22 Seam 3: Work Board Zero-Flat-Input Modals, Verify-Applicable, Repl
     expect(inspectorHtml).toContain('data-testid="board-applicability-banner"');
     expect(inspectorHtml).toContain('data-testid="board-restore-obsolete-btn"');
     expect(inspectorHtml).toContain('↺ Restore');
+    expect(inspectorHtml).toContain('data-action-btn="delete"');
+    expect(inspectorHtml).toContain('Delete (Del)');
     expect(inspectorHtml).not.toContain('aria-label="Decision note"');
+
+    const deleteHtml = render(BoardActionModal, {
+      props: { open: true, kind: 'delete', card: cardA, onClose: () => {} },
+    }).body;
+    expect(deleteHtml).toContain('data-testid="board-delete-modal"');
+    expect(deleteHtml).toContain('Confirm Delete (Enter)');
+
+    const runningCard = makeCard({ status: 'building', active_dagu_run_id: 'wb-run-99' });
+    const blockedDeleteHtml = render(BoardActionModal, {
+      props: { open: true, kind: 'delete', card: runningCard, onClose: () => {} },
+    }).body;
+    expect(blockedDeleteHtml).toContain('Park this card first');
+    expect(blockedDeleteHtml).toContain('disabled');
+
+    const shippedCard = makeCard({ status: 'done' });
+    const shippedInspectorHtml = render(BoardInspectorPane, {
+      props: { card: shippedCard, detail: { card: shippedCard, evidence_packs: [], events: [] }, allCards: [shippedCard] },
+    }).body;
+    expect(shippedInspectorHtml).toContain('data-action-btn="delete"');
+    expect(shippedInspectorHtml).not.toContain('data-action-btn="edit"');
 
     const dedupItem: AttentionItem = {
       id: 'AK-1',

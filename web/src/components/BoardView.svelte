@@ -504,6 +504,9 @@
     } else if (key === 'x' && !ev.shiftKey && selectedCard) {
       ev.preventDefault();
       boardModalKind = 'deny';
+    } else if (ev.key === 'Delete' && !ev.shiftKey && selectedCard) {
+      ev.preventDefault();
+      boardModalKind = 'delete';
     } else if (key === 'd' && !ev.shiftKey && selectedCard) {
       ev.preventDefault();
       handleDiscussCard(selectedCard);
@@ -1422,6 +1425,15 @@
             : 'blocked';
       await appStore.parkCard(selectedCard.id, reason, note || undefined);
       boardModalKind = null;
+    }}
+    onConfirmDelete={async () => {
+      if (!selectedCard || selectedCard.active_dagu_run_id) return;
+      const deletedId = selectedCard.id;
+      const ok = await appStore.deleteCard(deletedId);
+      if (ok) {
+        if (selectedIdLocal === deletedId) selectedIdLocal = null;
+        boardModalKind = null;
+      }
     }}
     onConfirmMerge={async (targetId, sourceId, swap) => {
       const res = await appStore.mergeCard(targetId, sourceId, swap);

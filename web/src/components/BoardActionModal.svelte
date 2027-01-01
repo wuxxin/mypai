@@ -16,6 +16,7 @@
     | 'merge'
     | 'edit'
     | 'deny'
+    | 'delete'
     | null;
 
   interface Props {
@@ -33,6 +34,7 @@
     onConfirmPark?: (reason: BoardParkReason, note: string) => void | Promise<void>;
     onConfirmShip?: (note: string) => void | Promise<void>;
     onConfirmDeny?: (note: string) => void | Promise<void>;
+    onConfirmDelete?: () => void | Promise<void>;
     onConfirmMerge?: (targetId: string, sourceId: string, swap: boolean) => void | Promise<void>;
     onConfirmEdit?: (payload: {
       title: string;
@@ -58,6 +60,7 @@
     onConfirmPark,
     onConfirmShip,
     onConfirmDeny,
+    onConfirmDelete,
     onConfirmMerge,
     onConfirmEdit,
   }: Props = $props();
@@ -139,7 +142,7 @@
     const timer = setTimeout(() => {
       if (currentKind === 'edit') {
         titleInputEl?.focus({ preventScroll: true });
-      } else if (currentKind !== 'merge') {
+      } else if (currentKind !== 'merge' && currentKind !== 'delete') {
         noteInputEl?.focus({ preventScroll: true });
       }
     }, 0);
@@ -156,6 +159,9 @@
       void onConfirmShip?.(note.trim());
     } else if (kind === 'deny') {
       void onConfirmDeny?.(note.trim());
+    } else if (kind === 'delete') {
+      if (card.active_dagu_run_id) return;
+      void onConfirmDelete?.();
     } else if (kind === 'merge') {
       if (!effectiveTargetCard || !effectiveSourceCard || mergePrivacyConflict) return;
       void onConfirmMerge?.(effectiveTargetCard.id, effectiveSourceCard.id, mergeSwapped);
@@ -229,6 +235,8 @@
         return 'EDIT';
       case 'deny':
         return 'DENY';
+      case 'delete':
+        return 'DELETE';
       default:
         return '';
     }
@@ -238,6 +246,7 @@
     switch (kind) {
       case 'replan':
       case 'deny':
+      case 'delete':
         return 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-200';
       case 'park':
         return 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200';
@@ -428,6 +437,26 @@
         />
       </label>
     </div>
+  {:else if kind === 'delete' && card}
+    <div data-testid="board-delete-modal" class="space-y-3 text-xs">
+      <p class="text-slate-700 dark:text-slate-300">
+        Permanently delete <strong>{card.short_id}</strong> ({card.status})?
+      </p>
+      <div class="rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+        <div class="font-medium text-slate-900 dark:text-slate-100">{card.title}</div>
+        <p class="mt-1 text-slate-500 dark:text-slate-400">
+          This removes the card from Postgres, cleans up its worktree/artifacts, and settles any pending gate notices. This cannot be undone.
+        </p>
+      </div>
+      {#if card.active_dagu_run_id}
+        <div
+          role="alert"
+          class="rounded-lg border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-200"
+        >
+          Cannot delete while run <code>{card.active_dagu_run_id}</code> is active — Park this card first.
+        </div>
+      {/if}
+    </div>
   {:else if kind === 'merge' && card}
     <div data-testid="board-merge-modal" class="space-y-3 text-xs">
       {#if mergeCandidates.length === 0}
@@ -595,7 +624,11 @@
   {#snippet footer()}
     <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
       <span class="text-slate-500 dark:text-slate-400">
-        {kind === 'edit' ? 'Save or Esc to cancel' : 'Enter = Confirm (note optional) · Esc = Cancel'}
+        {kind === 'edit'
+          ? 'Save or Esc to cancel'
+          : kind === 'delete'
+            ? 'Enter = Permanently delete · Esc = Cancel'
+            : 'Enter = Confirm (note optional) · Esc = Cancel'}
       </span>
       <div class="flex items-center gap-2">
         <button
@@ -607,11 +640,13 @@
         </button>
         <button
           type="button"
-          disabled={busy || (kind === 'merge' && (!effectiveTargetCard || mergePrivacyConflict || mergeCandidates.length === 0))}
+          disabled={busy ||
+            (kind === 'delete' && Boolean(card?.active_dagu_run_id)) ||
+            (kind === 'merge' && (!effectiveTargetCard || mergePrivacyConflict || mergeCandidates.length === 0))}
           onclick={submitCurrent}
           class="rounded-md px-3.5 py-1 font-semibold text-white transition disabled:opacity-45 {kind === 'ship'
             ? 'bg-emerald-600 hover:bg-emerald-500'
-            : kind === 'deny' || kind === 'replan'
+            : kind === 'deny' || kind === 'replan' || kind === 'delete'
               ? 'bg-rose-600 hover:bg-rose-500'
               : kind === 'park'
                 ? 'bg-amber-600 hover:bg-amber-500'
@@ -627,6 +662,8 @@
             Confirm Ship (Enter)
           {:else if kind === 'deny'}
             Confirm Deny (Enter)
+          {:else if kind === 'delete'}
+            Confirm Delete (Enter)
           {:else if kind === 'merge'}
             Confirm Merge (Enter)
           {:else}

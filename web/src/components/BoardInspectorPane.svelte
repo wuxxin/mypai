@@ -642,6 +642,20 @@
     }
   }
 
+  async function handleModalDelete(): Promise<void> {
+    if (!card || submittingDecision || card.active_dagu_run_id) return;
+    submittingDecision = true;
+    try {
+      const ok = await appStore.deleteCard(card.id);
+      if (ok) {
+        activeModalKind = null;
+        actionFeedback = null;
+      }
+    } finally {
+      submittingDecision = false;
+    }
+  }
+
   async function handleModalMerge(
     targetId: string,
     sourceId: string,
@@ -1705,14 +1719,14 @@
     </div>
 
     <!-- Sticky Bottom Action Bar (Zero Flat Inputs — Clustered Modal Triggers!) -->
-    {#if !isShippedStage}
-      <div
-        data-testid="board-decision-bar"
-        class="shrink-0 border-t border-slate-200 bg-slate-50/90 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/85"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <!-- Left Cluster: Edit (e), Verify (v), Merge (m) -->
-          <div class="flex flex-wrap items-center gap-1.5">
+    <div
+      data-testid="board-decision-bar"
+      class="shrink-0 border-t border-slate-200 bg-slate-50/90 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/85"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <!-- Left Cluster: Edit (e), Verify (v), Merge (m), Delete (Del) -->
+        <div class="flex flex-wrap items-center gap-1.5">
+          {#if !isShippedStage}
             <button
               type="button"
               data-action-btn="edit"
@@ -1738,9 +1752,23 @@
             >
               Merge (m)
             </button>
-          </div>
+          {/if}
+          <button
+            type="button"
+            data-action-btn="delete"
+            disabled={submittingDecision || Boolean(card.active_dagu_run_id)}
+            title={card.active_dagu_run_id
+              ? 'Park active run before deleting'
+              : 'Delete card permanently (Del)'}
+            onclick={() => (activeModalKind = 'delete')}
+            class="rounded-md border border-rose-500/45 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-500/20 disabled:opacity-45 dark:text-rose-200"
+          >
+            Delete (Del)
+          </button>
+        </div>
 
-          <!-- Right Cluster: Park (p), Replan (r), Primary Approve/Ship/Restore (a) -->
+        <!-- Right Cluster: Park (p), Replan (r), Primary Approve/Ship/Restore (a) -->
+        {#if !isShippedStage}
           <div class="flex flex-wrap items-center gap-1.5">
             {#if !isParkedStage}
               <button
@@ -1812,9 +1840,9 @@
               </span>
             {/if}
           </div>
-        </div>
+        {/if}
       </div>
-    {/if}
+    </div>
 
     <BoardActionModal
       open={activeModalKind !== null}
@@ -1827,6 +1855,7 @@
       onConfirmPark={handleModalPark}
       onConfirmShip={handleModalShip}
       onConfirmDeny={handleModalDeny}
+      onConfirmDelete={handleModalDelete}
       onConfirmMerge={handleModalMerge}
       onConfirmEdit={handleModalEdit}
     />

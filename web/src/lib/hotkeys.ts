@@ -273,6 +273,15 @@ export const IN_APP_HOTKEYS: readonly HotkeyEntry[] = [
     scope: 'in-app',
   },
   {
+    id: 'act-delete',
+    chords: ['Del'],
+    label: 'Delete card',
+    description: 'Opens permanent delete confirmation modal for the focused Work Board card (Enter confirms, Esc cancels).',
+    category: 'actions',
+    categoryLabel: HOTKEY_CATEGORY_LABELS.actions,
+    scope: 'in-app',
+  },
+  {
     id: 'esc-layer-1',
     chords: ['Esc · 1'],
     label: 'Close open modal',
