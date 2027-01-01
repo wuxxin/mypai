@@ -253,6 +253,7 @@ class PrincipalChatController(BaseRpcSession):
         self._active_source_channel: ChatChannelName = "signal"
         self._is_maintenance_turn: bool = False
         self._active_tracked_turn_id: str | None = None
+        self._active_principal_turn_id: int | None = None
 
     @property
     def last_inbound_envelope_ts(self) -> int | None:
@@ -568,6 +569,7 @@ class PrincipalChatController(BaseRpcSession):
                     self._publish_chat(
                         {
                             "type": "chat_delta",
+                            "turn_id": self._active_principal_turn_id,
                             "session_id": self._rpc.session_id,
                             "source_channel": self._active_source_channel,
                             "delta": delta,
@@ -587,6 +589,7 @@ class PrincipalChatController(BaseRpcSession):
                                 self._publish_chat(
                                     {
                                         "type": "chat_thinking_delta",
+                                        "turn_id": self._active_principal_turn_id,
                                         "session_id": self._rpc.session_id,
                                         "source_channel": self._active_source_channel,
                                         "delta": chunk,
@@ -1107,6 +1110,7 @@ class PrincipalChatController(BaseRpcSession):
                             except Exception:
                                 log.debug("Could not claim attachment %s", rec.id, exc_info=True)
 
+                self._active_principal_turn_id = principal_turn_id
                 self._publish_chat(
                     {
                         "type": "chat_turn_start",
@@ -1276,6 +1280,7 @@ class PrincipalChatController(BaseRpcSession):
                     {
                         "type": "chat_turn_done",
                         "turn_id": assistant_turn_id,
+                        "principal_turn_id": principal_turn_id,
                         "session_id": sid,
                         "source_channel": source_channel,
                         "reply": done_reply,
@@ -1294,6 +1299,7 @@ class PrincipalChatController(BaseRpcSession):
                 )
             finally:
                 self._active_tracked_turn_id = None
+                self._active_principal_turn_id = None
                 self._tool_start_times.clear()
                 self._tool_names_by_id.clear()
                 if self._turn_done is None or self._turn_done.done() or not self.is_active:

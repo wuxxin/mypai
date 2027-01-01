@@ -656,6 +656,7 @@ export interface ChatTurnsResponse {
 
 export interface ChatTurnPostResponse {
   ok: boolean;
+  dispatched?: string;
   turn_id?: number | null;
   assistant_turn_id?: number | null;
   reply?: string;

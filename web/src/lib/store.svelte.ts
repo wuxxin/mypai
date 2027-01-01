@@ -302,6 +302,8 @@ class AppStore {
 
   private sseHandle: SseClientHandle | null = null;
   private refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private completedPrincipalTurnIds = new Set<number>();
+  private chatSendInFlight = 0;
   private toastSeq = 0;
   private hashListener: (() => void) | null = null;
   private dropdownFocusListener: ((ev: Event) => void) | null = null;
@@ -573,6 +575,23 @@ class AppStore {
         if (typeof payload.ts === 'string') {
           this.lastEventTs = payload.ts;
         }
+        const evType = String(payload.type ?? '');
+        const evTurnId = typeof payload.turn_id === 'number' ? payload.turn_id : null;
+        const evPrincipalId =
+          typeof (payload as { principal_turn_id?: unknown }).principal_turn_id === 'number'
+            ? (payload as { principal_turn_id: number }).principal_turn_id
+            : null;
+        // Drop straggler deltas from a turn whose HTTP response already completed
+        if (
+          (evType === 'chat_delta' || evType === 'chat_thinking_delta') &&
+          evTurnId !== null &&
+          this.completedPrincipalTurnIds.has(evTurnId)
+        ) {
+          return;
+        }
+        if (evType === 'chat_turn_done' && evPrincipalId !== null) {
+          this.recordCompletedPrincipalTurnId(evPrincipalId);
+        }
         const next = applyChatSseEvent(
           {
             turns: this.chatTurns,
@@ -638,6 +657,17 @@ class AppStore {
       this.overview = next;
       if (typeof next.chat?.friction_capture_enabled === 'boolean') {
         this.frictionCaptureEnabled = next.chat.friction_capture_enabled;
+      }
+      // Self-heal any stale streaming indicator when Gateway reports principal-chat idle & no send is in flight
+      if (
+        this.chatSendInFlight === 0 &&
+        String(next.chat?.state ?? '').toLowerCase() === 'idle' &&
+        (this.chatStreamingText || this.chatStreamTone === 'active' || this.liveTraceStreaming)
+      ) {
+        this.chatStreamingText = '';
+        this.chatStreamStatus = 'Idle';
+        this.chatStreamTone = 'idle';
+        this.finalizeLiveTrace();
       }
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) {
@@ -1683,7 +1713,9 @@ class AppStore {
         const older = data.turns.filter((t) => t.id === null || !existingIds.has(t.id));
         this.chatTurns = [...older, ...this.chatTurns];
       } else {
-        this.chatTurns = data.turns;
+        // Never wipe in-flight optimistic turns when reloading history
+        const pendingOptimistic = this.chatTurns.filter((t) => t.optimistic);
+        this.chatTurns = pendingOptimistic.length > 0 ? [...data.turns, ...pendingOptimistic] : data.turns;
       }
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) {
@@ -1774,6 +1806,34 @@ class AppStore {
     }
   }
 
+  private recordCompletedPrincipalTurnId(id: number): void {
+    this.completedPrincipalTurnIds.add(id);
+    if (this.completedPrincipalTurnIds.size > 64) {
+      const first = this.completedPrincipalTurnIds.values().next().value;
+      if (typeof first === 'number') this.completedPrincipalTurnIds.delete(first);
+    }
+  }
+
+  private finalizeLiveTrace(): void {
+    if (!this.chatLiveTrace.active && !this.chatLiveTrace.tools.some((t) => t.status === 'running')) {
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    this.chatLiveTrace = {
+      ...this.chatLiveTrace,
+      active: false,
+      tools: this.chatLiveTrace.tools.map((t) =>
+        t.status === 'running' ? { ...t, status: 'done' as const, updatedAt: nowIso } : t,
+      ),
+      timeline: (this.chatLiveTrace.timeline ?? []).map((entry) =>
+        entry.kind === 'tool' && entry.status === 'running'
+          ? { ...entry, status: 'done' as const, ts: nowIso }
+          : entry,
+      ),
+      finishedAt: this.chatLiveTrace.finishedAt ?? nowIso,
+    };
+  }
+
   async submitChatMessage(
     text: string,
     mode: 'prompt' | 'steer' | 'follow_up' = 'steer',
@@ -1817,6 +1877,7 @@ class AppStore {
     this.chatTurns = [...this.chatTurns, optimisticTurn];
     this.chatStreamStatus = 'Sending…';
     this.chatStreamTone = 'active';
+    this.chatSendInFlight += 1;
 
     try {
       const res = await sendChatTurn({
@@ -1827,13 +1888,24 @@ class AppStore {
         source_channel: sourceChannel,
       });
 
-      // Reconcile optimistic principal turn ID
+      const isAsyncDispatch =
+        res.dispatched === 'steer' || res.dispatched === 'follow_up';
+
+      // Reconcile optimistic principal turn ID (and re-insert if a reload replaced chatTurns)
       if (typeof res.turn_id === 'number') {
         const idx = this.chatTurns.indexOf(optimisticTurn);
         if (idx >= 0) {
           const next = this.chatTurns.slice();
           next[idx] = { ...optimisticTurn, id: res.turn_id, optimistic: false };
           this.chatTurns = next;
+        } else if (!this.chatTurns.some((t) => t.id === res.turn_id)) {
+          this.chatTurns = [
+            ...this.chatTurns,
+            { ...optimisticTurn, id: res.turn_id, optimistic: false },
+          ];
+        }
+        if (!isAsyncDispatch) {
+          this.recordCompletedPrincipalTurnId(res.turn_id);
         }
       }
 
@@ -1861,7 +1933,6 @@ class AppStore {
             metadata: res.metadata ?? null,
           },
         ];
-        this.chatStreamingText = '';
       } else if (isSlashReply && res.reply) {
         this.chatTurns = [
           ...this.chatTurns,
@@ -1877,12 +1948,13 @@ class AppStore {
             metadata: res.metadata ?? null,
           },
         ];
-        this.chatStreamingText = '';
       }
 
-      if (!this.chatStreamingText) {
+      if (!isAsyncDispatch) {
+        this.chatStreamingText = '';
         this.chatStreamStatus = 'Idle';
         this.chatStreamTone = 'idle';
+        this.finalizeLiveTrace();
       }
       return true;
     } catch (err) {
@@ -1890,10 +1962,14 @@ class AppStore {
       this.pendingAttachments = attachments;
       this.replyInform = savedInform;
       this.discussContext = savedDiscuss;
+      this.chatStreamingText = '';
       this.chatStreamStatus = 'Idle';
       this.chatStreamTone = 'idle';
+      this.finalizeLiveTrace();
       this.pushToast(this.formatError(err, 'Failed to send chat message'), 'bad');
       return false;
+    } finally {
+      this.chatSendInFlight = Math.max(0, this.chatSendInFlight - 1);
     }
   }
 

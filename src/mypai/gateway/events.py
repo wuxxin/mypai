@@ -34,10 +34,30 @@ class UiEvent:
         return f"id: {self.seq}\nevent: {self.topic}\ndata: {payload}\n\n"
 
 
+_LIFECYCLE_CHAT_TYPES: frozenset[str] = frozenset(
+    {
+        "chat_turn_start",
+        "chat_turn_done",
+        "chat_turn_added",
+        "chat_turn_fold",
+        "chat_error",
+    }
+)
+
+
+def _is_droppable_delta(event: UiEvent) -> bool:
+    if event.topic == "session_live":
+        return True
+    if event.topic == "chat":
+        ev_type = str(event.data.get("type") or "")
+        return ev_type not in _LIFECYCLE_CHAT_TYPES
+    return False
+
+
 class UiEventBus:
     """Fan-out pub/sub bus pushing gateway state changes to connected SSE clients."""
 
-    def __init__(self, *, max_queue_size: int = 64) -> None:
+    def __init__(self, *, max_queue_size: int = 512) -> None:
         self._max_queue_size = max(8, int(max_queue_size))
         self._subscribers: set[asyncio.Queue[UiEvent]] = set()
         self._listeners: list[Callable[[UiEvent], Any]] = []
@@ -73,10 +93,21 @@ class UiEventBus:
         )
         for q in list(self._subscribers):
             if q.full():
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
+                # Prefer evicting an older streaming delta so chat lifecycle events are never dropped
+                buf: list[UiEvent] = []
+                while not q.empty():
+                    try:
+                        buf.append(q.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                drop_idx = next((i for i, e in enumerate(buf) if _is_droppable_delta(e)), 0)
+                if buf:
+                    buf.pop(drop_idx)
+                for prev in buf:
+                    try:
+                        q.put_nowait(prev)
+                    except asyncio.QueueFull:
+                        break
             try:
                 q.put_nowait(event)
             except asyncio.QueueFull:

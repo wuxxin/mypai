@@ -19,6 +19,30 @@ from mypai.gateway.presence import PrincipalPresenceState
 
 
 @pytest.mark.asyncio
+async def test_ui_event_bus_preserves_chat_lifecycle_events_over_delta_burst() -> None:
+    bus = UiEventBus(max_queue_size=8)
+    async with bus.subscribe() as q:
+        bus.publish("chat", {"type": "chat_turn_start", "turn_id": 100, "text": "hallo was geht"})
+        for idx in range(20):
+            bus.publish("chat", {"type": "chat_thinking_delta", "turn_id": 100, "delta": f"t{idx}"})
+        bus.publish(
+            "chat",
+            {
+                "type": "chat_turn_done",
+                "turn_id": 101,
+                "principal_turn_id": 100,
+                "reply": "done",
+            },
+        )
+        drained: list[UiEvent] = []
+        while not q.empty():
+            drained.append(q.get_nowait())
+        types = [ev.data.get("type") for ev in drained]
+        assert "chat_turn_start" in types
+        assert "chat_turn_done" in types
+
+
+@pytest.mark.asyncio
 async def test_inference_event_bridge_forwards_inference_topic_and_reconnects() -> None:
     bus = UiEventBus()
     received: list[UiEvent] = []

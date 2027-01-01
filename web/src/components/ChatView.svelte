@@ -319,6 +319,18 @@
     }),
   );
 
+  function renderAssistantContent(raw: string): string {
+    const html = renderSafeMarkdown(raw);
+    if (html.trim()) return html;
+    if (!raw.trim()) return '';
+    // Fallback when sanitizer strips raw XML tags (e.g. malformed <tool_call> output)
+    const escaped = raw
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    return `<pre class="whitespace-pre-wrap break-words font-mono text-xs opacity-75">${escaped}</pre>`;
+  }
+
   function channelLabel(ch: string): string {
     const norm = String(ch || 'webui').toLowerCase();
     if (norm === 'messenger' || norm === 'signal') return 'Signal';
@@ -1017,7 +1029,7 @@
                       {turn.content}
                     </div>
                   {:else}
-                    <div class="md-prose text-sm">{@html renderSafeMarkdown(turn.content)}</div>
+                    <div class="md-prose text-sm">{@html renderAssistantContent(turn.content)}</div>
                   {/if}
                 {/if}
 
@@ -1040,11 +1052,11 @@
           {/if}
         {/each}
 
-        {#if appStore.chatStreamingText}
+        {#if appStore.chatStreamingText && isChatRunning}
           <article class="flex flex-col items-start">
             <div class="max-w-[78%] rounded-2xl rounded-bl-sm border border-emerald-500/55 bg-white px-3 py-2 ring-1 ring-emerald-400/30 dark:bg-slate-900/95">
               <div class="md-prose text-sm">
-                {@html renderSafeMarkdown(appStore.chatStreamingText)}
+                {@html renderAssistantContent(appStore.chatStreamingText)}
               </div>
               <div class="mt-1 flex items-center justify-end gap-1.5 text-[10px] text-emerald-700 dark:text-emerald-300">
                 <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"></span>
