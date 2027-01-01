@@ -713,4 +713,27 @@ describe('M22 Seam 2: #/sessions Recursive Call-Tree, ROI Strip, Class Filters &
     expect(weeklyHtml).toContain('2026-W53');
     expect(weeklyHtml).toContain('Weekly tokens 3.1x above baseline');
   });
+
+  test('Board search Return unfocuses & restores selection, and Focus Halo is wired across all views', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const compDir = join(import.meta.dir, '..', 'src', 'components');
+    const boardSrc = readFileSync(join(compDir, 'BoardView.svelte'), 'utf8');
+    expect(boardSrc).toContain('handleSearchKeydown');
+    expect(boardSrc).toContain('exitBoardSearch(true)');
+    expect(boardSrc).toContain('preSearchSelectedId');
+    expect((boardSrc.match(/mypai-focus-halo/g) ?? []).length).toBeGreaterThanOrEqual(4);
+
+    const chatSrc = readFileSync(join(compDir, 'ChatView.svelte'), 'utf8');
+    expect(chatSrc).toContain('mypai-focus-halo');
+
+    const rightSrc = readFileSync(join(compDir, 'ChatRightPane.svelte'), 'utf8');
+    expect((rightSrc.match(/mypai-focus-halo/g) ?? []).length).toBeGreaterThanOrEqual(4);
+
+    const sessSrc = readFileSync(join(compDir, 'SessionsView.svelte'), 'utf8');
+    expect(sessSrc).toContain('mypai-focus-halo');
+
+    const pimSrc = readFileSync(join(compDir, 'PimView.svelte'), 'utf8');
+    expect(pimSrc).toContain('mypai-focus-halo');
+  });
 });

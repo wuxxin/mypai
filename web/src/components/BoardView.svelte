@@ -86,6 +86,7 @@
   let internalFullscreen = $state<boolean>(false);
   let inspectorTab = $state<BoardInspectorTab | undefined>(untrack(() => initialInspectorTab));
   let selectedIdLocal = $state<string | null>(untrack(() => initialSelectedCardId));
+  let preSearchSelectedId = $state<string | null>(null);
   let reordering = $state<boolean>(false);
   let busyCardId = $state<string | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -359,6 +360,58 @@
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
   }
 
+  function focusBoardSearch(): void {
+    preSearchSelectedId = effectiveSelectedId;
+    searchInputEl?.focus();
+    searchInputEl?.select();
+  }
+
+  function exitBoardSearch(restorePrevious: boolean): void {
+    searchInputEl?.blur();
+    const targetId =
+      restorePrevious &&
+      preSearchSelectedId &&
+      visibleOrder.some((c) => c.id === preSearchSelectedId)
+        ? preSearchSelectedId
+        : effectiveSelectedId && visibleOrder.some((c) => c.id === effectiveSelectedId)
+          ? effectiveSelectedId
+          : (visibleOrder[0]?.id ?? null);
+    if (targetId) {
+      const found = visibleOrder.find((c) => c.id === targetId);
+      if (found) selectCard(found);
+      if (typeof document !== 'undefined') {
+        const el = document.querySelector(`[data-board-card-id="${targetId}"]`);
+        if (el instanceof HTMLElement) {
+          el.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    }
+  }
+
+  function handleSearchKeydown(ev: KeyboardEvent): void {
+    const isEnter =
+      ev.key === 'Enter' ||
+      ev.key === 'Return' ||
+      ev.code === 'Enter' ||
+      ev.code === 'NumpadEnter' ||
+      ev.keyCode === 13;
+    if (isEnter) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      exitBoardSearch(true);
+      return;
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (searchQuery.trim().length > 0) {
+        searchQuery = '';
+      } else {
+        exitBoardSearch(true);
+      }
+    }
+  }
+
   function handleWindowKeydown(ev: KeyboardEvent): void {
     // Only process Board single-key chords when Board row is active (or in standalone test renders)
     if (appStore.hotkeysModalOpen || boardModalKind !== null) return;
@@ -393,8 +446,7 @@
 
     if (ev.key === '/') {
       ev.preventDefault();
-      searchInputEl?.focus();
-      searchInputEl?.select();
+      focusBoardSearch();
       return;
     }
 
@@ -413,13 +465,23 @@
       ev.preventDefault();
       const idx = visibleOrder.findIndex((c) => c.id === effectiveSelectedId);
       const next = visibleOrder[Math.max(0, (idx <= 0 ? 1 : idx) - 1)];
-      if (next) selectCard(next);
+      if (next) {
+        selectCard(next);
+        if (typeof document !== 'undefined') {
+          document.querySelector(`[data-board-card-id="${next.id}"]`)?.scrollIntoView({ block: 'nearest' });
+        }
+      }
     } else if (key === 's' || key === 'j' || ev.key === 'ArrowDown') {
       if (visibleOrder.length === 0) return;
       ev.preventDefault();
       const idx = visibleOrder.findIndex((c) => c.id === effectiveSelectedId);
       const next = visibleOrder[Math.min(visibleOrder.length - 1, idx + 1)];
-      if (next) selectCard(next);
+      if (next) {
+        selectCard(next);
+        if (typeof document !== 'undefined') {
+          document.querySelector(`[data-board-card-id="${next.id}"]`)?.scrollIntoView({ block: 'nearest' });
+        }
+      }
     } else if (key === 'v' && ev.shiftKey) {
       ev.preventDefault();
       void appStore.verifyAllCards();
@@ -739,7 +801,11 @@
                 type="search"
                 aria-label="Search board cards"
                 bind:value={searchQuery}
-                placeholder="Press / to search…"
+                onfocus={() => {
+                  preSearchSelectedId = effectiveSelectedId;
+                }}
+                onkeydown={handleSearchKeydown}
+                placeholder="Press / to search… (Enter to jump back)"
                 class="w-full rounded-md border border-slate-300 bg-slate-50 py-1 pr-6 pl-2.5 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
               />
               {#if searchQuery}
@@ -869,6 +935,7 @@
                 {:else}
                   {#each needsYouRows as { card, isReview, isSelected, wait, fail, applicability } (card.id)}
                     <div
+                      data-board-card-id={card.id}
                       data-focus-halo-item={isSelected ? 'true' : 'false'}
                       class="rounded-lg border px-3 py-2 transition {isSelected
                         ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
@@ -1014,8 +1081,10 @@
               {#if !collapsedGroups.has('in_flight') && pipeline.in_flight.length > 0}
                 {#each inFlightRows as { card, isSelected } (card.id)}
                   <div
+                    data-board-card-id={card.id}
+                    data-focus-halo-item={isSelected ? 'true' : 'false'}
                     class="rounded-lg border px-3 py-2 transition {isSelected
-                      ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500/35 dark:bg-sky-500/15'
+                      ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
                       : 'border-emerald-500/40 bg-emerald-500/[0.04] dark:bg-emerald-950/15'}"
                   >
                     <div class="flex items-start justify-between gap-2">
@@ -1085,8 +1154,10 @@
               {#if !collapsedGroups.has('backlog') && pipeline.backlog.length > 0}
                 {#each backlogRows as { card, idx, isSelected } (card.id)}
                   <div
+                    data-board-card-id={card.id}
+                    data-focus-halo-item={isSelected ? 'true' : 'false'}
                     class="rounded-lg border px-3 py-2 transition {isSelected
-                      ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500/35 dark:bg-sky-500/15'
+                      ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
                       : 'border-slate-200 bg-slate-50/70 hover:border-sky-500/40 dark:border-slate-800 dark:bg-slate-950/60'}"
                   >
                     <div class="flex items-start justify-between gap-2">
@@ -1164,8 +1235,10 @@
                 {#if !collapsedGroups.has('ideas')}
                   {#each ideasRows as { card, isSelected } (card.id)}
                     <div
+                      data-board-card-id={card.id}
+                      data-focus-halo-item={isSelected ? 'true' : 'false'}
                       class="rounded-lg border px-3 py-2 transition {isSelected
-                        ? 'border-sky-500 bg-sky-500/10 ring-1 ring-sky-500/35 dark:bg-sky-500/15'
+                        ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
                         : 'border-slate-200 bg-slate-50/70 hover:border-sky-500/40 dark:border-slate-800 dark:bg-slate-950/60'}"
                     >
                       <div class="flex items-start justify-between gap-2">

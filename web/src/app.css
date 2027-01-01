@@ -203,22 +203,27 @@
   }
 }
 
-/* Configurable Focus Halo (Alt+Shift+H) */
+/* Configurable Focus Halo (Alt+Shift+H) — inset outline + glow so overflow-hidden never clips */
 [data-focus-halo="on"] .mypai-focus-halo {
-  border-color: rgb(56 189 248 / 0.9);
+  border-color: rgb(56 189 248 / 0.95) !important;
+  outline: 2px solid rgb(56 189 248 / 0.9);
+  outline-offset: -2px;
   box-shadow:
-    0 0 0 2px rgb(56 189 248 / 0.35),
-    0 0 18px rgb(14 165 233 / 0.25);
+    inset 0 0 0 1px rgb(125 211 252 / 0.55),
+    0 0 16px rgb(14 165 233 / 0.42);
 }
 
 html.light [data-focus-halo="on"] .mypai-focus-halo {
-  border-color: rgb(2 132 199 / 0.85);
+  border-color: rgb(2 132 199 / 0.95) !important;
+  outline: 2px solid rgb(2 132 199 / 0.85);
+  outline-offset: -2px;
   box-shadow:
-    0 0 0 2px rgb(14 165 233 / 0.28),
-    0 0 14px rgb(14 165 233 / 0.16);
+    inset 0 0 0 1px rgb(56 189 248 / 0.45),
+    0 0 14px rgb(14 165 233 / 0.3);
 }
 
 [data-focus-halo="off"] .mypai-focus-halo {
   border-color: rgb(14 165 233 / 0.45);
+  outline: none;
   box-shadow: none;
 }

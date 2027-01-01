@@ -887,6 +887,7 @@ def run_dropdown_daemon(
             self._dbus_reg_id: int = 0
             self._bus_owner_id: int = 0
             self._loaded_initial: bool = False
+            self._last_applied_mode: ConsoleGeometryMode | None = None
             self._preload_retry_idx: int = 0
             self._preload_retry_source_id: int = 0
 
@@ -902,8 +903,11 @@ def run_dropdown_daemon(
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
             )
 
-        def _apply_monitor_size(self) -> None:
+        def _apply_monitor_size(self, *, force: bool = False) -> None:
             if self._window is None:
+                return
+            if not force and self._last_applied_mode == controller.geometry_mode:
+                # Let Mutter (mypai@mypai) own Half-GUI monitor & Left/Middle/Right geometry
                 return
             display = Gdk.Display.get_default()
             if display is None:
@@ -923,6 +927,7 @@ def run_dropdown_daemon(
                 height_ratio=controller.height_ratio,
                 geometry_mode=controller.geometry_mode,
             )
+            self._last_applied_mode = controller.geometry_mode
             if controller.geometry_mode == "full" and controller.height_ratio >= 0.999:
                 self._window.set_default_size(geom.width, geom.height)
                 if hasattr(self._window, "maximize"):
@@ -981,24 +986,39 @@ def run_dropdown_daemon(
                 return True
             return False
 
+        def _dispatch_post_show_focus(self, focus_target: str) -> None:
+            if self._webview is None:
+                return
+            js = build_focus_dispatch_js(focus_target)
+            mode_js = build_geometry_mode_dispatch_js(controller.geometry_mode)
+            if hasattr(self._webview, "grab_focus"):
+                with contextlib.suppress(Exception):
+                    self._webview.grab_focus()
+            with contextlib.suppress(Exception):
+                self._webview.evaluate_javascript(js, -1, None, None, None, None, None)
+                self._webview.evaluate_javascript(mode_js, -1, None, None, None, None, None)
+
         def _on_ui_show(self, focus_target: str) -> None:
             if self._window is None:
                 return
-            self._apply_monitor_size()
+            self._apply_monitor_size(force=False)
             if not self._loaded_initial:
                 if not self._load_authenticated_url(focus_target, load_fallback=True):
                     self._schedule_preload_retry(focus_target)
-            elif self._webview is not None:
-                js = build_focus_dispatch_js(focus_target)
-                mode_js = build_geometry_mode_dispatch_js(controller.geometry_mode)
-                with contextlib.suppress(Exception):
-                    self._webview.evaluate_javascript(js, -1, None, None, None, None, None)
-                    self._webview.evaluate_javascript(mode_js, -1, None, None, None, None, None)
             self._window.set_visible(True)
             self._window.present()
-            if self._webview is not None and hasattr(self._webview, "grab_focus"):
-                with contextlib.suppress(Exception):
-                    self._webview.grab_focus()
+            if self._loaded_initial and self._webview is not None:
+                self._dispatch_post_show_focus(focus_target)
+                # Re-assert WebView & composer focus once GTK4/Wayland finishes mapping
+                if hasattr(GLib, "timeout_add"):
+
+                    def _refocus_cb() -> bool:
+                        if controller.visible:
+                            self._dispatch_post_show_focus(focus_target)
+                        return False
+
+                    with contextlib.suppress(Exception):
+                        GLib.timeout_add(60, _refocus_cb)
 
         def _on_ui_hide(self) -> None:
             if self._window is not None:
@@ -1021,7 +1041,7 @@ def run_dropdown_daemon(
                 )
 
         def _on_geometry_mode_changed(self, mode: ConsoleGeometryMode) -> None:
-            self._apply_monitor_size()
+            self._apply_monitor_size(force=True)
             if self._webview is not None:
                 js = build_geometry_mode_dispatch_js(mode)
                 with contextlib.suppress(Exception):

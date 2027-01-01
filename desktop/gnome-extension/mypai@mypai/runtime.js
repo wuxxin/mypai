@@ -1446,7 +1446,7 @@ export class MyPaiRuntime {
         this._windowCreatedId = 0;
         this._monitorsChangedId = 0;
         this._sessionModeId = 0;
-        this._deferredRepositionId = 0;
+        this._deferredRepositionIds = [];
         this._windowSignals = new Map();
 
         this._bridgeProxy = null;
@@ -1529,10 +1529,7 @@ export class MyPaiRuntime {
             Main.sessionMode.disconnect(this._sessionModeId);
             this._sessionModeId = 0;
         }
-        if (this._deferredRepositionId) {
-            GLib.Source.remove(this._deferredRepositionId);
-            this._deferredRepositionId = 0;
-        }
+        this._clearDeferredRepositions();
 
         for (const [win, sigIds] of this._windowSignals.entries()) {
             for (const sigId of sigIds) {
@@ -2089,6 +2086,51 @@ export class MyPaiRuntime {
         }
     }
 
+    _clearDeferredRepositions() {
+        if (!Array.isArray(this._deferredRepositionIds)) {
+            this._deferredRepositionIds = [];
+            return;
+        }
+        for (const sid of this._deferredRepositionIds) {
+            try {
+                GLib.Source.remove(sid);
+            } catch (_err) {
+                // Ignore
+            }
+        }
+        this._deferredRepositionIds = [];
+    }
+
+    _scheduleVerifyGeometry(metaWindow, geom, delaysMs = [60, 180]) {
+        this._clearDeferredRepositions();
+        for (const delay of delaysMs) {
+            const sid = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT,
+                delay,
+                () => {
+                    this._deferredRepositionIds = this._deferredRepositionIds.filter(id => id !== sid);
+                    try {
+                        const rect = typeof metaWindow.get_frame_rect === 'function'
+                            ? metaWindow.get_frame_rect()
+                            : null;
+                        const drifted = !rect ||
+                            Math.abs(rect.x - geom.x) > 4 ||
+                            Math.abs(rect.y - geom.y) > 4 ||
+                            Math.abs(rect.width - geom.width) > 4 ||
+                            Math.abs(rect.height - geom.height) > 4;
+                        if (drifted)
+                            metaWindow.move_resize_frame(true, geom.x, geom.y, geom.width, geom.height);
+                        this._enforceSkipAndAbove(metaWindow);
+                    } catch (_err) {
+                        // Window may have closed
+                    }
+                    return GLib.SOURCE_REMOVE;
+                }
+            );
+            this._deferredRepositionIds.push(sid);
+        }
+    }
+
     _positionDropdownWindow(metaWindow, animate = false) {
         if (!metaWindow)
             return;
@@ -2127,27 +2169,8 @@ export class MyPaiRuntime {
                 metaWindow.change_workspace(activeWorkspace);
             metaWindow.move_resize_frame(true, geom.x, geom.y, geom.width, geom.height);
 
-            // On Wayland, unmaximize completes asynchronously on the next commit; re-apply bounds cleanly
-            if (wasMaximized) {
-                if (this._deferredRepositionId) {
-                    GLib.Source.remove(this._deferredRepositionId);
-                    this._deferredRepositionId = 0;
-                }
-                this._deferredRepositionId = GLib.timeout_add(
-                    GLib.PRIORITY_DEFAULT,
-                    45,
-                    () => {
-                        this._deferredRepositionId = 0;
-                        try {
-                            metaWindow.move_resize_frame(true, geom.x, geom.y, geom.width, geom.height);
-                            this._enforceSkipAndAbove(metaWindow);
-                        } catch (_err) {
-                            // Window may have closed
-                        }
-                        return GLib.SOURCE_REMOVE;
-                    }
-                );
-            }
+            // On Wayland, unmaximize/map/size commits finish asynchronously; verify and re-snap if drifted
+            this._scheduleVerifyGeometry(metaWindow, geom, wasMaximized ? [60, 180, 320] : [60, 180]);
 
             if (animate) {
                 const actor = metaWindow.get_compositor_private?.();

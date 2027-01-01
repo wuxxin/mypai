@@ -838,6 +838,7 @@ class AppStore {
   toggleFocusHalo(): void {
     this.focusHaloEnabled = !this.focusHaloEnabled;
     writeFocusHaloPref(this.focusHaloEnabled);
+    this.pushToast(`Focus Halo ${this.focusHaloEnabled ? 'ON' : 'OFF'} (Alt+Shift+H)`, 'info');
   }
 
   setFocusHaloEnabled(enabled: boolean): void {

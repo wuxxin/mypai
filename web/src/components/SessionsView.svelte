@@ -582,7 +582,7 @@
                   class="rounded-lg border px-3 py-2 transition {isStalled
                     ? 'border-rose-500/65 bg-rose-500/10 dark:bg-rose-950/35'
                     : isSelectedFilter
-                      ? 'border-sky-500 bg-sky-500/10 dark:bg-sky-500/15'
+                      ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
                       : lc === 'running'
                         ? 'border-emerald-500/45 bg-emerald-500/[0.04] dark:bg-emerald-950/15'
                         : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60'}"

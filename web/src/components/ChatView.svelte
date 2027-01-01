@@ -1179,7 +1179,9 @@
     <!-- Naturally Fused Bottom Command Deck (One Rounded Surface) -->
     <div
       data-command-deck="true"
-      class="relative shrink-0 overflow-visible rounded-xl border border-slate-300/90 bg-white shadow-sm focus-within:border-sky-500/70 dark:border-slate-700/90 dark:bg-slate-900"
+      class="relative shrink-0 overflow-visible rounded-xl border border-slate-300/90 bg-white shadow-sm focus-within:border-sky-500/70 dark:border-slate-700/90 dark:bg-slate-900 {focusedInboxBox === null
+        ? 'mypai-focus-halo'
+        : ''}"
     >
       <!-- Seamless Conditional `/` Slash Command Top Shelf (FB-01a2aad5) -->
       {#if showSlashPopover}

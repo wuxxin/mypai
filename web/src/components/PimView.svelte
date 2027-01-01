@@ -222,7 +222,9 @@
     {#if wide || activeHalfPane === 'left'}
       <div
         data-testid="pim-left-pane"
-        class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85"
+        class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85 {activeHalfPane === 'left'
+          ? 'mypai-focus-halo'
+          : ''}"
       >
         {#if appStore.pimError}
           <div class="m-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-200">

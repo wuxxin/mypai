@@ -450,7 +450,7 @@
           data-inbox-box="approvals"
           onfocusin={() => focusBox('approvals')}
           class="rounded-lg border p-2 transition {focusedBox === 'approvals'
-            ? 'border-sky-500/70 ring-1 ring-sky-400/40'
+            ? 'mypai-focus-halo'
             : 'border-slate-200 dark:border-slate-800'}"
         >
           <button
@@ -477,7 +477,7 @@
                   onpointerdown={() => (selectedApprovalIdx = idx)}
                   onfocusin={() => (selectedApprovalIdx = idx)}
                   class="rounded-lg border p-2 text-xs transition {isSelected
-                    ? 'border-sky-500/60 bg-sky-500/8'
+                    ? 'mypai-focus-halo bg-sky-500/8'
                     : item.risk === 'high' || item.urgency === 'urgent'
                       ? 'border-rose-500/45 bg-rose-500/5'
                       : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50'}"
@@ -580,7 +580,7 @@
           data-inbox-box="questions"
           onfocusin={() => focusBox('questions')}
           class="rounded-lg border p-2 transition {focusedBox === 'questions'
-            ? 'border-sky-500/70 ring-1 ring-sky-400/40'
+            ? 'mypai-focus-halo'
             : 'border-slate-200 dark:border-slate-800'}"
         >
           <button
@@ -607,7 +607,7 @@
                   onpointerdown={() => (selectedQuestionIdx = idx)}
                   onfocusin={() => (selectedQuestionIdx = idx)}
                   class="rounded-lg border p-2 text-xs transition {isSelected
-                    ? 'border-sky-500/60 bg-sky-500/8'
+                    ? 'mypai-focus-halo bg-sky-500/8'
                     : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50'}"
                 >
                   <div class="flex items-center justify-between gap-1">
@@ -727,7 +727,7 @@
           data-inbox-box="notices"
           onfocusin={() => focusBox('notices')}
           class="rounded-lg border p-2 transition {focusedBox === 'notices'
-            ? 'border-sky-500/70 ring-1 ring-sky-400/40'
+            ? 'mypai-focus-halo'
             : 'border-slate-200 dark:border-slate-800'}"
         >
           <button
@@ -754,7 +754,7 @@
                   onpointerdown={() => (selectedNoticeIdx = idx)}
                   onfocusin={() => (selectedNoticeIdx = idx)}
                   class="rounded-lg border p-2 text-xs transition {isSelected
-                    ? 'border-sky-500/60 bg-sky-500/8'
+                    ? 'mypai-focus-halo bg-sky-500/8'
                     : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50'}"
                 >
                   <div class="flex items-center justify-between gap-1">
@@ -879,6 +879,21 @@
           <input
             type="search"
             bind:value={decisionFilter}
+            onkeydown={(ev) => {
+              if (ev.key === 'Enter' || ev.key === 'Return' || ev.code === 'NumpadEnter' || ev.keyCode === 13) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                ev.currentTarget.blur();
+              } else if (ev.key === 'Escape') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (decisionFilter.trim()) {
+                  decisionFilter = '';
+                } else {
+                  ev.currentTarget.blur();
+                }
+              }
+            }}
             placeholder="Filter ID / source…"
             class="w-36 rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] dark:border-slate-700 dark:bg-slate-950"
           />
