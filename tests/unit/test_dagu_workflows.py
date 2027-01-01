@@ -492,3 +492,37 @@ def test_hillclimb_local_dag_and_verify_stop_reasons() -> None:
         assert "--stop-reason" in v_text
         assert "HillClimb.ts" not in v_text
         assert "EvalRunner.ts" not in v_text
+
+
+def test_every_lifeos_or_local_queue_dag_is_blocked_for_cloud_callers() -> None:
+    """Fail-closed invariant: every canonical DAG targeting lifeos=true or a private local queue
+    must be denied by evaluate_gateway_workflow_policy(..., cloud_caller=True).
+    """
+    from mypai.gateway.routes.workflows import evaluate_gateway_workflow_policy
+
+    private_queues = {"cron-local", "intake-local", "exec-local", "ship-serial"}
+    checked_private = 0
+    for dag_file in sorted(DAGS_DIR.glob("*.yaml")):
+        doc = _load_yaml(dag_file)
+        dag_name = dag_file.stem
+        ws = doc.get("worker_selector") or doc.get("workerSelector") or {}
+        queue = str(doc.get("queue") or "").strip().lower()
+        is_private = bool(ws) or queue in private_queues
+        denial = evaluate_gateway_workflow_policy(
+            "execute",
+            {"action": "enqueue", "name": dag_name},
+            caller_role="admin",
+            ephemeral=False,
+            cloud_caller=True,
+        )
+        if is_private:
+            checked_private += 1
+            assert denial is not None, (
+                f"Private/lifeos DAG {dag_name!r} (queue={queue!r}, worker_selector={ws!r}) "
+                "was NOT blocked for cloud callers!"
+            )
+        else:
+            assert denial is None, (
+                f"Non-private DAG {dag_name!r} was unexpectedly blocked: {denial}"
+            )
+    assert checked_private >= 20

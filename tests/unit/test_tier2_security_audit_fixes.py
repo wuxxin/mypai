@@ -584,7 +584,7 @@ def test_p0_3_workflows_fail_closed_cloud_classification_without_headers() -> No
         r_peer_ok = client.post(
             "/v1/workflows/execute",
             headers=_auth_hdr("peer"),
-            json={"action": "start", "name": "pricing-check"},
+            json={"action": "start", "name": "hitl-smoke"},
         )
         assert r_peer_ok.status_code == 200
 

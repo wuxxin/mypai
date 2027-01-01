@@ -102,11 +102,15 @@ _CLOUD_BLOCKED_QUEUES: frozenset[str] = frozenset(
 )
 _CLOUD_BLOCKED_EXACT_DAGS: frozenset[str] = frozenset(
     {
-        "morning-brief",
+        "assay-evals",
+        "board-dedup-triage",
         "evening-review",
-        "weekly-review",
         "monthly-review",
+        "morning-brief",
+        "multimodal-ingest",
+        "pricing-check",
         "ship-serial",
+        "weekly-review",
     }
 )
 

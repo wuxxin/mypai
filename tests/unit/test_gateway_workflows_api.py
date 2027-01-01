@@ -448,7 +448,7 @@ def test_gateway_fronted_workflows_routes_role_and_cloud_privacy_guards() -> Non
         r_peer_watch = client.post(
             "/v1/workflows/watch",
             headers=hdr("peer"),
-            json={"target": "run", "name": "pricing-check", "dagRunId": "run-1"},
+            json={"target": "run", "name": "hitl-smoke", "dagRunId": "run-1"},
         )
         assert r_peer_watch.status_code == 200
 

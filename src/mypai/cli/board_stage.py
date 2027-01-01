@@ -20,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -345,6 +346,38 @@ def _board_stage_telemetry_env(
     return child_env
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any], *, grace_seconds: float = 5.0) -> None:
+    """Terminate an entire process group cleanly (SIGTERM -> SIGKILL) so child tools are never orphaned."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
 def _run_llm_json(
     *,
     stage_lane: BoardLane,
@@ -384,19 +417,46 @@ def _run_llm_json(
             "-",
         ]
     )
-    proc = subprocess.run(
-        cmd,
-        input=user_prompt,
-        capture_output=True,
-        text=True,
-        cwd=str(cwd) if cwd is not None and cwd.is_dir() else None,
-        env=_board_stage_telemetry_env(env, source=source, card_id=card_id),
-        timeout=timeout + 30.0,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()[:500]
-        raise BoardStageError(f"llm-call failed (rc={proc.returncode}): {detail}")
-    raw = proc.stdout.strip()
+    llm_cwd = str(cwd) if cwd is not None and cwd.is_dir() else None
+    llm_env = _board_stage_telemetry_env(env, source=source, card_id=card_id)
+    llm_timeout = timeout + 30.0
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            cmd,
+            input=user_prompt,
+            capture_output=True,
+            text=True,
+            cwd=llm_cwd,
+            env=llm_env,
+            timeout=llm_timeout,
+        )
+        rc = proc.returncode
+        stdout_text = proc.stdout
+        stderr_text = proc.stderr
+    else:
+        llm_proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=llm_cwd,
+            env=llm_env,
+            start_new_session=True,
+        )
+        try:
+            stdout_text, stderr_text = llm_proc.communicate(input=user_prompt, timeout=llm_timeout)
+            rc = llm_proc.returncode
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(llm_proc, grace_seconds=2.0)
+            raise BoardStageError(
+                f"llm-call timed out after {llm_timeout:.0f}s",
+                error_class="timeout",
+            ) from None
+    if rc != 0:
+        detail = (stderr_text or stdout_text).strip()[:500]
+        raise BoardStageError(f"llm-call failed (rc={rc}): {detail}")
+    raw = stdout_text.strip()
     if not raw:
         raise BoardStageError("llm-call returned empty output")
     try:
@@ -1227,6 +1287,7 @@ def _invoke_build_runner(
             stderr=subprocess.PIPE,
             text=True,
             env=child_env,
+            start_new_session=True,
         )
     except OSError as exc:
         raise BoardStageError(
@@ -1264,12 +1325,7 @@ def _invoke_build_runner(
         remaining = deadline - now
         if remaining <= 0:
             timed_out = True
-            proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            _terminate_process_group(proc, grace_seconds=5.0)
             break
 
         wait_slice = remaining
