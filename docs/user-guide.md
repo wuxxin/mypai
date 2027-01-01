@@ -78,60 +78,32 @@ Legacy `#/attention` and `#/activity` hashes redirect cleanly to `#/chat`. All a
 - **Fused Command Deck:** Auto-growing single-row composer (`steer` default; `Tab`/`Enter`/`↑`/`↓` `/` slash command shelf), inline `[📎]` `[📷]` `[🎙]` (`Alt+E` Audio Dock), and `⚙` menu (including the **Friction & Issue Capture** toggle).
 - **Right 50% Pane (`Inbox | Media | Decisions`, `Alt+W`):** Surfaces Approvals & Board Reviews (`Alt+1`), Structured Questions (`Alt+2`), Unread Notices & Incoming Media (`Alt+3`), and Decision & Audit History (`Alt+4`). Clicking **`Plan Overlay ↗`**, **`Diff & Proofs ↗`**, or **`Open Form Overlay ↗`** (`e`) opens centered overlays with zero page navigation.
 
-![Unified Chat Fullscreen 50/50 — Dark](images/phase21/01-unified-chat-fullscreen-dark.png)
-
-![Unified Chat Fullscreen 50/50 — Light](images/phase21/02-unified-chat-fullscreen-light.png)
-
-![Unified Chat Half-Screen Dual States — Dark](images/phase21/03-unified-chat-halfscreen-dark.png)
-
-![Unified Chat Half-Screen Dual States — Light](images/phase21/04-unified-chat-halfscreen-light.png)
-
-![Review Overlays, Decision History & Media Tray — Dark](images/phase21/07-overlays-and-history-dark.png)
-
-![Review Overlays, Decision History & Media Tray — Light](images/phase21/08-overlays-and-history-light.png)
-
 ### 3.2 Work Board 50/50 (`#/board`)
 
 Replaces horizontal scrolling Kanban columns and full-overlay modals with a **Left 50% Vertical Grouped Pipeline Queue** (`NEEDS YOU → IN FLIGHT → BACKLOG → IDEAS → collapsed SHIPPED/PARKED`) and a **Right 50% Live 5-Tab Card Inspector** (`1 Overview | 2 Plan | 3 Diff & Proofs | 4 Run Log | 5 Routing`):
 
 - **Fast filtering & reorder:** Inline search (`WK-` ID or text), scope switch (`All | Priv | Hyb`), sort selector, compact WIP counter, `Calib` agreement matrix toggle, inline `Promote` / `Approve Plan` / `Ship` / `Park`, and Backlog `↑`/`↓` reorder (`POST /ui/board/reorder`).
-- **Sticky decision bar & `⤢ Fullscreen` (`Alt+F`):** Expand `Diff & Proofs` (`diff.html` inside sandboxed opaque-origin `<iframe>`) or `Plan` fullscreen while keeping `adjust | extend | replan` revision controls anchored at the bottom.
-
-![Work Board 50/50 Pipeline & Card Inspector — Dark](images/phase21-webui/01-board-5050-dark.png)
-
-![Work Board 50/50 Pipeline & Card Inspector — Light](images/phase21-webui/02-board-5050-light.png)
+- **Sticky decision bar & `⤢ Fullscreen` (`Alt+F`):** Expand `Diff & Proofs` (`diff.html` inside sandboxed opaque-origin `<iframe>`) or `Plan` fullscreen while keeping `Edit (e)`, `Verify (v)`, `Merge (m)`, `Delete (Del)`, `Park (p)`, `Replan (r)`, and primary approve/ship triggers anchored at the bottom.
 
 ### 3.3 Unified PIM & Bio-Feedback 50/50 (`#/pim`, `#/bio`)
 
 PIM and Bio-Feedback sit side-by-side without sub-tab switching (`#/bio` focuses the right half on wide screens and opens directly to Bio-Feedback on half-screen):
 
 - **Left 50% — Read-Only PIM:** Upper `Read-Only Mail Inbox` + Lower `Today & Upcoming Agenda` (active/up-next card folded directly into `Today`, plus `[Discuss in Chat]` and `[↻ Refresh PIM]`). Surfaces explicit `Degraded` banners if IMAP/CalDAV credentials are missing or stale instead of hiding errors as empty lists.
-- **Right 50% — Bio-Feedback:** Upper `14-Day Chronological History` (`All | Mind | Body | Pain-Free`) + Lower `Current Mind & Body State` (`±3` Mind ramp + `0–5` WellTrack Body state + `[+ Start Check-In (/bio)]`).
-
-![Unified PIM & Bio-Feedback 50/50 — Dark](images/phase21-webui/03-pim-bio-5050-dark.png)
-
-![Unified PIM & Bio-Feedback 50/50 — Light](images/phase21-webui/04-pim-bio-5050-light.png)
+- **Right 50% — Bio-Feedback:** Upper `14-Day Chronological History` (`All | Mind | Body | Scale`) + Lower `Current Mind & Body State` (`±3` Mind ramp + `0–5` WellTrack Body state + Bodyscale quick-log writing directly to `body.jsonl`).
 
 ### 3.4 Sessions, Live View / Steer & 2-Year Weekly Rollups (`#/sessions`)
 
-- **Left 50% — Compact KPI Bar & Formal Session Roster:** Single-line usage summary (`24h | 7d | 30d`, Tokens, Cache %, Turns, `Est. API` from SSOT `config/pricing.yml`, expandable `Breakdown ▸`), formal session lifecycle states (`STANDBY`, `IDLE`, `WAITING`, `RUNNING`, `STALLED`, `ABORTED`, `FINISHED`), Two-Stage Stall Watchdog alerts (`[Live]` `[Abort]`), and recent finished agents.
+- **Left 50% — Compact KPI Bar & Formal Session Roster:** Single-line usage summary (`24h | 7d | 30d`, Tokens, Cache %, Turns, `Est. API` from SSOT `config/pricing.yml`, expandable `Breakdown ▸`), formal session lifecycle states (`STANDBY`, `IDLE`, `WAITING`, `RUNNING`, `STALLED`, `ABORTED`, `FINISHED`), Two-Stage Stall Watchdog alerts (`[Live]` `[Abort]`), live running workflow/judge rows (`WK-xxxx · <dag>` / `verify-applicable`), and `Recent Finished (5)` with `[Live]` step-log inspection.
 - **Right 50% — Tabbed Contextual Slot (`1 Telemetry | 2 Weekly (2y) | 3 Live`):**
 
-  - **`1 Telemetry`:** Unified `Flat | Call Tree` table with nested `hook:*` child rows and on-demand `local-router` HTTP request drill-down.
+  - **`1 Telemetry`:** Unified `Flat | Call Tree` table with nested `hook:*` child rows, Hook & Guard ROI strip, and on-demand `local-router` HTTP request drill-down.
   - **`3 Live` (50/50 & `⤢ Fullscreen` `Alt+F`):** Docked live inspector (`Tools/Steps` left, `Thinking/Log Tail` right when fullscreen). Displays a strict **`READ-ONLY`** badge for non-steerable targets (`dagu:*`, `agy:*`, `pulse`) and surfaces a CSRF-gated inline **`Steer | Follow-up` + `Abort`** bar only when `steerable: true` is granted server-side (`session:principal-chat`, `session:lifeos-ops`, live `omp` `pid:*`).
   - **`2 Weekly (2y)`:** Interactive 104-week (`Monday–Sunday`, `Europe/Berlin`) ISO-week bar charts and Week-A vs. Week-B / `YoY (W-52)` diff tables for both **`mypai-gateway`** (`GET /ui/telemetry/weekly`) and **`local-router`** (`GET /v1/usage/weekly`), shown side-by-side in `⤢ Fullscreen`.
 
-![Sessions 50/50 Roster, Watchdog & Live View — Dark](images/phase21-webui/05-sessions-live-steer-dark.png)
-
-![Sessions 50/50 Roster, Watchdog & Live View — Light](images/phase21-webui/06-sessions-live-steer-light.png)
-
-![Sessions 2-Year ISO-Week Weekly Rollups — Dark](images/phase21-webui/07-sessions-weekly-rollups-dark.png)
-
-![Sessions 2-Year ISO-Week Weekly Rollups — Light](images/phase21-webui/08-sessions-weekly-rollups-light.png)
-
 ### 3.5 Host & Presence Panel (`Alt+R` / `Host ●`)
 
-Opens over the Right 50% slot on any view (full-width sheet on half-screen) without obstructing your active Chat, Board, PIM, or Sessions workspace:
+Inline Row 5 (`Alt+Shift+5`) with full keyboard tab navigation (`1..4`, `←`/`→`):
 
 - **Header controls:** Live daemon health pill, **Console Font Size stepper** (`A− | 100% | A+`, `80%–140%` in `5%` steps, persisted across tabs; also `Ctrl++` / `Ctrl+-` / `Ctrl+0`), 3-state **Theme switcher** (`Auto | Light | Dark`), force refresh, and `Esc` close.
 - **4 Tabs (`1..4` when Host row is focused):**
@@ -140,10 +112,6 @@ Opens over the Right 50% slot on any view (full-width sheet on half-screen) with
   2. **`2 Inference`:** GPU/iGPU VRAM & temperature, Strata slot usage, S3 sleep hook status, and 24h `Model → |_ Agent` breakdown.
   3. **`3 System`:** Control Plane daemon quick links, fused **Systemd Units & Processes** tables and slice trees (`All | MyPAI | Inference`), and browser-only **`Sign Out`** (hidden inside the integrated GNOME Console).
   4. **`4 Devices`:** Paired GSConnect actions (`Ping`, `Ring Phone`, `Pause Media`, `Share URL/Text`).
-
-![Host Debug & Presence Overview Panel — Dark](images/phase21-webui/09-host-presence-debug-dark.png)
-
-![Host Debug & Presence Overview Panel — Light](images/phase21-webui/10-host-presence-debug-light.png)
 
 ---
 
@@ -204,32 +172,6 @@ Gateway indexes message references across all `principal_chat_turns` so reaction
 ![Milestone 22 — Zero-Wait Signal Choreography, Steer & Edit-In-Place (Dark)](images/phase22/03-m22-signal-choreography-steer-dark.png)
 
 ![Milestone 22 — Zero-Wait Signal Choreography, Steer & Edit-In-Place (Light)](images/phase22/03-m22-signal-choreography-steer-light.png)
-
-### 4.5 Signal FigCraft Mockup Boards (All 4 Boards — Dark & Light)
-
-#### Board 1 — `/update` Digest, `/approve` Stepper, `/askme` & Standalone `IN-` Notices
-
-![Signal Board 1 Triage & Inbound Media — Dark](images/phase21/09-signal-triage-and-reviews-dark.png)
-
-![Signal Board 1 Triage & Inbound Media — Light](images/phase21/10-signal-triage-and-reviews-light.png)
-
-#### Board 2 — Proactive Starters (`>2h` Continuity), Actionable Reactions & Live Steer
-
-![Signal Board 2 Starters & Continuity — Dark](images/phase21/11-signal-starters-and-continuity-dark.png)
-
-![Signal Board 2 Starters & Continuity — Light](images/phase21/12-signal-starters-and-continuity-light.png)
-
-#### Board 3 — Work Board Plan/Verify Reviews, `1,2,4` Multi-Select + Notes & Voice Feedback
-
-![Signal Board 3 Board Approvals & Multi-Select — Dark](images/phase21/13-signal-board-and-selections-dark.png)
-
-![Signal Board 3 Board Approvals & Multi-Select — Light](images/phase21/14-signal-board-and-selections-light.png)
-
-#### Board 4 — `✓✓` Read Receipts, Priority-0 `xxx` Queue-Purge Stop & Parity Commands
-
-![Signal Board 4 Receipts, Priority-0 Stop & Parity Commands — Dark](images/phase21/15-signal-receipts-stop-commands-dark.png)
-
-![Signal Board 4 Receipts, Priority-0 Stop & Parity Commands — Light](images/phase21/16-signal-receipts-stop-commands-light.png)
 
 ---
 

@@ -10,13 +10,7 @@
 
 ---
 
-## 30-Second Milestone 21 Tour
-
-<video src="docs/media/mypai-milestone21-tour.mp4" poster="docs/media/mypai-milestone21-tour-poster.png" controls preload="metadata" width="100%"></video>
-
-[![Watch the 30-second MyPAI Milestone 21 Tour (WebUI 50/50, GNOME 51 Quake Dropdown & Signal Companion)](docs/media/mypai-milestone21-tour-poster.png)](docs/media/mypai-milestone21-tour.mp4)
-
-> Click the poster above (or open [docs/media/mypai-milestone21-tour.mp4](docs/media/mypai-milestone21-tour.mp4) directly) to watch the 30-second tour covering Unified Chat 50/50, GNOME 51 Quake Dropdown, Work Board, PIM + Bio-Feedback, Sessions Live/Weekly Rollups, Host & Presence, and Signal Companion flows.
+![MyPAI Milestone 22 — 2D Spatial Console Full-GUI & Unified mypai@mypai GNOME 51 Top Bar](docs/images/phase22/01-m22-console-2d-full-gnome-dark.png)
 
 ```mermaid
 flowchart LR
