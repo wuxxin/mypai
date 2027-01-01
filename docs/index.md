@@ -1,6 +1,12 @@
 # MyPAI Documentation
 
-**MyPAI** is a private, local-first Personal AI Assistant running on bare-metal Arch Linux / Manjaro / CachyOS. It integrates **LifeOS** (Digital Assistant & intent system), **Oh-My-Pi (`omp` `v19.9.1`)** (local agent harness), **Antigravity (`agy` / GUI)** (kernel-isolated cloud coding harness + isolated non-private `mypai-agy-ops`), confined **local GPU/iGPU/CPU inference** (`:21080` + `Strata v0.2.48` + `python-llguidance 1.11.0`), declarative **`systemd --user` sandboxing (`sandbox-ctl` v2)**, the zero-polling deterministic **Principal Gateway** (`:22085` + PostgreSQL 18 `:5432` + 2D Spatial Console & Half/Full Svelte 5 SPA + unified `mypai@mypai` GNOME Shell 51 extension `Super+Shift+<` + Zero-Wait Signal Companion + GSConnect), a **single role-gated `mypai` MCP (`bin/mypai-mcp`)** backed by **6 cryptographically role-bound tokens**, and **Dagu `v2.32.1`** workflows (`:22080`, 7 queues, 25 DAGs).
+**MyPAI** is a private, local-first Personal AI Assistant built for **developers and power-user enthusiasts** on bare-metal Arch Linux / Manjaro / CachyOS who want to **develop on the same machine as the same user while keeping host files, private personal state, and agent harnesses mutually isolated** via native user-owned `systemd --user` sandboxes (`sandbox-ctl` v2, zero Docker/VM friction). It unifies **LifeOS**, **Oh-My-Pi (`omp` `v19.9.1`)**, **Antigravity (`agy` / GUI)**, confined local GPU/iGPU/CPU inference (`:21080` + `Strata v0.2.48` + `python-llguidance 1.11.0`), the zero-polling **Principal Gateway (`:22085`)**, **one role-gated `mypai` MCP (`bin/mypai-mcp`)** over **6 role-bound tokens**, and **Dagu `v2.32.1`** (`7` queues, `25` DAGs).
+
+### Core Architectural Focus
+
+- **Natural + structured Principal ↔ Agent communication everywhere:** Deeply integrated into GNOME Shell 51 (`mypai@mypai` `<30 ms` Quake Console & 3-way Half-GUI dock), the 2D Spatial Console (`:22085/ui`), Zero-Wait Signal Companion, 3-mode voice/dictation, and CLI/IDE harnesses on one shared timeline.
+- **Local-first sovereignty:** Local inference, voice, vision, read-only PIM, and `0`-LLM BioFeedback under kernel-enforced `sandbox-ctl` confinement (`~/agent-private/lifeos` unmounted and `:ro` tmpfs-masked in non-private/cloud sandboxes) with selective redacted cloud delegation.
+- **Automated Judge & Principal Decision Automation:** Constrained-decoding `DecisionEngine` (`review-judge` + strictly read-only `--no-tools` `policy-judge`), `Verify Still Applicable` → `Verify-Before-Merge`, and risk-tiered delegation with a hard Python safety floor on `high`-risk actions.
 
 ![MyPAI Milestone 22 — 2D Spatial Console Full-GUI & Unified mypai@mypai GNOME 51 Top Bar](images/phase22/01-m22-console-2d-full-gnome-dark.png)
 

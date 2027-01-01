@@ -24,7 +24,7 @@ All Principal interaction shares **one chronological conversation stream** (`web
 
 | Surface | Best For | Access |
 | :--- | :--- | :--- |
-| **GNOME 51 `mypai@mypai` Quake Console** | Instant `<30 ms` keyboard-first right-docked `50%` Half-GUI / `100%` Full-GUI console, live top-bar `myinfo` + agent cluster & `Super+Shift+<` toggle from any workspace | `Super+Shift+<` (or click right-side `MP` cluster) |
+| **GNOME 51 `mypai@mypai` Quake Console** | Instant `<30 ms` keyboard-first Half-GUI (`Left \| Middle \| Right` 50% dock) / `100%` Full-GUI console, live top-bar `myinfo` + agent cluster & `Super+Shift+<` toggle from any workspace | `Super+Shift+<` (or click right-side MyPAI icon cluster) |
 | **2D Spatial Console (`:22085/ui`)** | Fullscreen/half-screen 5-row grid (`Sessions ↑ Chat ↓ Board ↓ PIM+Bio ↓ Host`), zero-flat-input Work Board modals, searchable `/hotkeys` (`?`), Call-Tree & ROI telemetry, and `0`-LLM BioFeedback + Bodyscale | `http://127.0.0.1:22085/ui` (UI password cookie) |
 | **Zero-Wait Signal Companion** | Instant `0ms` `✓✓`+typing → `3s` `⏳` → edit-in-place `(edited)` replies, `/update`, `/approve`, `/askme`, `0`-LLM `/bio` polls & shorthand, 1-tap emoji reactions, `1,2,4` swipe-replies & Priority-0 `xxx` stop | Allowlisted `SIGNAL_OWNER_UUID` only |
 
@@ -35,12 +35,13 @@ All Principal interaction shares **one chronological conversation stream** (`web
 `desktop/gnome-extension/mypai@mypai/` unifies the Quake Console and top-bar telemetry into **one** native GNOME Shell 51 extension (replacing legacy SNI `tray.py` and `mypai-dropdown@mypai`):
 
 - **Left-aligned `myinfo` hardware telemetry strip (`show-myinfo: true`, `myinfo-position: 'left'`):** Displays CPU/GPU temps, **reclaimable-free RAM** (`MemAvailable + ZFS ARC reclaimable`), iGPU/dGPU remaining GiB colored by **inverse remaining-%** (`>30%` calm teal/neutral, `15–30%` amber, `<=10%` rose), optional monochrome Net/Disk rates (`show-net-disk: true`), and configurable hideable GNOME Overview/Activities button (`hide-activities-button: true`). Kernel sysfs/proc polling auto-pauses cleanly on screen lock.
-- **Right-side MyPAI agent status cluster (`mypai-position: 'right'`):** Renders **`MP LED · live tok/s · active agents · AP/AK` badges** driven over `org.mypai.DesktopBridge` — strictly zero-PII (zero message text or titles enter GNOME Shell JS):
+- **Right-side MyPAI agent status cluster (`mypai-position: 'right'`):** Renders the canonical monochrome MyPAI emblem (`mypai-symbolic.svg`) + **LED · live tok/s · active agents · AP/AK** badges driven event-driven over `org.mypai.DesktopBridge` (`POST /v1/indicator`) — strictly zero-PII (zero message text or titles enter GNOME Shell JS):
 
   - **LED priority:** **Indigo** (Voice / Recording) > **Rose** (Urgent / High-Risk / Stalled) > **Amber** (Pending Action / DND) > **Emerald** (Working / Streaming) > **Dim Neutral** (Idle).
-  - **Left-click** (or **`Super+Shift+<`**) toggles the Quake Console on the active monitor; **`Super+Shift+Y`** toggles Half (`50%`) ↔ Full (`100%`) geometry.
+  - **Left-click** (or **`Super+Shift+<`**) toggles the Quake Console on the active monitor; **`Super+Shift+Y`** toggles Half (`50%`) ↔ Full (`100%`) geometry; the right-click menu & `prefs.js` switch the **3-way Half-GUI dock** (`Left 0–50%` | `Middle 25–75%` | `Right 50–100%`).
   - **Native `Main.messageTray` call detector:** Checks only `gsconnect` app/source ID + `muteCall` boolean action to suppress alerts during incoming calls (`ReportPhoneCallState`).
-- **Zero disk cookie leakage (`mypai-dropdown.service`):** Authenticates via host-only `token:desktop-bridge` → single-use `/v1/ui/tickets` → ephemeral `HttpOnly` cookie (`WebKit.NetworkSession.new_ephemeral()`). External links open via `xdg-open`; microphone capture is granted strictly for loopback `http://127.0.0.1:22085`.
+  - **Wayland hot-reload & silent upgrades:** `extension.js` + cache-busted `runtime.js` reloads cleanly on `gateway_system_upgrade` without logout, never steals focus or flashes a hidden Console, and posts replacing GNOME banners (`Upgrading…` → `Reload Complete` / `Failed`) once Gateway `/health` is back.
+- **Zero disk cookie leakage, Overview icon & autosaved preferences (`mypai-dropdown.service`):** Authenticates via host-only `token:desktop-bridge` → single-use `/v1/ui/tickets` → ephemeral `HttpOnly` cookie (`WebKit.NetworkSession.new_ephemeral()`). `org.mypai.Dropdown.desktop` (`StartupWMClass=org.mypai.Dropdown`) renders the `mypai.svg` icon cleanly in GNOME Overview and Dash. UI preferences (`half`/`full`, `light`/`dark`, text zoom `80%–140%`, Focus Halo) autosave to `0600` `~/.config/mypai/console-prefs.json` and seed at `DOCUMENT_START` with zero theme flash. External links (`↗`, `target="_blank"`, `↗ Full`, `/dagu`, `/pulse`) mint tickets for Gateway routes, open in the default browser via `xdg-open`, and auto-hide the Console; Sign Out is hidden inside the integrated Console (shown once in Host Panel Tab 3 in regular browser sessions).
 
 ![Milestone 22 — 2D Spatial Console Full-GUI & Unified mypai@mypai Top Bar (Dark)](images/phase22/01-m22-console-2d-full-gnome-dark.png)
 
@@ -57,11 +58,11 @@ All Principal interaction shares **one chronological conversation stream** (`web
 Sign in with your KeePassXC entry (`mypai@gateway-ui.localhost`). Every screen sits on **5 vertically stacked 2D spatial rows** with GPU-composited `translate3d` slides and **zero top chrome** (anchored by the compact `BottomDock`):
 
 - **Row order:** **`1 · Sessions`** ↑ **`2 · Chat` (home)** ↓ **`3 · Board`** ↓ **`4 · PIM+Bio`** ↓ **`5 · Host`** *(inline row, no floating drawer)*.
-- **Half (`50%`) ↔ Full (`100%`) mode toggle (`Alt+Shift+F` or `f`):** Right-docked `50%` monitor width shows 1 half-page (drilling deeper flips right; `Esc` steps left); `100%` Full-GUI shows 2 adjacent half-pages side-by-side.
-- **Focus Halo (`Alt+Shift+H`):** Configurable high-contrast ring following keyboard selection (`↑`/`↓`, `w`/`s`, `j`/`k`).
+- **Half (`50%`) ↔ Full (`100%`) mode toggle (`Alt+Shift+F` or `f`):** Half-GUI (`Left | Middle | Right` dock) shows 1 half-page (drilling deeper flips right; `Esc` steps left); `100%` Full-GUI shows 2 adjacent half-pages side-by-side. Off-screen rows stay `inert` inside `overflow-clip` so `Tab` never scrolls or splits two rows.
+- **Focus Halo (`Alt+Shift+H`):** Configurable unclipped inset ring following keyboard selection (`↑`/`↓`, `w`/`s`, `j`/`k`) across all 5 views (with toast feedback); pressing `Return` in Board or Decisions search unfocuses the input and restores pre-search selection.
 - **Searchable `/hotkeys` modal (`?` or `/hotkeys`):** Always available from any slide/view, auto-focused to filter all 7 global desktop hotkeys and all in-app chords/descriptions (`Esc` closes cleanly).
-- **Zero stray flat inputs:** Search focuses only on `/` (or click). All Work Board note-bearing actions pop `BoardActionModal.svelte` (`Enter` confirms with optional note, `Esc` cancels): `Verify Still Applicable` (`v`/`Shift+V`), `Replan Fresh` vs. `Extend on Branch` (`r`), and `Merge Target ↔ Source` swap (`m`). Board card detail sub-tabs (`1..5`) stay remembered across cards.
-- **Recursive Call-Tree & Hook ROI (`#/sessions`):** Drill down any turn via `GET /ui/telemetry/tree/{call_id}`, inspect the Hook & Guard ROI strip (`GET /ui/telemetry/roi`), filter by `root_session_class` chips, and scan weekly anomaly pills alongside 2-year ISO-week rollups.
+- **Zero stray flat inputs & body-portaled modals:** Search focuses only on `/` (or click). All Work Board note-bearing and confirmation actions pop `BoardActionModal.svelte` portaled directly to `document.body` (`Enter` confirms, `Esc` cancels; background SSE refreshes never reset typed text or steal focus): `Verify Still Applicable` (`v`/`Shift+V`), `Replan Fresh` vs. `Extend on Branch` (`r`), `Merge Target ↔ Source` swap (`m`), `Park` (`p`), `Edit` (`e`), and permanent **`Delete` (`Del`)** (available on all cards including `parked`/`shipped`, disabled only while a Dagu run is active). Board card detail sub-tabs (`1..5`) stay remembered across cards.
+- **Live Workflows, Recursive Call-Tree & Hook ROI (`#/sessions`):** Active Dagu workflows (`WK-xxxx · <dag>`) and live `Verify (v)` (`WK-xxxx · verify-applicable`) runs appear in **Active & Named Sessions** with streaming token/tool updates; **`Recent Finished (5)`** collapses duplicate `/new` resets, displays clean titles, and provides a **`Live`** button on completed Dagu & RPC runs. Drill down any turn via `GET /ui/telemetry/tree/{call_id}` (Turn Details hides empty local-router placeholders), inspect the Hook & Guard ROI strip (`GET /ui/telemetry/roi`), filter by `root_session_class` chips, and scan weekly anomaly pills alongside 2-year ISO-week rollups.
 - **Decoupled `0`-LLM BioFeedback & Bodyscale (`#/bio`):** Native 14-day inline SVG trend strip (`All | Mind | Body | Scale`), 1-keystroke `±3` Mind ramp (zero excluded), `0–5` Body/Pain selector + region chips, and Bodyscale quick-log (`kg`, `fat%`, `muscle%`) writing directly to `$LIFEOS_CWD/USER/STATE/body.jsonl`.
 
 ![Milestone 22 — Decoupled 0-LLM BioFeedback & Bodyscale (Signal & WebUI Dark)](images/phase22/04-m22-biofeedback-signal-webui-dark.png)
@@ -137,7 +138,7 @@ Opens over the Right 50% slot on any view (full-width sheet on half-screen) with
 
   1. **`1 Presence` (All 7 Live Signals):** 4-mode routing selector (`Auto | Desktop | Mobile | DND`), **Last Chat Interaction** (`<surface> · X min ago` + `2h` starter continuity timer), **Silent Hours** (`Europe/Berlin` active/inactive + countdown), **Desktop DND & Lock/Meeting State**, **Mobile & Call (GSConnect)** (`IN CALL` badge), **Desktop Music (MPRIS)** with inline `[⏸ Pause / ▶ Play]` `[⏭ Next]` controls (`POST /ui/host/media`), and **Microphone Recording** status, plus 5 daemon LEDs and single-origin `/dagu/` & `/pulse/` links.
   2. **`2 Inference`:** GPU/iGPU VRAM & temperature, Strata slot usage, S3 sleep hook status, and 24h `Model → |_ Agent` breakdown.
-  3. **`3 System`:** Control Plane daemon quick links, fused **Systemd Units & Processes** tables and slice trees (`All | MyPAI | Inference`), and `Sign Out`.
+  3. **`3 System`:** Control Plane daemon quick links, fused **Systemd Units & Processes** tables and slice trees (`All | MyPAI | Inference`), and browser-only **`Sign Out`** (hidden inside the integrated GNOME Console).
   4. **`4 Devices`:** Paired GSConnect actions (`Ping`, `Ring Phone`, `Pause Media`, `Share URL/Text`).
 
 ![Host Debug & Presence Overview Panel — Dark](images/phase21-webui/09-host-presence-debug-dark.png)
@@ -289,7 +290,7 @@ Legacy browser-opening globals (`Super+Shift+{W,D,X}`) are retired cleanly:
 | **Viewport & Halo** | `Alt+Shift+F` *(or `f`)* / `Alt+Shift+H` | Toggle Half (`50%`) ↔ Full (`100%`) / Toggle **Focus Halo** ON/OFF |
 | **Focus & Discovery** | `Tab` / `/` / `?` *(or `/hotkeys`)* / `i` | Left↔Right pane focus / Search / **Searchable Hotkeys modal** / Focus Chat composer |
 | **Halo & Sub-Tabs** | `↑`/`↓`, `w`/`s`, `j`/`k`, `1..5` | Move Focus Halo; jump remembered Board sub-tabs or pick Ask option |
-| **Card Actions** | **`a`** / `x` / `e` / `d` / `v` (`Shift+V`) / `m` / `p` / `r` | Unified **Approve/Promote/Ship** / Deny / Edit / Discuss / **Verify (All)** / **Merge** / Park·Resume / **Replan** |
+| **Card Actions** | **`a`** / `x` / `e` / `d` / `v` (`Shift+V`) / `m` / `p` / `r` / `Del` | Unified **Approve/Promote/Ship** / Deny / Edit / Discuss / **Verify (All)** / **Merge** / Park·Resume / **Replan** / **Delete** |
 | **Layered `Esc`** | `Esc` | Close open modal → Clear search / close `/hotkeys` → Step horizontal depth back ← |
 
 ---

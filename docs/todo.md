@@ -135,7 +135,7 @@ Live telemetry anomalies, operational quirks, and regressions spotted during sta
     - **`DaguReverseProxy` `Location` header confinement (`dagu_proxy.py`):** Mirror `rewrite_pulse_location()` (`pulse_proxy.py`) so upstream Dagu redirects stay confined under `/dagu/*`.
     - **`pulse.ts` `5m` `CloudPager.ts` & `1h` memory timers:** Either retire `CloudPager.ts` in `src/omp-lifeos-overlay/LIFEOS/PULSE/pulse.ts` or register it (plus degraded-mode D-Bus/`fs.watch` fallbacks) in `docs/naming-and-contracts.md` Polling Exception Register.
     - **`POST /ui/login` brute-force backoff (`routes/auth.py`):** Add simple in-memory failure backoff (e.g., 5 failures → 30s) for JSON login requests.
-    - **Minor file-placement & compat-alias cleanup:** Relocate root `.zshrc` → `config/shell/zshrc`, confirm `types/oh-my-pi.d.ts` home, consolidate `docs/assets/screenshots/dagu-hybrid-dag.png` into `docs/images/`, prune stale `scratch/` artifacts, audit remaining compatibility aliases (`router.py`, `observability.ts`), and apply `start_new_session=True` + `os.killpg` in `system_ops.py:_run_cmd` and `media_client.py` `xberg`.
+    - **Minor file-placement & compat-alias cleanup:** Relocate root `.zshrc` → `config/shell/zshrc`, confirm `types/oh-my-pi.d.ts` home, prune stale `scratch/` artifacts, audit remaining compatibility aliases (`router.py`, `observability.ts`), and apply `start_new_session=True` + `os.killpg` in `system_ops.py:_run_cmd` and `media_client.py` `xberg`.
 
 ---
 
