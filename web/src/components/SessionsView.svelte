@@ -320,6 +320,21 @@
     collapsedTreeIds = next;
   }
 
+  function formatTurnTimeRange(
+    startedAt: string | null | undefined,
+    finishedAt: string | null | undefined,
+  ): string | null {
+    const fmt = (iso: string | null | undefined): string | null => {
+      if (!iso) return null;
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? null : d.toLocaleTimeString([], { hour12: false });
+    };
+    const start = fmt(startedAt);
+    if (!start) return null;
+    const end = fmt(finishedAt);
+    return end && end !== start ? `${start} → ${end}` : start;
+  }
+
   async function toggleExpandTurn(callId: string): Promise<void> {
     if (!callId) return;
     if (expandedCallId === callId) {
@@ -328,6 +343,12 @@
     }
     expandedCallId = callId;
     if (callId in requestsByCallId) return;
+
+    const matchedTurn = allUnifiedTurns.find((t) => t.call_id === callId);
+    if ((matchedTurn?.lane ?? '').toLowerCase() === 'cloud') {
+      requestsByCallId = { ...requestsByCallId, [callId]: [] };
+      return;
+    }
 
     loadingCallId = callId;
     try {
@@ -475,6 +496,82 @@
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} />
+
+{#snippet turnDetailsPanel(
+  r: NormalizedTurn,
+  subRequests: RouterSubRequest[],
+  reqError: string | null,
+)}
+  <div class="space-y-1.5 border-b border-sky-500/25 bg-sky-500/5 px-4 py-2 text-[11px] dark:bg-sky-950/25">
+    {#if r.title}
+      <div class="break-words font-medium text-slate-800 dark:text-slate-100">{r.title}</div>
+    {/if}
+
+    <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+      <span>{r.runner}{r.lane ? ` · ${r.lane}` : ''}</span>
+      {#if r.harness_call}
+        <span class="text-slate-500 dark:text-slate-400">{r.harness_call}</span>
+      {/if}
+      {#if r.resolved_model && r.model && r.resolved_model !== r.model}
+        <span class="text-sky-700 dark:text-sky-300">{r.model} → {r.resolved_model}</span>
+      {/if}
+      {#if r.input_tokens !== null}
+        <span>in {fmtCompactNumber(r.input_tokens)}</span>
+      {/if}
+      {#if r.cached_input_tokens !== null && r.cached_input_tokens > 0}
+        <span class="text-emerald-700 dark:text-emerald-300">cached {fmtCompactNumber(r.cached_input_tokens)}</span>
+      {/if}
+      {#if r.output_tokens !== null}
+        <span>out {fmtCompactNumber(r.output_tokens)}</span>
+      {/if}
+      {#if typeof r.tool_calls === 'number' && r.tool_calls > 0}
+        <span>{r.tool_calls} {r.tool_calls === 1 ? 'tool' : 'tools'}</span>
+      {/if}
+      {#if formatTurnTimeRange(r.started_at, r.finished_at)}
+        <span class="text-slate-500 dark:text-slate-400">
+          {formatTurnTimeRange(r.started_at, r.finished_at)}
+        </span>
+      {/if}
+      <span class="ml-auto text-slate-400 dark:text-slate-500" title={r.call_id}>{r.short_id}</span>
+    </div>
+
+    {#if r.error_summary}
+      <div class="rounded border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-700 dark:text-rose-200">
+        {r.error_summary}
+      </div>
+    {/if}
+
+    {#if loadingCallId === r.call_id}
+      <p class="text-[10px] text-slate-500">Loading local-router calls…</p>
+    {:else if reqError}
+      <p class="text-[10px] text-rose-700 dark:text-rose-300">{reqError}</p>
+    {:else if subRequests.length > 0}
+      <div class="space-y-1 pt-0.5 font-mono text-[10px]">
+        <div class="text-[9px] font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
+          Local-router calls ({subRequests.length})
+        </div>
+        {#each subRequests as req, idx (req.id ?? idx)}
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded bg-white/80 px-2 py-1 dark:bg-slate-900/75">
+            <span class="truncate text-sky-700 dark:text-sky-300">
+              {req.model || '—'}{req.resolved_model && req.resolved_model !== req.model ? ` → ${req.resolved_model}` : ''}
+            </span>
+            <div class="flex items-center gap-2">
+              <span class={req.status_code && req.status_code >= 400 ? 'text-rose-600' : 'text-emerald-600'}>
+                {req.status_code ?? '—'}
+              </span>
+              <span>
+                {typeof req.tok_per_sec === 'number' ? `${req.tok_per_sec.toFixed(1)} t/s` : '—'}
+              </span>
+              <span class="text-slate-500">
+                {typeof req.duration_ms === 'number' ? fmtDuration(req.duration_ms / 1000) : '—'}
+              </span>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
+{/snippet}
 
 <section
   data-testid="sessions-5050-view"
@@ -1036,36 +1133,7 @@
                 </div>
 
                 {#if isExpanded}
-                  <div class="border-b border-sky-500/25 bg-sky-500/5 px-4 py-2 text-[11px] dark:bg-sky-950/25">
-                    {#if loadingCallId === r.call_id}
-                      <p class="text-slate-500">Loading router sub-requests…</p>
-                    {:else if reqError}
-                      <p class="text-rose-700 dark:text-rose-300">{reqError}</p>
-                    {:else if subRequests.length === 0}
-                      <p class="text-slate-500">No linked local-router requests for this turn.</p>
-                    {:else}
-                      <div class="space-y-1 font-mono text-[10px]">
-                        {#each subRequests as req, idx (req.id ?? idx)}
-                          <div class="flex flex-wrap items-center justify-between gap-2 rounded bg-white/80 px-2 py-1 dark:bg-slate-900/75">
-                            <span class="truncate text-sky-700 dark:text-sky-300">
-                              {req.resolved_model || req.model || '—'}
-                            </span>
-                            <div class="flex items-center gap-2">
-                              <span class={req.status_code && req.status_code >= 400 ? 'text-rose-600' : 'text-emerald-600'}>
-                                {req.status_code ?? '—'}
-                              </span>
-                              <span>
-                                {typeof req.tok_per_sec === 'number' ? `${req.tok_per_sec.toFixed(1)} t/s` : '—'}
-                              </span>
-                              <span class="text-slate-500">
-                                {typeof req.duration_ms === 'number' ? fmtDuration(req.duration_ms / 1000) : '—'}
-                              </span>
-                            </div>
-                          </div>
-                        {/each}
-                      </div>
-                    {/if}
-                  </div>
+                  {@render turnDetailsPanel(r, subRequests, reqError)}
                 {/if}
               {/each}
             {:else}
@@ -1108,36 +1176,7 @@
                 </div>
 
                 {#if isExpanded}
-                  <div class="border-b border-sky-500/25 bg-sky-500/5 px-4 py-2 text-[11px] dark:bg-sky-950/25">
-                    {#if loadingCallId === r.call_id}
-                      <p class="text-slate-500">Loading router sub-requests…</p>
-                    {:else if reqError}
-                      <p class="text-rose-700 dark:text-rose-300">{reqError}</p>
-                    {:else if subRequests.length === 0}
-                      <p class="text-slate-500">No linked local-router requests for this turn.</p>
-                    {:else}
-                      <div class="space-y-1 font-mono text-[10px]">
-                        {#each subRequests as req, idx (req.id ?? idx)}
-                          <div class="flex flex-wrap items-center justify-between gap-2 rounded bg-white/80 px-2 py-1 dark:bg-slate-900/75">
-                            <span class="truncate text-sky-700 dark:text-sky-300">
-                              {req.resolved_model || req.model || '—'}
-                            </span>
-                            <div class="flex items-center gap-2">
-                              <span class={req.status_code && req.status_code >= 400 ? 'text-rose-600' : 'text-emerald-600'}>
-                                {req.status_code ?? '—'}
-                              </span>
-                              <span>
-                                {typeof req.tok_per_sec === 'number' ? `${req.tok_per_sec.toFixed(1)} t/s` : '—'}
-                              </span>
-                              <span class="text-slate-500">
-                                {typeof req.duration_ms === 'number' ? fmtDuration(req.duration_ms / 1000) : '—'}
-                              </span>
-                            </div>
-                          </div>
-                        {/each}
-                      </div>
-                    {/if}
-                  </div>
+                  {@render turnDetailsPanel(r, subRequests, reqError)}
                 {/if}
               {/each}
             {/if}

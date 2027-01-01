@@ -64,6 +64,18 @@
     return `eq $${val.toFixed(2)}`;
   });
 
+  const turnTimeRange = $derived.by(() => {
+    const fmt = (iso: string | null | undefined): string | null => {
+      if (!iso) return null;
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? null : d.toLocaleTimeString([], { hour12: false });
+    };
+    const start = fmt(node.turn.started_at);
+    if (!start) return null;
+    const end = fmt(node.turn.finished_at);
+    return end && end !== start ? `${start} → ${end}` : start;
+  });
+
   function statusClass(status: string): string {
     if (status === 'running') {
       return 'text-sky-600 dark:text-sky-300 font-semibold';
@@ -203,21 +215,41 @@
 </div>
 
 {#if isExpanded}
-  <div class="min-w-[960px] border-b border-sky-500/30 bg-sky-500/5 px-6 py-2.5 text-[11px] dark:bg-sky-950/30">
-    <div class="mb-1.5 flex items-center justify-between gap-2 text-sky-800 dark:text-sky-200">
-      <span class="font-medium">
-        ↳ Linked local-router HTTP sub-requests (<code>GET /ui/telemetry/turns/{node.turn.call_id}/requests</code>)
-      </span>
-      <code class="text-[10px] opacity-75">{node.turn.short_id}</code>
+  <div class="min-w-[960px] space-y-2 border-b border-sky-500/30 bg-sky-500/5 px-6 py-2.5 text-[11px] dark:bg-sky-950/30">
+    <div class="flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-200">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px]">
+        <span class="font-semibold text-slate-800 dark:text-slate-100">
+          {node.turn.runner}{node.turn.lane ? ` · ${node.turn.lane}` : ''}
+        </span>
+        {#if node.turn.harness_call}
+          <span class="text-slate-500 dark:text-slate-400">{node.turn.harness_call}</span>
+        {/if}
+        {#if node.turn.resolved_model && node.turn.model && node.turn.resolved_model !== node.turn.model}
+          <span class="text-sky-700 dark:text-sky-300">{node.turn.model} → {node.turn.resolved_model}</span>
+        {/if}
+        {#if typeof node.turn.tool_calls === 'number' && node.turn.tool_calls > 0}
+          <span>{node.turn.tool_calls} {node.turn.tool_calls === 1 ? 'tool' : 'tools'}</span>
+        {/if}
+        {#if turnTimeRange}
+          <span class="text-slate-500 dark:text-slate-400">{turnTimeRange}</span>
+        {/if}
+      </div>
+      <code class="text-[10px] text-slate-500 dark:text-slate-400" title={node.turn.call_id}>
+        {node.turn.call_id}
+      </code>
     </div>
+    {#if node.turn.title}
+      <div class="break-words text-[11px] text-slate-700 dark:text-slate-200">{node.turn.title}</div>
+    {/if}
     {#if reqLoading}
-      <p class="text-slate-500 dark:text-slate-400">Loading sub-requests…</p>
+      <p class="text-[10px] text-slate-500 dark:text-slate-400">Loading local-router calls…</p>
     {:else if reqError}
-      <p class="text-rose-700 dark:text-rose-300">{reqError}</p>
-    {:else if subRequests.length === 0}
-      <p class="text-slate-500 dark:text-slate-400">No linked local-router requests recorded for this call ID.</p>
-    {:else}
+      <p class="text-[10px] text-rose-700 dark:text-rose-300">{reqError}</p>
+    {:else if subRequests.length > 0}
       <div class="space-y-1 font-mono text-[11px]">
+        <div class="text-[10px] font-semibold tracking-wider text-sky-800 uppercase dark:text-sky-200">
+          Local-router calls ({subRequests.length})
+        </div>
         {#each subRequests as req, idx (req.id ?? idx)}
           <div class="grid grid-cols-[72px_180px_minmax(180px,1fr)_80px_84px_64px] items-center gap-2 rounded bg-white/70 px-2.5 py-1 dark:bg-slate-900/70">
             <span class="text-slate-500 dark:text-slate-400">
@@ -241,7 +273,7 @@
       </div>
     {/if}
     {#if node.turn.error_summary}
-      <div class="mt-2 rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-rose-700 dark:text-rose-200">
+      <div class="rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-rose-700 dark:text-rose-200">
         {node.turn.error_summary}
       </div>
     {/if}

@@ -623,6 +623,42 @@ describe('Phase 20 #/sessions pricing, (unreported), hook call tree & steer popo
     expect(body).toContain('hook:PromptProcessing');
     expect(body).toContain('(unreported)');
     expect(body).toContain('eq $0.0002');
+
+    // Expanded CallTreeBranch shows turn details and omits empty local-router placeholder
+    const { body: expandedEmpty } = render(CallTreeBranch, {
+      props: {
+        node: roots[0],
+        nowMs: Date.parse('2026-12-24T14:25:00Z'),
+        expandedCallId: roots[0].turn.call_id,
+        requestsByCallId: { [roots[0].turn.call_id]: [] },
+      },
+    });
+    expect(expandedEmpty).not.toContain('No linked local-router requests');
+    expect(expandedEmpty).toContain(roots[0].turn.call_id);
+
+    // When local-router sub-requests exist, they are rendered clearly under Local-router calls
+    const { body: expandedWithReqs } = render(CallTreeBranch, {
+      props: {
+        node: roots[0],
+        nowMs: Date.parse('2026-12-24T14:25:00Z'),
+        expandedCallId: roots[0].turn.call_id,
+        requestsByCallId: {
+          [roots[0].turn.call_id]: [
+            {
+              id: 1,
+              model: 'llama.cpp/chat',
+              resolved_model: 'qwen3.8-flash-next',
+              endpoint: 'POST /v1/chat/completions',
+              status_code: 200,
+              tok_per_sec: 48.2,
+              duration_ms: 1400,
+            },
+          ],
+        },
+      },
+    });
+    expect(expandedWithReqs).toContain('Local-router calls (1)');
+    expect(expandedWithReqs).toContain('48.2 tok/s');
   });
 
   test('SessionsView renders formal lifecycle roster + Live/Abort actions and docks inline Steer inside SessionLivePane', async () => {
