@@ -36,6 +36,7 @@
     initialTrendFilter?: BioTrendFilter;
     checkinBusy?: boolean;
     logBusy?: boolean;
+    onFocusRequest?: () => void;
     onRefresh?: () => void;
     onStartCheckin?: () => void;
     onLogBio?: (payload: BioFeedbackLogRequest) => void | Promise<void>;
@@ -50,6 +51,7 @@
     initialTrendFilter = 'all',
     checkinBusy = false,
     logBusy = false,
+    onFocusRequest,
     onRefresh,
     onStartCheckin,
     onLogBio,
@@ -332,13 +334,48 @@
       return;
     }
     if (ev.altKey || ev.ctrlKey || ev.metaKey || !focused) return;
-    if (appStore.activeView !== 'pim' && !focused) return;
+    if (typeof window !== 'undefined' && appStore.activeView !== 'pim' && data === undefined) {
+      return;
+    }
 
     // 1..6 instant Mind ±3 ramp logging (zero excluded!)
     const keyIdx = ['1', '2', '3', '4', '5', '6'].indexOf(ev.key);
     if (keyIdx >= 0 && !ev.shiftKey) {
       ev.preventDefault();
       void handleQuickMind(MIND_SCALE_VALUES[keyIdx], keyIdx);
+      return;
+    }
+
+    const key = ev.key.toLowerCase();
+    if (!ev.shiftKey && (ev.key === 'ArrowDown' || key === 's' || key === 'j')) {
+      ev.preventDefault();
+      mindFocusIndex =
+        mindFocusIndex === null ? 0 : Math.min(MIND_SCALE_VALUES.length - 1, mindFocusIndex + 1);
+      return;
+    }
+    if (!ev.shiftKey && (ev.key === 'ArrowUp' || key === 'w' || key === 'k')) {
+      ev.preventDefault();
+      mindFocusIndex =
+        mindFocusIndex === null ? MIND_SCALE_VALUES.length - 1 : Math.max(0, mindFocusIndex - 1);
+      return;
+    }
+    if (ev.key === 'Enter' && mindFocusIndex !== null) {
+      if (target && target.tagName === 'BUTTON') return;
+      ev.preventDefault();
+      const val = MIND_SCALE_VALUES[mindFocusIndex];
+      if (val !== undefined) {
+        void handleQuickMind(val, mindFocusIndex);
+      }
+      return;
+    }
+    if (!ev.shiftKey && key === 'r') {
+      ev.preventDefault();
+      triggerRefresh();
+      return;
+    }
+    if (!ev.shiftKey && key === 'c') {
+      ev.preventDefault();
+      triggerCheckin();
     }
   }
 
@@ -356,10 +393,13 @@
 <svelte:window onkeydown={handleWindowKeydown} />
 
 <div
+  role="region"
+  aria-label="Bio-Feedback"
   data-testid="bio-feedback-pane"
   data-bio-focused={focused ? 'true' : 'false'}
+  onpointerdown={() => onFocusRequest?.()}
   class="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border bg-white dark:bg-slate-900/85 {focused
-    ? 'border-sky-500/60 ring-1 ring-sky-500/35'
+    ? 'mypai-focus-halo border-sky-500/60'
     : 'border-slate-200 dark:border-slate-800'}"
 >
   {#if error}

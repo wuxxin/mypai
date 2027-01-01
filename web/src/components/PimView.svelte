@@ -45,10 +45,15 @@
   let internalHalfPane = $state<'left' | 'right'>(
     untrack(() => (bioFocused || initialSubTab === 'bio' || appStore.pimTab === 'bio' ? 'right' : 'left')),
   );
+  let focusedPimKey = $state<string | null>(null);
 
   $effect(() => {
-    if (isBioFocused && !wide && !halfPaneProp) {
-      internalHalfPane = 'right';
+    if (isBioFocused) {
+      if (halfPaneProp !== 'right') {
+        setHalfPane('right');
+      } else {
+        internalHalfPane = 'right';
+      }
     }
   });
 
@@ -152,16 +157,51 @@
     return false;
   }
 
-  function handleDiscussPim(): void {
+  interface PimNavItem {
+    key: string;
+    title: string;
+    summary: string;
+  }
+
+  const pimNavItems = $derived.by<PimNavItem[]>(() => {
+    const items: PimNavItem[] = [];
+    for (let i = 0; i < envelopes.length; i += 1) {
+      const env = envelopes[i];
+      items.push({
+        key: `mail:${env.id ?? i}`,
+        title: env.subject || '(No subject)',
+        summary: `Mail from ${env.from || env.sender || 'Unknown sender'}`,
+      });
+    }
+    for (let i = 0; i < foldedTodayRows.length; i += 1) {
+      const row = foldedTodayRows[i];
+      items.push({
+        key: `today:${i}`,
+        title: eventTitle(row.ev),
+        summary: `Today · ${eventTimeRange(row.ev)}`,
+      });
+    }
+    for (let i = 0; i < upcomingEvents.length; i += 1) {
+      const ev = upcomingEvents[i];
+      items.push({
+        key: `upcoming:${i}`,
+        title: eventTitle(ev),
+        summary: `Upcoming · ${fmtShortDateTime(eventStartRef(ev))}`,
+      });
+    }
+    return items;
+  });
+
+  function handleDiscussPim(focusedItem?: PimNavItem | null): void {
     const summaryParts: string[] = [];
     if (unreadCount > 0) summaryParts.push(`${unreadCount} unread mail`);
     if (todayEvents.length > 0) summaryParts.push(`${todayEvents.length} events today`);
     if (onDiscussItem) {
       onDiscussItem({
         kind: 'pim',
-        id: 'pim-today',
-        title: 'Today Agenda & Inbox',
-        summary: summaryParts.join(' · ') || 'Review today agenda and mail',
+        id: focusedItem?.key ?? 'pim-today',
+        title: focusedItem?.title ?? 'Today Agenda & Inbox',
+        summary: focusedItem?.summary ?? (summaryParts.join(' · ') || 'Review today agenda and mail'),
       });
       return;
     }
@@ -169,8 +209,11 @@
   }
 
   function handleWindowKeydown(ev: KeyboardEvent): void {
-    if (typeof window !== 'undefined' && appStore.activeView !== 'pim') return;
-    if (!wide && ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 's') {
+    if (appStore.hotkeysModalOpen) return;
+    if (typeof window !== 'undefined' && appStore.activeView !== 'pim' && initialPim === undefined) {
+      return;
+    }
+    if (ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 's') {
       ev.preventDefault();
       setHalfPane(activeHalfPane === 'left' ? 'right' : 'left');
       return;
@@ -182,13 +225,74 @@
         target.tagName === 'TEXTAREA' ||
         target.tagName === 'SELECT' ||
         target.isContentEditable);
-    if (!wide && !editable && !ev.altKey && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
-      if (ev.key === 'ArrowLeft' || ev.key === '1') {
-        ev.preventDefault();
+    if (editable || ev.altKey || ev.shiftKey || ev.ctrlKey || ev.metaKey) {
+      return;
+    }
+
+    const key = ev.key.toLowerCase();
+    if (ev.key === 'Escape') {
+      if (focusedPimKey) {
+        focusedPimKey = null;
+        return;
+      }
+      if (activeHalfPane === 'right') {
         setHalfPane('left');
-      } else if (ev.key === 'ArrowRight' || ev.key === '2') {
+      }
+      return;
+    }
+    if (ev.key === 'ArrowLeft' || key === 'a') {
+      ev.preventDefault();
+      setHalfPane('left');
+      return;
+    }
+    if (ev.key === 'ArrowRight' || key === 'd') {
+      ev.preventDefault();
+      setHalfPane('right');
+      return;
+    }
+
+    // Left pane (PIM) keyboard navigation: ↑/↓ + w/s + j/k, Enter (Discuss), r (Refresh)
+    if (activeHalfPane === 'left') {
+      if (key === 'r') {
         ev.preventDefault();
-        setHalfPane('right');
+        void appStore.refreshPim();
+        return;
+      }
+      const moveUp = ev.key === 'ArrowUp' || key === 'w' || key === 'k';
+      const moveDown = ev.key === 'ArrowDown' || key === 's' || key === 'j';
+      if (moveUp || moveDown) {
+        if (pimNavItems.length === 0) return;
+        ev.preventDefault();
+        const curIdx = focusedPimKey ? pimNavItems.findIndex((item) => item.key === focusedPimKey) : -1;
+        const nextIdx = moveDown
+          ? curIdx < 0
+            ? 0
+            : Math.min(pimNavItems.length - 1, curIdx + 1)
+          : curIdx <= 0
+            ? 0
+            : curIdx - 1;
+        const next = pimNavItems[nextIdx];
+        if (next) {
+          focusedPimKey = next.key;
+          if (typeof document !== 'undefined') {
+            const esc =
+              typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                ? CSS.escape(next.key)
+                : next.key.replace(/["\\]/g, '\\$&');
+            document
+              .querySelector(`[data-pim-item-key="${esc}"]`)
+              ?.scrollIntoView({ block: 'nearest' });
+          }
+        }
+        return;
+      }
+      if (ev.key === 'Enter') {
+        if (target && target.tagName === 'BUTTON') return;
+        ev.preventDefault();
+        const focusedItem = focusedPimKey
+          ? pimNavItems.find((item) => item.key === focusedPimKey) ?? null
+          : null;
+        handleDiscussPim(focusedItem);
       }
     }
   }
@@ -239,7 +343,10 @@
     <!-- LEFT 50%: PIM (Upper Passive Read-Only Mail Inbox -> Lower Interactive Agenda) -->
     {#if wide || activeHalfPane === 'left'}
       <div
+        role="region"
+        aria-label="PIM Mail and Agenda"
         data-testid="pim-left-pane"
+        onpointerdown={() => setHalfPane('left')}
         class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85 {activeHalfPane === 'left'
           ? 'mypai-focus-halo'
           : ''}"
@@ -316,7 +423,12 @@
               {:else}
                 <div class="divide-y divide-slate-200/75 dark:divide-slate-800/70">
                   {#each envelopes as env, idx (env.id ?? idx)}
-                    <div class="py-2">
+                    <div
+                      data-pim-item-key={`mail:${env.id ?? idx}`}
+                      class="rounded-md px-1.5 py-2 transition {activeHalfPane === 'left' && focusedPimKey === `mail:${env.id ?? idx}`
+                        ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
+                        : ''}"
+                    >
                       <div class="flex items-start justify-between gap-2">
                         <div class="flex min-w-0 items-center gap-1.5">
                           {#if mailIsUnread(env)}
@@ -459,11 +571,14 @@
                 <div class="space-y-1.5">
                   {#each foldedTodayRows as { ev, highlight, inMinutes }, idx (idx)}
                     <div
-                      class="rounded-lg border px-3 py-2 {highlight === 'now'
-                        ? 'border-amber-500/55 bg-amber-500/10 dark:bg-amber-950/25'
-                        : highlight === 'next'
-                          ? 'border-sky-500/55 bg-sky-500/10 dark:bg-sky-950/25'
-                          : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/75'}"
+                      data-pim-item-key={`today:${idx}`}
+                      class="rounded-lg border px-3 py-2 transition {activeHalfPane === 'left' && focusedPimKey === `today:${idx}`
+                        ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
+                        : highlight === 'now'
+                          ? 'border-amber-500/55 bg-amber-500/10 dark:bg-amber-950/25'
+                          : highlight === 'next'
+                            ? 'border-sky-500/55 bg-sky-500/10 dark:bg-sky-950/25'
+                            : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/75'}"
                     >
                       <div class="flex items-start justify-between gap-2">
                         <div class="min-w-0">
@@ -492,7 +607,12 @@
               {#if upcomingEvents.length > 0}
                 <div class="space-y-1 border-t border-slate-200/80 pt-2 dark:border-slate-800/80">
                   {#each upcomingEvents as ev, idx (idx)}
-                    <div class="flex items-center justify-between gap-2 rounded-md border border-slate-200/80 bg-white/80 px-2.5 py-1.5 text-xs dark:border-slate-800/70 dark:bg-slate-900/60">
+                    <div
+                      data-pim-item-key={`upcoming:${idx}`}
+                      class="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition {activeHalfPane === 'left' && focusedPimKey === `upcoming:${idx}`
+                        ? 'mypai-focus-halo border-sky-500/50 bg-sky-500/10 dark:bg-sky-500/15'
+                        : 'border-slate-200/80 bg-white/80 dark:border-slate-800/70 dark:bg-slate-900/60'}"
+                    >
                       <span class="shrink-0 font-mono text-[10px] text-slate-500">
                         {ev.all_day ? fmtShortDateTime(eventStartRef(ev)).split(',')[0] : fmtShortDateTime(eventStartRef(ev))}
                       </span>
@@ -522,7 +642,7 @@
               <div class="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onclick={handleDiscussPim}
+                  onclick={() => handleDiscussPim()}
                   class="rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-700 hover:bg-sky-500/20 dark:text-sky-200"
                 >
                   Discuss in Chat
@@ -551,9 +671,10 @@
         data={bioData}
         loading={appStore.bioFeedbackLoading}
         error={bioError}
-        focused={wide && isBioFocused}
+        focused={activeHalfPane === 'right'}
         initialHistoryFilter={initialBioHistoryFilter}
         checkinBusy={appStore.bioCheckinBusy}
+        onFocusRequest={() => setHalfPane('right')}
         onRefresh={() => void appStore.refreshBioFeedback()}
         onStartCheckin={() => void appStore.startBioFeedbackCheckin()}
       />
