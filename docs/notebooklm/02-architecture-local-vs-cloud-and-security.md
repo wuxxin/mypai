@@ -1,76 +1,87 @@
-# MyPAI Architecture: Lightweight `systemd --user`, Security & Control Plane
+# MyPAI Architecture: Local-First Sovereignty & Security Plane
 
 ## Why Lightweight `systemd --user` Beats Heavy Containers
 
-Many self-hosted agent stacks wrap every tool inside Docker containers. For a personal daily workstation, containers create constant friction: UID/GID ownership mismatches, stale bind volumes, duplicated toolchains, slow rebuild loops, and awkward GPU/Wayland/PipeWire passthrough.
+Many self-hosted agent platforms wrap every service inside Docker containers, creating daily friction: UID/GID mismatches, duplicated toolchains, slow rebuilds, and fragile GPU/Wayland/PipeWire passthrough.
 
-MyPAI takes a cleaner Linux-native approach built on **`systemd --user` + declarative `sandbox-ctl` v2 mount-namespace confinement**:
+MyPAI takes a cleaner Linux-native path built on **`systemd --user` + declarative `sandbox-ctl` v2 mount-namespace confinement**:
 
-- **Effortless human + agent co-editing:** All source code, configs, docs, and approved workspaces stay **normal user-owned files** on the host filesystem. Humans open them in an IDE or terminal while local and cloud agents edit them directly — zero root daemons, zero UID remapping, zero container copy overhead.
-- **Real kernel protection for everything sensitive:** Declarative manifests (`mypai.yml`, `local-inference.yml`, `signal.yml`, `syncthing.yml`) wrap each service and agent profile in deny-by-default Linux mount namespaces (`bubblewrap` + systemd hardening) with `xdg_runtime: false`, `dbus: false`, `audio: false`, and `ProtectProc=invisible`.
-- **Real `$HOME` stays hidden:** Sandboxed services never see the user's real home directory, browser profiles, SSH keys, or KeePassXC database file. They see only an isolated persistent sandbox home plus explicitly allowlisted workspace mounts.
+- **Effortless human + agent co-editing:** Source code, configs, docs, and approved workspaces stay **normal user-owned files**. Humans edit them in any IDE while local and cloud agents work directly on them — zero root daemons, zero UID remapping.
+- **Real kernel protection:** Declarative manifests (`mypai.yml`, `local-inference.yml`, `signal.yml`, `syncthing.yml`) confine every service and agent profile inside deny-by-default Linux mount namespaces with `xdg_runtime: false`, `dbus: false`, `audio: false`, and `ProtectProc=invisible`.
+- **Hidden real `$HOME`:** Sandboxed services never see the user's real home directory, SSH keys, browser profiles, or KeePassXC database. They see only an isolated sandbox home plus explicitly allowlisted, path-symmetric mounts.
 
-Every trust boundary in MyPAI is classified honestly as **Real** (kernel namespace, separate role credential, or fail-closed middleware), **Convention** (explicitly supervised policy), or **Irrelevant** (accepted low-risk loopback behavior).
-
----
-
-## Six Cryptographically Role-Bound Gateway Tokens
-
-In Milestone 21, MyPAI eliminated shared Bearer tokens, ad-hoc callback files, and every trace of spoofable role headers (`X-MyPAI-Peers-Role` is permanently deleted).
-
-Every caller authenticates to the **Principal Gateway** (`mypai-gateway` on `127.0.0.1:22085`, backed by PostgreSQL 18 with `pgvector` and `pgroonga`) with its own **KeePassXC-backed, role-bound Bearer credential**. Gateway derives `(caller_role, principal_verified)` strictly by constant-time SHA-256 digest lookup against `principal_role_tokens`:
-
-| Role Identity | Assigned To | `principal_verified` | Scope |
-| :--- | :--- | :---: | :--- |
-| **`admin`** | Interactive admin harnesses | `false` | Full role-allowed MCP tools + `HIGH-RISK` approval-gated host upgrade/restart requests |
-| **`coordinator`** | `session:principal-chat` | `false` | Peer coordination, workflows, Work Board, devices, media/MPRIS; zero `/v1/system/*` access |
-| **`peer`** | `session:lifeos-ops`, `session:agy-ops`, standard workers | `false` | Inform/ask/approval, board, media, read-only peers; cannot start/stop peers or request system ops |
-| **`limited`** | Ephemeral one-shot workers | `false` | Minimal inform/ask/media only; zero workflow or peer mutations |
-| **`dagu-internal`** | Dagu coordinator and workers | `false` | Internal Work Board/HITL callbacks and structured privileged-worker requests |
-| **`desktop-bridge`** | Host `mypai-desktop-bridge` only | **`true`** | Sole Bearer identity allowed to mint single-use `/v1/ui/tickets` for `mypai-console`, resolve approvals/asks, post presence, and broker approved host ops |
-
-Browser sessions and the preloaded GNOME Console (`mypai-console`, running an **ephemeral in-memory `WebKit.NetworkSession`**) never hold any Bearer credential in DOM or JS. They authenticate strictly via `HttpOnly; SameSite=Strict` cookies + constant-time `X-CSRF-Token` + Same-Origin checks. Sensitive read-only routes (live session traces, telemetry drill-downs, PIM, Bio-Feedback) and single-origin backhatch proxies explicitly reject Bearer credentials with HTTP `401`.
+```mermaid
+flowchart LR
+    Local["Local Private Tier<br/>(lifeos, pim, workboard, device)"] -->|"admin / coordinator / peer"| GW["mypai-gateway (:22085)<br/>8-Token Middleware &<br/>Sole PIM Secret Vault"]
+    Cloud["Cloud / Shared Tier<br/>(0 private mounts)"] -->|"admin-cloud / peer-cloud"| GW
+    GW -.->|"403 on PIM / private cards"| Cloud
+    GW <-->|"desktop-bridge (principal_verified)"| Host["Host mypai-desktop-bridge<br/>Bauchbinde, MPRIS+, Ephemeral Workers"]
+    Dagu["Dagu v2.32.1<br/>(0 PIM secrets)"] -->|"dagu-internal"| GW
+```
 
 ---
 
-## Single Role-Gated `mypai` MCP & Gateway-Unified Control Plane
+## Cryptographic 8-Token Local-vs-Cloud Split
 
-Instead of wiring four separate MCP servers into every harness with uneven permissions, Milestone 21 unified all agent control-plane access through **one role-gated `mypai` MCP (`bin/mypai-mcp`)** talking exclusively to `mypai-gateway`:
+Every caller authenticates to `mypai-gateway` (`127.0.0.1:22085`, PostgreSQL 18 with `pgvector` and `pgroonga`) with its own KeePassXC-backed Bearer credential. Gateway derives identity strictly by constant-time SHA-256 digest lookup against `principal_role_tokens` — zero spoofable role headers exist.
 
-- **Server-computed tool surface:** On startup, `bin/mypai-mcp` queries `GET /v1/mcp/capabilities`. Gateway computes and filters the exact advertised tool roster strictly from the caller's role-bound credential and ephemeral flags (35 tools for `admin`, 33 for `coordinator`, 27 for `peer`, 9 for `limited`/ephemeral).
-- **Gateway-owned `daemon.sock` mesh:** `mypai-gateway` owns the single persistent connection to the `omp` peer mesh (`GatewayMeshHub`), eliminating per-agent bridge connections and giving `#/sessions` and MCP peer tools one unified source of truth.
-- **Gateway-mediated local media & desktop control:** Audio transcription, speech synthesis, embeddings, image generation, document extraction (`xberg`), desktop sound alerts, and MPRIS music playback route cleanly through Gateway `/v1/media/*` (delegating desktop sound/MPRIS over `desktop-bridge.sock` so `mypai-gateway` keeps strict `audio: false` and `dbus: false`).
-- **Single-origin proxies (`/pulse/*`, `/dagu/*`):** Both Pulse (`:31337`) and Dagu (`:22080`) sit behind `mypai-gateway` as UI-cookie-only Principal backhatches (`401` on Bearer). Agent sandboxes carry zero Dagu Basic Auth credentials and reach workflows strictly through Gateway `/v1/workflows/*`, where token role and cloud privacy boundaries are enforced fail-closed in one place.
+In Milestone 23, `RoleBearerAuthMiddleware` enforces a **central declarative `ROUTE_POLICIES` table** across **8 cryptographically role-bound tokens**, explicitly separating local and cloud callers with `cloud_restricted = true`:
 
----
+| Token ID | Assigned To | `cloud_restricted` | `principal_verified` | MCP Tools | Scope |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`token:admin`** | Local `local-lifeos`, host CLI | `false` | `false` | **47** | Full local MCP + PIM + `HIGH-RISK` host upgrade/restart requests |
+| **`token:admin-cloud`** | `antigravity-gui` (cloud admin) | **`true`** | `false` | **36** | Cloud admin minus all 11 `pim_*` tools; `403` on private routes/cards |
+| **`token:coordinator`** | `session:principal-chat` | `false` | `false` | **45** | Peer coordination, PIM, workflows, Board, media/MPRIS; no `/v1/system/*` |
+| **`token:peer`** | `session:lifeos-ops`, local workers | `false` | `false` | **38** | Inform/ask/approval, PIM, Board, media, read-only peers |
+| **`token:peer-cloud`** | `session:agy-ops`, cloud Dagu workers | **`true`** | `false` | **27** | Non-private cloud peer minus all 11 `pim_*` tools; `403` on private data |
+| **`token:dagu-internal`** | `mypai-dagu`, `dagu-local`, `dagu-cron` | `false` | `false` | **31** | Internal workflow/Board/HITL callbacks & privileged-worker requests |
+| **`token:limited`** | `AGY_EPHEMERAL=1`, ephemeral workers | **`true`** | `false` | **9** | Minimal inform/ask/media only; `403` on `/v1/overview` & `/v1/pim/*` |
+| **`token:desktop-bridge`** | Host `mypai-desktop-bridge` only | `false` | **`true`** | **9** | Sole identity minting `/v1/ui/tickets`, resolving approvals, and brokering host ops |
 
-## Host-Brokered Ephemeral Privileged Workers (`sandbox-ctl run --secret`)
+**Fail-closed cloud isolation:** Cloud-restricted tokens (`admin-cloud`, `peer-cloud`, `limited`) receive HTTP `403` before handlers run on `/v1/pim/*`, `/v1/biofeedback/{checkin,log}`, `/v1/chat/{turns,stream,starters}`, `/v1/voice-notes`, presence mutations, private session management, private attachments, private media input roots, private approval plans, private Dagu DAG metadata, and `private_required` Board cards. Mixed endpoints (`/v1/overview`, `/v1/board/{cards,summary}`) apply row-level filtering and redaction.
 
-MyPAI draws a strict line between routine service credentials and high-privilege credentials (write-scoped GitHub credentials, SSH push keys, or authenticated external write credentials):
-
-- **Zero persistent privileged daemons:** Neither persistent Dagu worker class (`local` private vs. `cloud` isolated) nor `mypai-gateway` nor any interactive agent ever holds high-privilege secrets in RAM or on disk.
-- **Six-step birth-to-erasure execution:**
-  1. An agent (`privileged_run` MCP tool) or Dagu workflow requests a **pre-declared capability profile** (such as `git-push`, `gh-pr-merge`, or `web-task`) with structured arguments — callers never supply arbitrary secret URIs.
-  2. Gateway validates policy, runs preflight, computes a canonical SHA-256 TOCTOU digest over `{profile, args, secret_keys}`, and raises a **`HIGH-RISK` (`cc_both` Desktop + Signal) Principal approval**.
-  3. Only after human approval does Gateway forward the approval proof + digest over `desktop-bridge.sock` to the host `mypai-desktop-bridge` broker.
-  4. The broker verifies the digest and invokes `sandbox-ctl run --secret KEY=kpxc://...`, resolving secrets **strictly in memory** via valueless `systemd-run --user --setenv=KEY` (never on argv, never in `%t/*.env` files, hidden via `ProtectProc=invisible`).
-  5. A brand-new transient systemd unit (`mypai-priv-<uuid>.service`, isolated `PrivateTmp`, `NoNewPrivileges=yes`, `ProtectSystem=strict`) runs the single command and returns secret-scrubbed output.
-  6. **Instant erasure:** When the command exits, Linux destroys the transient process, cgroup, private `/tmp`, and environment memory pages completely.
+Browser tabs and `mypai-console` (running an ephemeral in-memory `WebKit.NetworkSession`) never touch any Bearer token. They authenticate strictly via `HttpOnly; SameSite=Strict` cookies + constant-time `X-CSRF-Token` + Same-Origin checks (with `POST /ui/login` brute-force backoff: 5 failures → 30s `429`). Sensitive UI routes — live session traces, `/pulse/*`, and `/dagu/*` single-origin proxies — reject Bearer tokens with HTTP `401`.
 
 ---
 
-## Kernel-Enforced Local-vs-Cloud Privacy Firewall
+## Single Role-Gated `mypai` MCP (47 Tools)
 
-MyPAI's signature privacy property remains physical mount separation:
+One stdio MCP server (`bin/mypai-mcp`) queries `GET /v1/mcp/capabilities` at startup and exposes strictly the tool subset allowed by the caller's token and ephemeral flag:
 
-- **Private LifeOS storage** (user profile, long-term memory, read-only PIM snapshots, Bio-Feedback logs, and private Work Board workspaces) is mounted **only** into local private components (`local-lifeos`, `mypai-gateway`, `mypai-pulse`, and local Dagu workers).
-- **Cloud harnesses physically lack the mount:** Interactive cloud coding GUIs, headless cloud runners (`session:agy-ops`), and cloud Dagu queues never mount private storage and scrub private environment variables at launch.
-- **Message-passing privacy airlock:** Cloud agents collaborate with private local workflows strictly by sending concise questions through `mypai` MCP to the warm local **`session:lifeos-ops`** runner, which operates locally on private inference and returns a sanitized answer.
+- **Peers (7):** `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `start_peer`, `abort_peer`, `stop_peer` over Gateway's single persistent `daemon.sock` hub.
+- **Principal I/O (6) & Work Board (7):** `principal_{inform,request_approval,list_approvals,ask_question,react,gateway_health}` and `board_{list,get,create,update,action,merge,plan}`.
+- **Local-Only PIM Vault (11):** `pim_summary`, `pim_sync`, `pim_mail_list`, `pim_mail_read`, `pim_mail_draft`, `pim_mail_move`, `pim_mail_flag`, `pim_cal_list`, `pim_cal_upsert`, `pim_contacts_list`, `pim_contacts_upsert` — automatically stripped from `admin-cloud`, `peer-cloud`, `limited`, and ephemeral callers.
+- **Media, Documents & Desktop Control (9):** `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document` (via shared `src/mypai/media_client.py` with `os.killpg` cleanup), host-bridged `desktop_play_sound`, multi-player `desktop_mpris` (`players | select_player | launch_default`), and `desktop_banner` (`Bauchbinde` inserts).
+- **Workflows (4):** `dagu_read`, `dagu_change`, `dagu_execute`, `dagu_watch` — fronted by Gateway with `src/mypai/privacy.py` (single canonical private-path guard SSOT) blocking private paths and `mypai pim`/`mypai lifeos` commands from cloud specs.
+- **Privileged Profiles & Host Ops (3):** `privileged_run` plus `admin`/`admin-cloud`-gated `gateway_system_upgrade` and `gateway_system_restart` (always requiring `HIGH-RISK` human approval).
 
 ---
 
-## Unified `DecisionEngine`, Formal Session Lifecycle & Stall Watchdog
+## Gateway as Sole PIM Secret Vault (Reversible-Only)
 
-- **Unified `DecisionEngine`:** Every approval, ask, Work Board review, and HITL workflow gate flows through one audited engine with a **hard non-overridable floor**: `high`-risk operations (upgrades, restarts, privileged workers, destructive changes, privacy downgrades) unconditionally require human approval. Any timeout, malformed JSON, or low confidence fails closed to the Principal.
-- **Formal Session Lifecycle & Two-Stage Stall Watchdog:** Every session tracks explicit state (`standby | idle | waiting | running | stalled | aborted | finished`) with unified configurable turn timeouts and clean graceful shutdown. If an RPC or workflow session stalls, Stage 1 runs a deterministic zero-LLM liveness and orphan-wait probe; Stage 2 raises a Principal attention alert with 1-click `[Live View] [Steer] [Abort]` actions.
-- **Warm Ops Sessions with Caller Isolation:** Both `session:lifeos-ops` (local private) and `session:agy-ops` (cloud non-private) serialize active callers and automatically reset context between unrelated callers or above `32k` tokens — eliminating cold startup latency without cross-task context bleed.
+In Milestone 23, `PIM_{IMAP,CALDAV,CARDDAV}_PASSWORD` live **exclusively inside `mypai-gateway`**. Zero PIM credentials and zero mail/calendar CLI binaries exist inside `mypai-dagu-local`, `mypai-dagu-cron`, or `local-lifeos` sandboxes.
+
+- **Pure-Python runtime (`src/mypai/gateway/{pim_backend,pim}.py`):** Built-in `ImapBackend`, `CalDavBackend`, and `CardDavBackend` own `~/agent-private/pim/state/latest.json` plus PostgreSQL `pim_audit_log` and `pim_cache_state` metadata tables.
+- **Strictly reversible & read-only surface:** Local roles can sync, list/read mail, create IMAP drafts, move or flag folders, and read/upsert slim CardDAV/CalDAV records. External SMTP sending and permanent `EXPUNGE`/deletes are **not wired** — saving outbound email for a future Judge/Approval pipeline.
+- **Thin client:** `mypai pim` is strictly a lightweight Gateway client with zero direct credentials.
+
+---
+
+## Path-Symmetric Storage Tiers & Ephemeral Privileged Workers
+
+Real-`$HOME` ZFS mounts follow **identical host ↔ sandbox paths** across the entire Private Tier:
+
+- **Private Tier (local-only services & profiles):** `~/agent-private/{lifeos,pim,workboard}`, `~/private`, `~/public`, `~/picture` (including screenshots), `~/document`, `~/download`, and `~/device` (device-first Syncthing roots for camera, documents, audio notes, and inbox drops).
+- **Cloud / Shared Tier (zero private mounts):** `~/agent-shared`, read-only `~/public:ro` where needed, and `/data/public/machine-learning:ro`. Cloud agents collaborate with private local workflows strictly through the warm **`session:lifeos-ops`** message-passing airlock (isolated from cloud **`session:agy-ops`**).
+- **Host-Only Tier (`mypai-desktop-bridge` exclusively):** GNOME/Mutter D-Bus, `Bauchbinde`, MPRIS+ (restricted to explicit allowlisted `.desktop` launchers), XDG portal capture, host preference proxy, and privileged ephemeral workers.
+
+### Four Host-Brokered Ephemeral Privileged Profiles (`sandbox-ctl run --secret`)
+
+Zero persistent privileged daemons exist. Four pre-declared profiles run only after preflight, SHA-256 TOCTOU digest binding, and **`HIGH-RISK` (`cc_both` Desktop + Signal) human approval**:
+
+1. **`git-push`:** Authenticated repository push via ephemeral RAM-only credentials.
+2. **`gh-pr-merge`:** Scoped pull-request merge via transient unit.
+3. **`web-task`:** Isolated authenticated external web task.
+4. **`hotrun-omp-real-home`:** Detached, 100% local Strata `omp` session with full real-`$HOME` access (`sandbox-ctl hotrun --all-access`), registered on `daemon.sock` / `#/sessions` for local steering with `$HOME` path scrubbing for cloud callers.
+
+Every `run --secret` job injects KeePassXC secrets strictly in memory via valueless `systemd-run --user --setenv=KEY` inside a fresh transient unit (`PrivateTmp`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectProc=invisible`) and erases the process, cgroup, and memory pages immediately on exit.
