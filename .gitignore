@@ -25,3 +25,5 @@ submodules/private-seeds/*
 
 # Local OMP runtime artifacts and plans
 .omp/
+
+uv.lock

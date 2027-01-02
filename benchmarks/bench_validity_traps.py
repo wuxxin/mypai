@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ROUTER_URL = "http://127.0.0.1:21080/v1/chat/completions"
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 PEER_CONTROLLER_PROMPT_PATH = REPO_ROOT / "omp" / "agent" / "prompts" / "peer-controller.md"
 
 VALIDITY_SCHEMA: dict[str, Any] = {
