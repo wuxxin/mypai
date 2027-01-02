@@ -194,7 +194,8 @@ ui:
 
 pim:
   enabled: true
-  snapshot_path: $LIFEOS_CWD/PIM/state/latest.json
+  root_dir: ~/agent-private/pim
+  snapshot_path: ~/agent-private/pim/state/latest.json
   stale_after_minutes: 90
   reminder_enabled: true
   reminder_lead_minutes: 15
@@ -227,7 +228,7 @@ system_ops:
 
 board:
   enabled: true
-  local_work_root: $LIFEOS_CWD/WORK
+  local_work_root: ~/agent-private/workboard
   cloud_work_root: ~/.local/state/mypai/work
   wip_local_planning: 1
   wip_local_building: 1

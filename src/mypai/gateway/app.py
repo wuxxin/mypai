@@ -39,7 +39,7 @@ from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.mesh_client import GatewayMeshHub, OmpMeshPusher
-from mypai.gateway.pim import PimSnapshotReader
+from mypai.gateway.pim import PimService
 from mypai.gateway.presence import PrincipalPresenceState
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.schemas import MobilePresenceUpdateRequest
@@ -86,7 +86,7 @@ def build_app(
         attention=cfg.attention,
         call_hold_writer=call_hold_writer,
     )
-    pim = PimSnapshotReader(cfg.pim)
+    pim = PimService(cfg.pim, db=db, event_bus=event_bus)
     biofeedback = BioFeedbackSnapshotReader(cfg.biofeedback)
     desktop_bridge = DesktopBridgeClient(cfg.presence.desktop_bridge_socket)
     role_tokens = cfg.build_role_token_registry(db=db)

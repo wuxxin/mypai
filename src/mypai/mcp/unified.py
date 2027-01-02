@@ -1250,6 +1250,189 @@ class UnifiedGatewayClient:
             timeout=30.0,
         )
 
+    # Gateway Sole PIM Vault (/v1/pim/* — local roles only; cloud tokens denied 403)
+    async def pim_summary(self) -> dict[str, Any]:
+        return await self.request("GET", "/v1/pim/summary", timeout=15.0)
+
+    async def pim_sync(
+        self,
+        *,
+        days: int | None = None,
+        mail_limit: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if days is not None:
+            payload["days"] = max(1, min(int(days), 90))
+        if mail_limit is not None:
+            payload["mail_limit"] = max(1, min(int(mail_limit), 200))
+        return await self.request("POST", "/v1/pim/sync", json_body=payload, timeout=90.0)
+
+    async def pim_mail_list(
+        self,
+        *,
+        folder: str | None = None,
+        limit: int = 20,
+        query: str | None = None,
+        unread_only: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": max(1, min(int(limit), 200))}
+        if folder and folder.strip():
+            params["folder"] = folder.strip()
+        if query and query.strip():
+            params["q"] = query.strip()
+        if unread_only:
+            params["unread"] = "1"
+        return await self.request("GET", "/v1/pim/mail", params=params, timeout=30.0)
+
+    async def pim_mail_read(
+        self,
+        *,
+        message_id: str,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        enc_id = _validate_path_segment(message_id, "message_id")
+        params: dict[str, Any] | None = (
+            {"folder": folder.strip()} if (folder and folder.strip()) else None
+        )
+        return await self.request("GET", f"/v1/pim/mail/{enc_id}", params=params, timeout=30.0)
+
+    async def pim_mail_draft(
+        self,
+        *,
+        to: str,
+        subject: str,
+        body: str,
+        cc: str | None = None,
+        reply_to_message_id: str | None = None,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"to": to, "subject": subject, "body": body}
+        if cc and cc.strip():
+            payload["cc"] = cc.strip()
+        if reply_to_message_id and reply_to_message_id.strip():
+            payload["reply_to_message_id"] = reply_to_message_id.strip()
+        if folder and folder.strip():
+            payload["folder"] = folder.strip()
+        return await self.request("POST", "/v1/pim/mail/drafts", json_body=payload, timeout=30.0)
+
+    async def pim_mail_move(
+        self,
+        *,
+        message_id: str,
+        dest_folder: str,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        enc_id = _validate_path_segment(message_id, "message_id")
+        payload: dict[str, Any] = {"dest_folder": dest_folder}
+        if folder and folder.strip():
+            payload["folder"] = folder.strip()
+        return await self.request(
+            "POST", f"/v1/pim/mail/{enc_id}/move", json_body=payload, timeout=30.0
+        )
+
+    async def pim_mail_flag(
+        self,
+        *,
+        message_id: str,
+        add_flags: list[str] | None = None,
+        remove_flags: list[str] | None = None,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        enc_id = _validate_path_segment(message_id, "message_id")
+        payload: dict[str, Any] = {
+            "add_flags": list(add_flags or []),
+            "remove_flags": list(remove_flags or []),
+        }
+        if folder and folder.strip():
+            payload["folder"] = folder.strip()
+        return await self.request(
+            "POST", f"/v1/pim/mail/{enc_id}/flag", json_body=payload, timeout=30.0
+        )
+
+    async def pim_cal_list(
+        self,
+        *,
+        days: int = 7,
+        start: str | None = None,
+        end: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"days": max(1, min(int(days), 365))}
+        if start and start.strip():
+            params["start"] = start.strip()
+        if end and end.strip():
+            params["end"] = end.strip()
+        if query and query.strip():
+            params["q"] = query.strip()
+        return await self.request("GET", "/v1/pim/calendar", params=params, timeout=30.0)
+
+    async def pim_cal_upsert(
+        self,
+        *,
+        title: str,
+        start: str,
+        end: str | None = None,
+        uid: str | None = None,
+        all_day: bool = False,
+        location: str = "",
+        description: str = "",
+        calendar: str | None = None,
+        etag: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "title": title,
+            "start": start,
+            "all_day": bool(all_day),
+            "location": location,
+            "description": description,
+        }
+        if end and end.strip():
+            payload["end"] = end.strip()
+        if uid and uid.strip():
+            payload["uid"] = uid.strip()
+        if calendar and calendar.strip():
+            payload["calendar"] = calendar.strip()
+        if etag and etag.strip():
+            payload["etag"] = etag.strip()
+        return await self.request(
+            "POST", "/v1/pim/calendar/events", json_body=payload, timeout=30.0
+        )
+
+    async def pim_contacts_list(
+        self,
+        *,
+        query: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": max(1, min(int(limit), 1000))}
+        if query and query.strip():
+            params["q"] = query.strip()
+        return await self.request("GET", "/v1/pim/contacts", params=params, timeout=30.0)
+
+    async def pim_contacts_upsert(
+        self,
+        *,
+        name: str,
+        emails: list[str] | None = None,
+        phone_numbers: list[str] | None = None,
+        org: str = "",
+        note: str = "",
+        uid: str | None = None,
+        etag: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "name": name,
+            "emails": list(emails or []),
+            "phone_numbers": list(phone_numbers or []),
+            "org": org,
+            "note": note,
+        }
+        if uid and uid.strip():
+            payload["uid"] = uid.strip()
+        if etag and etag.strip():
+            payload["etag"] = etag.strip()
+        return await self.request("POST", "/v1/pim/contacts", json_body=payload, timeout=30.0)
+
 
 class UnifiedMcpServer(MCPServer):
     """MCPServer subclass that dynamically filters advertised and callable tools via Gateway."""
@@ -2063,6 +2246,202 @@ def build_server(
         Example: {"target": "mypai-gateway.service"}
         """
         return await gw.system_restart(target=target, source=source)
+
+    # Gateway Sole PIM Vault (11 — strictly local roles; cloud & ephemeral tokens never see or invoke)
+    @mcp.tool()
+    async def pim_summary() -> dict[str, Any]:
+        """Return strictly non-PII PIM counts and status from Gateway (GET /v1/pim/summary).
+
+        Example: {}
+        """
+        return await gw.pim_summary()
+
+    @mcp.tool()
+    async def pim_sync(
+        days: Annotated[
+            int | None,
+            Field(ge=1, le=90, description="Optional upcoming calendar days to sync (1 to 90)."),
+        ] = None,
+        mail_limit: Annotated[
+            int | None,
+            Field(ge=1, le=200, description="Optional recent mail envelope limit (1 to 200)."),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Trigger Gateway pure-Python IMAP/CalDAV/CardDAV sync and snapshot refresh (POST /v1/pim/sync).
+
+        Example: {"days": 7, "mail_limit": 20}
+        """
+        return await gw.pim_sync(days=days, mail_limit=mail_limit)
+
+    @mcp.tool()
+    async def pim_mail_list(
+        folder: str | None = None,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=200, description="Maximum mail envelopes to return (1 to 200)."),
+        ] = 20,
+        query: str | None = None,
+        unread_only: bool = False,
+    ) -> dict[str, Any]:
+        """List or search IMAP mail envelopes via Gateway's sole PIM vault (GET /v1/pim/mail).
+
+        Example: {"folder": "INBOX", "limit": 20, "unread_only": true}
+        """
+        return await gw.pim_mail_list(
+            folder=folder,
+            limit=limit,
+            query=query,
+            unread_only=unread_only,
+        )
+
+    @mcp.tool()
+    async def pim_mail_read(
+        message_id: str,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        """Read full IMAP message detail without mutating unread \\Seen flags (GET /v1/pim/mail/{id}).
+
+        Example: {"message_id": "101", "folder": "INBOX"}
+        """
+        return await gw.pim_mail_read(message_id=message_id, folder=folder)
+
+    @mcp.tool()
+    async def pim_mail_draft(
+        to: str,
+        subject: str,
+        body: str,
+        cc: str | None = None,
+        reply_to_message_id: str | None = None,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a strictly reversible IMAP draft in Drafts via Gateway (POST /v1/pim/mail/drafts; never sends).
+
+        Example: {"to": "alice@example.org", "subject": "Follow-up", "body": "Draft notes."}
+        """
+        return await gw.pim_mail_draft(
+            to=to,
+            subject=subject,
+            body=body,
+            cc=cc,
+            reply_to_message_id=reply_to_message_id,
+            folder=folder,
+        )
+
+    @mcp.tool()
+    async def pim_mail_move(
+        message_id: str,
+        dest_folder: str,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        """Move an IMAP message between folders reversibly (POST /v1/pim/mail/{id}/move; zero expunge).
+
+        Example: {"message_id": "101", "dest_folder": "Archive", "folder": "INBOX"}
+        """
+        return await gw.pim_mail_move(
+            message_id=message_id,
+            dest_folder=dest_folder,
+            folder=folder,
+        )
+
+    @mcp.tool()
+    async def pim_mail_flag(
+        message_id: str,
+        add_flags: list[str] | None = None,
+        remove_flags: list[str] | None = None,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        """Add or remove reversible IMAP flags (`Seen`, `Flagged`, `Answered`, `Draft`; rejects `Deleted`).
+
+        Example: {"message_id": "101", "add_flags": ["Flagged"], "folder": "INBOX"}
+        """
+        return await gw.pim_mail_flag(
+            message_id=message_id,
+            add_flags=add_flags,
+            remove_flags=remove_flags,
+            folder=folder,
+        )
+
+    @mcp.tool()
+    async def pim_cal_list(
+        days: Annotated[
+            int,
+            Field(ge=1, le=365, description="Upcoming days window when end is omitted (1 to 365)."),
+        ] = 7,
+        start: str | None = None,
+        end: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """List or search CalDAV calendar events via Gateway (GET /v1/pim/calendar).
+
+        Example: {"days": 7, "query": "Dentist"}
+        """
+        return await gw.pim_cal_list(days=days, start=start, end=end, query=query)
+
+    @mcp.tool()
+    async def pim_cal_upsert(
+        title: str,
+        start: str,
+        end: str | None = None,
+        uid: str | None = None,
+        all_day: bool = False,
+        location: str = "",
+        description: str = "",
+        calendar: str | None = None,
+        etag: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a CalDAV calendar event via Gateway (POST /v1/pim/calendar/events; zero DELETE).
+
+        Example: {"title": "Architecture Sync", "start": "2027-01-05T10:00:00Z", "end": "2027-01-05T11:00:00Z"}
+        """
+        return await gw.pim_cal_upsert(
+            title=title,
+            start=start,
+            end=end,
+            uid=uid,
+            all_day=all_day,
+            location=location,
+            description=description,
+            calendar=calendar,
+            etag=etag,
+        )
+
+    @mcp.tool()
+    async def pim_contacts_list(
+        query: str | None = None,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=1000, description="Maximum contacts to return (1 to 1000)."),
+        ] = 200,
+    ) -> dict[str, Any]:
+        """List or search CardDAV contacts via Gateway (GET /v1/pim/contacts).
+
+        Example: {"query": "Alice", "limit": 50}
+        """
+        return await gw.pim_contacts_list(query=query, limit=limit)
+
+    @mcp.tool()
+    async def pim_contacts_upsert(
+        name: str,
+        emails: list[str] | None = None,
+        phone_numbers: list[str] | None = None,
+        org: str = "",
+        note: str = "",
+        uid: str | None = None,
+        etag: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a CardDAV contact via Gateway (POST /v1/pim/contacts; zero DELETE).
+
+        Example: {"name": "Alice Example", "emails": ["alice@example.org"], "org": "Acme"}
+        """
+        return await gw.pim_contacts_upsert(
+            name=name,
+            emails=emails,
+            phone_numbers=phone_numbers,
+            org=org,
+            note=note,
+            uid=uid,
+            etag=etag,
+        )
 
     return mcp
 
