@@ -379,7 +379,7 @@ def test_mypai_skill_operational_contracts() -> None:
         "/ui/sessions/live/rpc/{session_name}",
         "/ui/sessions/abort",
         "/ui/host/media",
-        "/ui/chat/settings",
+        "/ui/preferences",
         "/pulse/*",
         "/dagu/*",
         "/v1/usage/weekly",
@@ -439,21 +439,21 @@ def test_sandbox_ctl_skill_v2_and_gateway_contracts() -> None:
 
 
 def test_local_pim_and_chat_history_recall_contracts() -> None:
-    """Verify local-only skills match current local-pim, PimSnapshotReader, and chat history API."""
+    """Verify local-only skills match current Gateway sole PIM vault (`mypai pim`) and chat history API."""
     pim_text = (OMP_SKILLS_DIR / "local-pim" / "SKILL.md").read_text(encoding="utf-8")
     for snippet in (
-        "$LIFEOS_CWD/PIM/state/latest.json",
-        "PimSnapshotReader",
+        "mypai pim",
+        "PimService",
         "/ui/pim",
         "/v1/pim/summary",
         "?kpxc://",
-        "--seen",
-        "--preview",
-        "read_only",
+        "config/gateway.yml",
         "pim-sync-local.yaml",
         "build_ritual_pim_context()",
     ):
         assert snippet in pim_text, f"local-pim/SKILL.md missing '{snippet}'"
+    for retired in ("himalaya.toml", "pimsync.conf", "khal.conf", "khard.conf"):
+        assert retired not in pim_text, f"local-pim/SKILL.md still cites retired '{retired}'"
 
     recall_text = (OMP_SKILLS_DIR / "chat-history-recall" / "SKILL.md").read_text(encoding="utf-8")
     for snippet in (
@@ -545,8 +545,8 @@ def test_agent_prompts_and_gemini_contract_alignment() -> None:
     for snippet in (
         "[peer:<caller>]",
         "peer-controller",
-        "local-pim",
-        "latest.json",
+        "mypai pim",
+        "/v1/pim/*",
         "PREFERENCES.md",
         "settings.user.json",
         "MoodProtocol.md",

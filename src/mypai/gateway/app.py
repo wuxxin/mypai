@@ -144,6 +144,7 @@ def build_app(
         attachments=attachments,
         presence=presence,
         watchdog=watchdog,
+        gateway_llm=gateway_llm,
     )
     chat = session_mgr.primary_chat
     approvals = ApprovalService(cfg, db, channel, workflows=workflows, event_bus=event_bus)

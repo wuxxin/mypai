@@ -152,7 +152,7 @@ export function readSystemPrefersDark(mql?: MediaQueryListLike | null): boolean 
   return false;
 }
 
-export function notifyDropdownPrefs(patch: {
+export function notifyConsolePrefs(patch: {
   console_mode?: 'half' | 'full';
   color_scheme?: ColorSchemePreference;
   font_scale?: number;

@@ -6,7 +6,6 @@ import logging
 import re
 from typing import Any
 
-import httpx
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -18,11 +17,11 @@ from mypai.gateway.routes.common import (
     read_json_dict,
     require_ui_cookie_same_origin,
 )
+from mypai.gateway.routes.telemetry import fetch_router_turn_requests
 from mypai.gateway.rpc_session_base import redact_trace_preview
 from mypai.gateway.schemas import SessionSteerRequest
 from mypai.gateway.slash_commands import SlashCommandEnv, dispatch_session_steer
 from mypai.gateway.telemetry import (
-    TELEMETRY_SUMMARY_RANGES,
     TurnTelemetryService,
     sanitize_call_id,
 )
@@ -32,7 +31,7 @@ from mypai.gateway.watchdog import (
     compute_steerability,
     derive_lifecycle_state,
 )
-from mypai.http_clients import DaguClient, RouterClient
+from mypai.http_clients import DaguClient
 
 log = logging.getLogger(__name__)
 
@@ -55,96 +54,8 @@ class _UiSessionAbortRequest(BaseModel):
         return cleaned
 
 
-async def _fetch_router_turn_requests(
-    router_base_url: str,
-    *,
-    call_id: str,
-    limit: int = 50,
-) -> dict[str, Any]:
-    """Proxy ``local-router`` ``GET /v1/usage/requests`` fail-soft for UI turn drill-down."""
-    try:
-        async with RouterClient(
-            base_url=router_base_url,
-            client_id="mypai",
-            timeout=3.0,
-        ) as router:
-            data = await router.usage_requests(call_id=call_id, limit=limit, timeout=3.0)
-        raw_reqs = data.get("requests") if isinstance(data, dict) else None
-        requests = (
-            [item for item in raw_reqs if isinstance(item, dict)]
-            if isinstance(raw_reqs, list)
-            else []
-        )
-        return {"call_id": call_id, "requests": requests}
-    except httpx.HTTPStatusError as exc:
-        return {
-            "call_id": call_id,
-            "requests": [],
-            "error": f"local-router returned HTTP {exc.response.status_code}",
-        }
-    except Exception as exc:
-        return {
-            "call_id": call_id,
-            "requests": [],
-            "error": f"local-router unreachable: {str(exc)[:160]}",
-        }
-
-
 def build_ui_sessions_routes(ctx: GatewayContext) -> list[Route]:
-    """Build strictly UI-cookie-gated live session, steer/abort, and telemetry UI routes."""
-
-    async def ui_telemetry_summary(request: Request) -> Response:
-        """Strictly cookie-only Total MyPAI Usage summary (24h | 7d | 30d; 401 on Bearer)."""
-        err = await require_ui_cookie_same_origin(ctx, request)
-        if err is not None:
-            return err
-        range_key = (request.query_params.get("range") or "7d").strip().lower()
-        if range_key not in TELEMETRY_SUMMARY_RANGES:
-            return JSONResponse(
-                {"error": "Query parameter 'range' must be one of: 24h, 7d, 30d"},
-                status_code=422,
-                headers=NO_STORE_HEADERS,
-            )
-        service = TurnTelemetryService(
-            ctx.db,
-            event_bus=ctx.event_bus,
-            retention_days=ctx.config.telemetry.retention_days,
-        )
-        summary = await service.summarize_turns(range_key=range_key)
-        return JSONResponse(
-            summary.model_dump(mode="json"),
-            headers=NO_STORE_HEADERS,
-        )
-
-    async def ui_telemetry_turn_requests(request: Request) -> Response:
-        err = await require_ui_cookie_same_origin(ctx, request)
-        if err is not None:
-            return err
-        raw_call_id = str(request.path_params.get("call_id") or "")
-        call_id = sanitize_call_id(raw_call_id)
-        if call_id is None:
-            return JSONResponse(
-                {"error": "Invalid call_id (must match ^[A-Za-z0-9._:-]{1,128}$)"},
-                status_code=422,
-                headers=NO_STORE_HEADERS,
-            )
-        limit_raw = request.query_params.get("limit", "").strip()
-        limit = 50
-        if limit_raw:
-            try:
-                limit = max(1, min(int(limit_raw), 200))
-            except ValueError:
-                return JSONResponse(
-                    {"error": "Query parameter 'limit' must be an integer"},
-                    status_code=422,
-                    headers=NO_STORE_HEADERS,
-                )
-        payload = await _fetch_router_turn_requests(
-            ctx.config.router_base_url,
-            call_id=call_id,
-            limit=limit,
-        )
-        return JSONResponse(payload, headers=NO_STORE_HEADERS)
+    """Build strictly UI-cookie-gated live session and steer/abort UI routes."""
 
     async def ui_session_live_dagu(request: Request) -> Response:
         err = await require_ui_cookie_same_origin(ctx, request)
@@ -339,7 +250,7 @@ def build_ui_sessions_routes(ctx: GatewayContext) -> list[Route]:
         if linked_ids:
             req_by_id: dict[str, list[dict[str, Any]]] = {}
             for cid in sorted(linked_ids)[:20]:
-                res = await _fetch_router_turn_requests(
+                res = await fetch_router_turn_requests(
                     ctx.config.router_base_url,
                     call_id=cid,
                     limit=25,
@@ -422,7 +333,7 @@ def build_ui_sessions_routes(ctx: GatewayContext) -> list[Route]:
             event_bus=ctx.event_bus,
             retention_days=ctx.config.telemetry.retention_days,
         )
-        router_doc = await _fetch_router_turn_requests(
+        router_doc = await fetch_router_turn_requests(
             ctx.config.router_base_url,
             call_id=call_id,
             limit=50,
@@ -821,12 +732,6 @@ def build_ui_sessions_routes(ctx: GatewayContext) -> list[Route]:
         )
 
     return [
-        Route("/ui/telemetry/summary", ui_telemetry_summary, methods=["GET"]),
-        Route(
-            "/ui/telemetry/turns/{call_id}/requests",
-            ui_telemetry_turn_requests,
-            methods=["GET"],
-        ),
         Route(
             "/ui/sessions/live/gateway",
             ui_session_live_gateway,

@@ -431,7 +431,7 @@ async def test_d2_2_d2_4_d2_7_d2_8_desktop_bridge_and_formatting() -> None:
         gateway_token="gw",
         desktop_bridge_token="cb",
         dbus_backend=dbus,
-        dropdown_caller=fake_dd,
+        console_caller=fake_dd,
         http_client=client,
     )
     await svc.handle_action_invoked(1, "answer:AK-99")

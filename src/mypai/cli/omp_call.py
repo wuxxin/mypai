@@ -63,6 +63,7 @@ from mypai.defaults import (
     default_lifeos_cwd,
     default_lifeos_dir,
 )
+from mypai.ingest.learning import load_local_additions_text
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
@@ -541,6 +542,28 @@ def _collect_system_prompt(opts: OmpCallOptions, env: dict[str, str]) -> str:
                     if append_body:
                         parts.append(append_body)
                 parts.append(f"<!-- MYPAI/PERSONA.local.md -->\n{persona_body}")
+
+    # Host-local learned preferences (fail-closed exclusion on --cloud / --ephemeral / --workflow).
+    local_additions_path: Path | None = None
+    if not (env.get("MYPAI_LOCAL_ADDITIONS_PATH") or "").strip():
+        local_additions_path = _resolve_omp_agent_dir(env) / "LOCAL_ADDITIONS.local.md"
+    local_additions_raw = load_local_additions_text(
+        path=local_additions_path,
+        cloud=(opts.llm_mode == "cloud"),
+        ephemeral=opts.ephemeral,
+        workflow=opts.workflow,
+        env=env,
+    )
+    if local_additions_raw:
+        local_additions_body = _strip_yaml_frontmatter(local_additions_raw)
+        if local_additions_body:
+            if not opts.lifeos and not parts:
+                append_system = _resolve_omp_agent_dir(env) / "APPEND_SYSTEM.md"
+                if append_system.is_file():
+                    append_body = append_system.read_text(encoding="utf-8").rstrip()
+                    if append_body:
+                        parts.append(append_body)
+            parts.append(f"<!-- MYPAI/LOCAL_ADDITIONS.local.md -->\n{local_additions_body}")
 
     for pf in opts.append_prompt_files:
         p = Path(pf).expanduser()

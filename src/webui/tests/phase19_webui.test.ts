@@ -513,6 +513,12 @@ describe('Phase 19 Bio-Feedback helpers & pure-English SSR rendering', () => {
     expect(resolveBodyPartLabel({ body_part: 'front_left_shoulder', label: '' })).toBe(
       'Left Shoulder (Front)',
     );
+    expect(
+      resolveBodyPartLabel(
+        { body_part: 'back_neck', label: 'HWS' },
+        { back_neck: 'Gateway Cervical Neck Label' },
+      ),
+    ).toBe('Gateway Cervical Neck Label');
     expect(formatMindValue(2)).toBe('+2');
     expect(formatMindValue(-1)).toBe('-1');
     expect(formatMindValue(0)).toBe('—');

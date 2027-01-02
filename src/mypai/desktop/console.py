@@ -46,20 +46,21 @@ from mypai.defaults import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     default_desktop_bridge_socket,
+    resolve_desktop_bridge_token,
 )
 from mypai.gateway.ui_auth import sanitize_next_path
 
 log = logging.getLogger("mypai.desktop.console")
 
-DROPDOWN_APP_ID = "org.mypai.Console"
-DROPDOWN_DBUS_NAME = "org.mypai.Console"
-DROPDOWN_DBUS_PATH = "/org/mypai/Console"
-DROPDOWN_DBUS_INTERFACE = "org.mypai.Console"
+CONSOLE_APP_ID = "org.mypai.Console"
+CONSOLE_DBUS_NAME = "org.mypai.Console"
+CONSOLE_DBUS_PATH = "/org/mypai/Console"
+CONSOLE_DBUS_INTERFACE = "org.mypai.Console"
 
-DEFAULT_DROPDOWN_NEXT = "/ui#/chat?surface=console"
-DEFAULT_DROPDOWN_HEIGHT_RATIO = 1.0
-MIN_DROPDOWN_HEIGHT_RATIO = 0.40
-MAX_DROPDOWN_HEIGHT_RATIO = 1.0
+DEFAULT_CONSOLE_NEXT = "/ui#/chat?surface=console"
+DEFAULT_CONSOLE_HEIGHT_RATIO = 1.0
+MIN_CONSOLE_HEIGHT_RATIO = 0.40
+MAX_CONSOLE_HEIGHT_RATIO = 1.0
 DEFAULT_PANEL_HEIGHT_PX = 32
 DEFAULT_REMINT_COOLDOWN_SECONDS = 3.0
 DEFAULT_MAX_CONSECUTIVE_REMINTS = 3
@@ -67,7 +68,7 @@ INITIAL_PRELOAD_RETRY_DELAYS_SECONDS: tuple[int, ...] = (1, 2, 3, 5, 8, 10, 15, 
 
 ConsoleGeometryMode = Literal["half", "full"]
 ColorSchemePref = Literal["system", "light", "dark"]
-DEFAULT_DROPDOWN_GEOMETRY_MODE: ConsoleGeometryMode = "half"
+DEFAULT_CONSOLE_GEOMETRY_MODE: ConsoleGeometryMode = "half"
 VALID_GEOMETRY_MODES: frozenset[str] = frozenset({"half", "full"})
 VALID_COLOR_SCHEMES: frozenset[str] = frozenset({"system", "light", "dark"})
 DEFAULT_FONT_SCALE = 100
@@ -75,7 +76,7 @@ MIN_FONT_SCALE = 80
 MAX_FONT_SCALE = 140
 FONT_SCALE_STEP = 5
 
-DROPDOWN_GTK_CSS = """
+CONSOLE_GTK_CSS = """
 window.mypai-console-window {
     border-radius: 0px;
     border-top: none;
@@ -88,9 +89,9 @@ window.mypai-console-window {
 }
 """
 
-DROPDOWN_DBUS_XML = f"""
+CONSOLE_DBUS_XML = f"""
 <node>
-  <interface name="{DROPDOWN_DBUS_INTERFACE}">
+  <interface name="{CONSOLE_DBUS_INTERFACE}">
     <method name="Toggle">
       <arg type="b" name="visible" direction="out"/>
     </method>
@@ -146,60 +147,63 @@ FOCUS_TARGET_TO_NEXT: dict[str, str] = {
     "voice": "/ui#/chat?surface=console&audio=live",
     "board": "/ui#/board?surface=console",
     "sessions": "/ui#/sessions?surface=console",
+    "pim": "/ui#/pim?surface=console",
     "bio": "/ui#/bio?surface=console",
     "host": "/ui#/host?surface=console",
 }
 
 __all__ = [
+    "ConsoleAuthError",
+    "ConsoleController",
+    "ConsoleError",
+    "ConsoleGeometry",
     "ConsoleGeometryMode",
     "ConsolePrefs",
+    "ConsoleSandboxForbiddenError",
     "ColorSchemePref",
-    "DEFAULT_DROPDOWN_GEOMETRY_MODE",
+    "CONSOLE_APP_ID",
+    "CONSOLE_DBUS_INTERFACE",
+    "CONSOLE_DBUS_NAME",
+    "CONSOLE_DBUS_PATH",
+    "CONSOLE_DBUS_XML",
+    "CONSOLE_GTK_CSS",
+    "DEFAULT_CONSOLE_GEOMETRY_MODE",
+    "DEFAULT_CONSOLE_HEIGHT_RATIO",
+    "DEFAULT_CONSOLE_NEXT",
     "DEFAULT_FONT_SCALE",
-    "build_console_prefs_bootstrap_js",
-    "default_console_prefs_path",
-    "load_console_prefs",
-    "normalize_color_scheme",
-    "normalize_font_scale",
-    "save_console_prefs",
-    "DEFAULT_DROPDOWN_HEIGHT_RATIO",
-    "DEFAULT_DROPDOWN_NEXT",
     "DEFAULT_MAX_CONSECUTIVE_REMINTS",
     "DEFAULT_PANEL_HEIGHT_PX",
     "DEFAULT_REMINT_COOLDOWN_SECONDS",
-    "DROPDOWN_APP_ID",
-    "DROPDOWN_DBUS_INTERFACE",
-    "DROPDOWN_DBUS_NAME",
-    "DROPDOWN_DBUS_PATH",
-    "DROPDOWN_DBUS_XML",
-    "DROPDOWN_GTK_CSS",
-    "DropdownAuthError",
-    "DropdownController",
-    "DropdownError",
-    "DropdownGeometry",
-    "DropdownSandboxForbiddenError",
     "FOCUS_TARGET_TO_NEXT",
     "INITIAL_PRELOAD_RETRY_DELAYS_SECONDS",
-    "MAX_DROPDOWN_HEIGHT_RATIO",
-    "MIN_DROPDOWN_HEIGHT_RATIO",
+    "MAX_CONSOLE_HEIGHT_RATIO",
+    "MAX_FONT_SCALE",
+    "MIN_CONSOLE_HEIGHT_RATIO",
+    "MIN_FONT_SCALE",
     "NavigationDecision",
     "VALID_GEOMETRY_MODES",
     "build_arg_parser",
-    "build_dropdown_next_path",
+    "build_console_next_path",
+    "build_console_prefs_bootstrap_js",
     "build_focus_dispatch_js",
     "build_geometry_mode_dispatch_js",
     "clamp_height_ratio",
-    "compute_dropdown_geometry",
+    "compute_console_geometry",
     "decide_navigation_action",
-    "ensure_host_dropdown_environment",
+    "default_console_prefs_path",
+    "ensure_host_console_environment",
     "is_allowed_loopback_url",
+    "load_console_prefs",
     "main",
+    "normalize_color_scheme",
     "normalize_focus_target",
+    "normalize_font_scale",
     "normalize_geometry_mode",
     "open_browser_ui",
-    "resolve_dropdown_token",
+    "resolve_console_token",
     "resolve_open_full_url",
-    "run_dropdown_daemon",
+    "run_console_daemon",
+    "save_console_prefs",
     "send_dbus_command",
     "should_grant_permission",
 ]
@@ -214,20 +218,20 @@ def resolve_open_full_url(raw_route: Any, *, gateway_url: str) -> str:
     return f"{gateway_url.rstrip('/')}{safe_route}"
 
 
-class DropdownError(RuntimeError):
+class ConsoleError(RuntimeError):
     """Base error for Console daemon operations."""
 
 
-class DropdownAuthError(DropdownError):
+class ConsoleAuthError(ConsoleError):
     """Raised when minting or validating a one-time UI ticket fails."""
 
 
-class DropdownSandboxForbiddenError(DropdownError):
+class ConsoleSandboxForbiddenError(ConsoleError):
     """Raised when ``mypai-console`` is invoked inside a sandboxed environment."""
 
 
 @dataclass(frozen=True)
-class DropdownGeometry:
+class ConsoleGeometry:
     """Computed monitor-anchored Console geometry (right-docked half or full width)."""
 
     x: int
@@ -240,45 +244,33 @@ class DropdownGeometry:
     geometry_mode: ConsoleGeometryMode = "full"
 
 
-def ensure_host_dropdown_environment() -> None:
+def ensure_host_console_environment() -> None:
     """Enforce that ``mypai-console`` runs strictly on the host (never inside a sandbox)."""
     sandbox = (os.environ.get("SANDBOX") or os.environ.get("SANDBOX_NAME") or "").strip()
     if sandbox:
-        raise DropdownSandboxForbiddenError(
+        raise ConsoleSandboxForbiddenError(
             f"mypai-console is host-only and cannot run inside sandbox '{sandbox}'"
         )
 
 
-def resolve_dropdown_token(
+def resolve_console_token(
     explicit_token: str = "",
     *,
     env: Mapping[str, str] | None = None,
     allow_kpxc_fallback: bool = False,
 ) -> str:
-    """Resolve strictly host-only ``token:desktop-bridge`` (never ``PRINCIPAL_GATEWAY_TOKEN``).
-
-    Precedence: explicit arg -> ``MYPAI_TOKEN_DESKTOP_BRIDGE`` -> ``MYPAI_GATEWAY_TOKEN``
-    -> optional host KeePassXC lookup for ``gateway-token-desktop-bridge.localhost``.
-    """
-    cleaned = explicit_token.strip()
-    if cleaned:
-        return cleaned
-    source = os.environ if env is None else env
-    for key in ("MYPAI_TOKEN_DESKTOP_BRIDGE", "MYPAI_GATEWAY_TOKEN"):
-        val = (source.get(key) or "").strip()
-        if val:
-            return val
-    if allow_kpxc_fallback:
-        from mypai.defaults import resolve_desktop_bridge_host_token
-
-        return resolve_desktop_bridge_host_token(env=source)
-    return ""
+    """Resolve strictly host-only ``token:desktop-bridge`` via ``defaults.resolve_desktop_bridge_token``."""
+    return resolve_desktop_bridge_token(
+        explicit_token,
+        env=env,
+        allow_kpxc_fallback=allow_kpxc_fallback,
+    )
 
 
 def normalize_geometry_mode(
     mode: str | None,
     *,
-    default: ConsoleGeometryMode = DEFAULT_DROPDOWN_GEOMETRY_MODE,
+    default: ConsoleGeometryMode = DEFAULT_CONSOLE_GEOMETRY_MODE,
 ) -> ConsoleGeometryMode:
     """Normalize a console geometry mode into ``'half'`` or ``'full'``."""
     norm = str(mode or "").strip().lower()
@@ -291,19 +283,19 @@ def normalize_geometry_mode(
 
 def clamp_height_ratio(value: float) -> float:
     """Clamp configurable Console height ratio to safe bounds (40%..100%)."""
-    return max(MIN_DROPDOWN_HEIGHT_RATIO, min(MAX_DROPDOWN_HEIGHT_RATIO, float(value)))
+    return max(MIN_CONSOLE_HEIGHT_RATIO, min(MAX_CONSOLE_HEIGHT_RATIO, float(value)))
 
 
-def compute_dropdown_geometry(
+def compute_console_geometry(
     monitor_x: int,
     monitor_y: int,
     monitor_width: int,
     monitor_height: int,
     *,
     panel_height: int = DEFAULT_PANEL_HEIGHT_PX,
-    height_ratio: float = DEFAULT_DROPDOWN_HEIGHT_RATIO,
+    height_ratio: float = DEFAULT_CONSOLE_HEIGHT_RATIO,
     geometry_mode: ConsoleGeometryMode = "full",
-) -> DropdownGeometry:
+) -> ConsoleGeometry:
     """Compute flush-under-panel Console geometry (right-docked 50% ``half`` or 100% ``full``)."""
     ratio = clamp_height_ratio(height_ratio)
     eff_mode = normalize_geometry_mode(geometry_mode, default="full")
@@ -318,7 +310,7 @@ def compute_dropdown_geometry(
     else:
         target_x = int(monitor_x)
         target_w = eff_width
-    return DropdownGeometry(
+    return ConsoleGeometry(
         x=target_x,
         y=int(monitor_y) + eff_panel,
         width=target_w,
@@ -348,7 +340,7 @@ def normalize_focus_target(focus_target: str | None) -> str:
     return "chat"
 
 
-def build_dropdown_next_path(focus_target: str | None = None) -> str:
+def build_console_next_path(focus_target: str | None = None) -> str:
     """Return canonical ``/ui#/chat?surface=console...`` path for *focus_target*."""
     key = normalize_focus_target(focus_target)
     if key.startswith("approval:"):
@@ -360,13 +352,13 @@ def build_dropdown_next_path(focus_target: str | None = None) -> str:
     if key.startswith("item:"):
         item_id = key.split(":", 1)[1]
         return f"/ui#/chat?surface=console&focus=inbox&item={item_id}"
-    return FOCUS_TARGET_TO_NEXT.get(key, DEFAULT_DROPDOWN_NEXT)
+    return FOCUS_TARGET_TO_NEXT.get(key, DEFAULT_CONSOLE_NEXT)
 
 
 def build_focus_dispatch_js(focus_target: str | None = None) -> str:
     """Return safe, zero-token JS snippet to focus an already-loaded Unified Chat SPA."""
     target = normalize_focus_target(focus_target)
-    next_path = build_dropdown_next_path(target)
+    next_path = build_console_next_path(target)
     hash_part = next_path.split("#", 1)[1] if "#" in next_path else "/chat?surface=console"
     target_json = json.dumps(target)
     hash_json = json.dumps(f"#{hash_part}")
@@ -407,7 +399,7 @@ def normalize_font_scale(raw: Any, default: int = DEFAULT_FONT_SCALE) -> int:
 class ConsolePrefs:
     """Non-secret, non-PII persistent UI preferences for the ephemeral Console WebView."""
 
-    console_mode: ConsoleGeometryMode = DEFAULT_DROPDOWN_GEOMETRY_MODE
+    console_mode: ConsoleGeometryMode = DEFAULT_CONSOLE_GEOMETRY_MODE
     color_scheme: ColorSchemePref = "system"
     font_scale: int = DEFAULT_FONT_SCALE
     focus_halo: bool = True
@@ -639,7 +631,7 @@ def open_external_url(url: str) -> bool:
         return False
 
 
-class DropdownController:
+class ConsoleController:
     """Headless, GTK-free controller for ``mypai-console`` auth, policy, geometry, and D-Bus state."""
 
     def __init__(
@@ -647,8 +639,8 @@ class DropdownController:
         *,
         gateway_url: str = DEFAULT_GATEWAY_URL,
         token: str = "",
-        height_ratio: float = DEFAULT_DROPDOWN_HEIGHT_RATIO,
-        geometry_mode: ConsoleGeometryMode = DEFAULT_DROPDOWN_GEOMETRY_MODE,
+        height_ratio: float = DEFAULT_CONSOLE_HEIGHT_RATIO,
+        geometry_mode: ConsoleGeometryMode = DEFAULT_CONSOLE_GEOMETRY_MODE,
         http_client: httpx.Client | None = None,
         external_opener: Callable[[str], Any] | None = None,
         clock: Callable[[], float] | None = None,
@@ -824,8 +816,8 @@ class DropdownController:
     def _mint_ticket_url(self, next_path: str) -> str:
         """Mint a single-use ``GET /ui/auth?ticket=...`` URL for *next_path*."""
         if not self._token:
-            raise DropdownAuthError(
-                "Missing MYPAI_TOKEN_DESKTOP_BRIDGE / MYPAI_GATEWAY_TOKEN for dropdown ticket mint"
+            raise ConsoleAuthError(
+                "Missing MYPAI_TOKEN_DESKTOP_BRIDGE / MYPAI_GATEWAY_TOKEN for console ticket mint"
             )
         try:
             resp = self._client.post(
@@ -834,24 +826,24 @@ class DropdownController:
                 headers={"Authorization": f"Bearer {self._token}"},
             )
         except Exception as exc:
-            raise DropdownAuthError(f"POST /v1/ui/tickets failed: {exc}") from exc
+            raise ConsoleAuthError(f"POST /v1/ui/tickets failed: {exc}") from exc
 
         if resp.status_code >= 400:
             detail = resp.text[:240].strip()
-            raise DropdownAuthError(
+            raise ConsoleAuthError(
                 f"POST /v1/ui/tickets returned HTTP {resp.status_code}: {detail}"
             )
 
         data = resp.json()
         if not isinstance(data, dict):
-            raise DropdownAuthError("POST /v1/ui/tickets returned non-object JSON")
+            raise ConsoleAuthError("POST /v1/ui/tickets returned non-object JSON")
         raw_url = str(data.get("url") or "").strip()
         if not raw_url:
             ticket = str(data.get("ticket") or "").strip()
             if ticket:
                 raw_url = f"{self._gateway_url}/ui/auth?ticket={ticket}"
         if not raw_url or not is_allowed_loopback_url(raw_url, gateway_url=self._gateway_url):
-            raise DropdownAuthError(
+            raise ConsoleAuthError(
                 f"Gateway ticket mint returned non-loopback or empty URL: {raw_url!r}"
             )
         return raw_url
@@ -862,7 +854,7 @@ class DropdownController:
         Returns a validated loopback ``GET /ui/auth?ticket=...`` URL. Never embeds any Bearer
         token into WebView JS/DOM or returns non-loopback URLs.
         """
-        next_path = build_dropdown_next_path(focus_target or self._focus_target)
+        next_path = build_console_next_path(focus_target or self._focus_target)
         return self._mint_ticket_url(next_path)
 
     def mint_launch_url_for_path(self, next_path: str) -> str:
@@ -917,8 +909,8 @@ class DropdownController:
         self._consecutive_remints += 1
         try:
             url = self.mint_launch_url(self._focus_target)
-        except DropdownAuthError as exc:
-            log.warning("Silent dropdown ticket re-mint failed: %s", exc)
+        except ConsoleAuthError as exc:
+            log.warning("Silent console ticket re-mint failed: %s", exc)
             return None
         if self._on_navigate is not None:
             self._on_navigate(url)
@@ -956,7 +948,7 @@ class DropdownController:
                     rel = f"{rel}?{parsed.query}"
                 if parsed.fragment:
                     rel = f"{rel}#{parsed.fragment}"
-                with contextlib.suppress(DropdownAuthError):
+                with contextlib.suppress(ConsoleAuthError):
                     target_url = self.mint_launch_url_for_path(rel)
 
         opened = self._external_opener(target_url)
@@ -1032,7 +1024,7 @@ class DropdownController:
         """Switch Console geometry between right-docked 50% (``half``) and 100% (``full``)."""
         norm = str(mode or "").strip().lower()
         if norm not in VALID_GEOMETRY_MODES:
-            raise DropdownError(f"Invalid geometry mode {mode!r}; expected 'half' or 'full'")
+            raise ConsoleError(f"Invalid geometry mode {mode!r}; expected 'half' or 'full'")
         typed_mode: ConsoleGeometryMode = "half" if norm == "half" else "full"
         changed = typed_mode != self._geometry_mode
         self._geometry_mode = typed_mode
@@ -1073,7 +1065,7 @@ class DropdownController:
         if method_name == "SetGeometryMode":
             mode = str(params[0]) if params else ""
             return self.set_geometry_mode(mode)
-        raise DropdownError(f"Unknown D-Bus method: {method_name}")
+        raise ConsoleError(f"Unknown D-Bus method: {method_name}")
 
     def get_dbus_property(self, prop_name: str) -> Any:
         """Read an ``org.mypai.Console`` D-Bus property value."""
@@ -1085,7 +1077,7 @@ class DropdownController:
             return self._focus_target
         if prop_name == "GeometryMode":
             return self._geometry_mode
-        raise DropdownError(f"Unknown D-Bus property: {prop_name}")
+        raise ConsoleError(f"Unknown D-Bus property: {prop_name}")
 
 
 async def send_dbus_command(
@@ -1115,9 +1107,9 @@ async def send_dbus_command(
             signature = ""
             body = []
         msg = Message(
-            destination=DROPDOWN_DBUS_NAME,
-            path=DROPDOWN_DBUS_PATH,
-            interface=DROPDOWN_DBUS_INTERFACE,
+            destination=CONSOLE_DBUS_NAME,
+            path=CONSOLE_DBUS_PATH,
+            interface=CONSOLE_DBUS_INTERFACE,
             member=method,
             signature=signature,
             body=body,
@@ -1137,8 +1129,8 @@ async def send_dbus_command(
                 active_bus.disconnect()
 
 
-def run_dropdown_daemon(
-    controller: DropdownController,
+def run_console_daemon(
+    controller: ConsoleController,
     *,
     start_visible: bool = False,
 ) -> int:
@@ -1147,7 +1139,7 @@ def run_dropdown_daemon(
     Lazily imports ``gi`` (GTK 4.0, WebKit 6.0, Gdk 4.0, Gio 2.0, GLib 2.0) so
     headless imports and unit tests never require a display server.
     """
-    ensure_host_dropdown_environment()
+    ensure_host_console_environment()
 
     gi: Any = importlib.import_module("gi")
     gi.require_version("Gtk", "4.0")
@@ -1162,13 +1154,13 @@ def run_dropdown_daemon(
     GLib: Any = importlib.import_module("gi.repository.GLib")
     WebKit: Any = importlib.import_module("gi.repository.WebKit")
 
-    node_info = Gio.DBusNodeInfo.new_for_xml(DROPDOWN_DBUS_XML)
+    node_info = Gio.DBusNodeInfo.new_for_xml(CONSOLE_DBUS_XML)
     iface_info = node_info.interfaces[0]
 
-    class _DropdownApp(Gtk.Application):
+    class _ConsoleApp(Gtk.Application):
         def __init__(self) -> None:
             super().__init__(
-                application_id=DROPDOWN_APP_ID,
+                application_id=CONSOLE_APP_ID,
                 flags=Gio.ApplicationFlags.FLAGS_NONE,
             )
             self._window: Any = None
@@ -1187,7 +1179,7 @@ def run_dropdown_daemon(
             if display is None:
                 return
             provider = Gtk.CssProvider()
-            provider.load_from_string(DROPDOWN_GTK_CSS)
+            provider.load_from_string(CONSOLE_GTK_CSS)
             Gtk.StyleContext.add_provider_for_display(
                 display,
                 provider,
@@ -1210,7 +1202,7 @@ def run_dropdown_daemon(
             if mon is None:
                 return
             rect = mon.get_geometry()
-            geom = compute_dropdown_geometry(
+            geom = compute_console_geometry(
                 rect.x,
                 rect.y,
                 rect.width,
@@ -1241,10 +1233,10 @@ def run_dropdown_daemon(
                 return False
             try:
                 auth_url = controller.mint_launch_url(focus_target)
-            except DropdownAuthError as exc:
-                log.warning("Dropdown ticket mint failed: %s", exc)
+            except ConsoleAuthError as exc:
+                log.warning("Console ticket mint failed: %s", exc)
                 if load_fallback:
-                    fallback = f"{controller.gateway_url}{build_dropdown_next_path(focus_target)}"
+                    fallback = f"{controller.gateway_url}{build_console_next_path(focus_target)}"
                     self._webview.load_uri(fallback)
                 return False
             self._cancel_preload_retry()
@@ -1267,7 +1259,7 @@ def run_dropdown_daemon(
                 if not self._load_authenticated_url(focus_target, load_fallback=False):
                     if not self._schedule_preload_retry(focus_target) and self._webview is not None:
                         fallback = (
-                            f"{controller.gateway_url}{build_dropdown_next_path(focus_target)}"
+                            f"{controller.gateway_url}{build_console_next_path(focus_target)}"
                         )
                         self._webview.load_uri(fallback)
                 return False
@@ -1325,8 +1317,8 @@ def run_dropdown_daemon(
             with contextlib.suppress(Exception):
                 self._dbus_conn.emit_signal(
                     None,
-                    DROPDOWN_DBUS_PATH,
-                    DROPDOWN_DBUS_INTERFACE,
+                    CONSOLE_DBUS_PATH,
+                    CONSOLE_DBUS_INTERFACE,
                     "VisibilityChanged",
                     GLib.Variant("(b)", (bool(visible),)),
                 )
@@ -1359,8 +1351,8 @@ def run_dropdown_daemon(
             with contextlib.suppress(Exception):
                 self._dbus_conn.emit_signal(
                     None,
-                    DROPDOWN_DBUS_PATH,
-                    DROPDOWN_DBUS_INTERFACE,
+                    CONSOLE_DBUS_PATH,
+                    CONSOLE_DBUS_INTERFACE,
                     "GeometryModeChanged",
                     GLib.Variant("(s)", (str(mode),)),
                 )
@@ -1453,7 +1445,7 @@ def run_dropdown_daemon(
             elif action == "toggle_half_full":
                 controller.toggle_half_full()
             elif action == "set_geometry_mode":
-                with contextlib.suppress(DropdownError):
+                with contextlib.suppress(ConsoleError):
                     controller.set_geometry_mode(str(payload.get("mode") or ""))
             elif action == "open_full":
                 controller.handle_new_window(
@@ -1487,7 +1479,7 @@ def run_dropdown_daemon(
                 else:
                     invocation.return_value(GLib.Variant("(b)", (bool(result),)))
             except Exception as exc:
-                invocation.return_dbus_error(f"{DROPDOWN_DBUS_INTERFACE}.Error", str(exc))
+                invocation.return_dbus_error(f"{CONSOLE_DBUS_INTERFACE}.Error", str(exc))
 
         def _on_dbus_get_property(
             self,
@@ -1508,7 +1500,7 @@ def run_dropdown_daemon(
             def _on_bus_acquired(conn: Any, _name: str) -> None:
                 self._dbus_conn = conn
                 self._dbus_reg_id = conn.register_object(
-                    DROPDOWN_DBUS_PATH,
+                    CONSOLE_DBUS_PATH,
                     iface_info,
                     self._on_dbus_method_call,
                     self._on_dbus_get_property,
@@ -1517,7 +1509,7 @@ def run_dropdown_daemon(
 
             self._bus_owner_id = Gio.bus_own_name(
                 Gio.BusType.SESSION,
-                DROPDOWN_DBUS_NAME,
+                CONSOLE_DBUS_NAME,
                 Gio.BusNameOwnerFlags.REPLACE,
                 _on_bus_acquired,
                 None,
@@ -1609,19 +1601,22 @@ def run_dropdown_daemon(
             controller.close()
             Gtk.Application.do_shutdown(self)
 
-    app = _DropdownApp()
+    app = _ConsoleApp()
     return int(app.run([]))
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``mypai-console``."""
-    raw_ratio = os.environ.get("MYPAI_DROPDOWN_HEIGHT_RATIO", "").strip()
+    raw_ratio = (
+        os.environ.get("MYPAI_CONSOLE_HEIGHT_RATIO", "").strip()
+        or os.environ.get("MYPAI_DROPDOWN_HEIGHT_RATIO", "").strip()
+    )
     try:
         default_ratio = (
-            clamp_height_ratio(float(raw_ratio)) if raw_ratio else DEFAULT_DROPDOWN_HEIGHT_RATIO
+            clamp_height_ratio(float(raw_ratio)) if raw_ratio else DEFAULT_CONSOLE_HEIGHT_RATIO
         )
     except ValueError:
-        default_ratio = DEFAULT_DROPDOWN_HEIGHT_RATIO
+        default_ratio = DEFAULT_CONSOLE_HEIGHT_RATIO
 
     parser = argparse.ArgumentParser(
         description=(
@@ -1637,19 +1632,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--height-ratio",
         type=float,
         default=default_ratio,
-        help=f"Monitor height fraction 0.40..1.00 (default: {DEFAULT_DROPDOWN_HEIGHT_RATIO})",
+        help=f"Monitor height fraction 0.40..1.00 (default: {DEFAULT_CONSOLE_HEIGHT_RATIO})",
     )
     parser.add_argument(
         "--geometry-mode",
         choices=("half", "full"),
         default=None,
-        help=f"Override initial daemon geometry mode: half (50%%) or full (100%%) (default: saved prefs or {DEFAULT_DROPDOWN_GEOMETRY_MODE})",
+        help=f"Override initial daemon geometry mode: half (50%%) or full (100%%) (default: saved prefs or {DEFAULT_CONSOLE_GEOMETRY_MODE})",
     )
     parser.add_argument(
         "--start-visible",
         action="store_true",
         default=False,
-        help="Show dropdown immediately when starting daemon (default: preloaded hidden)",
+        help="Show console immediately when starting daemon (default: preloaded hidden)",
     )
     cmd_group = parser.add_mutually_exclusive_group()
     cmd_group.add_argument(
@@ -1718,8 +1713,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        ensure_host_dropdown_environment()
-    except DropdownSandboxForbiddenError as exc:
+        ensure_host_console_environment()
+    except ConsoleSandboxForbiddenError as exc:
         print(f"forbidden: {exc}", file=sys.stderr)
         return 3
 
@@ -1772,7 +1767,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if ok else 1
 
-    token = resolve_dropdown_token(allow_kpxc_fallback=True)
+    token = resolve_console_token(allow_kpxc_fallback=True)
     prefs_path = default_console_prefs_path()
     saved_prefs = load_console_prefs(prefs_path)
     env_mode = (os.environ.get("MYPAI_CONSOLE_MODE") or "").strip().lower()
@@ -1785,7 +1780,7 @@ def main(argv: list[str] | None = None) -> int:
             else saved_prefs.console_mode
         )
     )
-    controller = DropdownController(
+    controller = ConsoleController(
         gateway_url=str(args.gateway_url),
         token=token,
         height_ratio=float(args.height_ratio),
@@ -1793,7 +1788,7 @@ def main(argv: list[str] | None = None) -> int:
         prefs_path=prefs_path,
         initial_prefs=saved_prefs,
     )
-    return run_dropdown_daemon(controller, start_visible=bool(args.start_visible))
+    return run_console_daemon(controller, start_visible=bool(args.start_visible))
 
 
 if __name__ == "__main__":

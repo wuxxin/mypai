@@ -81,6 +81,10 @@ _HOST_MIRRORED_CONSOLE_KEYS: frozenset[str] = frozenset(
         "default_audio_player",
     }
 )
+_ALL_HOST_OWNED_PREF_KEYS: frozenset[str] = _HOST_PREF_KEYS | _HOST_MIRRORED_CONSOLE_KEYS
+
+MIN_FONT_SCALE = 80
+MAX_FONT_SCALE = 140
 
 
 class _UiHostMediaRequest(BaseModel):
@@ -112,10 +116,9 @@ class UiPreferencesPatchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # Gateway-persisted preferences
+    # Gateway-persisted / host-mirrored preferences
     theme: ColorSchemeLiteral | None = None
-    color_scheme: ColorSchemeLiteral | None = None
-    font_scale: int | None = Field(default=None, ge=80, le=150)
+    font_scale: int | None = Field(default=None, ge=MIN_FONT_SCALE, le=MAX_FONT_SCALE)
     focus_halo: bool | None = None
     default_console_mode: ConsoleModeLiteral | None = None
     friction_capture_enabled: bool | None = None
@@ -203,18 +206,23 @@ def _normalize_host_prefs_payload(raw: Any) -> dict[str, Any]:
         return {}
     nested = raw.get("preferences") if isinstance(raw.get("preferences"), dict) else raw
     out: dict[str, Any] = {}
-    for k in _HOST_PREF_KEYS:
+    for k in _ALL_HOST_OWNED_PREF_KEYS:
         if k in nested and nested[k] is not None:
             out[k] = nested[k]
     # Also accept kebab-case GSettings key names cleanly
     kebab_map = {
         "half-console-position": "half_console_position",
+        "default-console-mode": "default_console_mode",
         "show-myinfo": "show_myinfo",
         "show-net-disk": "show_net_disk",
         "hide-activities-button": "hide_activities_button",
         "myinfo-position": "myinfo_position",
         "mypai-position": "mypai_position",
         "myinfo-refresh-seconds": "myinfo_refresh_seconds",
+        "bauchbinde-enabled": "bauchbinde_enabled",
+        "bauchbinde-source-file": "bauchbinde_source",
+        "bauchbinde-interval-sec": "bauchbinde_interval_seconds",
+        "bauchbinde-duration-ms": "bauchbinde_duration_ms",
     }
     for kebab, snake in kebab_map.items():
         if kebab in nested and nested[kebab] is not None and snake not in out:
@@ -291,7 +299,7 @@ def _compose_preferences_response(
         k: gateway_prefs.get(k, DEFAULT_GATEWAY_UI_PREFERENCES[k]) for k in _GATEWAY_PREF_KEYS
     }
     host_clean = {k: host_prefs.get(k, DEFAULT_HOST_UI_PREFERENCES[k]) for k in _HOST_PREF_KEYS}
-    combined = {**gw_clean, **host_clean, "color_scheme": gw_clean["theme"]}
+    combined = {**gw_clean, **host_clean}
     payload: dict[str, Any] = {
         "ok": True,
         "partial": not host_online,
@@ -390,7 +398,13 @@ def build_ui_host_routes(ctx: GatewayContext) -> list[Route]:
         effective_host = dict(DEFAULT_HOST_UI_PREFERENCES)
         effective_host.update(cached_host)
         if host_online:
-            effective_host.update(live_host)
+            for key in _HOST_PREF_KEYS:
+                if key in live_host:
+                    effective_host[key] = live_host[key]
+            # Host bridge (GSettings + console-prefs.json) is authoritative on read for host-owned keys
+            for key in _HOST_MIRRORED_CONSOLE_KEYS:
+                if key in live_host:
+                    gw_prefs[key] = live_host[key]
         payload = _compose_preferences_response(
             gateway_prefs=gw_prefs,
             host_prefs=effective_host,
@@ -418,9 +432,6 @@ def build_ui_host_routes(ctx: GatewayContext) -> list[Route]:
             )
 
         updates = req.model_dump(exclude_none=True)
-        if "color_scheme" in updates and "theme" not in updates:
-            updates["theme"] = updates["color_scheme"]
-        updates.pop("color_scheme", None)
         if not updates:
             return JSONResponse(
                 {"ok": False, "error": "Provide at least one preference field to update"},
@@ -447,7 +458,7 @@ def build_ui_host_routes(ctx: GatewayContext) -> list[Route]:
                 await getattr(ctx.chat, "set_friction_capture_enabled")(enabled)
             elif ctx.db is not None and hasattr(ctx.db, "set_state"):
                 try:
-                    await ctx.db.set_state(STATE_KEY_FRICTION_CAPTURE, {"enabled": enabled})
+                    await ctx.db.set_state(STATE_KEY_FRICTION_CAPTURE, enabled)
                 except Exception:
                     log.debug("Could not persist friction_capture_enabled state", exc_info=True)
             ctx.event_bus.publish(
@@ -464,8 +475,6 @@ def build_ui_host_routes(ctx: GatewayContext) -> list[Route]:
         for key in _HOST_MIRRORED_CONSOLE_KEYS:
             if key in updates:
                 host_updates[key] = updates[key]
-                if key == "theme":
-                    host_updates["color_scheme"] = updates[key]
 
         bridge = _resolve_desktop_bridge(ctx)
         host_online = False
@@ -482,7 +491,12 @@ def build_ui_host_routes(ctx: GatewayContext) -> list[Route]:
         effective_host = dict(DEFAULT_HOST_UI_PREFERENCES)
         effective_host.update(cached_host)
         if host_online:
-            effective_host.update(live_host)
+            for key in _HOST_PREF_KEYS:
+                if key in live_host:
+                    effective_host[key] = live_host[key]
+            for key in _HOST_MIRRORED_CONSOLE_KEYS:
+                if key in live_host:
+                    gw_prefs[key] = live_host[key]
         gw_prefs["_host_cache"] = {k: effective_host[k] for k in _HOST_PREF_KEYS}
 
         await _save_persisted_ui_preferences(ctx, request, gw_prefs)

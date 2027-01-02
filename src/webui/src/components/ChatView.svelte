@@ -568,7 +568,7 @@
         return;
       }
       // In standalone Console (?surface=console), Alt+1..5 switches primary views cleanly.
-      if (!appStore.isDropdownSurface) {
+      if (!appStore.isConsoleSurface) {
         if (k === '1') {
           ev.preventDefault();
           appStore.focusChatInboxBox('approvals');
@@ -654,7 +654,7 @@
         composerEl?.focus();
         return;
       }
-      if (appStore.isDropdownSurface && !draft.trim()) {
+      if (appStore.isConsoleSurface && !draft.trim()) {
         // Notify host Console WebView via WebKitGTK messageHandler (and CustomEvent for tests)
         const webkitHandlers = (
           window as Window & {
@@ -666,7 +666,7 @@
           }
         ).webkit?.messageHandlers;
         webkitHandlers?.mypaiConsole?.postMessage({ action: 'hide' });
-        window.dispatchEvent(new CustomEvent('mypai:dropdown-retract'));
+        window.dispatchEvent(new CustomEvent('mypai:console-retract'));
       }
       return;
     }

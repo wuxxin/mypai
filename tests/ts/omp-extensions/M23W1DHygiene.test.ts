@@ -13,6 +13,7 @@ import {
 import { resolveApprovalMode as principalResolveApprovalMode } from "../../../src/omp-extensions/PrincipalIoExtension.ts";
 import {
   CANONICAL_BODY_PARTS,
+  commitCheckinAnswers,
   postBioLogToGateway,
 } from "../../../src/omp-lifeos-overlay/LIFEOS/TOOLS/BioFeedback.ts";
 
@@ -94,6 +95,33 @@ describe("M23 W1-D shared approval mode & hook catch counters", () => {
     expect(capturedAuth).toBe("Bearer test-tok");
     expect(capturedBody.body).toBe(2);
     expect(capturedBody.regions).toEqual(["back_neck"]);
+
+    // B2: commitCheckinAnswers() also routes body writes through POST /v1/biofeedback/log
+    const prevStateDir = process.env.LIFEOS_STATE_DIR;
+    const prevLifeosCwd = process.env.LIFEOS_CWD;
+    delete process.env.LIFEOS_STATE_DIR;
+    delete process.env.LIFEOS_CWD;
+    try {
+      capturedUrl = "";
+      capturedBody = {};
+      const committed = await commitCheckinAnswers(
+        { body_parts: ["back_lower_back_middle"], body_level: "3", note: "desk check" },
+        {
+          source: "checkin",
+          gatewayUrl: "http://127.0.0.1:22085",
+          gatewayToken: "test-tok",
+          fetchImpl: mockFetch,
+        },
+      );
+      expect(committed.ok).toBe(true);
+      expect(committed.body_logged).not.toBeNull();
+      expect(capturedUrl).toBe("http://127.0.0.1:22085/v1/biofeedback/log");
+      expect(capturedBody.body).toBe(3);
+      expect(capturedBody.regions).toEqual(["back_lower_back_middle"]);
+    } finally {
+      if (prevStateDir !== undefined) process.env.LIFEOS_STATE_DIR = prevStateDir;
+      if (prevLifeosCwd !== undefined) process.env.LIFEOS_CWD = prevLifeosCwd;
+    }
   });
 
   test("pulse.ts gates 5m CloudPager and 1h memory timers off by default on Linux", () => {

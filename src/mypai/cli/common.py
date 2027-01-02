@@ -32,6 +32,7 @@ _AGY_UUID_RE = re.compile(
 _UNREPORTED_MODELS: frozenset[str] = frozenset(
     {"", "unknown", "none", "null", "n/a", "(unreported)"}
 )
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 STOP_REASON_MAP: dict[str, str] = {
     "stop": "end_turn",
@@ -746,6 +747,27 @@ def find_single_updated_agy_transcript(
     return None
 
 
+def sanitize_slug(raw: str, idx: int, *, prefix: str = "item") -> str:
+    """Sanitize a free-form string into a bounded ASCII slug with a deterministic fallback."""
+    cleaned = _SLUG_RE.sub("-", raw.strip().lower()).strip("-")
+    return cleaned[:48].rstrip("-") or f"{prefix}-{idx}"
+
+
+def resolve_llm_bin(env: Mapping[str, str] | None = None) -> str:
+    """Resolve the ``llm-call`` binary via ``MYPAI_LLM_CALL_BIN``, ``PATH``, or repo ``bin/``."""
+    source = os.environ if env is None else env
+    override = (source.get("MYPAI_LLM_CALL_BIN") or "").strip()
+    if override:
+        return override
+    found = shutil.which("llm-call", path=source.get("PATH"))
+    if found:
+        return found
+    repo_bin = Path(__file__).resolve().parents[3] / "bin" / "llm-call"
+    if repo_bin.is_file() and os.access(repo_bin, os.X_OK):
+        return str(repo_bin)
+    return "llm-call"
+
+
 __all__ = [
     "DEFAULT_EPHEMERAL_MAX_OUTPUT_TOKENS",
     "DEFAULT_PROBE_TIMEOUT_SECONDS",
@@ -778,5 +800,7 @@ __all__ = [
     "reexec_in_sandbox",
     "resolve_agy_transcript_path",
     "resolve_dagu_cli_context",
+    "resolve_llm_bin",
+    "sanitize_slug",
     "snapshot_agy_brain_transcripts",
 ]

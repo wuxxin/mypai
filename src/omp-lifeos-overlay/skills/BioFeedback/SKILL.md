@@ -3,7 +3,7 @@ metadata:
   short-description: "Unified (Bio)-Feedback check-ins for Mind/Mood (-3..+3 via State.ts) and WellTrack-compatible Body/Pain (0 Pain-Free to 5 Excruciating across 43 canonical body_part IDs)."
 name: BioFeedback
 version: 1.0.0-overlay
-description: Unified Mind/Mood and WellTrack-compatible Body/Pain journaling and on-demand A2UI check-ins (`a2ui/0.8` via `principal-ask`). Tracks localized physical pain on a 0–5 scale (0 Pain-Free distinct from no entry, 1 Mild, 2 Uncomfortable, 3 Severe, 4 Horrible, 5 Excruciating) across 43 canonical front/back `body_part` IDs with a 05:00 day boundary in `$LIFEOS_CWD/USER/STATE/body.jsonl` + `body-current.json`, while strictly delegating all Mind/Mood writes to `State.ts` (`log.jsonl` + `current.json`). USE WHEN user mentions pain, headache, neck/back tension, pain-free day, bio-feedback check-in, body check-in, WellTrack export, or asks to open a Mind + Body check-in form. NOT FOR life-goal percentages (use `Telos`) or host telemetry (use `Vitals`).
+description: Unified Mind/Mood and WellTrack-compatible Body/Pain journaling and on-demand A2UI check-ins (`a2ui/0.8` via `mypai ask`). Tracks localized physical pain on a 0–5 scale (0 Pain-Free distinct from no entry, 1 Mild, 2 Uncomfortable, 3 Severe, 4 Horrible, 5 Excruciating) across 43 canonical front/back `body_part` IDs with a 05:00 day boundary in `$LIFEOS_CWD/USER/STATE/body.jsonl` + `body-current.json` (delegated through Principal Gateway `POST /v1/biofeedback/log` when `MYPAI_GATEWAY_TOKEN` is set), while strictly delegating all Mind/Mood writes to `State.ts` (`log.jsonl` + `current.json`). USE WHEN user mentions pain, headache, neck/back tension, pain-free day, bio-feedback check-in, body check-in, WellTrack export, or asks to open a Mind + Body check-in form. NOT FOR life-goal percentages (use `Telos`) or host telemetry (use `Vitals`).
 ---
 
 # BioFeedback
@@ -42,7 +42,7 @@ bun ~/.claude/LIFEOS/TOOLS/BioFeedback.ts log-body \
 # Shorthand entry syntax
 bun ~/.claude/LIFEOS/TOOLS/BioFeedback.ts log-body --entry front_head:1 --source manual
 
-# Open compact on-demand A2UI (a2ui/0.8) Mind + Body check-in via principal-ask
+# Open compact on-demand A2UI (a2ui/0.8) Mind + Body check-in via mypai ask
 bun ~/.claude/LIFEOS/TOOLS/BioFeedback.ts checkin [--source manual|ui|hotkey|morning|evening] [--review morning|evening]
 
 # Inspect the generated A2UI surface offline without posting to Gateway

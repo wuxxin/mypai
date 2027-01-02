@@ -6,7 +6,7 @@
 
   interface Props {
     activeView?: RouteView;
-    isDropdown?: boolean;
+    isConsole?: boolean;
     openApprovalsCount?: number;
     openAsksCount?: number;
     unreadInformsCount?: number;
@@ -30,7 +30,7 @@
 
   let {
     activeView,
-    isDropdown,
+    isConsole,
     openApprovalsCount,
     openAsksCount,
     unreadInformsCount,
@@ -54,7 +54,7 @@
 
   const routingOptions: Array<{ key: RoutingMode; label: string; desc: string }> = [
     { key: 'auto', label: 'Auto', desc: 'Sticky desktop/Signal presence & silent hours' },
-    { key: 'desktop', label: 'Desktop', desc: 'Prefer GNOME notifications & dropdown' },
+    { key: 'desktop', label: 'Desktop', desc: 'Prefer GNOME notifications & console' },
     { key: 'mobile', label: 'Mobile', desc: 'Route normal alerts directly to Signal' },
     { key: 'dnd', label: 'DND', desc: 'Suppress normal alerts; urgent rules preserved' },
   ];
@@ -63,7 +63,7 @@
   let routingWrapEl = $state<HTMLDivElement | null>(null);
 
   const curView = $derived<RouteView>(activeView ?? appStore.activeView);
-  const dropdown = $derived<boolean>(isDropdown ?? appStore.isDropdownSurface);
+  const consoleSurface = $derived<boolean>(isConsole ?? appStore.isConsoleSurface);
   const apCount = $derived<number>(openApprovalsCount ?? appStore.openApprovalsCount);
   const akCount = $derived<number>(openAsksCount ?? appStore.openAsksCount);
   const inCount = $derived<number>(unreadInformsCount ?? appStore.unreadInformsCount);
@@ -226,7 +226,7 @@
         };
       }
     ).webkit?.messageHandlers;
-    if (dropdown && webkitHandlers?.mypaiConsole) {
+    if (consoleSurface && webkitHandlers?.mypaiConsole) {
       webkitHandlers.mypaiConsole.postMessage({ action: 'open_full', route });
       return;
     }
@@ -281,7 +281,7 @@
       <a
         href="#/chat"
         aria-current={curView === 'chat' ? 'page' : undefined}
-        title={dropdown ? 'Chat (F1 / Alt+1 / Alt+Shift+1)' : 'Chat (F1 / Alt+Shift+1)'}
+        title={consoleSurface ? 'Chat (F1 / Alt+1 / Alt+Shift+1)' : 'Chat (F1 / Alt+Shift+1)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('chat');
@@ -294,7 +294,7 @@
       <a
         href="#/board"
         aria-current={curView === 'board' ? 'page' : undefined}
-        title={dropdown ? 'Board (F2 / Alt+2 / Alt+Shift+2)' : 'Board (F2 / Alt+Shift+2)'}
+        title={consoleSurface ? 'Board (F2 / Alt+2 / Alt+Shift+2)' : 'Board (F2 / Alt+Shift+2)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('board');
@@ -315,7 +315,7 @@
       <a
         href="#/pim"
         aria-current={curView === 'pim' ? 'page' : undefined}
-        title={dropdown ? 'PIM + Bio (F3 / Alt+3 / Alt+Shift+3)' : 'PIM + Bio (F3 / Alt+Shift+3)'}
+        title={consoleSurface ? 'PIM + Bio (F3 / Alt+3 / Alt+Shift+3)' : 'PIM + Bio (F3 / Alt+Shift+3)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('pim');
@@ -336,7 +336,7 @@
       <a
         href="#/sessions"
         aria-current={curView === 'sessions' ? 'page' : undefined}
-        title={dropdown ? 'Sessions (F4 / Alt+4 / Alt+Shift+4)' : 'Sessions (F4 / Alt+Shift+4)'}
+        title={consoleSurface ? 'Sessions (F4 / Alt+4 / Alt+Shift+4)' : 'Sessions (F4 / Alt+Shift+4)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('sessions');
@@ -364,7 +364,7 @@
       <a
         href="#/host"
         aria-current={curView === 'host' ? 'page' : undefined}
-        title={dropdown ? 'Host & Config (F5 / Alt+5 / Alt+Shift+5)' : 'Host & Config (F5 / Alt+Shift+5)'}
+        title={consoleSurface ? 'Host & Config (F5 / Alt+5 / Alt+Shift+5)' : 'Host & Config (F5 / Alt+Shift+5)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('host');
@@ -532,7 +532,7 @@
       <span>{isHostHealthy ? 'OK' : failingDaemons}</span>
     </button>
 
-    {#if dropdown}
+    {#if consoleSurface}
       <button
         type="button"
         data-console-full="true"

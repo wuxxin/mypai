@@ -78,7 +78,7 @@
     }
 
     // Alt+1..5 inside standalone Console (?surface=console, works inside inputs)
-    const altJump = resolveAltRowJump(ev, appStore.isDropdownSurface);
+    const altJump = resolveAltRowJump(ev, appStore.isConsoleSurface);
     if (altJump) {
       ev.preventDefault();
       appStore.navigate(altJump);
@@ -201,8 +201,8 @@
     }
   }
 
-  function handleDropdownExternalLinkClick(ev: MouseEvent): void {
-    if (!appStore.isDropdownSurface || typeof window === 'undefined') return;
+  function handleConsoleExternalLinkClick(ev: MouseEvent): void {
+    if (!appStore.isConsoleSurface || typeof window === 'undefined') return;
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) {
       return;
     }
@@ -253,7 +253,7 @@
   });
 </script>
 
-<svelte:window onkeydown={handleGlobalKeydown} onclick={handleDropdownExternalLinkClick} />
+<svelte:window onkeydown={handleGlobalKeydown} onclick={handleConsoleExternalLinkClick} />
 
 {#if appStore.bootstrapping}
   <main class="flex h-[100dvh] items-center justify-center bg-slate-50 p-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -291,7 +291,7 @@
 {:else}
   <!-- Zero-top-chrome 100dvh 2D Spatial Slide Console (Half 50% <-> Full 100%) -->
   <div
-    data-surface={appStore.isDropdownSurface ? 'dropdown' : 'browser'}
+    data-surface={appStore.isConsoleSurface ? 'console' : 'browser'}
     data-viewport={appStore.isWide ? 'wide' : 'half'}
     data-console-mode={appStore.consoleMode}
     data-focus-halo={appStore.focusHaloEnabled ? 'on' : 'off'}

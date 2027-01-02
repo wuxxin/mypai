@@ -996,7 +996,7 @@
               </div>
             {/if}
 
-            {#if !appStore.isDropdownSurface}
+            {#if !appStore.isConsoleSurface}
               <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-[11px]">
                 <div class="text-[var(--text-muted)]">
                   <span class="font-semibold text-[var(--text-primary)]">{appStore.session?.username ?? 'principal'}</span>
@@ -1120,7 +1120,7 @@
                       type="button"
                       data-pref-theme={opt.key}
                       aria-pressed={themeStore.preference === opt.key}
-                      onclick={() => void savePref({ theme: opt.key, color_scheme: opt.key })}
+                      onclick={() => void savePref({ theme: opt.key })}
                       class="rounded px-2 py-0.5 text-[11px] font-medium transition {themeStore.preference === opt.key
                         ? 'bg-[var(--accent-surface)] font-semibold text-[var(--text-heading)]'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"

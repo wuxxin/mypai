@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -24,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from mypai.cli.common import resolve_llm_bin, sanitize_slug
 from mypai.defaults import default_lifeos_cwd, resolve_gateway_url
 from mypai.gateway.board_schemas import BoardCardCreateRequest
 from mypai.gateway.work_redact import (
@@ -43,7 +42,6 @@ _CLOUD_OR_WORKFLOW_ROLES: frozenset[str] = frozenset(
 _CLOUD_OR_WORKFLOW_SANDBOXES: frozenset[str] = frozenset(
     {"antigravity-gui", "headless-agy", "mypai-agy-ops", "mypai-dagu"}
 )
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 LEARNING_CONSOLIDATION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -237,11 +235,6 @@ def update_local_additions_file(
     return {"path": str(path), "added_count": len(added), "added": added}
 
 
-def _sanitize_slug(raw: str, idx: int) -> str:
-    cleaned = _SLUG_RE.sub("-", raw.strip().lower()).strip("-")
-    return cleaned[:48].rstrip("-") or f"fix-{idx}"
-
-
 def _collect_local_learning_context(lifeos_cwd: Path, *, max_chars: int = 16_000) -> str:
     """Gather recent local LifeOS harvest/learning notes (bounded) for nightly synthesis."""
     chunks: list[str] = []
@@ -277,19 +270,6 @@ def _collect_local_learning_context(lifeos_cwd: Path, *, max_chars: int = 16_000
     return "\n\n---\n\n".join(chunks).strip()
 
 
-def _resolve_llm_bin(env: Mapping[str, str]) -> str:
-    override = (env.get("MYPAI_LLM_CALL_BIN") or "").strip()
-    if override:
-        return override
-    found = shutil.which("llm-call", path=env.get("PATH"))
-    if found:
-        return found
-    repo_bin = Path(__file__).resolve().parents[3] / "bin" / "llm-call"
-    if repo_bin.is_file() and os.access(repo_bin, os.X_OK):
-        return str(repo_bin)
-    return "llm-call"
-
-
 def _synthesize_via_local_llm(
     *,
     context_text: str,
@@ -297,7 +277,7 @@ def _synthesize_via_local_llm(
     max_fixes: int,
     env: Mapping[str, str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    llm_bin = _resolve_llm_bin(env)
+    llm_bin = resolve_llm_bin(env)
     prompt = (
         f"Consolidate recent local LifeOS learnings ({date_str}) into two strictly separated lists:\n"
         f"1. `code_fixes` (max {max_fixes}): non-PII technical/code/tooling improvements suitable "
@@ -401,7 +381,7 @@ def scrub_non_pii_board_fix(
 
     # Double-check slug and repo_path are strictly non-private
     slug_res = redact_text(str(fix.get("slug") or title))
-    slug = _sanitize_slug(slug_res.text, idx)
+    slug = sanitize_slug(slug_res.text, idx, prefix="fix")
     repo_path = redacted.repo_path
     if repo_path and (
         contains_private_lifeos_path(repo_path) or contains_private_path_cue(repo_path)

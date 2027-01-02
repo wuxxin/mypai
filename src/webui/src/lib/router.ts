@@ -26,7 +26,7 @@ export function isWideViewport(width: number, height: number): boolean {
 /**
  * Detect `?surface=console` Console WebView mode from either location search or hash query params.
  */
-export function detectDropdownSurface(search = '', hash = ''): boolean {
+export function detectConsoleSurface(search = '', hash = ''): boolean {
   const searchParams = new URLSearchParams(search.replace(/^\?/, ''));
   if (searchParams.get('surface')?.toLowerCase() === 'console') return true;
   const qIdx = hash.indexOf('?');

@@ -34,10 +34,10 @@ from dbus_fast import Message, MessageType
 from dbus_fast.aio import MessageBus
 
 from mypai.desktop.console import (
-    DROPDOWN_DBUS_INTERFACE,
-    DROPDOWN_DBUS_NAME,
-    DROPDOWN_DBUS_PATH,
-    DropdownController,
+    CONSOLE_DBUS_INTERFACE,
+    CONSOLE_DBUS_NAME,
+    CONSOLE_DBUS_PATH,
+    ConsoleController,
     send_dbus_command,
 )
 from tests.e2e.webui.mock_gateway import (
@@ -203,12 +203,12 @@ class ConsoleHarness:
             bus = await MessageBus(bus_address=self.dbus_address).connect()
             try:
                 msg = Message(
-                    destination=DROPDOWN_DBUS_NAME,
-                    path=DROPDOWN_DBUS_PATH,
+                    destination=CONSOLE_DBUS_NAME,
+                    path=CONSOLE_DBUS_PATH,
                     interface="org.freedesktop.DBus.Properties",
                     member="Get",
                     signature="ss",
-                    body=[DROPDOWN_DBUS_INTERFACE, prop_name],
+                    body=[CONSOLE_DBUS_INTERFACE, prop_name],
                 )
                 reply = await asyncio.wait_for(bus.call(msg), timeout=3.0)
                 if reply.message_type != MessageType.METHOD_RETURN or not reply.body:
@@ -428,7 +428,7 @@ def test_console_external_link_handling_with_xdg_open_shim(
     h = console_harness
     monkeypatch.setenv("PATH", h.child_env["PATH"])
 
-    ctrl = DropdownController(
+    ctrl = ConsoleController(
         gateway_url=h.gateway.base_url,
         token=MOCK_BRIDGE_TOKEN,
     )

@@ -8,10 +8,10 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-const DROPDOWN_APP_ID = 'org.mypai.Console';
-const DROPDOWN_BUS_NAME = 'org.mypai.Console';
-const DROPDOWN_OBJECT_PATH = '/org/mypai/Console';
-const DROPDOWN_INTERFACE = 'org.mypai.Console';
+const CONSOLE_APP_ID = 'org.mypai.Console';
+const CONSOLE_BUS_NAME = 'org.mypai.Console';
+const CONSOLE_OBJECT_PATH = '/org/mypai/Console';
+const CONSOLE_INTERFACE = 'org.mypai.Console';
 
 const BRIDGE_BUS_NAME = 'org.mypai.DesktopBridge';
 const BRIDGE_OBJECT_PATH = '/org/mypai/DesktopBridge';
@@ -29,6 +29,7 @@ const BAUCHBINDE_OUT_MS = 350;
 const BAUCHBINDE_MIN_DURATION_MS = 1000;
 const BAUCHBINDE_MAX_DURATION_MS = 60000;
 const BAUCHBINDE_DEFAULT_DURATION_MS = 6000;
+const BAUCHBINDE_MAX_FILE_BYTES = 256 * 1024;
 const BAUCHBINDE_LEVELS = ['info', 'success', 'warning', 'urgent'];
 
 const LED_COLORS = ['indigo', 'rose', 'amber', 'emerald', 'slate', 'neutral'];
@@ -51,7 +52,7 @@ const ROUTING_MODES = [
 
 const KEYBINDING_SPECS = [
     ['keybinding-console-toggle', 'toggleConsole'],
-    ['keybinding-inbox-dropdown', 'focusInbox'],
+    ['keybinding-inbox-console', 'focusInbox'],
     ['keybinding-console-half-full', 'toggleHalfFull'],
     ['keybinding-capture-screen', 'captureScreen'],
     ['keybinding-dictation', 'toggleDictation'],
@@ -65,14 +66,7 @@ const BRIDGE_IFACE_XML = `
     <method name="GetIndicatorState">
       <arg type="a{sv}" name="state" direction="out"/>
     </method>
-    <method name="ToggleDropdown">
-      <arg type="b" name="ok" direction="out"/>
-    </method>
     <method name="ToggleConsole">
-      <arg type="b" name="ok" direction="out"/>
-    </method>
-    <method name="ShowDropdown">
-      <arg type="s" name="focus_target" direction="in"/>
       <arg type="b" name="ok" direction="out"/>
     </method>
     <method name="FocusConsole">
@@ -136,9 +130,9 @@ const BRIDGE_IFACE_XML = `
 </node>
 `;
 
-const DROPDOWN_IFACE_XML = `
+const CONSOLE_IFACE_XML = `
 <node>
-  <interface name="${DROPDOWN_INTERFACE}">
+  <interface name="${CONSOLE_INTERFACE}">
     <method name="Toggle">
       <arg type="b" name="visible" direction="out"/>
     </method>
@@ -200,7 +194,7 @@ const SHELL_IFACE_XML = `
 `;
 
 const BridgeProxy = Gio.DBusProxy.makeProxyWrapper(BRIDGE_IFACE_XML);
-const DropdownProxy = Gio.DBusProxy.makeProxyWrapper(DROPDOWN_IFACE_XML);
+const ConsoleProxy = Gio.DBusProxy.makeProxyWrapper(CONSOLE_IFACE_XML);
 
 const GIB = 1024 * 1024 * 1024;
 const WHOLE_DISK_RE = /^(?:nvme\d+n\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|mmcblk\d+)$/;
@@ -592,15 +586,15 @@ function buildMyInfoMarkup(metrics) {
     return {cpuMarkup, igpuMarkup, dgpuMarkup, netMarkup, diskMarkup};
 }
 
-function isDropdownWindow(metaWindow) {
+function isConsoleWindow(metaWindow) {
     if (!metaWindow)
         return false;
     const appId = (metaWindow.get_gtk_application_id?.() ?? '').trim();
-    if (appId === DROPDOWN_APP_ID)
+    if (appId === CONSOLE_APP_ID)
         return true;
     const wmClass = (metaWindow.get_wm_class?.() ?? '').trim();
     const wmInst = (metaWindow.get_wm_class_instance?.() ?? '').trim();
-    return wmClass === DROPDOWN_APP_ID || wmInst === DROPDOWN_APP_ID;
+    return wmClass === CONSOLE_APP_ID || wmInst === CONSOLE_APP_ID;
 }
 
 function selectConsoleMonitor(
@@ -835,6 +829,54 @@ function readTextFileSync(path) {
         if (!ok || !bytes)
             return null;
         return new TextDecoder('utf-8').decode(bytes);
+    } catch (_err) {
+        return null;
+    }
+}
+
+function isSafePathUnderHome(candidatePath, homeDir) {
+    if (typeof candidatePath !== 'string' || typeof homeDir !== 'string')
+        return false;
+    const home = homeDir.replace(/\/+$/, '');
+    const clean = candidatePath.trim();
+    if (!home || !clean || clean.includes('\0') || clean.includes('\n') || clean.includes('\r'))
+        return false;
+    const parts = clean.split('/');
+    if (parts.includes('..'))
+        return false;
+    return clean.startsWith(`${home}/`) && clean.length > home.length + 1;
+}
+
+function readBauchbindeFileSync(path) {
+    try {
+        const homeDir = GLib.get_home_dir();
+        if (!isSafePathUnderHome(path, homeDir))
+            return null;
+        const file = Gio.File.new_for_path(path);
+        const linfo = file.query_info(
+            'standard::is-symlink,standard::symlink-target',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+            null
+        );
+        if (linfo?.get_is_symlink()) {
+            const target = linfo.get_symlink_target();
+            if (!target)
+                return null;
+            const resolved = GLib.canonicalize_filename(target, GLib.path_get_dirname(path));
+            if (!isSafePathUnderHome(resolved, homeDir))
+                return null;
+        }
+        const info = file.query_info(
+            'standard::type,standard::size',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+        if (!info || info.get_file_type() !== Gio.FileType.REGULAR)
+            return null;
+        const size = info.get_size();
+        if (size < 0 || size > BAUCHBINDE_MAX_FILE_BYTES)
+            return null;
+        return readTextFileSync(path);
     } catch (_err) {
         return null;
     }
@@ -1745,8 +1787,8 @@ export class MyPaiRuntime {
         this._bridgeSignalId = 0;
         this._bridgeBannerSignalId = 0;
         this._bridgeOwnerId = 0;
-        this._dropdownProxy = null;
-        this._dropdownModeSignalId = 0;
+        this._consoleProxy = null;
+        this._consoleModeSignalId = 0;
         this._shellDbus = null;
 
         this._myinfoIndicator = null;
@@ -1777,11 +1819,11 @@ export class MyPaiRuntime {
         this._exportShellDbus();
 
         this._windowCreatedId = global.display.connect('window-created', (_display, win) => {
-            if (isDropdownWindow(win))
-                this._trackDropdownWindow(win);
+            if (isConsoleWindow(win))
+                this._trackConsoleWindow(win);
         });
         this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
-            this._repositionExistingDropdownWindows(false);
+            this._repositionExistingConsoleWindows(false);
         });
         this._fullscreenChangedId = global.display.connect('in-fullscreen-changed', () => {
             if (this._isBauchbindePaused())
@@ -1795,9 +1837,9 @@ export class MyPaiRuntime {
             this._syncBauchbindeRotationTimer();
         });
 
-        this._repositionExistingDropdownWindows(false);
+        this._repositionExistingConsoleWindows(false);
         this._connectBridgeProxy();
-        this._connectDropdownProxy();
+        this._connectConsoleProxy();
         this._attachGsConnectCallDetector();
         this._syncMyinfoTimer();
         this._syncBauchbindeRotationTimer();
@@ -1871,12 +1913,12 @@ export class MyPaiRuntime {
             this._bridgeProxy = null;
         }
 
-        if (this._dropdownProxy) {
-            if (this._dropdownModeSignalId) {
-                this._dropdownProxy.disconnectSignal(this._dropdownModeSignalId);
-                this._dropdownModeSignalId = 0;
+        if (this._consoleProxy) {
+            if (this._consoleModeSignalId) {
+                this._consoleProxy.disconnectSignal(this._consoleModeSignalId);
+                this._consoleModeSignalId = 0;
             }
-            this._dropdownProxy = null;
+            this._consoleProxy = null;
         }
 
         if (this._myinfoIndicator) {
@@ -1923,7 +1965,7 @@ export class MyPaiRuntime {
                 'half'
             );
             this._mypaiIndicator?.applyConsoleMode(this._consoleMode);
-            this._repositionExistingDropdownWindows(true);
+            this._repositionExistingConsoleWindows(true);
         });
         watch('half-console-position', () => {
             this._halfPosition = normalizeHalfPosition(
@@ -1931,7 +1973,7 @@ export class MyPaiRuntime {
                 'right'
             );
             this._mypaiIndicator?.applyHalfPosition(this._halfPosition);
-            this._repositionExistingDropdownWindows(true);
+            this._repositionExistingConsoleWindows(true);
         });
         watch('bauchbinde-enabled', () => {
             if (!this._settings.get_boolean('bauchbinde-enabled'))
@@ -2247,17 +2289,17 @@ export class MyPaiRuntime {
         }
     }
 
-    _connectDropdownProxy() {
+    _connectConsoleProxy() {
         try {
-            this._dropdownProxy = new DropdownProxy(
+            this._consoleProxy = new ConsoleProxy(
                 Gio.DBus.session,
-                DROPDOWN_BUS_NAME,
-                DROPDOWN_OBJECT_PATH,
+                CONSOLE_BUS_NAME,
+                CONSOLE_OBJECT_PATH,
                 null,
                 null,
                 Gio.DBusProxyFlags.DO_NOT_AUTO_START
             );
-            this._dropdownModeSignalId = this._dropdownProxy.connectSignal(
+            this._consoleModeSignalId = this._consoleProxy.connectSignal(
                 'GeometryModeChanged',
                 (_proxy, _sender, [mode]) => {
                     const nextMode = normalizeConsoleMode(mode, this._consoleMode);
@@ -2265,11 +2307,11 @@ export class MyPaiRuntime {
                     if (this._settings && this._settings.get_string('default-console-mode') !== nextMode)
                         this._settings.set_string('default-console-mode', nextMode);
                     this._mypaiIndicator?.applyConsoleMode(nextMode);
-                    this._repositionExistingDropdownWindows(true);
+                    this._repositionExistingConsoleWindows(true);
                 }
             );
         } catch (_err) {
-            this._dropdownProxy = null;
+            this._consoleProxy = null;
         }
     }
 
@@ -2301,9 +2343,9 @@ export class MyPaiRuntime {
 
     _toggleConsole() {
         Gio.DBus.session.call(
-            DROPDOWN_BUS_NAME,
-            DROPDOWN_OBJECT_PATH,
-            DROPDOWN_INTERFACE,
+            CONSOLE_BUS_NAME,
+            CONSOLE_OBJECT_PATH,
+            CONSOLE_INTERFACE,
             'Toggle',
             null,
             null,
@@ -2323,9 +2365,9 @@ export class MyPaiRuntime {
     _focusConsole(focusTarget = 'chat') {
         const clean = String(focusTarget || 'chat');
         Gio.DBus.session.call(
-            DROPDOWN_BUS_NAME,
-            DROPDOWN_OBJECT_PATH,
-            DROPDOWN_INTERFACE,
+            CONSOLE_BUS_NAME,
+            CONSOLE_OBJECT_PATH,
+            CONSOLE_INTERFACE,
             'Show',
             new GLib.Variant('(s)', [clean]),
             null,
@@ -2342,10 +2384,10 @@ export class MyPaiRuntime {
         );
     }
 
-    _hasVisibleDropdownWindow() {
+    _hasVisibleConsoleWindow() {
         for (const actor of global.get_window_actors()) {
             const win = actor?.meta_window;
-            if (isDropdownWindow(win) && actor.visible && !win.minimized)
+            if (isConsoleWindow(win) && actor.visible && !win.minimized)
                 return true;
         }
         return false;
@@ -2357,11 +2399,11 @@ export class MyPaiRuntime {
         if (this._settings && this._settings.get_string('default-console-mode') !== nextMode)
             this._settings.set_string('default-console-mode', nextMode);
         this._mypaiIndicator?.applyConsoleMode(nextMode);
-        this._repositionExistingDropdownWindows(true);
+        this._repositionExistingConsoleWindows(true);
         Gio.DBus.session.call(
-            DROPDOWN_BUS_NAME,
-            DROPDOWN_OBJECT_PATH,
-            DROPDOWN_INTERFACE,
+            CONSOLE_BUS_NAME,
+            CONSOLE_OBJECT_PATH,
+            CONSOLE_INTERFACE,
             'SetGeometryMode',
             new GLib.Variant('(s)', [nextMode]),
             null,
@@ -2374,7 +2416,7 @@ export class MyPaiRuntime {
                 } catch (_err) {
                     this._callBridge('SetGeometryMode', new GLib.Variant('(s)', [nextMode]));
                 }
-                if (revealIfHidden && !this._hasVisibleDropdownWindow())
+                if (revealIfHidden && !this._hasVisibleConsoleWindow())
                     this._focusConsole('chat');
             }
         );
@@ -2394,24 +2436,24 @@ export class MyPaiRuntime {
         this._mypaiIndicator?.applyHalfPosition(nextPos);
         if (this._consoleMode !== 'half')
             return this._setGeometryMode('half', revealIfHidden);
-        this._repositionExistingDropdownWindows(true);
-        if (revealIfHidden && !this._hasVisibleDropdownWindow())
+        this._repositionExistingConsoleWindows(true);
+        if (revealIfHidden && !this._hasVisibleConsoleWindow())
             this._focusConsole('chat');
         return nextPos;
     }
 
-    _repositionExistingDropdownWindows(animate = false) {
+    _repositionExistingConsoleWindows(animate = false) {
         for (const actor of global.get_window_actors()) {
             const win = actor?.meta_window;
-            if (isDropdownWindow(win))
-                this._trackDropdownWindow(win, animate);
+            if (isConsoleWindow(win))
+                this._trackConsoleWindow(win, animate);
         }
     }
 
-    _trackDropdownWindow(metaWindow, animate = false) {
+    _trackConsoleWindow(metaWindow, animate = false) {
         if (!this._windowSignals.has(metaWindow)) {
             const ids = [
-                metaWindow.connect('shown', () => this._positionDropdownWindow(metaWindow, true)),
+                metaWindow.connect('shown', () => this._positionConsoleWindow(metaWindow, true)),
                 metaWindow.connect('size-changed', () => this._enforceSkipAndAbove(metaWindow)),
                 metaWindow.connect('unmanaged', () => {
                     const sigs = this._windowSignals.get(metaWindow) ?? [];
@@ -2430,7 +2472,7 @@ export class MyPaiRuntime {
         const actor = metaWindow.get_compositor_private?.();
         if ((actor && actor.visible === false) || metaWindow.minimized)
             return;
-        this._positionDropdownWindow(metaWindow, animate);
+        this._positionConsoleWindow(metaWindow, animate);
     }
 
     _enforceSkipAndAbove(metaWindow) {
@@ -2493,7 +2535,7 @@ export class MyPaiRuntime {
         }
     }
 
-    _positionDropdownWindow(metaWindow, animate = false) {
+    _positionConsoleWindow(metaWindow, animate = false) {
         if (!metaWindow)
             return;
         const winActor = metaWindow.get_compositor_private?.();
@@ -2733,9 +2775,12 @@ export class MyPaiRuntime {
         const raw = (this._settings?.get_string('bauchbinde-source-file') ?? '').trim();
         if (!raw)
             return null;
-        if (raw.startsWith('~/'))
-            return GLib.build_filenamev([GLib.get_home_dir(), raw.slice(2)]);
-        return raw;
+        const expanded = raw.startsWith('~/')
+            ? GLib.build_filenamev([GLib.get_home_dir(), raw.slice(2)])
+            : raw;
+        if (!isSafePathUnderHome(expanded, GLib.get_home_dir()))
+            return null;
+        return expanded;
     }
 
     _stopBauchbindeRotationTimer() {
@@ -2781,7 +2826,7 @@ export class MyPaiRuntime {
                 }
                 if (this._isBauchbindePaused())
                     return GLib.SOURCE_CONTINUE;
-                const lines = parseBauchbindeLines(readTextFileSync(currentPath));
+                const lines = parseBauchbindeLines(readBauchbindeFileSync(currentPath));
                 if (lines.length === 0)
                     return GLib.SOURCE_CONTINUE;
                 const line = lines[this._bauchbindeLineIndex % lines.length];

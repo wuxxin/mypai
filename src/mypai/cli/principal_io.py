@@ -210,7 +210,9 @@ def _attach_caller_metadata(
 
 def main_inform(argv: list[str] | None = None) -> int:
     """Send a unified inform via ``mypai-gateway`` (``POST /v1/informs``)."""
-    parser = argparse.ArgumentParser(description="Send a unified inform via mypai-gateway")
+    parser = argparse.ArgumentParser(
+        prog="mypai inform", description="Send a unified inform via mypai-gateway"
+    )
     parser.add_argument(
         "message",
         nargs="*",
@@ -310,7 +312,7 @@ def main_inform(argv: list[str] | None = None) -> int:
     _add_common_gateway_args(
         parser,
         default_step="inform",
-        default_source="principal-inform",
+        default_source="mypai-inform",
         from_dagu_help="Attach Dagu workflow provenance (DAG_NAME, DAG_RUN_ID, DAG_RUN_STEP_NAME)",
     )
     parser.add_argument(
@@ -345,7 +347,7 @@ def main_inform(argv: list[str] | None = None) -> int:
         return 2
 
     dagu_ctx, source, idempotency_key, session_id, session_title, session_name, headers = (
-        _resolve_common_context(args, default_step="inform", default_source="principal-inform")
+        _resolve_common_context(args, default_step="inform", default_source="mypai-inform")
     )
 
     if dagu_ctx is not None and args.title is not None and dagu_ctx.run_id:
@@ -425,7 +427,9 @@ def main_inform(argv: list[str] | None = None) -> int:
 
 def main_ask(argv: list[str] | None = None) -> int:
     """Ask the principal a structured or free-text question via ``POST /v1/asks``."""
-    parser = argparse.ArgumentParser(description="Ask the principal a question via mypai-gateway")
+    parser = argparse.ArgumentParser(
+        prog="mypai ask", description="Ask the principal a question via mypai-gateway"
+    )
     parser.add_argument(
         "-q",
         "--question",
@@ -471,7 +475,7 @@ def main_ask(argv: list[str] | None = None) -> int:
     _add_common_gateway_args(
         parser,
         default_step="ask",
-        default_source="principal-ask",
+        default_source="mypai-ask",
         from_dagu_help="Attach Dagu workflow provenance (DAG_NAME, DAG_RUN_ID, DAG_RUN_STEP_NAME)",
     )
     args = parser.parse_args(argv)
@@ -498,7 +502,7 @@ def main_ask(argv: list[str] | None = None) -> int:
         return 2
 
     dagu_ctx, source, idempotency_key, session_id, session_title, session_name, headers = (
-        _resolve_common_context(args, default_step="ask", default_source="principal-ask")
+        _resolve_common_context(args, default_step="ask", default_source="mypai-ask")
     )
 
     gateway_url = resolve_gateway_url(args.gateway_url)
@@ -544,7 +548,9 @@ def main_ask(argv: list[str] | None = None) -> int:
 
 def main_approval(argv: list[str] | None = None) -> int:
     """Request explicit approval from the principal via ``POST /v1/approvals``."""
-    parser = argparse.ArgumentParser(description="Request principal approval via mypai-gateway")
+    parser = argparse.ArgumentParser(
+        prog="mypai approval", description="Request principal approval via mypai-gateway"
+    )
     parser.add_argument("--title", required=True, help="Short approval title")
     parser.add_argument(
         "--summary",
@@ -595,7 +601,7 @@ def main_approval(argv: list[str] | None = None) -> int:
     _add_common_gateway_args(
         parser,
         default_step="request_approval",
-        default_source="principal-approval",
+        default_source="mypai-approval",
         from_dagu_help="Attach Dagu workflow provenance, dagu:// callback URL, and async defaults",
     )
     args = parser.parse_args(argv)
@@ -615,7 +621,7 @@ def main_approval(argv: list[str] | None = None) -> int:
 
     dagu_ctx, source, idempotency_key, session_id, session_title, session_name, headers = (
         _resolve_common_context(
-            args, default_step="request_approval", default_source="principal-approval"
+            args, default_step="request_approval", default_source="mypai-approval"
         )
     )
 

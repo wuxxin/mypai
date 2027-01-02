@@ -676,12 +676,6 @@ class ChatStarterCreateRequest(BaseModel):
         return clean
 
 
-class ChatSettingsUpdateRequest(BaseModel):
-    """Runtime chat settings update payload for ``POST /ui/chat/settings``."""
-
-    friction_capture_enabled: bool
-
-
 class RoleTokenRecord(BaseModel):
     """Metadata for one of the 8 cryptographically role-bound Gateway tokens (never holds plaintext)."""
 

@@ -112,8 +112,13 @@ export function resolvePainLevelLabel(level: number, rawLabel?: string | null): 
   return mapped ?? (trimmed || `Level ${clamped}`);
 }
 
-export function resolveBodyPartLabel(entry: Pick<BioFeedbackBodyEntry, 'body_part' | 'label'>): string {
+export function resolveBodyPartLabel(
+  entry: Pick<BioFeedbackBodyEntry, 'body_part' | 'label'>,
+  bodyPartLabels?: Readonly<Record<string, string>> | null,
+): string {
   const id = String(entry.body_part ?? '').trim();
+  const gatewayLabel = id && bodyPartLabels ? String(bodyPartLabels[id] ?? '').trim() : '';
+  if (gatewayLabel) return gatewayLabel;
   const canonical = BODY_PART_ENGLISH_LABELS[id];
   if (canonical) return canonical;
   const rawLabel = String(entry.label ?? '').trim();
@@ -177,14 +182,20 @@ export interface BioHistoryChip {
   tone: 'emerald' | 'amber' | 'rose' | 'sky';
 }
 
-export function formatHistoryChips(entry: BioFeedbackHistoryEntry): BioHistoryChip[] {
+export function formatHistoryChips(
+  entry: BioFeedbackHistoryEntry,
+  bodyPartLabels?: Readonly<Record<string, string>> | null,
+): BioHistoryChip[] {
   if (entry.kind === 'pain_free') {
     return [{ text: '0 · Pain-Free', tone: 'emerald' }];
   }
   if (entry.kind === 'pain') {
     if (entry.entries.length > 0) {
       return entry.entries.map((item) => {
-        const label = resolveBodyPartLabel(item).replace(/\s*\((Front|Back|Middle)\)\s*$/i, '');
+        const label = resolveBodyPartLabel(item, bodyPartLabels).replace(
+          /\s*\((Front|Back|Middle)\)\s*$/i,
+          '',
+        );
         return {
           text: `${label} · ${item.level}`,
           tone: item.level <= 0 ? 'emerald' : item.level <= 2 ? 'amber' : 'rose',

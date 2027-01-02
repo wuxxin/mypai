@@ -18,8 +18,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
-import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -30,6 +28,7 @@ from typing import Any
 
 import httpx
 
+from mypai.cli.common import resolve_llm_bin, sanitize_slug
 from mypai.defaults import default_lifeos_cwd, resolve_gateway_url
 from mypai.gateway.board_schemas import BoardCardCreateRequest
 from mypai.ids import short_handle
@@ -66,8 +65,6 @@ _CARD_NOTE_KEYS = (
     "park_reason",
     "last_error",
 )
-
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 HARVEST_IDEAS_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -150,13 +147,6 @@ def _is_ephemeral_telemetry_event(event: Mapping[str, Any]) -> bool:
     return False
 
 
-def _sanitize_slug(raw: str, fallback_idx: int) -> str:
-    cleaned = _SLUG_RE.sub("-", raw.strip().lower()).strip("-")
-    if not cleaned:
-        return f"idea-{fallback_idx}"
-    return cleaned[:48].rstrip("-") or f"idea-{fallback_idx}"
-
-
 def _normalize_title(raw: str) -> str:
     return " ".join(raw.strip().lower().split())
 
@@ -194,19 +184,6 @@ def _format_card_age(card: Mapping[str, Any], reference_dt: datetime) -> str:
         return f"{delta.days}d"
     hours = int(delta.total_seconds() // 3600)
     return f"{hours}h"
-
-
-def _resolve_llm_bin(env: Mapping[str, str]) -> str:
-    override = (env.get("MYPAI_LLM_CALL_BIN") or "").strip()
-    if override:
-        return override
-    found = shutil.which("llm-call", path=env.get("PATH"))
-    if found:
-        return found
-    repo_bin = Path(__file__).resolve().parents[3] / "bin" / "llm-call"
-    if repo_bin.is_file() and os.access(repo_bin, os.X_OK):
-        return str(repo_bin)
-    return "llm-call"
 
 
 def _fetch_board_cards(
@@ -486,7 +463,7 @@ def _propose_ideas_via_llm(
     open_ideas: Sequence[Mapping[str, Any]] = (),
     dismissed_cards: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    llm_bin = _resolve_llm_bin(env)
+    llm_bin = resolve_llm_bin(env)
     prompt = (
         f"Review this {hours}h Gateway signal digest ({date_str}) and propose at most {max_ideas} "
         f"high-signal, deduplicated, actionable Work Board Ideas for the Principal.\n"
@@ -578,7 +555,7 @@ def _propose_ideas_via_llm(
             norm_title = _normalize_title(title)
             if norm_title in existing_titles or norm_title in seen_titles:
                 continue
-            slug = _sanitize_slug(str(item.get("slug") or title), idx)
+            slug = sanitize_slug(str(item.get("slug") or title), idx, prefix="idea")
             idem_key = f"harvest:{date_str}:{slug}"
             if slug in seen_slugs or idem_key in open_idem_keys:
                 continue
@@ -745,7 +722,7 @@ def run_harvest(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="lifeos-signal-harvest",
+        prog="mypai lifeos harvest",
         description="Harvest last-24h Gateway signals into LifeOS USER/MEMORY/HARVEST and propose up to 3 LOCAL Ideas.",
     )
     parser.add_argument("--gateway-url", default=None)
@@ -783,7 +760,7 @@ def main(
 
     token = (effective_env.get("MYPAI_GATEWAY_TOKEN") or "").strip()
     if not token:
-        print("lifeos-signal-harvest error: MYPAI_GATEWAY_TOKEN is not set", file=sys.stderr)
+        print("mypai lifeos harvest error: MYPAI_GATEWAY_TOKEN is not set", file=sys.stderr)
         return 1
 
     gateway_url = resolve_gateway_url(args.gateway_url, env=effective_env)
@@ -820,7 +797,7 @@ def main(
                 client=client,
             )
     except (SignalHarvestError, LearningConsolidationError, ValueError) as exc:
-        print(f"lifeos-signal-harvest error: {exc}", file=sys.stderr)
+        print(f"mypai lifeos harvest error: {exc}", file=sys.stderr)
         return 1
 
     if args.json:

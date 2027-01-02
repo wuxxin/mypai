@@ -45,6 +45,7 @@ from mypai.rpc.process import RPC_UNHANDLED_DIALOG_METHODS
 if TYPE_CHECKING:
     from mypai.gateway.attachments import AttachmentStore
     from mypai.gateway.events import UiEventBus
+    from mypai.gateway.gateway_llm import GatewayLlmRunner
     from mypai.gateway.informs import InformService
     from mypai.gateway.presence import PrincipalPresenceState
 
@@ -802,6 +803,7 @@ class NamedSessionManager:
         approvals: Any = None,
         asks: Any = None,
         watchdog: SessionStallWatchdog | None = None,
+        gateway_llm: GatewayLlmRunner | None = None,
         shutdown_timeout_seconds: float = 10.0,
     ) -> None:
         self._cfg = config
@@ -853,6 +855,7 @@ class NamedSessionManager:
                     attachments=attachments,
                     informs=informs,
                     presence=presence,
+                    gateway_llm=gateway_llm,
                 )
                 _bind_router_client_id(ctrl._rpc)
                 self._sessions[spec.name] = ctrl

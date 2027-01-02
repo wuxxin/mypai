@@ -9,14 +9,14 @@ import {
   clearCsrfToken,
   fetchWeeklyRollups,
   hostMediaControl,
+  patchUiPreferences,
   setCsrfToken,
-  updateChatSettings,
 } from '../src/lib/api';
 import { applyChatSseEvent, patchPresenceFromSse } from '../src/lib/reconcile';
 import {
   DEFAULT_VIEW,
   ROUTE_VIEWS,
-  detectDropdownSurface,
+  detectConsoleSurface,
   isWideViewport,
   parseHashRoute,
 } from '../src/lib/router';
@@ -249,9 +249,9 @@ describe('Phase 21 Router, Viewport & Legacy Deletion Gates', () => {
     expect(bio.view).toBe('pim');
     expect(bio.params.get('tab')).toBe('bio');
 
-    expect(detectDropdownSurface('?surface=console', '#/chat')).toBe(true);
-    expect(detectDropdownSurface('', '#/chat?surface=console')).toBe(true);
-    expect(detectDropdownSurface('', '#/chat')).toBe(false);
+    expect(detectConsoleSurface('?surface=console', '#/chat')).toBe(true);
+    expect(detectConsoleSurface('', '#/chat?surface=console')).toBe(true);
+    expect(detectConsoleSurface('', '#/chat')).toBe(false);
 
     expect(isWideViewport(1280, 800)).toBe(true);
     expect(isWideViewport(1180, 1000)).toBe(true);
@@ -276,7 +276,7 @@ describe('Phase 21 BottomDock zero-value suppression, status priority & dropdown
     const { body } = render(BottomDock, {
       props: {
         activeView: 'chat',
-        isDropdown: false,
+        isConsole: false,
         openApprovalsCount: 0,
         openAsksCount: 0,
         unreadInformsCount: 0,
@@ -307,7 +307,7 @@ describe('Phase 21 BottomDock zero-value suppression, status priority & dropdown
     const stalledRes = render(BottomDock, {
       props: {
         activeView: 'chat',
-        isDropdown: true,
+        isConsole: true,
         openApprovalsCount: 2,
         openAsksCount: 1,
         unreadInformsCount: 3,
@@ -406,10 +406,10 @@ describe('Phase 21 HostPanel 7 presence signals, MPRIS controls & zero VRAM dupl
     });
     expect(sysRes.body).toContain('data-host-tab="system"');
 
-    // Integrated Console (dropdown surface) hides Sign Out completely (ephemeral auto-ticket session)
+    // Integrated Console surface hides Sign Out completely (ephemeral auto-ticket session)
     const { appStore } = await import('../src/lib/store.svelte');
-    const prevDropdown = appStore.isDropdownSurface;
-    appStore.isDropdownSurface = true;
+    const prevConsole = appStore.isConsoleSurface;
+    appStore.isConsoleSurface = true;
     try {
       const ddRes = render(HostPanel, {
         props: {
@@ -421,7 +421,7 @@ describe('Phase 21 HostPanel 7 presence signals, MPRIS controls & zero VRAM dupl
       });
       expect(ddRes.body).not.toContain('Sign Out');
     } finally {
-      appStore.isDropdownSurface = prevDropdown;
+      appStore.isConsoleSurface = prevConsole;
     }
   });
 });
@@ -432,7 +432,7 @@ describe('Phase 21 API clients (MPRIS media, session abort, chat settings, weekl
     setCsrfToken('csrf-phase21-token');
   });
 
-  test('sends CSRF-protected POSTs to /ui/host/media, /ui/sessions/abort, /ui/chat/settings and GET /ui/telemetry/weekly', async () => {
+  test('sends CSRF-protected POST/PATCH to /ui/host/media, /ui/sessions/abort, /ui/preferences and GET /ui/telemetry/weekly', async () => {
     const seen: Array<{ url: string; method: string; csrf?: string; body?: unknown }> = [];
     const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const headers = (init?.headers ?? {}) as Record<string, string>;
@@ -442,15 +442,21 @@ describe('Phase 21 API clients (MPRIS media, session abort, chat settings, weekl
         csrf: headers['X-CSRF-Token'],
         body: init?.body ? JSON.parse(String(init.body)) : undefined,
       });
-      return new Response(JSON.stringify({ ok: true, friction_capture_enabled: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return new Response(
+        JSON.stringify({ ok: true, preferences: { friction_capture_enabled: true } }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      );
     }) as unknown as typeof fetch;
 
     await hostMediaControl('play_pause', 'spotify', { fetchImpl: mockFetch, redirectOn401: false });
     await abortSession('session:principal-chat', { fetchImpl: mockFetch, redirectOn401: false });
-    await updateChatSettings({ friction_capture_enabled: true }, { fetchImpl: mockFetch, redirectOn401: false });
+    await patchUiPreferences(
+      { friction_capture_enabled: true },
+      { fetchImpl: mockFetch, redirectOn401: false },
+    );
     await fetchWeeklyRollups(52, { fetchImpl: mockFetch, redirectOn401: false });
 
     expect(seen).toEqual([
@@ -467,8 +473,8 @@ describe('Phase 21 API clients (MPRIS media, session abort, chat settings, weekl
         body: { target: 'session:principal-chat' },
       },
       {
-        url: '/ui/chat/settings',
-        method: 'POST',
+        url: '/ui/preferences',
+        method: 'PATCH',
         csrf: 'csrf-phase21-token',
         body: { friction_capture_enabled: true },
       },
@@ -503,7 +509,7 @@ describe('Phase 21 Unified Chat: FB-01a2aad5 slash popover, folded turns, starte
     expect(chatSrc).toContain('lastContainerHeight');
 
     const appSrc = readFileSync(join(import.meta.dir, '..', 'src', 'App.svelte'), 'utf8');
-    expect(appSrc).toContain('handleDropdownExternalLinkClick');
+    expect(appSrc).toContain('handleConsoleExternalLinkClick');
     expect(appSrc).toContain("action: 'open_external'");
 
     const dockSrc = readFileSync(

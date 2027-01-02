@@ -30,10 +30,10 @@ from mypai.desktop.bridge import (
     create_bridge_app,
 )
 from mypai.desktop.console import (
-    DropdownController,
-    DropdownError,
+    ConsoleController,
+    ConsoleError,
     build_geometry_mode_dispatch_js,
-    compute_dropdown_geometry,
+    compute_console_geometry,
     normalize_geometry_mode,
 )
 from mypai.desktop.dictation import (
@@ -108,7 +108,7 @@ def test_mypai_gschema_defaults_enums_and_7_keybindings() -> None:
     assert keys["half-console-position"] == "'right'"
 
     assert keys["keybinding-console-toggle"] == "['<Super>greater', '<Super><Shift>less']"
-    assert keys["keybinding-inbox-dropdown"] == "['<Super><Shift>a']"
+    assert keys["keybinding-inbox-console"] == "['<Super><Shift>a']"
     assert keys["keybinding-console-half-full"] == "['<Super><Shift>y']"
     assert keys["keybinding-capture-screen"] == "['<Super><Shift>s']"
     assert keys["keybinding-dictation"] == "['<Control><Alt>space']"
@@ -296,7 +296,7 @@ def test_dropdown_half_full_geometry_modes_dbus_and_cli() -> None:
     assert normalize_geometry_mode("invalid") == "half"
 
     # Right-docked 50% Half-GUI geometry
-    half = compute_dropdown_geometry(0, 0, 2560, 1440, panel_height=32, geometry_mode="half")
+    half = compute_console_geometry(0, 0, 2560, 1440, panel_height=32, geometry_mode="half")
     assert half.x == 1280
     assert half.y == 32
     assert half.width == 1280
@@ -304,13 +304,13 @@ def test_dropdown_half_full_geometry_modes_dbus_and_cli() -> None:
     assert half.geometry_mode == "half"
 
     # Full-GUI 100% geometry
-    full = compute_dropdown_geometry(0, 0, 2560, 1440, panel_height=32, geometry_mode="full")
+    full = compute_console_geometry(0, 0, 2560, 1440, panel_height=32, geometry_mode="full")
     assert full.x == 0
     assert full.width == 2560
     assert full.geometry_mode == "full"
 
     modes_seen: list[str] = []
-    ctrl = DropdownController(
+    ctrl = ConsoleController(
         gateway_url="http://127.0.0.1:22085",
         token="tok",
         on_geometry_mode_changed=modes_seen.append,
@@ -324,7 +324,7 @@ def test_dropdown_half_full_geometry_modes_dbus_and_cli() -> None:
     assert ctrl.focus_target == "host"
     assert modes_seen == ["full", "half"]
 
-    with pytest.raises(DropdownError):
+    with pytest.raises(ConsoleError):
         ctrl.set_geometry_mode("quarter")
 
     js = build_geometry_mode_dispatch_js("full")
@@ -432,7 +432,7 @@ async def test_bridge_dbus_telemetry_phone_call_signal_and_force_opened_attachme
         desktop_bridge_token="bridge-tok",
         dbus_backend=cast(Any, dbus),
         gsconnect_monitor=GSConnectMonitor(enable_fallback_poll=False),
-        dropdown_caller=_fake_dd,
+        console_caller=_fake_dd,
         http_client=gw_client,
         attachments_dir=tmp_path / "att",
         presence_refresh_interval_seconds=0.0,
