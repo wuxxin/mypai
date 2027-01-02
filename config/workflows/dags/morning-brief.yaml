@@ -10,12 +10,12 @@ worker_selector:
 
 steps:
   - name: fetch_pim_context
-    description: "Deterministically render detailed PIM recap from cached snapshot via local-pim recap (0 LLM; zero PIM secrets needed)"
+    description: "Deterministically render detailed PIM recap from cached snapshot via mypai pim recap (0 LLM; zero PIM secrets needed)"
     timeout_sec: 45
     run: |
       set -euo pipefail
-      if command -v local-pim >/dev/null 2>&1; then
-          local-pim recap --style detailed --no-refresh --mail-limit 10 || true
+      if command -v mypai >/dev/null 2>&1; then
+          mypai pim recap --style detailed --no-refresh --mail-limit 10 || true
       fi
     output: PIM_CONTEXT
 
@@ -32,7 +32,7 @@ steps:
       if [[ -f "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" ]]; then
           BODY_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" current --json 2>/dev/null || echo "{}")
       fi
-      IDEAS=$(board-stage list-ideas --gateway-url "${consts.PRINCIPAL_GATEWAY}" 2>/dev/null || true)
+      IDEAS=$(mypai board list-ideas 2>/dev/null || true)
       printf '### Mind State (State.ts)\n```json\n%s\n```\n\n### Body State (BioFeedback.ts)\n```json\n%s\n```\n' "${MIND_JSON}" "${BODY_JSON}"
       if [[ -n "${IDEAS}" ]]; then
           printf '\n%s\n' "${IDEAS}"
@@ -43,35 +43,24 @@ steps:
     depends:
       - fetch_pim_context
       - fetch_state_and_ideas
-    description: "Post assembled Morning Brief starter bundle via ConversationStarter (POST /v1/chat/starters)"
+    description: "Post assembled Morning Brief starter bundle via mypai chat starter"
     timeout_sec: 180
     run: |
       set -euo pipefail
-      export MORNING_PIM="${PIM_CONTEXT:-}"
-      export MORNING_STATE="${STATE_AND_IDEAS:-}"
-      export GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}"
-      python3 -c '
-      import json, os, pathlib, urllib.request
-      prompt_path = pathlib.Path.home() / ".omp" / "agent" / "prompts" / "morning-brief.md"
-      prompt = prompt_path.read_text(encoding="utf-8").strip() if prompt_path.is_file() else "Open the Morning Brief warmly."
-      parts = [prompt, "---", "## Pre-Assembled Local Context"]
-      if os.environ.get("MORNING_PIM", "").strip():
-          parts.append("### PIM Recap\n" + os.environ["MORNING_PIM"].strip())
-      if os.environ.get("MORNING_STATE", "").strip():
-          parts.append(os.environ["MORNING_STATE"].strip())
-      payload = json.dumps({
-          "topic": "morning-brief",
-          "precomputed_context": "\n\n".join(parts),
-          "preferred_if_unsure": "signal",
-          "inactivity_threshold_seconds": 7200,
-          "urgency": "normal",
-          "source": "workflow:morning-brief",
-      }).encode("utf-8")
-      headers = {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer " + os.environ.get("MYPAI_GATEWAY_TOKEN", ""),
-      }
-      req = urllib.request.Request(os.environ["GATEWAY_URL"].rstrip("/") + "/v1/chat/starters", data=payload, headers=headers, method="POST")
-      with urllib.request.urlopen(req, timeout=150) as resp:
-          print(resp.read().decode("utf-8", errors="replace"))
-      '
+      {
+          if [[ -n "${PIM_CONTEXT:-}" ]]; then
+              printf '### PIM Recap\n%s\n\n' "${PIM_CONTEXT}"
+          fi
+          if [[ -n "${STATE_AND_IDEAS:-}" ]]; then
+              printf '%s\n' "${STATE_AND_IDEAS}"
+          fi
+      } | mypai chat starter \
+          --topic morning-brief \
+          --prompt-asset morning-brief.md \
+          --fallback-prompt "Open the Morning Brief warmly." \
+          --context-heading "## Pre-Assembled Local Context" \
+          --context-file - \
+          --preferred-if-unsure signal \
+          --inactivity-threshold 7200 \
+          --urgency normal \
+          --source "workflow:morning-brief"

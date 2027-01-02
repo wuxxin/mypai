@@ -309,7 +309,7 @@ describe("Slim Inference.ts direct local-router overlay (zero claude CLI spawnin
     expect(capturedBody?.max_tokens).toBe(1024);
     expect((capturedBody?.response_format as Record<string, unknown>)?.type).toBe("json_schema");
     expect(capturedHeaders?.["X-Client-Id"]).toBe("lifeos");
-    expect(capturedHeaders?.["X-Parent-Call-Id"]).toBe("CL-test-parent");
+    expect(capturedHeaders?.["X-MyPAI-Parent-Call-Id"]).toBe("CL-test-parent");
     expect(slotsMod.slotCalls).toEqual(["local-router tiny"]);
   });
 

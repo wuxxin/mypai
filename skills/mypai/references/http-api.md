@@ -42,7 +42,7 @@ curl -sf -X POST http://127.0.0.1:22085/v1/privileged/run \
   -d '{"profile":"git-push","args":["origin","main"],"reason":"Push verified release"}'
 ```
 
-Allowlisted restart units: `mypai.target`, `mypai-{io,core,workflows}.target`, `mypai-{gateway,pulse,dagu,dagu-local,dagu-cron,desktop-bridge,dropdown,dbus-secrets-proxy,signal-cli}.service`, `syncthing.service`, `local-inference.target`, `local-{router,chat-strata,tiny,embedding,fim,stt,tts,rerank,image}.service`.
+Allowlisted restart units: `mypai.target`, `mypai-{io,core,workflows}.target`, `mypai-{gateway,pulse,dagu,dagu-local,dagu-cron,desktop-bridge,console,dbus-secrets-proxy,signal-cli}.service`, `syncthing.service`, `local-inference.target`, `local-{router,chat-strata,tiny,embedding,fim,stt,tts,rerank,image}.service`.
 
 ### MCP Control-Plane Bridge (`/v1/mcp/*`, `/v1/peers/*`, `/v1/media/*`, `/v1/workflows/*`)
 
@@ -108,7 +108,7 @@ curl -sf -X POST http://127.0.0.1:22085/v1/presence/routing \
 
 #### Work Board Quick Reference
 
-`board-stage` is strictly for stage transitions and listing (`authorize`, `complete`, `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas`, `dedup-ideas`) — it does **not** create cards. Prefer MCP `board_create` first, or use this 1-shot `curl` against `POST /v1/board/cards`:
+`mypai board` (`src/mypai/cli/board_stage.py`) handles stage transitions, summaries, and listing (`summary`, `authorize`, `complete`, `intake`, `plan`, `build`, `verify-deterministic`, `verify-audit`, `ship`, `list-ideas`, `dedup-ideas`, `verify-all`) — it does **not** create cards. Prefer MCP `board_create` first, or use this 1-shot `curl` against `POST /v1/board/cards`:
 
 ```bash
 curl -sf -X POST http://127.0.0.1:22085/v1/board/cards \

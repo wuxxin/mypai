@@ -366,7 +366,7 @@ def test_pricing_check_dag_contract() -> None:
     assert doc["schedule"] == "0 9 1 * *"
     assert len(doc["steps"]) == 1
     run_cmd = doc["steps"][0]["run"]
-    assert "python3 -m mypai.pricing check --fetch" in run_cmd
+    assert "mypai pricing check --fetch" in run_cmd
     assert "--report-gateway" in run_cmd
 
 

@@ -182,10 +182,9 @@ steps:
         head -n 120 "${DIFF_FILE}"
         printf '\n```\n'
       } > "${SUMMARY_FILE}"
-      principal-approval \
+      mypai approval \
         --from-dagu \
         --step submit_approval \
         --title "HillClimb win · ${TARGET} (${CLIMB_ID})" \
         --file "${SUMMARY_FILE}" \
         --risk normal \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}"

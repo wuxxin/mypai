@@ -21,13 +21,21 @@ from typing import Any, Literal
 
 import httpx
 
-from mypai.defaults import DEFAULT_TTS_VOICE, default_lifeos_cwd, normalize_router_base_url
+from mypai.defaults import (
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_IMAGE_MODEL,
+    DEFAULT_STT_MODEL,
+    DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE,
+    normalize_router_base_url,
+)
 from mypai.http_clients import RouterClient
+from mypai.privacy import is_private_path
 
-DEFAULT_LOCAL_STT_MODEL = "stt"
-DEFAULT_LOCAL_TTS_MODEL = "tts"
-DEFAULT_LOCAL_EMBED_MODEL = "embedding"
-DEFAULT_LOCAL_IMAGE_MODEL = "image"
+DEFAULT_LOCAL_STT_MODEL = DEFAULT_STT_MODEL
+DEFAULT_LOCAL_TTS_MODEL = DEFAULT_TTS_MODEL
+DEFAULT_LOCAL_EMBED_MODEL = DEFAULT_EMBED_MODEL
+DEFAULT_LOCAL_IMAGE_MODEL = DEFAULT_IMAGE_MODEL
 
 MAX_AUDIO_BYTES = 100 * 1024 * 1024  # 100 MiB
 MAX_DOCUMENT_BYTES = 100 * 1024 * 1024  # 100 MiB
@@ -76,18 +84,7 @@ def _default_output_dir() -> Path:
 
 def _is_forbidden_private_media_path(resolved: Path) -> bool:
     """Defense-in-depth check blocking ~/agent-private and $LIFEOS_CWD paths."""
-    if any(part.lower() == "agent-private" for part in resolved.parts):
-        return True
-    private_root = (Path.home() / "agent-private").resolve()
-    if resolved == private_root or private_root in resolved.parents:
-        return True
-    try:
-        lifeos_root = default_lifeos_cwd().expanduser().resolve()
-        if resolved == lifeos_root or lifeos_root in resolved.parents:
-            return True
-    except OSError:
-        pass
-    return False
+    return is_private_path(resolved)
 
 
 def _normalize_allowed_roots(allowed_roots: Sequence[Path]) -> tuple[Path, ...]:

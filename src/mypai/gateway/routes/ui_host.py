@@ -18,7 +18,7 @@ from mypai.gateway.routes.common import (
     read_json_dict,
     require_ui_cookie_same_origin,
 )
-from mypai.gateway.routes.ui_chat import execute_ui_action
+from mypai.gateway.routes.ui_shell import execute_ui_action
 from mypai.gateway.schemas import (
     BioFeedbackLogRequest,
     BioFeedbackUiSnapshotResponse,

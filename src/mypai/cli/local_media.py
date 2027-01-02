@@ -20,7 +20,14 @@ from typing import Any
 import httpx
 
 from mypai.cli.telemetry import TurnTelemetry, resolve_telemetry_source
-from mypai.defaults import DEFAULT_TTS_VOICE, normalize_router_base_url
+from mypai.defaults import (
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_IMAGE_MODEL,
+    DEFAULT_STT_MODEL,
+    DEFAULT_TTS_MODEL,
+    DEFAULT_TTS_VOICE,
+    normalize_router_base_url,
+)
 from mypai.http_clients import extract_openai_choice_text
 from mypai.inference.dictation import (
     detect_transcript_language,
@@ -35,10 +42,10 @@ from mypai.prompts import render_prompt_asset
 
 DEFAULT_BRIEFING_CHAT_MODEL = "chat"
 DEFAULT_BRIEFING_MAX_TOKENS = 2048
-DEFAULT_CLI_STT_MODEL = "stt"
-DEFAULT_CLI_TTS_MODEL = "tts"
-DEFAULT_CLI_EMBED_MODEL = "embedding"
-DEFAULT_CLI_IMAGE_MODEL = "image"
+DEFAULT_CLI_STT_MODEL = DEFAULT_STT_MODEL
+DEFAULT_CLI_TTS_MODEL = DEFAULT_TTS_MODEL
+DEFAULT_CLI_EMBED_MODEL = DEFAULT_EMBED_MODEL
+DEFAULT_CLI_IMAGE_MODEL = DEFAULT_IMAGE_MODEL
 BRIEFING_DEFAULT_VOICES: dict[tuple[str, str], list[str]] = {
     ("de", "solo"): ["df_victoria"],
     ("de", "dialogue"): ["df_victoria", "dm_martin"],
@@ -75,6 +82,13 @@ def _add_common_flags(parser: argparse.ArgumentParser, *, suppress_defaults: boo
         type=float,
         default=argparse.SUPPRESS if suppress_defaults else 120.0,
         help="Request/extraction timeout in seconds (default: 120)",
+    )
+    parser.add_argument(
+        "--quiet",
+        "-q",
+        action="store_true",
+        default=argparse.SUPPRESS if suppress_defaults else False,
+        help="Suppress stdout output on success (useful for health/liveness checks)",
     )
 
 
@@ -655,13 +669,14 @@ def main(
         duration_ms=duration_ms,
     )
 
-    if getattr(args, "json_output", False):
-        out = dict(result)
-        out["call_id"] = telemetry.call_id
-        out["duration_ms"] = duration_ms
-        print(json.dumps(out, ensure_ascii=False))
-    else:
-        print(_format_plain_output(str(args.subcommand), result))
+    if not getattr(args, "quiet", False):
+        if getattr(args, "json_output", False):
+            out = dict(result)
+            out["call_id"] = telemetry.call_id
+            out["duration_ms"] = duration_ms
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            print(_format_plain_output(str(args.subcommand), result))
     return 0
 
 

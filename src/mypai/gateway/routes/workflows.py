@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -19,6 +18,7 @@ from mypai.gateway.context import GatewayContext
 from mypai.gateway.pulse_proxy import PulseReverseProxy
 from mypai.gateway.role_auth import is_cloud_capable_identity
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
+from mypai.privacy import CLOUD_WORKFLOW_PRIVACY_PATTERNS
 
 log = logging.getLogger(__name__)
 
@@ -43,50 +43,7 @@ _ADMIN_ONLY_WORKFLOW_OPS: frozenset[str] = frozenset(
     }
 )
 
-_CLOUD_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "targets lifeos=true worker",
-        re.compile(r"""(?i)["']?lifeos["']?\s*[:=]\s*["']?(?:true|1|yes)["']?"""),
-    ),
-    (
-        "invokes private omp-call --lifeos runner",
-        re.compile(r"(?i)\bomp-call\b[^\n]*--lifeos\b"),
-    ),
-    (
-        "invokes private lifeos runner",
-        re.compile(
-            r"(?m)(?:(?:^|[;&|:(\"'=\n])\s*(?:[\w./~$-]*/)?lifeos(?:\s|$)|\blifeos\s+(?:--[a-z]|-[a-z]|run\b|rpc\b))"
-        ),
-    ),
-    (
-        "invokes private lifeos helper CLI",
-        re.compile(r"(?i)\b(?:local-pim|lifeos-(?:signal-harvest|state-prune|overlay|diff|rpc))\b"),
-    ),
-    (
-        "references private agent-private path",
-        re.compile(r"(?i)agent-private"),
-    ),
-    (
-        "references private LIFEOS_* environment path",
-        re.compile(r"\bLIFEOS_(?:CWD|CONFIG_DIR|DIR)\b"),
-    ),
-    (
-        "references private USER/ path",
-        re.compile(r"(?:^|[\s\"'$~:/])USER/"),
-    ),
-    (
-        "references private MEMORY/ path",
-        re.compile(r"(?:^|[\s\"'$~:/])MEMORY/"),
-    ),
-    (
-        "references private PIM/ path",
-        re.compile(r"(?:^|[\s\"'$~:/])PIM/"),
-    ),
-    (
-        "references private MoodProtocol.md",
-        re.compile(r"(?i)MoodProtocol\.md"),
-    ),
-)
+_CLOUD_PRIVACY_PATTERNS = CLOUD_WORKFLOW_PRIVACY_PATTERNS
 
 _CLOUD_PRIVACY_REDIRECT = (
     "Delegate local-only LifeOS/PIM tasks to `session:lifeos-ops` via `peers` (`send_peer`)."

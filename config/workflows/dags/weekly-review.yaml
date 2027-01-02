@@ -22,12 +22,11 @@ steps:
   - name: seed_conversation
     depends:
       - run_weekly_review
-    description: "Post proactive Weekly Review inform with conversation seed via principal-inform --from-dagu"
+    description: "Post proactive Weekly Review inform with conversation seed via mypai inform --from-dagu"
     run: |
       set -euo pipefail
       SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Weekly LifeOS Review", "context_ref": {"dag": "weekly-review", "run_id": os.environ.get("DAG_RUN_ID", "")}}))')
-      printf '%s\n' "${WEEKLY_REPORT}" | principal-inform --from-dagu \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+      printf '%s\n' "${WEEKLY_REPORT}" | mypai inform --from-dagu \ \
         --step seed_conversation \
         --tier info \
         --title "Weekly LifeOS Review" \

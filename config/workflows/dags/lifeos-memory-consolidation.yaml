@@ -23,7 +23,7 @@ steps:
     timeout_sec: 300
     run: |
       set -euo pipefail
-      lifeos-signal-harvest --gateway-url "${consts.PRINCIPAL_GATEWAY}"
+      mypai lifeos harvest
 
   - name: synthesize_learning_patterns
     depends:

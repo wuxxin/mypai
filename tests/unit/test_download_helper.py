@@ -171,7 +171,7 @@ def test_stt_auto_resolves_both_whisper_and_sherpa_parakeet(tmp_path: Path) -> N
                 "services": {
                     "local-stt": {
                         "enabled": True,
-                        "cmd": "$HOME/.local/bin/sherpa-stt-ctl",
+                        "cmd": "$HOME/.local/bin/local-stt",
                         "args": [
                             "--model-dir",
                             "/data/public/machine-learning/models/speech-to-text/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",

@@ -897,13 +897,13 @@ def test_principal_clis_accept_urgency_and_reject_legacy_timeout_flags() -> None
         loader.exec_module(mod)
         return mod
 
-    for cli_name in ("principal-inform", "principal-ask", "principal-approval"):
-        mod = _load(cli_name)
+    for cli_sub in ("inform", "ask", "approval"):
+        mod = _load("mypai")
         with pytest.raises(SystemExit) as exc:
-            mod.main(["--on-timeout", "park"])
+            mod.main([cli_sub, "--on-timeout", "park"])
         assert exc.value.code == 2
         with pytest.raises(SystemExit) as exc2:
-            mod.main(["--max-parked-seconds", "3600"])
+            mod.main([cli_sub, "--max-parked-seconds", "3600"])
         assert exc2.value.code == 2
 
 

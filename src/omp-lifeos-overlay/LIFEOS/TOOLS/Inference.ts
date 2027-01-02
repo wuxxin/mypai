@@ -576,7 +576,7 @@ export async function inference(
       "X-Client-Id": env.MYPAI_ROUTER_CLIENT_ID || "lifeos",
     };
     if (env.MYPAI_PARENT_CALL_ID) {
-      headers["X-Parent-Call-Id"] = env.MYPAI_PARENT_CALL_ID;
+      headers["X-MyPAI-Parent-Call-Id"] = env.MYPAI_PARENT_CALL_ID;
     }
 
     const timeoutSignal = AbortSignal.timeout(timeoutMs);

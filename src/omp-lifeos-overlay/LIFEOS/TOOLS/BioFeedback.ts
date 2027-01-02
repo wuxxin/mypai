@@ -902,7 +902,7 @@ function runCheckinCli(argv: string[]): number {
   let dryRun = false;
   let ttl = 600;
   let gatewayUrl: string | undefined;
-  let askCmd = process.env.BIOFEEDBACK_ASK_BIN || "principal-ask";
+  let askCmd = process.env.BIOFEEDBACK_ASK_BIN || "mypai";
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -945,8 +945,9 @@ function runCheckinCli(argv: string[]): number {
     return 0;
   }
 
+  const askBase = askCmd === "mypai" || askCmd.endsWith("/mypai") ? [askCmd, "ask"] : [askCmd];
   const askArgs = [
-    askCmd,
+    ...askBase,
     "--question",
     "(Bio)-Feedback Check-In (Mind & Body)",
     "--ui-surface",

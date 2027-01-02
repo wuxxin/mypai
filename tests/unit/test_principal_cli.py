@@ -94,11 +94,12 @@ def test_principal_inform_approval_ask_from_dagu_end_to_end(tmp_path: Path) -> N
             },
         )
 
-        # 1. principal-inform --from-dagu uses DAG_RUN_STEP_NAME when --step omitted
+        # 1. mypai inform --from-dagu uses DAG_RUN_STEP_NAME when --step omitted
         r_inf = subprocess.run(
             [
                 sys.executable,
-                str(BIN_DIR / "principal-inform"),
+                str(BIN_DIR / "mypai"),
+                "inform",
                 "--from-dagu",
                 "--gateway-url",
                 gw_url,
@@ -126,11 +127,12 @@ def test_principal_inform_approval_ask_from_dagu_end_to_end(tmp_path: Path) -> N
         assert body["urgency"] == "normal"
         assert body["fields"] == [["Run", "run-77"]]
 
-        # 2. principal-approval --from-dagu defaults to async, ttl=3600, dagu:// callback
+        # 2. mypai approval --from-dagu defaults to async, ttl=3600, dagu:// callback
         r_ap = subprocess.run(
             [
                 sys.executable,
-                str(BIN_DIR / "principal-approval"),
+                str(BIN_DIR / "mypai"),
+                "approval",
                 "--from-dagu",
                 "--gateway-url",
                 gw_url,
@@ -155,11 +157,12 @@ def test_principal_inform_approval_ask_from_dagu_end_to_end(tmp_path: Path) -> N
         assert body["ttl_seconds"] == 3600
         assert body["callback_url"] == "dagu://daily-digest/run-77/approve_ship"
 
-        # 3. principal-ask --from-dagu attaches workflow provenance & idempotency
+        # 3. mypai ask --from-dagu attaches workflow provenance & idempotency
         r_ask = subprocess.run(
             [
                 sys.executable,
-                str(BIN_DIR / "principal-ask"),
+                str(BIN_DIR / "mypai"),
+                "ask",
                 "--from-dagu",
                 "--gateway-url",
                 gw_url,
@@ -195,9 +198,7 @@ def test_t2_cli_hygiene_zero_obsolete_env_or_informal_port_literals() -> None:
     """Verify zero obsolete env lookups or informal port literals remain in T2 CLI modules."""
     cli_files = [
         BIN_DIR / "mypai-gateway",
-        BIN_DIR / "principal-inform",
-        BIN_DIR / "principal-approval",
-        BIN_DIR / "principal-ask",
+        BIN_DIR / "mypai",
         *(REPO_ROOT / "src" / "mypai" / "cli").glob("*.py"),
     ]
     forbidden_tokens = (

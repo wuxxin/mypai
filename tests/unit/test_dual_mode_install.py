@@ -200,7 +200,7 @@ def test_python_launchers_bootstrap_local_src_before_site_packages(tmp_path: Pat
         for p in (REPO_ROOT / "bin").iterdir()
         if p.is_file() and "_bootstrap_src" in p.read_text(encoding="utf-8", errors="ignore")
     )
-    assert len(bootstrap_scripts) == 14
+    assert len(bootstrap_scripts) == 11
 
     for script in bootstrap_scripts:
         text = script.read_text(encoding="utf-8")
@@ -408,10 +408,10 @@ def test_mypai_and_local_inference_render_dual_mode_paths(
     assert "ExecStart=/usr/bin/strata-launcher" in (u_dir / "local-chat-strata.service").read_text(
         encoding="utf-8"
     )
-    assert "ExecStart=/usr/bin/sherpa-stt-ctl" in (u_dir / "local-stt.service").read_text(
+    assert "ExecStart=/usr/bin/local-stt" in (u_dir / "local-stt.service").read_text(
         encoding="utf-8"
     )
-    assert "ExecStart=/usr/bin/kokoro-ctl" in (u_dir / "local-tts.service").read_text(
+    assert "ExecStart=/usr/bin/local-tts" in (u_dir / "local-tts.service").read_text(
         encoding="utf-8"
     )
 
@@ -482,8 +482,8 @@ def test_mypai_hooks_system_package_mode_and_dev_missing_bun_fail_fast(tmp_path:
     inf_host_bins = (
         "local-router",
         "strata-launcher",
-        "kokoro-ctl",
-        "sherpa-stt-ctl",
+        "local-tts",
+        "local-stt",
         "local-download",
         "strata-sleep-hook",
     )
@@ -513,9 +513,6 @@ def test_mypai_hooks_system_package_mode_and_dev_missing_bun_fail_fast(tmp_path:
 
     # 3. Bash launchers check ${XDG_DATA}/mypai/src before ${REPO_ROOT}/src (matching _bootstrap_src)
     for launcher_name in (
-        "board-stage",
-        "lifeos-signal-harvest",
-        "local-pim",
         "mypai-capture",
         "mypai-hotkey-setup",
     ):

@@ -93,41 +93,6 @@ class LlmCallError(Exception):
     """Operational error during an ``llm-call`` invocation."""
 
 
-class _RichTurnTelemetry(TurnTelemetry):
-    """TurnTelemetry subclass adding Phase 18 top-level metadata columns without altering base API."""
-
-    def __init__(
-        self,
-        *,
-        title: str | None = None,
-        harness_call: str | None = None,
-        session_size_bytes: int | None = None,
-        cost_usd: float | None = None,
-        resolved_model: str | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.title: str | None = title
-        self.harness_call: str | None = harness_call
-        self.session_size_bytes: int | None = session_size_bytes
-        self.cost_usd: float | None = cost_usd
-        self.resolved_model: str | None = resolved_model
-
-    def _build_payload(self, **kwargs: Any) -> dict[str, Any]:
-        payload = super()._build_payload(**kwargs)
-        if self.title is not None:
-            payload["title"] = self.title
-        if self.harness_call is not None:
-            payload["harness_call"] = self.harness_call
-        if self.session_size_bytes is not None:
-            payload["session_size_bytes"] = self.session_size_bytes
-        if self.cost_usd is not None:
-            payload["cost_usd"] = self.cost_usd
-        if self.resolved_model is not None:
-            payload["resolved_model"] = self.resolved_model
-        return payload
-
-
 @dataclass
 class LlmCallOptions:
     lane: str = ""  # "local" | "cloud"
@@ -710,7 +675,7 @@ def main(
     )
     caller_type = resolve_caller_type(environ=env, allow_gui=False)
     hook_label = normalize_hook_name(env.get(LIFEOS_HOOK_NAME_ENV))
-    telemetry = _RichTurnTelemetry(
+    telemetry = TurnTelemetry(
         runner="llm-call",
         lane="local" if opts.lane == "local" else "cloud",
         source=source,

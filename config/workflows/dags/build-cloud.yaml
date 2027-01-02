@@ -18,13 +18,12 @@ handler_on:
   success:
     run: |
       set -euo pipefail
-      board-stage wake \
+      mypai workflow wake \
         --target board \
         --event success \
         --card-id "${CARD_ID:-}" \
         --dag "${DAG_NAME:-build-cloud}" \
-        --run-id "${DAG_RUN_ID:-}" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
+        --run-id "${DAG_RUN_ID:-}" \ >/dev/null 2>&1 || true
   failure:
     run: |
       set -euo pipefail
@@ -36,11 +35,11 @@ handler_on:
       fi
       ERROR_CLASS="build_error"
       if [[ -n "${ERR_FILE}" ]]; then
-        if grep -Eqi 'board-stage error \(infra_unavailable\)|infra_unavailable|runner unavailable|headless-agy probe failed|connection refused|service unavailable' "${ERR_FILE}"; then
+        if grep -Eqi 'mypai board error \(infra_unavailable\)|infra_unavailable|runner unavailable|headless-agy probe failed|connection refused|service unavailable' "${ERR_FILE}"; then
           ERROR_CLASS="infra_unavailable"
-        elif grep -Eqi 'board-stage error \(timeout\)|DEADLINE_EXCEEDED|timed out|timeout|context deadline exceeded' "${ERR_FILE}"; then
+        elif grep -Eqi 'mypai board error \(timeout\)|DEADLINE_EXCEEDED|timed out|timeout|context deadline exceeded' "${ERR_FILE}"; then
           ERROR_CLASS="timeout"
-        elif grep -Eqi 'board-stage error \(policy_violation\)|policy_violation|Refusing|Hard lane refusal|privacy_scope|not authorized' "${ERR_FILE}"; then
+        elif grep -Eqi 'mypai board error \(policy_violation\)|policy_violation|Refusing|Hard lane refusal|privacy_scope|not authorized' "${ERR_FILE}"; then
           ERROR_CLASS="policy_violation"
         fi
       fi
@@ -48,7 +47,7 @@ handler_on:
       if [[ -n "${ERR_FILE}" ]]; then
         ERR_ARGS+=(--error-file "${ERR_FILE}")
       fi
-      board-stage complete \
+      mypai board complete \
         --card-id "${CARD_ID}" \
         --stage build \
         --stage-lane CLOUD \
@@ -57,19 +56,17 @@ handler_on:
         --failed-steps "${DAG_FAILED_STEPS:-}" \
         --error-class "${ERROR_CLASS}" \
         --error "Work Board build-cloud failed in run ${DAG_RUN_ID} (steps: ${DAG_FAILED_STEPS:-unknown}, class: ${ERROR_CLASS})" \
-        "${ERR_ARGS[@]}" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" || true
+        "${ERR_ARGS[@]}" \ || true
       rm -f "/tmp/board-stage-err-${DAG_RUN_ID}.log" || true
   exit:
     run: |
       set -euo pipefail
-      board-stage wake \
+      mypai workflow wake \
         --target board \
         --event exit \
         --card-id "${CARD_ID:-}" \
         --dag "${DAG_NAME:-build-cloud}" \
-        --run-id "${DAG_RUN_ID:-}" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
+        --run-id "${DAG_RUN_ID:-}" \ >/dev/null 2>&1 || true
 
 steps:
   - name: guard_ready
@@ -81,13 +78,12 @@ steps:
     run: |
       set -euo pipefail
       TMP_ERR="/tmp/board-stage-err-${DAG_RUN_ID}.log"
-      if ! board-stage authorize \
+      if ! mypai board authorize \
         --card-id "${CARD_ID}" \
         --stage build \
         --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
-        --token "${PLAN_ID}" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --token "${PLAN_ID}" \ \
         --write-run-card \
         --print-work-root 2>"${TMP_ERR}"; then
         cat "${TMP_ERR}" >&2
@@ -104,7 +100,7 @@ steps:
     run: |
       set -euo pipefail
       ERR_FILE="${WORK_ROOT}/.runs/${DAG_RUN_ID}/stage-error.log"
-      board-stage build \
+      mypai board build \
         --card-id "${CARD_ID}" \
         --stage-lane CLOUD \
         --runner "${RUNNER:-agy}" \
@@ -124,12 +120,11 @@ steps:
     run: |
       set -euo pipefail
       ERR_FILE="${WORK_ROOT}/.runs/${DAG_RUN_ID}/stage-error.log"
-      board-stage complete \
+      mypai board complete \
         --card-id "${CARD_ID}" \
         --stage build \
         --stage-lane CLOUD \
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
-        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \ \
         2>&1 | tee "${ERR_FILE}"

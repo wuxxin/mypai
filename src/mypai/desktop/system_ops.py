@@ -783,24 +783,22 @@ class SystemOpsManager:
         raise ValueError(f"Unsupported system action '{action}'")
 
     def _build_detached_restart_script(self, unit: str, approval_id: str) -> str:
-        inform_bin = shutil.which("principal-inform") or str(
-            Path.home() / ".local" / "bin" / "principal-inform"
-        )
+        mypai_bin = shutil.which("mypai") or str(Path.home() / ".local" / "bin" / "mypai")
         q_unit = shlex.quote(unit)
-        q_inform = shlex.quote(inform_bin)
+        q_mypai = shlex.quote(mypai_bin)
         q_gw = shlex.quote(self.gateway_url)
         q_ap = shlex.quote(approval_id or "manual")
         return (
             "set -euo pipefail\n"
             f"UNIT={q_unit}\n"
-            f"INFORM={q_inform}\n"
+            f"MYPAI={q_mypai}\n"
             f"GW={q_gw}\n"
             f"AP={q_ap}\n"
             f"{_DETACHED_SHELL_HELPERS}"
             "inform() {\n"
             '  local icon="$1" tier="$2" status="$3" desc="$4"\n'
             "  for _ in 1 2 3 4 5; do\n"
-            '    if "$INFORM" --gateway-url "$GW" --source "system-ops" '
+            '    if "$MYPAI" inform --gateway-url "$GW" --source "system-ops" '
             '--title "$icon System Restart" --tier "$tier" --body "$desc" '
             '--field "Unit=$UNIT" --field "Status=$status" --field "Approval=$AP" >/dev/null 2>&1; then\n'
             "      return 0\n"
@@ -836,15 +834,13 @@ class SystemOpsManager:
                 else (Path.home() / ".local" / "bin" / "sandbox-ctl")
             )
         )
-        inform_bin = shutil.which("principal-inform") or str(
-            Path("/usr/bin/principal-inform")
-            if system_mode
-            else (Path.home() / ".local" / "bin" / "principal-inform")
+        mypai_bin = shutil.which("mypai") or str(
+            Path("/usr/bin/mypai") if system_mode else (Path.home() / ".local" / "bin" / "mypai")
         )
         q_src = shlex.quote(str(source_dir))
         q_install_from = shlex.quote(str(install_from))
         q_sctl = shlex.quote(sctl_bin)
-        q_inform = shlex.quote(inform_bin)
+        q_mypai = shlex.quote(mypai_bin)
         q_gw = shlex.quote(self.gateway_url)
         q_target = shlex.quote(target)
         q_ap = shlex.quote(approval_id or "manual")
@@ -865,14 +861,14 @@ class SystemOpsManager:
             "set -euo pipefail\n"
             f"cd {q_src}\n"
             f"TARGET={q_target}\n"
-            f"INFORM={q_inform}\n"
+            f"MYPAI={q_mypai}\n"
             f"GW={q_gw}\n"
             f"AP={q_ap}\n"
             f"{_DETACHED_SHELL_HELPERS}"
             "inform() {\n"
             '  local icon="$1" tier="$2" status="$3" desc="$4"\n'
             "  for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
-            '    if "$INFORM" --gateway-url "$GW" --source "system-ops" '
+            '    if "$MYPAI" inform --gateway-url "$GW" --source "system-ops" '
             '--title "$icon System Upgrade" --tier "$tier" --body "$desc" '
             '--field "Target=$TARGET" --field "Status=$status" --field "Approval=$AP" >/dev/null 2>&1; then\n'
             "      return 0\n"

@@ -504,11 +504,13 @@ describe('Phase 19 Bio-Feedback helpers & pure-English SSR rendering', () => {
     expect(resolvePainLevelLabel(4, 'Fürchterlich')).toBe('Horrible');
     expect(resolvePainLevelLabel(5, 'Vernichtend')).toBe('Excruciating');
 
-    expect(resolveBodyPartLabel({ body_part: 'back_neck', label: 'HWS' })).toBe('Neck (Back)');
-    expect(resolveBodyPartLabel({ body_part: 'back_lower_back_middle', label: 'LWS' })).toBe(
-      'Lower Back (Middle)',
+    expect(resolveBodyPartLabel({ body_part: 'back_neck', label: 'HWS' })).toBe(
+      'Neck (Back / Cervical Spine)',
     );
-    expect(resolveBodyPartLabel({ body_part: 'front_shoulder_left', label: '' })).toBe(
+    expect(resolveBodyPartLabel({ body_part: 'back_lower_back_middle', label: 'LWS' })).toBe(
+      'Lower Back (Middle / Lumbar Spine)',
+    );
+    expect(resolveBodyPartLabel({ body_part: 'front_left_shoulder', label: '' })).toBe(
       'Left Shoulder (Front)',
     );
     expect(formatMindValue(2)).toBe('+2');
@@ -566,8 +568,8 @@ describe('Phase 19 Bio-Feedback helpers & pure-English SSR rendering', () => {
     expect(body).toContain('1 stale (>24h)');
     expect(body).toContain('9 / 14 Pain-Free');
     expect(body).toContain('2 Active Regions');
-    expect(body).toContain('Neck (Back)');
-    expect(body).toContain('Lower Back (Middle)');
+    expect(body).toContain('Neck (Back / Cervical Spine)');
+    expect(body).toContain('Lower Back (Middle / Lumbar Spine)');
 
     // Active regions > 0 -> English 0-5 pain scale legend is visible
     for (const label of [

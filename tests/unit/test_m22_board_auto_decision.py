@@ -811,7 +811,7 @@ def test_board_dedup_triage_dag_runs_verify_all_first() -> None:
     assert len(steps) >= 3
     assert steps[0]["name"] == "verify_applicable_cards"
     assert "verify-all" in steps[0]["run"]
-    assert "board-stage" in steps[0]["run"]
+    assert "mypai board" in steps[0]["run"]
     assert steps[1]["name"] == "triage_duplicate_ideas"
     assert "verify_applicable_cards" in (steps[1].get("depends") or [])
     assert "dedup-ideas" in steps[1]["run"]

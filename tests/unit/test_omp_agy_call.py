@@ -381,7 +381,8 @@ def test_principal_from_dagu_provenance_replaces_retired_workflow_wrappers(
         r_inf = subprocess.run(
             [
                 sys.executable,
-                str(REPO_ROOT / "bin" / "principal-inform"),
+                str(REPO_ROOT / "bin" / "mypai"),
+                "inform",
                 "--from-dagu",
                 "--gateway-url",
                 f"http://127.0.0.1:{port}",
@@ -408,7 +409,8 @@ def test_principal_from_dagu_provenance_replaces_retired_workflow_wrappers(
         r_ap = subprocess.run(
             [
                 sys.executable,
-                str(REPO_ROOT / "bin" / "principal-approval"),
+                str(REPO_ROOT / "bin" / "mypai"),
+                "approval",
                 "--from-dagu",
                 "--gateway-url",
                 f"http://127.0.0.1:{port}",

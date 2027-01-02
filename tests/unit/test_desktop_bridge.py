@@ -1197,7 +1197,7 @@ async def test_desktop_bridge_client_send_notification_payload(tmp_path: Path) -
 def test_system_ops_detached_scripts_use_principal_inform(tmp_path: Path) -> None:
     mgr = SystemOpsManager(enabled=True, upgrade_source=tmp_path)
     restart_script = mgr._build_detached_restart_script("mypai-gateway.service", "AP-1234")
-    assert "principal-inform" in restart_script
+    assert '"$MYPAI" inform' in restart_script
     assert "principal-notify" not in restart_script
     assert '--tier "$tier"' in restart_script
     assert '--body "$desc"' in restart_script
@@ -1205,7 +1205,7 @@ def test_system_ops_detached_scripts_use_principal_inform(tmp_path: Path) -> Non
     upgrade_script = mgr._build_detached_upgrade_script(
         target="mypai", source_dir=tmp_path, approval_id="AP-5678"
     )
-    assert "principal-inform" in upgrade_script
+    assert '"$MYPAI" inform' in upgrade_script
     assert "principal-notify" not in upgrade_script
     assert '--tier "$tier"' in upgrade_script
 

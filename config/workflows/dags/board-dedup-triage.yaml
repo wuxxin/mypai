@@ -24,18 +24,17 @@ steps:
         verify-all
         --statuses "ideas,backlog"
         --limit "${LIMIT}"
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}"
       )
       if [[ "${DRY_RUN}" == "true" ]]; then
         ARGS+=(--dry-run)
       fi
-      board-stage "${ARGS[@]}"
+      mypai board "${ARGS[@]}"
     output: VERIFY_REPORT
 
   - name: triage_duplicate_ideas
     depends:
       - verify_applicable_cards
-    description: "Run embedding + tiny verifier duplicate-idea scan on surviving ideas via board-stage dedup-ideas and emit Principal AK- merge proposals"
+    description: "Run embedding + tiny verifier duplicate-idea scan on surviving ideas via mypai board dedup-ideas and emit Principal AK- merge proposals"
     timeout_sec: 180
     run: |
       set -euo pipefail
@@ -44,14 +43,13 @@ steps:
         --threshold "${THRESHOLD}"
         --limit "${LIMIT}"
         --max-proposals "${MAX_PROPOSALS}"
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}"
         --router-url "${LOCAL_ROUTER_BASE_URL:-${consts.LOCAL_ROUTER}/v1}"
         --json
       )
       if [[ "${DRY_RUN}" == "true" ]]; then
         ARGS+=(--dry-run)
       fi
-      board-stage "${ARGS[@]}"
+      mypai board "${ARGS[@]}"
     output: DEDUP_REPORT
 
   - name: summarize_triage_proposals

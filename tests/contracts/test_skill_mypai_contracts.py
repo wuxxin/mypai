@@ -282,7 +282,7 @@ def test_board_create_mcp_signature_matches_schema_and_skill_docs() -> None:
     assert 'privacy_scope="non_private"' in skill_text
     assert "principal_request_approval" in skill_text
     assert "0..10000" in skill_text
-    assert "board-stage" in skill_text
+    assert "mypai board" in skill_text
     assert "POST /v1/board/cards" in skill_text
 
 
@@ -294,7 +294,7 @@ def test_http_api_work_board_quick_reference_and_1shot_curl() -> None:
     assert "POST http://127.0.0.1:22085/v1/board/cards" in quick_ref
     assert "MYPAI_GATEWAY_TOKEN" in quick_ref
     assert "Idempotency-Key" in quick_ref
-    assert "board-stage" in quick_ref
+    assert "mypai board" in quick_ref
 
     # Parse and validate the exact 1-shot curl JSON against the live Pydantic model.
     payload = _extract_curl_json_for_endpoint(quick_ref, "http://127.0.0.1:22085/v1/board/cards")

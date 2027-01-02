@@ -553,7 +553,7 @@ async def execute_ui_action(ctx: GatewayContext, body: dict[str, Any]) -> JSONRe
     return JSONResponse({"error": f"Unsupported UI action: {action!r}"}, status_code=422)
 
 
-def build_ui_chat_routes(ctx: GatewayContext) -> list[Route]:
+def build_ui_shell_routes(ctx: GatewayContext) -> list[Route]:
     """Build SPA static, attachment, overview, attention, SSE event, and UI action routes."""
 
     spa_headers = {**ctx.ui_sec_headers, "Content-Security-Policy": UI_SPA_CSP}
@@ -831,4 +831,4 @@ def build_ui_chat_routes(ctx: GatewayContext) -> list[Route]:
     ]
 
 
-__all__ = ["build_ui_chat_routes", "execute_ui_action"]
+__all__ = ["build_ui_shell_routes", "execute_ui_action"]

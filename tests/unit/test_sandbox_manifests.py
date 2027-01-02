@@ -316,7 +316,7 @@ def test_mypai_signal_syncthing_v2_manifests_and_isolation(
     assert (
         "BindReadOnlyPaths=/data/public/machine-learning:/data/public/machine-learning" in tts_text
     )
-    assert f"{home}/.local/bin/sherpa-stt-ctl" in stt_text
+    assert f"{home}/.local/bin/local-stt" in stt_text
     assert "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8" in stt_text
     assert "/usr/bin/whisper-server" not in stt_text
     assert "GGML_VK_VISIBLE_DEVICES" not in stt_text
@@ -452,7 +452,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
 
         if doc.get("schedule") and dag_path.name == "lifeos-security-hygiene.yaml":
             failure_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
-            assert "principal-inform" in failure_run and "--urgency urgent" in failure_run
+            assert "mypai inform" in failure_run and "--urgency urgent" in failure_run
         elif doc.get("schedule"):
             # General scheduled DAGs inherit handler_on.failure from base.yaml (Phase 17 SSOT)
             assert "handler_on" not in doc, (
@@ -492,8 +492,8 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     inference_bins = {
         "local-router",
         "strata-launcher",
-        "kokoro-ctl",
-        "sherpa-stt-ctl",
+        "local-tts",
+        "local-stt",
         "local-download",
         "strata-sleep-hook",
     }
@@ -567,7 +567,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         assert "DAGU_AUTH_BASIC_PASSWORD" not in w_secrets
     assert not (REPO_ROOT / "bin" / "claude-shim").exists()
     assert not (REPO_ROOT / "src" / "mypai" / "cli" / "claude_shim.py").exists()
-    assert "principal-inform" in install_blob and "principal-inform" in host_install_blob
+    assert "mypai" in install_blob and "mypai" in host_install_blob
     assert "mypai-gateway" in install_blob
     for retired_bin in (
         "workflow-inform",
@@ -575,23 +575,28 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         "llm-judge",
         "mypai-principal-gateway",
         "principal-mood",
+        "principal-inform",
+        "principal-approval",
+        "principal-ask",
+        "board-stage",
+        "lifeos-signal-harvest",
+        "lifeos-state-prune",
+        "local-pim",
     ):
         assert retired_bin not in install_blob, f"Retired {retired_bin} still in hooks.install"
         assert retired_bin not in host_install_blob, (
             f"Retired {retired_bin} still in hooks.host_install"
         )
 
-    # Phase 9 M1 & M2/M3: wrappers, diff-renderer, board-stage, lifeos-signal-harvest, and uninstall cleanup
+    # Phase 9 M1 & M2/M3 + M23 M0.5: unified mypai CLI, wrappers, diff-renderer, and uninstall cleanup
     for bin_name in (
         "llm-call",
         "local-media",
-        "local-pim",
+        "mypai",
         "codex-shim",
         ".local/bin/codex",
         ".codex/auth.json",
         "render-diff-html",
-        "board-stage",
-        "lifeos-signal-harvest",
         "src/diff-renderer",
         ".local/share/mypai/diff-renderer",
         ".local/share/mypai/web-dist",

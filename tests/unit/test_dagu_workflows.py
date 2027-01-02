@@ -164,7 +164,7 @@ def test_base_yaml_is_ssot_for_lifeos_env_and_default_failure_handler() -> None:
     assert SHARED_LIFEOS_ENV_KEYS.issubset(env_keys)
 
     failure_run = str((base.get("handler_on") or {}).get("failure", {}).get("run") or "")
-    assert "principal-inform --from-dagu" in failure_run
+    assert "mypai inform --from-dagu" in failure_run
     assert "--urgency normal" in failure_run
     assert "workflow-inform" not in failure_run
 
@@ -182,7 +182,7 @@ def test_no_redundant_lifeos_env_or_general_failure_handlers() -> None:
         if dag_path.name == "lifeos-security-hygiene.yaml":
             assert isinstance(failure, dict)
             fail_run = str(failure.get("run") or "")
-            assert "principal-inform --from-dagu" in fail_run
+            assert "mypai inform --from-dagu" in fail_run
             assert "--urgency urgent" in fail_run
         elif dag_path.name in WORK_BOARD_ALL_DAGS:
             assert isinstance(failure, dict), (
@@ -208,11 +208,12 @@ def test_pim_dags_use_consolidated_clis_without_long_inline_python() -> None:
     assert morning_doc.get("schedule") == "30 8 * * *"
     assert morning_doc.get("queue") == "exec-local"
     assert (morning_doc.get("worker_selector") or {}).get("lifeos") == "true"
-    assert "local-pim recap --style detailed" in morning_text
+    assert "mypai pim recap --style detailed" in morning_text
     assert "State.ts" in morning_text
     assert "BioFeedback.ts" in morning_text
-    assert "board-stage list-ideas" in morning_text
-    assert "/v1/chat/starters" in morning_text
+    assert "mypai board list-ideas" in morning_text
+    assert "mypai chat starter" in morning_text
+    assert "urllib.request" not in morning_text
     assert "workflow:morning-brief" in morning_text
     assert "--lane" not in morning_text
 
@@ -221,11 +222,12 @@ def test_pim_dags_use_consolidated_clis_without_long_inline_python() -> None:
     assert evening_doc.get("schedule") == "30 21 * * *"
     assert evening_doc.get("queue") == "exec-local"
     assert (evening_doc.get("worker_selector") or {}).get("lifeos") == "true"
-    assert "local-pim recap --style compact" in evening_text
+    assert "mypai pim recap --style compact" in evening_text
     assert "State.ts" in evening_text
     assert "BioFeedback.ts" in evening_text
-    assert "/v1/board/summary" in evening_text
-    assert "/v1/chat/starters" in evening_text
+    assert "mypai board summary" in evening_text
+    assert "mypai chat starter" in evening_text
+    assert "urllib.request" not in evening_text
     assert "workflow:evening-review" in evening_text
     assert "--lane" not in evening_text
 
@@ -246,16 +248,16 @@ def test_work_board_stage_dags_quiet_failure_and_error_capture() -> None:
     for dag_name in sorted(WORK_BOARD_ALL_DAGS):
         dag_path = DAGS_DIR / dag_name
         text = dag_path.read_text(encoding="utf-8")
-        assert "principal-inform" not in text, (
-            f"Work Board DAG {dag_name} must not call principal-inform"
+        assert "mypai inform" not in text and "principal-inform" not in text, (
+            f"Work Board DAG {dag_name} must not call inform"
         )
         assert "--tier alert" not in text, f"Work Board DAG {dag_name} must not emit --tier alert"
 
     for dag_name in sorted(WORK_BOARD_STAGE_DAGS):
         doc = _load_yaml(DAGS_DIR / dag_name)
         fail_run = str((doc.get("handler_on") or {}).get("failure", {}).get("run") or "")
-        assert "board-stage complete" in fail_run, (
-            f"{dag_name} failure handler must call board-stage complete"
+        assert "mypai board complete" in fail_run, (
+            f"{dag_name} failure handler must call mypai board complete"
         )
         assert "--outcome fail" in fail_run
         assert "--error-class" in fail_run
@@ -475,10 +477,10 @@ def test_hillclimb_local_dag_and_verify_stop_reasons() -> None:
     assert "--budget" in hc_text
     assert "plateau" in hc_text
     assert "close" in hc_text
-    assert "principal-approval" in hc_text
+    assert "mypai approval" in hc_text
     assert "MYPAI_GATEWAY_TOKEN" in hc_text
     # Standard WK-* Work Board cards stay strictly decoupled from HillClimb/Assay
-    assert "board-stage" not in hc_text
+    assert "mypai board" not in hc_text and "board-stage" not in hc_text
     assert "WK-" not in hc_text
 
     for verify_name in ("verify-local.yaml", "verify-cloud.yaml"):

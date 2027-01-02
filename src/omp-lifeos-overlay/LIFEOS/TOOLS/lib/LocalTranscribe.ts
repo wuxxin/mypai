@@ -11,7 +11,7 @@ import { basename } from "node:path";
 import { CROSS_VENDOR } from "../models";
 
 export const DEFAULT_LOCAL_BASE_URL = "http://localhost:21080/v1";
-export const DEFAULT_LOCAL_STT_MODEL = "whisper-1";
+export const DEFAULT_LOCAL_STT_MODEL = "stt";
 const ISO_639_1 = /^[a-z]{2}$/;
 
 export interface TranscribeEndpointConfig {

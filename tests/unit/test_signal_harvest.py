@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -235,7 +236,8 @@ def test_signal_harvest_dry_run_skips_post_and_empty_window_skips_llm(
 
 def test_bin_lifeos_signal_harvest_launcher_help() -> None:
     proc = subprocess.run(
-        [str(REPO_ROOT / "bin" / "lifeos-signal-harvest"), "--help"],
+        [str(REPO_ROOT / "bin" / "mypai"), "lifeos", "harvest", "--help"],
+        env={**os.environ, "XDG_DATA_HOME": "/tmp/mypai-nonexistent-xdg"},
         capture_output=True,
         text=True,
         check=True,

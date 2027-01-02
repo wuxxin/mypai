@@ -11,25 +11,19 @@ RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` 
 
 On idle restart (and warm turns), `mypai-gateway` (`:22085`) injects an ephemeral `<gateway-context>` block with a compact summary, recent resolved outcomes, unread `IN-` handles/titles, the last turn pair, and `previous_session_id` (plus `previous_session_file` when available). Use this local-only skill when you need earlier details beyond that compact window.
 
-## Primary Lookup: Gateway Chat History API
+## Primary Lookup: Gateway Chat History CLI (`mypai chat turns`)
 
-ALWAYS query `GET http://127.0.0.1:22085/v1/chat/turns` first (`limit` 1–200, default 50). It is indexed, interleaved across canonical channels (`webui`, `console`, `signal`) and turn kinds (`chat|slash_command|starter|action_resolution|inform_ack|media_inbound` with optional `ref_entity_id`), and free of raw tool bloat:
+ALWAYS query `mypai chat turns` first (`GET /v1/chat/turns`, `limit` 1–200, default 50). It is indexed, interleaved across canonical channels (`webui`, `console`, `signal`) and turn kinds (`chat|slash_command|starter|action_resolution|inform_ack|media_inbound` with optional `ref_entity_id`), and free of raw tool bloat:
 
 ```bash
 # Fetch prior session turns
-curl -sS -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
-  "http://127.0.0.1:22085/v1/chat/turns?session_id=${PREV_SESSION_ID}&limit=50"
+mypai chat turns --session-id "${PREV_SESSION_ID}" --limit 50
 
-# Keyword filter (specific session or omit session_id to search all sessions)
-curl -sS -G -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
-  --data-urlencode "session_id=${PREV_SESSION_ID}" \
-  --data-urlencode "q=invoice" \
-  --data-urlencode "limit=50" \
-  "http://127.0.0.1:22085/v1/chat/turns"
+# Keyword filter (specific session or omit --session-id to search all sessions)
+mypai chat turns --session-id "${PREV_SESSION_ID}" --q "invoice" --limit 50
 
 # Paginate backwards using next_before_id from {turns, has_more, next_before_id}
-curl -sS -H "Authorization: Bearer ${MYPAI_GATEWAY_TOKEN}" \
-  "http://127.0.0.1:22085/v1/chat/turns?before_id=${NEXT_BEFORE_ID}&limit=50"
+mypai chat turns --before-id "${NEXT_BEFORE_ID}" --limit 50
 ```
 
 For interactive human browsing, open `#/chat` in WebUI or toggle `mypai-console` (`Super+Shift+Y`).

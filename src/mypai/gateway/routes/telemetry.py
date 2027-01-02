@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -13,7 +13,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from mypai.gateway.context import GatewayContext
-from mypai.gateway.routes.common import NO_STORE_HEADERS
+from mypai.gateway.routes.common import (
+    NO_STORE_HEADERS,
+    parse_limit_param,
+    parse_since_param,
+    require_ui_cookie_same_origin,
+)
 from mypai.gateway.telemetry import (
     DEFAULT_WEEKLY_ROLLUP_WEEKS,
     MAX_WEEKLY_ROLLUP_WEEKS,
@@ -24,20 +29,13 @@ from mypai.gateway.telemetry import (
     detect_weekly_anomalies,
     sanitize_call_id,
 )
-from mypai.gateway.ui_auth import UiAuthManager
 from mypai.iso_week import ROLLUP_TIMEZONE_NAME, WEEKLY_ROLLUP_RETENTION_WEEKS
 
 _MAX_TREE_ROUTER_CALL_IDS = 50
 
 
 def _parse_limit(raw: str | None, *, default: int = 50) -> int:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw.strip())
-    except ValueError as exc:
-        raise ValueError("Query parameter 'limit' must be an integer") from exc
-    return max(1, min(value, 500))
+    return parse_limit_param(raw, default=default, maximum=500)
 
 
 def _parse_weeks(raw: str | None, *, default: int = DEFAULT_WEEKLY_ROLLUP_WEEKS) -> int:
@@ -51,18 +49,7 @@ def _parse_weeks(raw: str | None, *, default: int = DEFAULT_WEEKLY_ROLLUP_WEEKS)
 
 
 def _parse_since(raw: str | None) -> datetime | None:
-    if raw is None or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise ValueError("Query parameter 'since' must be an ISO-8601 timestamp") from exc
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    return parse_since_param(raw)
 
 
 async def _fetch_router_weekly_usage(
@@ -170,14 +157,7 @@ async def _fetch_router_requests_for_call_ids(
     return requests_by_id, available, first_error
 
 
-async def _require_ui_cookie_same_origin(ctx: GatewayContext, request: Request) -> Response | None:
-    _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
-    if err is not None:
-        return err
-    origin_ok, reason = UiAuthManager.verify_same_origin(request)
-    if not origin_ok:
-        return JSONResponse({"error": reason}, status_code=403, headers=NO_STORE_HEADERS)
-    return None
+_require_ui_cookie_same_origin = require_ui_cookie_same_origin
 
 
 def build_telemetry_routes(ctx: GatewayContext) -> list[Route]:

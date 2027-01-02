@@ -199,7 +199,7 @@ def test_unlock3_board_dedup_triage_dag_yaml_and_non_destructive_contract() -> N
     steps = doc.get("steps") or []
     assert len(steps) >= 1
     combined_run = "\n".join(str(s.get("run") or "") for s in steps if isinstance(s, dict))
-    assert "board-stage" in combined_run
+    assert "mypai board" in combined_run
     assert "dedup-ideas" in combined_run
     # Non-destructive invariant: NEVER invoke destructive board /merge directly from triage DAG
     assert "/merge" not in combined_run

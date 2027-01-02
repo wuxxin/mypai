@@ -12,10 +12,10 @@ const { resolveTranscribeConfig, transcribeAudioHttp } = await import(
 );
 
 describe("LocalTranscribe local Whisper routing", () => {
-  test("resolveTranscribeConfig defaults to local :21080 whisper-1 without requiring OPENAI_API_KEY", () => {
+  test("resolveTranscribeConfig defaults to local :21080 stt without requiring OPENAI_API_KEY", () => {
     const cfg = resolveTranscribeConfig({});
     expect(cfg.baseUrl).toBe("http://localhost:21080/v1");
-    expect(cfg.model).toBe("whisper-1");
+    expect(cfg.model).toBe("stt");
     expect(cfg.isLocal).toBe(true);
     expect(cfg.apiKey).toBeUndefined();
   });
@@ -58,7 +58,7 @@ describe("LocalTranscribe local Whisper routing", () => {
       const out = await transcribeAudioHttp(audio, "txt", cfg, { language: "de", fetchImpl: mockFetch });
       expect(out).toBe("hello local whisper");
       expect(capturedUrl).toBe("http://localhost:21080/v1/audio/transcriptions");
-      expect(capturedModel).toBe("whisper-1");
+      expect(capturedModel).toBe("stt");
       expect(capturedFormat).toBe("text");
       expect(capturedAuth).toBeNull();
 

@@ -12,6 +12,7 @@ secrets:
     key: MYPAI_GATEWAY_TOKEN
 
 env:
+  - PRINCIPAL_GATEWAY_URL: "http://127.0.0.1:22085"
   - MYPAI_ROUTER_CLIENT_ID: "dagu"
   - LIFEOS_DIR: "${HOME}/.claude/LIFEOS"
   - LIFEOS_CWD: "${HOME}/agent-private/lifeos"
@@ -30,34 +31,30 @@ handler_on:
   success:
     run: |
       set -euo pipefail
-      board-stage wake \
+      mypai workflow wake \
         --target hitl \
         --event success \
         --dag "${DAG_NAME:-}" \
-        --run-id "${DAG_RUN_ID:-}" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
+        --run-id "${DAG_RUN_ID:-}" >/dev/null 2>&1 || true
   failure:
     run: |
       set -euo pipefail
-      principal-inform --from-dagu \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" \
+      mypai inform --from-dagu \
         --step failure \
         --tier alert \
         --urgency normal \
         --title "⚠️ Workflow Failed: ${DAG_NAME:-unknown}" \
         --body "DAG \`${DAG_NAME:-unknown}\` run \`${DAG_RUN_ID:-unknown}\` failed (steps: \`${DAG_FAILED_STEPS:-unknown}\`)."
-      board-stage wake \
+      mypai workflow wake \
         --target hitl \
         --event failure \
         --dag "${DAG_NAME:-}" \
-        --run-id "${DAG_RUN_ID:-}" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
+        --run-id "${DAG_RUN_ID:-}" >/dev/null 2>&1 || true
   exit:
     run: |
       set -euo pipefail
-      board-stage wake \
+      mypai workflow wake \
         --target hitl \
         --event exit \
         --dag "${DAG_NAME:-}" \
-        --run-id "${DAG_RUN_ID:-}" \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
+        --run-id "${DAG_RUN_ID:-}" >/dev/null 2>&1 || true

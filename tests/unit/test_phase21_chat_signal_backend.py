@@ -1558,10 +1558,11 @@ def test_morning_evening_dags_and_principal_chat_legacy_deletion() -> None:
         raw = dag_path.read_text(encoding="utf-8")
         doc = yaml.safe_load(raw)
         assert isinstance(doc, dict)
-        assert "/v1/chat/starters" in raw
-        assert f'"topic": "{expected_topic}"' in raw
-        assert '"preferred_if_unsure": "signal"' in raw
-        assert '"inactivity_threshold_seconds": 7200' in raw
+        assert "mypai chat starter" in raw
+        assert f"--topic {expected_topic}" in raw
+        assert "--preferred-if-unsure signal" in raw
+        assert "--inactivity-threshold 7200" in raw
+        assert "urllib.request" not in raw
         assert "/v1/chat/turns" not in raw
 
     # Mandatory legacy deletion of principal-chat CLI

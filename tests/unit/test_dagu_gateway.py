@@ -315,11 +315,12 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
     )
     assert res_agy.stdout.strip() == "Cloud OK"
 
-    # 3. Retired workflow-{approval,inform} deleted; principal-{approval,inform} --from-dagu replace them
+    # 3. Retired workflow-{approval,inform} & principal-{approval,inform} deleted; unified bin/mypai replaces them
     assert not (bin_dir / "workflow-approval").exists()
     assert not (bin_dir / "workflow-inform").exists()
-    assert (bin_dir / "principal-approval").is_file()
-    assert (bin_dir / "principal-inform").is_file()
+    assert not (bin_dir / "principal-approval").exists()
+    assert not (bin_dir / "principal-inform").exists()
+    assert (bin_dir / "mypai").is_file()
 
 
 def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
@@ -372,15 +373,15 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
         "monthly-review.yaml",
     ):
         text = (dags_dir / seed_dag).read_text(encoding="utf-8")
-        assert "principal-inform --from-dagu" in text
+        assert "mypai inform --from-dagu" in text
         assert "--conversation-seed" in text
 
     # Phase 19 replaces retired static daily-digest with conversational morning-brief & evening-review
     assert not (dags_dir / "daily-digest.yaml").exists()
     assert not (dags_dir / "morning-review.yaml").exists()
     mb_text = (dags_dir / "morning-brief.yaml").read_text(encoding="utf-8")
-    assert "board-stage list-ideas" in mb_text
-    assert "local-pim recap" in mb_text
+    assert "mypai board list-ideas" in mb_text
+    assert "mypai pim recap" in mb_text
     assert (dags_dir / "evening-review.yaml").is_file()
 
     # lifeos-memory-consolidation harvests 24h gateway signals BEFORE synthesize_learning_patterns
@@ -389,12 +390,12 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     )
     mc_steps = {s["name"]: s for s in mc_doc.get("steps") or []}
     assert "harvest_gateway_signals" in mc_steps
-    assert "lifeos-signal-harvest" in (mc_steps["harvest_gateway_signals"].get("run") or "")
+    assert "mypai lifeos harvest" in (mc_steps["harvest_gateway_signals"].get("run") or "")
     assert "harvest_gateway_signals" in (
         mc_steps["synthesize_learning_patterns"].get("depends") or []
     )
 
-    # All 8 Work Board stage DAGs enforce preconditions, guard_ready, quiet board-stage complete (no alert spam)
+    # All 8 Work Board stage DAGs enforce preconditions, guard_ready, quiet mypai board complete (no alert spam)
     stage_dags = {
         "intake-local.yaml": ("intake-local", True),
         "plan-local.yaml": ("exec-local", True),
@@ -417,17 +418,17 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
             )
         steps = doc.get("steps") or []
         assert steps[0]["name"] == "guard_ready"
-        assert "board-stage authorize" in (steps[0].get("run") or "")
-        assert "board-stage complete" in (steps[-1].get("run") or "")
+        assert "mypai board authorize" in (steps[0].get("run") or "")
+        assert "mypai board complete" in (steps[-1].get("run") or "")
         assert "--outcome ok" in (steps[-1].get("run") or "")
         failure_run = ((doc.get("handler_on") or {}).get("failure") or {}).get("run") or ""
-        assert "board-stage complete" in failure_run and "--outcome fail" in failure_run
+        assert "mypai board complete" in failure_run and "--outcome fail" in failure_run
         assert "--tier alert" not in failure_run
-        assert "principal-inform" not in failure_run
+        assert "mypai inform" not in failure_run and "principal-inform" not in failure_run
         assert "DAG_FAILED_STEPS" in failure_run
 
     mm_text = (dags_dir / "multimodal-ingest.yaml").read_text(encoding="utf-8")
-    assert "principal-inform --from-dagu" in mm_text
+    assert "mypai inform --from-dagu" in mm_text
     assert "local-media transcribe" in mm_text
     assert "local-media extract" in mm_text
     assert "llm-call --local" in mm_text
@@ -451,7 +452,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     assert "defaults" in base
     assert {"MYPAI_ROUTER_CLIENT_ID": "dagu"} in (base.get("env") or [])
     base_fail_run = ((base.get("handler_on") or {}).get("failure") or {}).get("run") or ""
-    assert "principal-inform --from-dagu" in base_fail_run
+    assert "mypai inform --from-dagu" in base_fail_run
     assert "DAG_FAILED_STEPS" in base_fail_run
 
     dagu_bin = shutil.which("dagu")

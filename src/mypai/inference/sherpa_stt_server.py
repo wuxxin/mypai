@@ -6,13 +6,13 @@ models strictly on CPU via ``sherpa_onnx.OfflineRecognizer`` (``provider="cpu"``
 
 Usage:
 1. OpenAI-compatible HTTP server mode:
-     sherpa-stt-ctl --server --host 127.0.0.1 --port 20090
+     local-stt --server --host 127.0.0.1 --port 20090
 
 2. One-shot CLI transcription:
-     sherpa-stt-ctl /path/to/audio.wav
+     local-stt /path/to/audio.wav
 
 3. Dependency diagnostics:
-     sherpa-stt-ctl --check-deps
+     local-stt --check-deps
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
-logger = logging.getLogger("sherpa-stt-ctl")
+logger = logging.getLogger("local-stt")
 
 DEFAULT_MODELS_DIR = os.environ.get("LOCAL_MODELS_DIR", "/data/public/machine-learning/models")
 DEFAULT_STT_MODEL_DIR = os.environ.get(
@@ -702,9 +702,9 @@ def create_app(engine: SttEngine) -> Starlette:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser for sherpa-stt-ctl."""
+    """Build the CLI argument parser for local-stt."""
     parser = argparse.ArgumentParser(
-        prog="sherpa-stt-ctl",
+        prog="local-stt",
         description="CPU-only OpenAI-compatible Speech-to-Text server and CLI (sherpa-onnx)",
     )
     parser.add_argument(
@@ -763,7 +763,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for sherpa-stt-ctl."""
+    """CLI entrypoint for local-stt."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 

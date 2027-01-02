@@ -14,4 +14,4 @@ steps:
     timeout_sec: 120
     run: |
       set -euo pipefail
-      lifeos-state-prune --json
+      mypai lifeos prune --json

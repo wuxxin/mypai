@@ -30,8 +30,8 @@ Every backend is addressed strictly by its **logical alias** in `config/inferenc
 | **`local-tiny`** | `20081` | `tiny` | `llama-server` (`Nanbeige4.3-3B-Q4_K_M`, `ggml 1.3.0` / `llama-cpp 1.2.0`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
 | **`local-embedding`** | `20082` | `embedding` | `llama-server` (`Qwen3-Embedding-0.6B-Q8_0`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
 | **`local-fim`** | `20083` | `fim` | `llama-server` (`Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV) | iGPU `Vulkan0` (`0 MiB` dGPU) |
-| **`local-stt`** | `20090` | `stt` | `sherpa-stt-ctl` (`parakeet-tdt-0.6b-v3-int8`) | CPU (`OMP_NUM_THREADS=6`, `PASSIVE`) |
-| **`local-tts`** | `20095` | `tts` | `kokoro-ctl` (`kokoro-onnx` 82M) | CPU (`OMP_NUM_THREADS=8`, `PASSIVE`) |
+| **`local-stt`** | `20090` | `stt` | `local-stt` (`parakeet-tdt-0.6b-v3-int8`) | CPU (`OMP_NUM_THREADS=6`, `PASSIVE`) |
+| **`local-tts`** | `20095` | `tts` | `local-tts` (`kokoro-onnx` 82M) | CPU (`OMP_NUM_THREADS=8`, `PASSIVE`) |
 | `local-rerank` *(disabled)* | `20086` | `rerank` | `llama-server` (`Qwen3-Reranker-0.6B`) | iGPU `Vulkan0` (on-demand) |
 | `local-image` *(disabled)* | `20100` | `image` | `sd-server` (`z_image_turbo-Q8_0`) | `vulkan0,te=cpu` (on-demand) |
 

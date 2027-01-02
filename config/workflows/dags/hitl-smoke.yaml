@@ -17,13 +17,12 @@ steps:
         printf '# HITL Smoke Draft\n\n- **Subject:** %s\n- **Iteration:** %s\n- **Prior Feedback:** %s\n' \
           "${SUBJECT}" "${ITER}" "${FEEDBACK}" > "${DAG_RUN_ARTIFACTS_DIR}/draft.md"
       fi
-      board-stage wake \
+      mypai workflow wake \
         --target hitl \
         --event pre_gate \
         --dag "${DAG_NAME:-hitl-smoke}" \
         --run-id "${DAG_RUN_ID:-}" \
-        --step-id review_gate \
-        --gateway-url "${consts.PRINCIPAL_GATEWAY}" >/dev/null 2>&1 || true
+        --step-id review_gate \ >/dev/null 2>&1 || true
       printf '%s\n' "${SUMMARY}"
     output: DRAFT_SUMMARY
 

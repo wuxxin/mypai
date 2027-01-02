@@ -14,10 +14,10 @@ import pytest_asyncio
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.routes import (
     build_ui_board_routes,
-    build_ui_chat_routes,
     build_ui_host_routes,
     build_ui_routes,
     build_ui_sessions_routes,
+    build_ui_shell_routes,
 )
 from mypai.gateway.telemetry import ROOT_SESSION_CLASSES, TurnTelemetryUpsertRequest
 
@@ -74,21 +74,36 @@ def test_gateway_root_session_class_and_split_ui_routes_and_thin_principal_wrapp
     # 2. Monolithic routes/ui.py deleted & replaced by 4 focused ui_* modules
     routes_dir = REPO_ROOT / "src" / "mypai" / "gateway" / "routes"
     assert not (routes_dir / "ui.py").exists()
-    for mod_name in ("ui_chat.py", "ui_board.py", "ui_sessions.py", "ui_host.py"):
+    for mod_name in ("ui_shell.py", "ui_board.py", "ui_sessions.py", "ui_host.py"):
         assert (routes_dir / mod_name).is_file()
-    assert callable(build_ui_chat_routes)
+    assert callable(build_ui_shell_routes)
     assert callable(build_ui_board_routes)
     assert callable(build_ui_sessions_routes)
     assert callable(build_ui_host_routes)
     assert callable(build_ui_routes)
 
-    # 3. bin/principal-{inform,ask,approval} are uniform thin wrappers over src/mypai/cli/principal_io.py
+    # 3. Unified bin/mypai launcher replaces fragmented principal-*/board-stage/local-pim/lifeos-* scripts
     assert (REPO_ROOT / "src" / "mypai" / "cli" / "principal_io.py").is_file()
-    for cli_name in ("principal-inform", "principal-ask", "principal-approval"):
-        cli_path = REPO_ROOT / "bin" / cli_name
-        text = cli_path.read_text(encoding="utf-8")
-        assert len(text) < 1200, f"{cli_name} should be a thin wrapper (<1200 bytes)"
-        assert "mypai.cli.principal_io" in text
+    assert (REPO_ROOT / "src" / "mypai" / "cli" / "mypai_cli.py").is_file()
+    mypai_cli_text = (REPO_ROOT / "bin" / "mypai").read_text(encoding="utf-8")
+    assert len(mypai_cli_text) < 1200
+    assert "mypai.cli.mypai_cli" in mypai_cli_text
+    for retired_cli in (
+        "principal-inform",
+        "principal-ask",
+        "principal-approval",
+        "board-stage",
+        "lifeos-signal-harvest",
+        "lifeos-state-prune",
+        "local-pim",
+        "sherpa-stt-ctl",
+        "kokoro-ctl",
+    ):
+        assert not (REPO_ROOT / "bin" / retired_cli).exists(), (
+            f"Retired bin/{retired_cli} must not exist"
+        )
+    assert (REPO_ROOT / "bin" / "local-stt").is_file()
+    assert (REPO_ROOT / "bin" / "local-tts").is_file()
 
     # 4. Legacy top-level directories & retired files deleted cleanly
     for retired in ("web", "workflows", "desktop", "tools", "types", ".zshrc"):

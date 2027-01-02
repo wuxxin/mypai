@@ -20,10 +20,10 @@ steps:
       [[ -f "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" ]] && BODY_JSON=$(bun run "${LIFEOS_DIR}/TOOLS/BioFeedback.ts" current --json 2>/dev/null || echo "{}")
       BOARD_JSON="{}"
       if [[ -n "${MYPAI_GATEWAY_TOKEN:-}" ]]; then
-          BOARD_JSON=$(GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}" python3 -c 'import os,urllib.request as u; r=u.Request(os.environ["GATEWAY_URL"].rstrip("/")+"/v1/board/summary",headers={"Authorization":"Bearer "+os.environ["MYPAI_GATEWAY_TOKEN"]}); print(u.urlopen(r,timeout=10).read().decode("utf-8","replace"))' 2>/dev/null || echo "{}")
+          BOARD_JSON=$(mypai board summary --json --timeout 10 2>/dev/null || echo "{}")
       fi
       PIM_RECAP=""
-      command -v local-pim >/dev/null 2>&1 && PIM_RECAP=$(local-pim recap --style compact --no-refresh || true)
+      command -v mypai >/dev/null 2>&1 && PIM_RECAP=$(mypai pim recap --style compact --no-refresh || true)
       printf '### Mind State (State.ts)\n```json\n%s\n```\n\n### Body State (BioFeedback.ts)\n```json\n%s\n```\n\n### Work Board & Gateway Summary\n```json\n%s\n```\n' "${MIND_JSON}" "${BODY_JSON}" "${BOARD_JSON}"
       [[ -n "${PIM_RECAP}" ]] && printf '\n### PIM Look-Ahead\n%s\n' "${PIM_RECAP}"
       true
@@ -32,32 +32,17 @@ steps:
   - name: open_evening_conversation
     depends:
       - gather_day_context
-    description: "Post assembled Evening Review starter bundle via ConversationStarter (POST /v1/chat/starters)"
+    description: "Post assembled Evening Review starter bundle via mypai chat starter"
     timeout_sec: 180
     run: |
       set -euo pipefail
-      export EVENING_CONTEXT="${DAY_CONTEXT:-}"
-      export GATEWAY_URL="${consts.PRINCIPAL_GATEWAY}"
-      python3 -c '
-      import json, os, pathlib, urllib.request
-      prompt_path = pathlib.Path.home() / ".omp" / "agent" / "prompts" / "evening-review.md"
-      prompt = prompt_path.read_text(encoding="utf-8").strip() if prompt_path.is_file() else "Open the Evening Review warmly."
-      parts = [prompt, "---", "## Pre-Assembled Local Day Context"]
-      if os.environ.get("EVENING_CONTEXT", "").strip():
-          parts.append(os.environ["EVENING_CONTEXT"].strip())
-      payload = json.dumps({
-          "topic": "evening-review",
-          "precomputed_context": "\n\n".join(parts),
-          "preferred_if_unsure": "signal",
-          "inactivity_threshold_seconds": 7200,
-          "urgency": "normal",
-          "source": "workflow:evening-review",
-      }).encode("utf-8")
-      headers = {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer " + os.environ.get("MYPAI_GATEWAY_TOKEN", ""),
-      }
-      req = urllib.request.Request(os.environ["GATEWAY_URL"].rstrip("/") + "/v1/chat/starters", data=payload, headers=headers, method="POST")
-      with urllib.request.urlopen(req, timeout=150) as resp:
-          print(resp.read().decode("utf-8", errors="replace"))
-      '
+      printf '%s\n' "${DAY_CONTEXT:-}" | mypai chat starter \
+          --topic evening-review \
+          --prompt-asset evening-review.md \
+          --fallback-prompt "Open the Evening Review warmly." \
+          --context-heading "## Pre-Assembled Local Day Context" \
+          --context-file - \
+          --preferred-if-unsure signal \
+          --inactivity-threshold 7200 \
+          --urgency normal \
+          --source "workflow:evening-review"
