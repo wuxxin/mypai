@@ -10,6 +10,7 @@ on:
       - "tests/**"
       - "benchmarks/**"
       - "config/**"
+      - "skills/**"
       - "pyproject.toml"
       - "Makefile"
       - ".github/workflows/ci.yml"
@@ -22,6 +23,7 @@ on:
       - "tests/**"
       - "benchmarks/**"
       - "config/**"
+      - "skills/**"
       - "pyproject.toml"
       - "Makefile"
       - ".github/workflows/ci.yml"
@@ -32,7 +34,7 @@ permissions:
 
 jobs:
   mypai-ci:
-    name: MyPAI Validation & Test Suite
+    name: Layer 1 · Validation & Unit Suite
     runs-on: ubuntu-latest
 
     steps:
@@ -70,3 +72,79 @@ jobs:
           path: coverage.xml
           if-no-files-found: ignore
           retention-days: 30
+
+  web-e2e:
+    name: Layer 2 · WebUI Playwright WebKit E2E
+    runs-on: ubuntu-latest
+    env:
+      MYPAI_E2E_BROWSER: webkit
+      MYPAI_E2E_REQUIRE_WEBKIT: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Provision environment & Playwright WebKit
+        run: |
+          make buildenv
+          uv pip install --python .venv/bin/python playwright
+          .venv/bin/playwright install --with-deps webkit
+
+      - name: Run Layer 2 Playwright WebKit E2E (axe-core + Half/Full screenshots)
+        run: make web-e2e
+
+      - name: Upload E2E screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webui-e2e-screenshots
+          path: build/e2e/screenshots/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  console-e2e:
+    name: Layer 3 · Console GTK4 + WebKitGTK Weston E2E
+    runs-on: ubuntu-latest
+    env:
+      MYPAI_E2E_REQUIRE_CONSOLE: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install GTK4, WebKitGTK 6.0, Weston, and D-Bus dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            weston \
+            dbus \
+            python3-gi \
+            gir1.2-gtk-4.0 \
+            gir1.2-webkit-6.0 \
+            libwebkitgtk-6.0-4 \
+            xdg-utils
+
+      - name: Provision system-site-packages venv (matching system python3-gi)
+        run: |
+          uv venv --python /usr/bin/python3 --system-site-packages .venv
+          uv pip install --python .venv/bin/python -e ".[test]"
+
+      - name: Run Layer 3 real mypai-console headless Weston E2E
+        run: make console-e2e
