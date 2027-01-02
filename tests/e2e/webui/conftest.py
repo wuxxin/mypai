@@ -115,8 +115,10 @@ def mock_gateway(mock_gateway_server: MockGatewayServer) -> MockGatewayServer:
 
 @pytest.fixture(scope="session")
 def playwright_browser() -> Iterator[tuple[Any, str]]:
+    import importlib
+
     try:
-        from playwright.sync_api import sync_playwright
+        sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
     except ImportError as exc:
         pytest.fail(
             f"python-playwright is required for Layer 2 E2E tests: {exc}. "

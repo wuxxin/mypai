@@ -49,12 +49,31 @@ def _set_color_scheme(page: Any, scheme: str) -> None:
     page.wait_for_timeout(120)
 
 
+def _set_viewport(page: Any, width: int, height: int) -> None:
+    """Resize viewport and wait for WebKit/Chromium to commit the new layout dimensions."""
+    page.set_viewport_size({"width": width, "height": height})
+    page.wait_for_function(
+        "([w, h]) => window.innerWidth === w && window.innerHeight === h",
+        arg=[width, height],
+        timeout=5_000,
+    )
+    page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
 def _set_console_mode(page: Any, mode: str) -> None:
     """Ensure Console mode matches 'half' or 'full' via the live dock toggle."""
-    current = page.locator("[data-console-mode]").first.get_attribute("data-console-mode")
-    if current != mode:
-        page.locator('[data-testid="dock-mode-toggle"]').click()
-        page.wait_for_selector(f'[data-console-mode="{mode}"]', timeout=5_000)
+    root = page.locator("[data-console-mode]").first
+    if root.get_attribute("data-console-mode") == mode:
+        return
+    toggle = page.locator('[data-testid="dock-mode-toggle"]')
+    toggle.wait_for(state="visible", timeout=5_000)
+    toggle.click()
+    try:
+        page.wait_for_selector(f'[data-console-mode="{mode}"]', timeout=2_500)
+    except Exception:
+        if root.get_attribute("data-console-mode") != mode:
+            toggle.evaluate("el => el.click()")
+            page.wait_for_selector(f'[data-console-mode="{mode}"]', timeout=5_000)
 
 
 def test_login_and_ticket_auth_flow(
@@ -435,7 +454,7 @@ def test_capture_half_and_full_theme_screenshots(
     ]
     captured: list[Path] = []
     for mode, width, height, scheme, view in matrix:
-        page.set_viewport_size({"width": width, "height": height})
+        _set_viewport(page, width, height)
         _set_console_mode(page, mode)
         _set_color_scheme(page, scheme)
         _navigate_view(page, view)
