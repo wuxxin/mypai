@@ -561,4 +561,3 @@ def test_all_dagu_workflow_shell_blocks_syntax_and_continuations() -> None:
             assert proc.returncode == 0, (
                 f"{path.name} [{name}] failed `bash -n`: {proc.stderr.strip()}"
             )
-

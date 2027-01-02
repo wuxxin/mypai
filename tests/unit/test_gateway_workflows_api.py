@@ -870,8 +870,8 @@ def test_workflows_read_route_sanitizes_dagu_v2_32_structured_content_for_cloud(
         workflows=None,
         media=None,
         event_bus=UiEventBus(),
-        ui_auth=None,
-        dagu_proxy=None,
+        ui_auth=cast(Any, None),
+        dagu_proxy=cast(Any, None),
         started_at=datetime.now(timezone.utc),
     )
     app = Starlette(

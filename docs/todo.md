@@ -24,6 +24,7 @@ Deferred cleanly from the Milestone 23 Tier 2 `arch-dedup-auditor` review for Mi
 - **B4 — `bin/codex-shim` retirement check:** Verify whether LifeOS `REVIEW/Review.ts` still depends on `codex-shim` (or can invoke `omp-call` / `local-router` directly) and retire cleanly if unused.
 - **B5 — Monolith splits:** Break down oversized single-file modules (`src/mypai/inference/router.py`, `src/mypai/desktop/bridge.py`, `src/webui/src/lib/store.svelte.ts`) into focused submodules.
 - **B6 — `/v1/desktop/*` API naming & `dagu_hitl_*` DB fields:** Align desktop-bridge HTTP route prefixes under `/v1/desktop/*` and migrate remaining legacy `dagu_hitl_*` database column/field names to `workflow_human_gate_*`.
+- **WebUI `#/pim` page temporary removal / redesign:** Remove (or hide) the `#/pim` WebUI page for now until a dedicated PIM UX redesign is ready (keep sole Gateway PIM vault, `mypai pim` CLI, and `pim_*` MCP tools active underneath).
 
 ### Milestone 24 Feature Tracks (Plugging Directly Into M23 Seams)
 
