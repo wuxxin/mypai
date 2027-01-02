@@ -23,7 +23,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from mypai.defaults import ALLOWED_MPRIS_ACTIONS, DEFAULT_TTS_VOICE, MprisAction
+from mypai.defaults import (
+    ALLOWED_BANNER_LEVELS,
+    ALLOWED_MPRIS_ACTIONS,
+    DEFAULT_TTS_VOICE,
+    BannerLevel,
+    MprisAction,
+)
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.mesh_client import (
     GatewayMeshHub,
@@ -1072,6 +1078,85 @@ def build_mcp_bridge_routes(
         code, payload = _normalize_bridge_result(raw_res)
         return JSONResponse(payload, status_code=code, headers=NO_STORE_HEADERS)
 
+    async def media_desktop_banner(request: Request) -> JSONResponse:
+        role = _caller_role(request)
+        if _is_ephemeral_request(request) or role not in ("coordinator", "admin"):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": (
+                        f"Desktop banner requires role 'coordinator' or 'admin' "
+                        f"(active role: '{role}')"
+                    ),
+                },
+                status_code=403,
+                headers=NO_STORE_HEADERS,
+            )
+        try:
+            body = await read_json_dict(request)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS
+            )
+
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return JSONResponse(
+                {"ok": False, "error": "text must not be empty"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        title = str(body.get("title") or "").strip()
+        level = str(body.get("level") or "info").strip().lower()
+        if level not in ALLOWED_BANNER_LEVELS:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": f"Unsupported level {level!r}; allowed: {list(ALLOWED_BANNER_LEVELS)}",
+                },
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        raw_dur = body.get("duration_ms", 4500)
+        if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)):
+            return JSONResponse(
+                {"ok": False, "error": "duration_ms must be an integer between 1000 and 60000"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        duration_ms = int(raw_dur)
+        if not (1000 <= duration_ms <= 60000):
+            return JSONResponse(
+                {"ok": False, "error": "duration_ms must be between 1000 and 60000"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        source = str(body.get("source") or "gateway").strip() or "gateway"
+
+        bridge = _resolve_desktop_bridge(ctx, desktop_bridge)
+        if bridge is None or not hasattr(bridge, "show_banner"):
+            return JSONResponse(
+                {"ok": False, "error": "mypai-desktop-bridge show_banner RPC unavailable"},
+                status_code=503,
+                headers=NO_STORE_HEADERS,
+            )
+        try:
+            raw_res = await bridge.show_banner(
+                text,
+                title=title,
+                level=level,
+                duration_ms=duration_ms,
+                source=source,
+            )
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"Desktop banner dispatch failed: {exc}"},
+                status_code=502,
+                headers=NO_STORE_HEADERS,
+            )
+        code, payload = _normalize_bridge_result(raw_res)
+        return JSONResponse(payload, status_code=code, headers=NO_STORE_HEADERS)
+
     return [
         Route("/v1/mcp/capabilities", mcp_capabilities, methods=["GET"]),
         Route("/v1/peers/policy", peers_policy, methods=["GET"]),
@@ -1088,13 +1173,16 @@ def build_mcp_bridge_routes(
         Route("/v1/media/image", media_image, methods=["POST"]),
         Route("/v1/media/extract-document", media_extract_document, methods=["POST"]),
         Route("/v1/media/desktop-sound", media_desktop_sound, methods=["POST"]),
+        Route("/v1/media/desktop-banner", media_desktop_banner, methods=["POST"]),
         Route("/v1/media/mpris", media_mpris, methods=["POST"]),
     ]
 
 
 __all__ = [
+    "ALLOWED_BANNER_LEVELS",
     "ALLOWED_MPRIS_ACTIONS",
     "ALL_UNIFIED_MCP_TOOLS",
+    "BannerLevel",
     "MprisAction",
     "build_mcp_bridge_routes",
     "compute_mcp_tool_surface",

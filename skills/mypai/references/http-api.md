@@ -48,7 +48,7 @@ Allowlisted restart units: `mypai.target`, `mypai-{io,core,workflows}.target`, `
 
 - `GET /v1/mcp/capabilities[?ephemeral=1]` — server-computed role-gated tool allowlist for `bin/mypai-mcp`.
 - **Peers (`GatewayMeshHub`):** `GET /v1/peers/policy`, `GET /v1/peers`, `POST /v1/peers/send`, `GET /v1/peers/inbox`, `POST /v1/peers/{start,abort,stop}` (lifecycle mutations require `token:admin` or `token:coordinator`).
-- **Media, Documents & Host Audio:** `GET /v1/media/models`, `POST /v1/media/{stt,tts,embedding,image,extract-document}`, `POST /v1/media/desktop-sound` (`coordinator`/`admin`), `POST /v1/media/mpris` (`coordinator`/`admin`; actions `play_pause|play|pause|next|previous|status|rescan`).
+- **Media, Documents & Host Audio:** `GET /v1/media/models`, `POST /v1/media/{stt,tts,embedding,image,extract-document}`, `POST /v1/media/desktop-sound` (`coordinator`/`admin`), `POST /v1/media/desktop-banner` (`coordinator`/`admin`; GNOME `Bauchbinde` lower-third insert), `POST /v1/media/mpris` (`coordinator`/`admin`; actions `play_pause|play|pause|next|previous|status|rescan|players|select_player|launch_default`).
 - **Gateway-Fronted Workflows (Dagu):** `GET /v1/workflows/dags` (25 canonical DAGs), `POST /v1/workflows/{read,change,execute,watch}` (enforces token role and fail-closed cloud privacy guard; `change` requires `coordinator`/`admin`).
 
 ### Inspection, Host & Devices

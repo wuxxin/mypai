@@ -435,7 +435,6 @@ async def test_bridge_dbus_telemetry_phone_call_signal_and_force_opened_attachme
         dropdown_caller=_fake_dd,
         http_client=gw_client,
         attachments_dir=tmp_path / "att",
-        enable_shortcuts=False,
         presence_refresh_interval_seconds=0.0,
     )
     await svc.start()

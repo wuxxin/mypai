@@ -67,6 +67,32 @@
       <description>Active-only kernel sysfs/proc sampling interval while show-myinfo is enabled and the session is unlocked.</description>
     </key>
 
+    <key name="bauchbinde-enabled" type="b">
+      <default>true</default>
+      <summary>Enable Bauchbinde lower-third banner overlay</summary>
+      <description>Display smooth click-through lower-third inserts (programmatic triggers and optional local line sources), auto-paused during DND, active phone calls, and fullscreen windows.</description>
+    </key>
+
+    <key name="bauchbinde-source-file" type="s">
+      <default>''</default>
+      <summary>Optional local line source file for Bauchbinde rotation</summary>
+      <description>Optional path to a newline-delimited local text file (e.g. stichworte-sammlung.txt) for periodic lower-third inserts. Leave empty to disable rotation.</description>
+    </key>
+
+    <key name="bauchbinde-interval-sec" type="i">
+      <range min="5" max="3600"/>
+      <default>30</default>
+      <summary>Bauchbinde local-source rotation interval in seconds</summary>
+      <description>Interval in seconds between periodic lower-third inserts when bauchbinde-source-file is configured and present.</description>
+    </key>
+
+    <key name="bauchbinde-duration-ms" type="i">
+      <range min="1000" max="60000"/>
+      <default>6000</default>
+      <summary>Default Bauchbinde display duration in milliseconds</summary>
+      <description>Default visibility duration in milliseconds before the lower-third banner smoothly fades out.</description>
+    </key>
+
     <key name="keybinding-console-toggle" type="as">
       <default>['&lt;Super&gt;greater', '&lt;Super&gt;&lt;Shift&gt;less']</default>
       <summary>Central MyPAI Console toggle shortcut</summary>

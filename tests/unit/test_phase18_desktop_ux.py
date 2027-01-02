@@ -14,7 +14,6 @@ import pytest
 from dbus_fast import MessageType, Variant
 
 from mypai.desktop import dictation as dict_mod
-from mypai.desktop import hotkey_setup as hs_mod
 from mypai.desktop.dictation import (
     EVDEV_KEY_LEFTCTRL,
     EVDEV_KEY_V,
@@ -36,31 +35,6 @@ from mypai.desktop.dictation import (
     SandboxForbiddenError,
     WaylandPasteController,
     parse_wpctl_muted,
-)
-from mypai.desktop.hotkey_setup import (
-    DEFAULT_CAPTURE_BINDING,
-    DEFAULT_CONSOLE_MODE_BINDING,
-    DEFAULT_CONSOLE_TOGGLE_BINDING,
-    DEFAULT_DICTATION_BINDING,
-    DEFAULT_INBOX_DROPDOWN_BINDING,
-    DEFAULT_VOICE_LIVE_BINDING,
-    DEFAULT_VOICE_NOTE_BINDING,
-    check_hotkeys,
-    default_hotkey_specs,
-    install_hotkeys,
-    remove_hotkeys,
-)
-from mypai.desktop.shortcuts import (
-    LOCKED_SHORTCUTS,
-    PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
-    SHORTCUT_ID_CAPTURE,
-    SHORTCUT_ID_CONSOLE_MODE,
-    SHORTCUT_ID_CONSOLE_TOGGLE,
-    SHORTCUT_ID_DICTATION,
-    SHORTCUT_ID_INBOX_DROPDOWN,
-    SHORTCUT_ID_VOICE_LIVE,
-    SHORTCUT_ID_VOICE_NOTE,
-    GlobalShortcutsManager,
 )
 from mypai.gateway.formatting import (
     format_for_desktop,
@@ -171,54 +145,6 @@ class _FakePortalBus:
             self.closed_sessions.append(str(msg.path))
             return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
 
-        if msg.interface == PORTAL_GLOBAL_SHORTCUTS_INTERFACE:
-            if msg.member == "CreateSession":
-                tok = msg.body[0]["handle_token"].value
-                req_path = f"/org/freedesktop/portal/desktop/request/1_42/{tok}"
-                asyncio.get_running_loop().call_soon(
-                    self._emit_response,
-                    req_path,
-                    0,
-                    {
-                        "session_handle": Variant(
-                            "s", "/org/freedesktop/portal/desktop/session/1_42/gs1"
-                        )
-                    },
-                )
-                return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[req_path])
-
-            if msg.member == "ListShortcuts":
-                tok = msg.body[1]["handle_token"].value
-                req_path = f"/org/freedesktop/portal/desktop/request/1_42/{tok}"
-                asyncio.get_running_loop().call_soon(
-                    self._emit_response,
-                    req_path,
-                    0,
-                    {"shortcuts": Variant("a(sa{sv})", self.existing_shortcuts)},
-                )
-                return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[req_path])
-
-            if msg.member == "BindShortcuts":
-                tok = msg.body[3]["handle_token"].value
-                req_path = f"/org/freedesktop/portal/desktop/request/1_42/{tok}"
-                bound = [
-                    [
-                        sid,
-                        {
-                            "description": opts["description"],
-                            "trigger_description": opts["preferred_trigger"],
-                        },
-                    ]
-                    for sid, opts in msg.body[1]
-                ]
-                asyncio.get_running_loop().call_soon(
-                    self._emit_response,
-                    req_path,
-                    self.bind_code,
-                    {"shortcuts": Variant("a(sa{sv})", bound if self.bind_code == 0 else [])},
-                )
-                return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[req_path])
-
         if msg.interface == PORTAL_REMOTE_DESKTOP_INTERFACE:
             if msg.member == "CreateSession":
                 tok = msg.body[0]["handle_token"].value
@@ -257,134 +183,6 @@ class _FakePortalBus:
                 return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
 
         return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
-
-
-@pytest.mark.asyncio
-async def test_global_shortcuts_locked_qwertz_map_bind_dispatch_and_teardown() -> None:
-    # 1. Verify exact locked M22 7-key QWERTZ shortcut map (zero Q risk, zero legacy W/D/X)
-    by_id = {s.shortcut_id: s for s in LOCKED_SHORTCUTS}
-    assert set(by_id.keys()) == {
-        SHORTCUT_ID_CONSOLE_TOGGLE,
-        SHORTCUT_ID_INBOX_DROPDOWN,
-        SHORTCUT_ID_CONSOLE_MODE,
-        SHORTCUT_ID_CAPTURE,
-        SHORTCUT_ID_DICTATION,
-        SHORTCUT_ID_VOICE_NOTE,
-        SHORTCUT_ID_VOICE_LIVE,
-    }
-    assert by_id[SHORTCUT_ID_CONSOLE_TOGGLE].preferred_trigger == "LOGO+SHIFT+less"
-    assert by_id[SHORTCUT_ID_INBOX_DROPDOWN].preferred_trigger == "LOGO+SHIFT+a"
-    assert by_id[SHORTCUT_ID_CONSOLE_MODE].preferred_trigger == "LOGO+SHIFT+y"
-    assert by_id[SHORTCUT_ID_CAPTURE].preferred_trigger == "LOGO+SHIFT+s"
-    assert by_id[SHORTCUT_ID_DICTATION].preferred_trigger == "CTRL+ALT+space"
-    assert by_id[SHORTCUT_ID_VOICE_NOTE].preferred_trigger == "LOGO+SHIFT+e"
-    assert by_id[SHORTCUT_ID_VOICE_LIVE].preferred_trigger == "LOGO+SHIFT+c"
-
-    triggers_lower = {s.preferred_trigger.lower() for s in LOCKED_SHORTCUTS}
-    assert not any(t.endswith("+q") for t in triggers_lower)
-
-    # 2. Bind + Activated signal dispatch + clean Session.Close()
-    activated: list[str] = []
-    bus = _FakePortalBus()
-    mgr = GlobalShortcutsManager(
-        on_activated=lambda sid: _append_async(activated, sid),
-        timeout=2.0,
-        bind_timeout=2.0,
-    )
-    assert await mgr.start(bus=bus) is True
-    assert mgr.active is True
-    assert set(mgr.bound_shortcuts.keys()) == set(by_id.keys())
-
-    # Emit Activated for dictation & console mode
-    for sid in (SHORTCUT_ID_DICTATION, SHORTCUT_ID_CONSOLE_MODE):
-        bus.handlers[0](
-            SimpleNamespace(
-                message_type=MessageType.SIGNAL,
-                interface=PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
-                member="Activated",
-                path="/org/freedesktop/portal/desktop",
-                body=[mgr.session_handle, sid, 12345, {}],
-            )
-        )
-    await asyncio.sleep(0.02)
-    assert activated == [SHORTCUT_ID_DICTATION, SHORTCUT_ID_CONSOLE_MODE]
-
-    await mgr.stop()
-    assert bus.closed_sessions == ["/org/freedesktop/portal/desktop/session/1_42/gs1"]
-    assert mgr.active is False
-
-    # 3. Graceful failure when portal is absent
-    bus_down = _FakePortalBus(portal_available=False)
-    mgr2 = GlobalShortcutsManager(timeout=1.0, bind_timeout=1.0)
-    assert await mgr2.start(bus=bus_down) is False
-    await mgr2.stop()
-
-
-async def _append_async(target: list[str], value: str) -> None:
-    target.append(value)
-
-
-def test_hotkey_setup_left_hand_qwertz_specs_and_no_mood_remnants(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    specs = default_hotkey_specs()
-    assert [(s.slot, s.binding) for s in specs] == [
-        ("console-toggle", DEFAULT_CONSOLE_TOGGLE_BINDING),
-        ("inbox-dropdown", DEFAULT_INBOX_DROPDOWN_BINDING),
-        ("console-mode", DEFAULT_CONSOLE_MODE_BINDING),
-        ("capture", DEFAULT_CAPTURE_BINDING),
-        ("dictation", DEFAULT_DICTATION_BINDING),
-        ("voice-note", DEFAULT_VOICE_NOTE_BINDING),
-        ("voice-live", DEFAULT_VOICE_LIVE_BINDING),
-    ]
-    assert not any("mood" in s.slot.lower() or "mood" in s.entry_path.lower() for s in specs)
-    assert not any(s.binding.lower().endswith("q") for s in specs)
-    assert not hasattr(hs_mod, "DEFAULT_MOOD_BINDING")
-    assert not hasattr(hs_mod, "DEFAULT_MOOD_ENTRY_PATH")
-
-    # End-to-end atomic install -> check -> remove using in-memory gsettings store
-    entries: dict[str, dict[str, str]] = {}
-    paths: list[str] = []
-
-    def _fake_gsettings(cmd: list[str], **_kw: Any) -> SimpleNamespace:
-        nonlocal paths
-        op, schema, key = cmd[1], cmd[2], cmd[3]
-        if op == "get":
-            if schema == hs_mod.MEDIA_KEYS_SCHEMA:
-                return SimpleNamespace(
-                    returncode=0, stdout=hs_mod.format_gvariant_str_list(paths), stderr=""
-                )
-            p = schema.split(":", 1)[1]
-            return SimpleNamespace(
-                returncode=0,
-                stdout=hs_mod.format_gvariant_str(entries.get(p, {}).get(key, "")),
-                stderr="",
-            )
-        if op == "set":
-            if schema == hs_mod.MEDIA_KEYS_SCHEMA:
-                paths = hs_mod.parse_gvariant_str_list(cmd[4])
-            else:
-                p = schema.split(":", 1)[1]
-                entries.setdefault(p, {})[key] = hs_mod.parse_gvariant_str(cmd[4])
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-        if op == "reset":
-            p = schema.split(":", 1)[1]
-            entries.get(p, {}).pop(key, None)
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
-        return SimpleNamespace(returncode=1, stdout="", stderr="err")
-
-    which_fn = lambda n: "/usr/bin/gsettings" if n == "gsettings" else None  # noqa: E731
-    res_inst = install_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
-    assert all(r.ok and r.installed for r in res_inst)
-    assert len(paths) == 7
-
-    res_chk = check_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
-    assert all(r.ok and r.installed for r in res_chk)
-
-    res_rem = remove_hotkeys(specs, runner=_fake_gsettings, which=which_fn)
-    assert all(r.ok and not r.installed for r in res_rem)
-    assert paths == []
 
 
 @pytest.mark.asyncio

@@ -302,6 +302,7 @@ def test_mypai_skill_operational_contracts() -> None:
         "gateway_system_restart",
         "desktop_play_sound",
         "desktop_mpris",
+        "desktop_banner",
         "privileged_run",
         "board_action",
         "dagu_watch",
@@ -339,10 +340,10 @@ def test_mypai_skill_operational_contracts() -> None:
     for snippet in required_snippets:
         assert snippet in text, f"skills/mypai/SKILL.md missing required contract '{snippet}'"
 
-    # Every tool in ALL_MCP_TOOLS (46 tools) must be documented in skills/mypai/SKILL.md
+    # Every tool in ALL_MCP_TOOLS (47 tools) must be documented in skills/mypai/SKILL.md
     from mypai.gateway.role_auth import ALL_MCP_TOOLS
 
-    assert len(ALL_MCP_TOOLS) == 46
+    assert len(ALL_MCP_TOOLS) == 47
     for tool_name in ALL_MCP_TOOLS:
         assert tool_name in text, f"skills/mypai/SKILL.md missing unified MCP tool '{tool_name}'"
 
@@ -357,6 +358,7 @@ def test_mypai_skill_operational_contracts() -> None:
         "/v1/mcp/capabilities",
         "/v1/peers/",
         "/v1/media/desktop-sound",
+        "/v1/media/desktop-banner",
         "/v1/media/mpris",
         "/v1/workflows/",
         "/v1/privileged/run",

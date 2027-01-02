@@ -393,6 +393,7 @@ _MCP_WORKFLOW_CHANGE_TOOLS: tuple[str, ...] = ("dagu_change",)
 _MCP_MPRIS_AUDIO_TOOLS: tuple[str, ...] = (
     "desktop_play_sound",
     "desktop_mpris",
+    "desktop_banner",
 )
 _MCP_PIM_TOOLS: tuple[str, ...] = (
     "pim_summary",

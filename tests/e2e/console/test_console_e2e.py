@@ -462,3 +462,32 @@ def test_console_external_link_handling_with_xdg_open_shim(
         )
     finally:
         ctrl.close()
+
+
+def test_console_open_browser_cli_replaces_retired_mypai_ui_open(
+    console_harness: ConsoleHarness,
+) -> None:
+    """Verify ``mypai-console --open-browser`` replaces retired ``bin/mypai-ui-open``."""
+    h = console_harness
+    assert not (REPO_ROOT / "bin" / "mypai-ui-open").exists()
+    assert not (REPO_ROOT / "bin" / "mypai-hotkey-setup").exists()
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CONSOLE_BIN),
+            "--gateway-url",
+            h.gateway.base_url,
+            "--open-browser",
+            "/ui#/board",
+        ],
+        env=h.child_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, f"--open-browser failed: {proc.stderr}"
+    assert h.wait_until(lambda: h.xdg_open_log.is_file(), timeout=5.0)
+    opened = h.xdg_open_log.read_text(encoding="utf-8").splitlines()
+    assert any(line.endswith("/ui/login") for line in opened)

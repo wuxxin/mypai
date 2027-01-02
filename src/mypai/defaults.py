@@ -83,8 +83,24 @@ ALLOWED_MPRIS_ACTIONS: tuple[str, ...] = (
     "previous",
     "status",
     "rescan",
+    "players",
+    "select_player",
+    "launch_default",
 )
-MprisAction = Literal["play_pause", "play", "pause", "next", "previous", "status", "rescan"]
+MprisAction = Literal[
+    "play_pause",
+    "play",
+    "pause",
+    "next",
+    "previous",
+    "status",
+    "rescan",
+    "players",
+    "select_player",
+    "launch_default",
+]
+ALLOWED_BANNER_LEVELS: tuple[str, ...] = ("info", "success", "warning", "urgent")
+BannerLevel = Literal["info", "success", "warning", "urgent"]
 
 # Default cloud models
 DEFAULT_OMP_CLOUD_MODEL = "deepseek/deepseek-flash"

@@ -87,6 +87,10 @@ def test_gnome_schema_strict_compile_and_gsettings_lookup(tmp_path: Path) -> Non
         "default-console-mode",
         "half-console-position",
         "myinfo-refresh-seconds",
+        "bauchbinde-enabled",
+        "bauchbinde-source-file",
+        "bauchbinde-interval-sec",
+        "bauchbinde-duration-ms",
         "keybinding-console-toggle",
         "keybinding-inbox-dropdown",
         "keybinding-console-half-full",
@@ -170,6 +174,20 @@ def test_gnome_extension_dock_prefs_indicator_and_bauchbinde_readiness() -> None
     # Lock-screen / fullscreen awareness hooks required for safe Bauchbinde & myinfo pausing
     assert "sessionMode" in runtime_js
     assert "isLocked" in runtime_js
+    assert "in-fullscreen-changed" in runtime_js
+    assert "BauchbindeOverlay" in runtime_js
+    assert "ShowBanner" in runtime_js
+    assert "BannerTriggered" in runtime_js
+    assert "BAUCHBINDE_IN_MS = 250" in runtime_js
+    assert "BAUCHBINDE_OUT_MS = 350" in runtime_js
+    for key in (
+        "bauchbinde-enabled",
+        "bauchbinde-source-file",
+        "bauchbinde-interval-sec",
+        "bauchbinde-duration-ms",
+    ):
+        assert key in runtime_js
+        assert key in prefs_js
 
 
 def test_headless_gnome_shell_51_loads_mypai_extension() -> None:
@@ -365,6 +383,42 @@ def test_headless_gnome_shell_51_loads_mypai_extension() -> None:
                     if tog_rep.message_type == MessageType.METHOD_RETURN and tog_rep.body:
                         ext_info["toggled_mode"] = tog_rep.body[0]
 
+                    banner_rep = await asyncio.wait_for(
+                        bus.call(
+                            Message(
+                                destination="org.gnome.Shell",
+                                path="/org/mypai/Shell",
+                                interface="org.mypai.Shell",
+                                member="ShowBanner",
+                                signature="sssus",
+                                body=[
+                                    "Headless E2E lower-third check",
+                                    "MyPAI",
+                                    "info",
+                                    2000,
+                                    "e2e",
+                                ],
+                            )
+                        ),
+                        timeout=3.0,
+                    )
+                    if banner_rep.message_type == MessageType.METHOD_RETURN and banner_rep.body:
+                        ext_info["banner_displayed"] = bool(banner_rep.body[0])
+
+                    hide_rep = await asyncio.wait_for(
+                        bus.call(
+                            Message(
+                                destination="org.gnome.Shell",
+                                path="/org/mypai/Shell",
+                                interface="org.mypai.Shell",
+                                member="HideBanner",
+                            )
+                        ),
+                        timeout=3.0,
+                    )
+                    if hide_rep.message_type == MessageType.METHOD_RETURN and hide_rep.body:
+                        ext_info["banner_hidden"] = bool(hide_rep.body[0])
+
                 # Disable cleanly before shutdown
                 await asyncio.wait_for(
                     bus.call(
@@ -389,6 +443,8 @@ def test_headless_gnome_shell_51_loads_mypai_extension() -> None:
         assert info.get("shell_dbus_mode") in ("half", "full"), f"Unexpected shell info: {info}"
         assert info.get("set_full_mode") == "full"
         assert info.get("toggled_mode") == "half"
+        assert info.get("banner_displayed") is True
+        assert info.get("banner_hidden") is True
     finally:
         _terminate_proc(gs_proc)
         _terminate_proc(dbus_proc)

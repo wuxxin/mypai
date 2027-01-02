@@ -350,6 +350,51 @@ class DesktopBridgeClient:
             out["ok"] = False
         return out
 
+    async def show_banner(
+        self,
+        text: str,
+        *,
+        title: str = "",
+        level: str = "info",
+        duration_ms: int = 4500,
+        source: str = "gateway",
+    ) -> dict[str, Any]:
+        """Dispatch a smooth click-through Bauchbinde lower-third banner via host ``POST /v1/banner``."""
+        payload: dict[str, Any] = {
+            "text": text,
+            "title": title,
+            "level": level,
+            "duration_ms": int(duration_ms),
+            "source": source,
+        }
+        status, data = await self._post_with_status(
+            "/v1/banner",
+            payload,
+            timeout=5.0,
+        )
+        out = dict(data)
+        out.setdefault("status_code", status)
+        if status >= 400:
+            out["ok"] = False
+            out.setdefault("displayed", False)
+        return out
+
+    async def get_media_players(self) -> dict[str, Any]:
+        """Enumerate all active MPRIS players via host ``GET /v1/media/players``."""
+        res = await self._get("/v1/media/players", timeout=5.0)
+        if not isinstance(res, dict):
+            return {
+                "ok": False,
+                "players": [],
+                "selected_player": None,
+                "default_audio_player": "",
+                "status": "stopped",
+                "player": "",
+                "title": "",
+                "artist": "",
+            }
+        return res
+
     async def get_media_status(self) -> dict[str, Any]:
         """Query desktop MPRIS playback status via host ``GET /v1/media/status``."""
         res = await self._get("/v1/media/status", timeout=5.0)

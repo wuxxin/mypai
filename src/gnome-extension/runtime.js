@@ -24,6 +24,12 @@ const DEFAULT_HEIGHT_RATIO = 1.0;
 const MIN_HEIGHT_RATIO = 0.40;
 const MAX_HEIGHT_RATIO = 1.0;
 const CONSOLE_ANIM_MS = 140;
+const BAUCHBINDE_IN_MS = 250;
+const BAUCHBINDE_OUT_MS = 350;
+const BAUCHBINDE_MIN_DURATION_MS = 1000;
+const BAUCHBINDE_MAX_DURATION_MS = 60000;
+const BAUCHBINDE_DEFAULT_DURATION_MS = 6000;
+const BAUCHBINDE_LEVELS = ['info', 'success', 'warning', 'urgent'];
 
 const LED_COLORS = ['indigo', 'rose', 'amber', 'emerald', 'slate', 'neutral'];
 const MEM_COLOR_CLASSES = ['calm', 'amber', 'rose', 'neutral'];
@@ -108,8 +114,23 @@ const BRIDGE_IFACE_XML = `
       <arg type="s" name="call_state" direction="in"/>
       <arg type="b" name="ok" direction="out"/>
     </method>
+    <method name="ShowBanner">
+      <arg type="s" name="text" direction="in"/>
+      <arg type="s" name="title" direction="in"/>
+      <arg type="s" name="level" direction="in"/>
+      <arg type="u" name="duration_ms" direction="in"/>
+      <arg type="s" name="source" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
     <signal name="IndicatorStateChanged">
       <arg type="a{sv}" name="state"/>
+    </signal>
+    <signal name="BannerTriggered">
+      <arg type="s" name="text"/>
+      <arg type="s" name="title"/>
+      <arg type="s" name="level"/>
+      <arg type="u" name="duration_ms"/>
+      <arg type="s" name="source"/>
     </signal>
   </interface>
 </node>
@@ -162,6 +183,17 @@ const SHELL_IFACE_XML = `
     </method>
     <method name="GetGeometryMode">
       <arg type="s" name="mode" direction="out"/>
+    </method>
+    <method name="ShowBanner">
+      <arg type="s" name="text" direction="in"/>
+      <arg type="s" name="title" direction="in"/>
+      <arg type="s" name="level" direction="in"/>
+      <arg type="u" name="duration_ms" direction="in"/>
+      <arg type="s" name="source" direction="in"/>
+      <arg type="b" name="displayed" direction="out"/>
+    </method>
+    <method name="HideBanner">
+      <arg type="b" name="ok" direction="out"/>
     </method>
   </interface>
 </node>
@@ -724,6 +756,75 @@ function formatCompactBadge(state) {
     if (urgent > 0)
         parts.push(`${urgent}⚡`);
     return parts.join(' · ');
+}
+
+function normalizeBauchbindePayload(raw, defaultDurationMs = BAUCHBINDE_DEFAULT_DURATION_MS) {
+    const src = raw ?? {};
+    const cleanLine = (val, maxLen) => String(val ?? '')
+        .replace(/[\r\n\t\x00-\x1f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, maxLen);
+
+    const text = cleanLine(src.text, 280);
+    const title = cleanLine(src.title, 80);
+    const source = cleanLine(src.source, 64);
+    const rawLevel = String(src.level ?? 'info').trim().toLowerCase();
+    const level = BAUCHBINDE_LEVELS.includes(rawLevel) ? rawLevel : 'info';
+    const rawDur = Number(src.duration_ms ?? src.durationMs ?? defaultDurationMs);
+    const fallbackDur = Number.isFinite(Number(defaultDurationMs))
+        ? Number(defaultDurationMs)
+        : BAUCHBINDE_DEFAULT_DURATION_MS;
+    const effDur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : fallbackDur;
+    const durationMs = Math.max(
+        BAUCHBINDE_MIN_DURATION_MS,
+        Math.min(BAUCHBINDE_MAX_DURATION_MS, Math.round(effDur))
+    );
+    return {text, title, level, durationMs, source};
+}
+
+function parseBauchbindeLines(rawText) {
+    if (!rawText)
+        return [];
+    const lines = [];
+    for (const rawLine of String(rawText).split('\n')) {
+        const cleaned = rawLine.replace(/[\r\t\x00-\x1f]+/g, ' ').trim();
+        if (!cleaned || cleaned.startsWith('#'))
+            continue;
+        lines.push(cleaned.slice(0, 280));
+    }
+    return lines;
+}
+
+function shouldPauseBauchbinde(ctx) {
+    const c = ctx ?? {};
+    if (c.enabled === false)
+        return true;
+    if (c.isLocked === true)
+        return true;
+    if (c.dnd === true)
+        return true;
+    if (c.phoneCallActive === true)
+        return true;
+    if (c.hasFullscreen === true)
+        return true;
+    return false;
+}
+
+function computeBauchbindeGeometry(monitor, widthPx, heightPx, bottomMarginPx = 56) {
+    const w = Math.max(160, Math.min(Math.round(widthPx || 420), Math.max(160, monitor.width - 48)));
+    const h = Math.max(36, Math.round(heightPx || 56));
+    const margin = Math.max(16, Math.round(bottomMarginPx ?? 56));
+    const x = monitor.x + Math.round((monitor.width - w) * 0.5);
+    const y = monitor.y + Math.max(16, monitor.height - h - margin);
+    return {
+        x,
+        y,
+        width: w,
+        height: h,
+        enterOffsetY: 24,
+        exitOffsetY: 18,
+    };
 }
 
 // End pure helper block
@@ -1415,6 +1516,196 @@ class MyPaiTopBarIndicator {
     }
 }
 
+function readGnomeShowBanners() {
+    try {
+        const source = Gio.SettingsSchemaSource.get_default();
+        if (!source || !source.lookup('org.gnome.desktop.notifications', true))
+            return true;
+        const notifSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.notifications'});
+        return Boolean(notifSettings.get_boolean('show-banners'));
+    } catch (_err) {
+        return true;
+    }
+}
+
+class BauchbindeOverlay {
+    constructor() {
+        this._hideTimerId = 0;
+        this._visible = false;
+        this._currentLevel = 'info';
+
+        this.actor = new St.BoxLayout({
+            style_class: 'mypai-bauchbinde mypai-bauchbinde-level-info',
+            reactive: false,
+            can_focus: false,
+            track_hover: false,
+            visible: false,
+            opacity: 0,
+        });
+
+        this._accent = new St.Widget({
+            style_class: 'mypai-bauchbinde-accent',
+            reactive: false,
+            can_focus: false,
+            y_expand: true,
+        });
+        this.actor.add_child(this._accent);
+
+        const content = new St.BoxLayout({
+            style_class: 'mypai-bauchbinde-content',
+            orientation: Clutter.Orientation.VERTICAL,
+            reactive: false,
+            can_focus: false,
+            x_expand: true,
+        });
+
+        this._headerBox = new St.BoxLayout({
+            style_class: 'mypai-bauchbinde-header',
+            reactive: false,
+            can_focus: false,
+            visible: false,
+        });
+        this._titleLabel = new St.Label({
+            text: '',
+            style_class: 'mypai-bauchbinde-title',
+            reactive: false,
+            can_focus: false,
+            visible: false,
+        });
+        this._sourceLabel = new St.Label({
+            text: '',
+            style_class: 'mypai-bauchbinde-source',
+            reactive: false,
+            can_focus: false,
+            visible: false,
+        });
+        this._headerBox.add_child(this._titleLabel);
+        this._headerBox.add_child(this._sourceLabel);
+        content.add_child(this._headerBox);
+
+        this._textLabel = new St.Label({
+            text: '',
+            style_class: 'mypai-bauchbinde-text',
+            reactive: false,
+            can_focus: false,
+        });
+        this._textLabel.clutter_text.line_wrap = true;
+        this._textLabel.clutter_text.ellipsize = 3; // Pango.EllipsizeMode.END
+        content.add_child(this._textLabel);
+
+        this.actor.add_child(content);
+        Main.uiGroup.add_child(this.actor);
+    }
+
+    get isVisible() {
+        return this._visible;
+    }
+
+    _clearHideTimer() {
+        if (this._hideTimerId) {
+            try {
+                GLib.Source.remove(this._hideTimerId);
+            } catch (_err) {
+                // Ignore
+            }
+            this._hideTimerId = 0;
+        }
+    }
+
+    show(payload, monitor) {
+        if (!payload?.text || !monitor)
+            return false;
+
+        this._clearHideTimer();
+
+        for (const lvl of BAUCHBINDE_LEVELS)
+            this.actor.remove_style_class_name(`mypai-bauchbinde-level-${lvl}`);
+        this._currentLevel = payload.level;
+        this.actor.add_style_class_name(`mypai-bauchbinde-level-${payload.level}`);
+
+        const hasTitle = Boolean(payload.title);
+        const hasSource = Boolean(payload.source);
+        this._titleLabel.text = payload.title || '';
+        this._titleLabel.visible = hasTitle;
+        this._sourceLabel.text = hasSource ? `· ${payload.source}` : '';
+        this._sourceLabel.visible = hasSource;
+        this._headerBox.visible = hasTitle || hasSource;
+        this._textLabel.text = payload.text;
+
+        this.actor.visible = true;
+        this.actor.remove_all_transitions();
+
+        const [, natW] = this.actor.get_preferred_width(-1);
+        const [, natH] = this.actor.get_preferred_height(natW);
+        const geom = computeBauchbindeGeometry(monitor, natW, natH, 56);
+        this.actor.set_position(geom.x, geom.y);
+        this.actor.set_opacity(0);
+        this.actor.translation_y = geom.enterOffsetY;
+
+        this._visible = true;
+        if (typeof this.actor.ease === 'function') {
+            this.actor.ease({
+                opacity: 255,
+                translation_y: 0,
+                duration: BAUCHBINDE_IN_MS,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            });
+        } else {
+            this.actor.set_opacity(255);
+            this.actor.translation_y = 0;
+        }
+
+        this._hideTimerId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            payload.durationMs,
+            () => {
+                this._hideTimerId = 0;
+                this.hide(true);
+                return GLib.SOURCE_REMOVE;
+            }
+        );
+        return true;
+    }
+
+    hide(animate = true) {
+        this._clearHideTimer();
+        if (!this._visible && !this.actor.visible)
+            return;
+        this._visible = false;
+        this.actor.remove_all_transitions();
+        if (animate && typeof this.actor.ease === 'function') {
+            this.actor.ease({
+                opacity: 0,
+                translation_y: 18,
+                duration: BAUCHBINDE_OUT_MS,
+                mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD,
+                onComplete: () => {
+                    if (!this._visible) {
+                        this.actor.visible = false;
+                        this.actor.translation_y = 0;
+                    }
+                },
+            });
+        } else {
+            this.actor.set_opacity(0);
+            this.actor.translation_y = 0;
+            this.actor.visible = false;
+        }
+    }
+
+    destroy() {
+        this._clearHideTimer();
+        this._visible = false;
+        try {
+            this.actor.remove_all_transitions();
+            Main.uiGroup.remove_child(this.actor);
+            this.actor.destroy();
+        } catch (_err) {
+            // Ignore during shell shutdown
+        }
+    }
+}
+
 export class MyPaiRuntime {
     constructor(ext) {
         this._ext = ext;
@@ -1446,11 +1737,13 @@ export class MyPaiRuntime {
         this._windowCreatedId = 0;
         this._monitorsChangedId = 0;
         this._sessionModeId = 0;
+        this._fullscreenChangedId = 0;
         this._deferredRepositionIds = [];
         this._windowSignals = new Map();
 
         this._bridgeProxy = null;
         this._bridgeSignalId = 0;
+        this._bridgeBannerSignalId = 0;
         this._bridgeOwnerId = 0;
         this._dropdownProxy = null;
         this._dropdownModeSignalId = 0;
@@ -1458,6 +1751,9 @@ export class MyPaiRuntime {
 
         this._myinfoIndicator = null;
         this._mypaiIndicator = null;
+        this._bauchbinde = new BauchbindeOverlay();
+        this._bauchbindeTimerId = 0;
+        this._bauchbindeLineIndex = 0;
         this._myinfoTimerId = 0;
         this._prevCpu = null;
         this._prevNet = null;
@@ -1487,9 +1783,16 @@ export class MyPaiRuntime {
         this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
             this._repositionExistingDropdownWindows(false);
         });
+        this._fullscreenChangedId = global.display.connect('in-fullscreen-changed', () => {
+            if (this._isBauchbindePaused())
+                this._bauchbinde?.hide(false);
+        });
         this._sessionModeId = Main.sessionMode.connect('updated', () => {
             this._syncMyinfoTimer();
             this._applyActivitiesButtonVisibility();
+            if (this._isBauchbindePaused())
+                this._bauchbinde?.hide(false);
+            this._syncBauchbindeRotationTimer();
         });
 
         this._repositionExistingDropdownWindows(false);
@@ -1497,10 +1800,16 @@ export class MyPaiRuntime {
         this._connectDropdownProxy();
         this._attachGsConnectCallDetector();
         this._syncMyinfoTimer();
+        this._syncBauchbindeRotationTimer();
     }
 
     disable() {
         this._stopMyinfoTimer();
+        this._stopBauchbindeRotationTimer();
+        if (this._bauchbinde) {
+            this._bauchbinde.destroy();
+            this._bauchbinde = null;
+        }
         this._detachGsConnectCallDetector();
         this._unregisterKeybindings();
         this._unexportShellDbus();
@@ -1525,6 +1834,10 @@ export class MyPaiRuntime {
             Main.layoutManager.disconnect(this._monitorsChangedId);
             this._monitorsChangedId = 0;
         }
+        if (this._fullscreenChangedId) {
+            global.display.disconnect(this._fullscreenChangedId);
+            this._fullscreenChangedId = 0;
+        }
         if (this._sessionModeId) {
             Main.sessionMode.disconnect(this._sessionModeId);
             this._sessionModeId = 0;
@@ -1546,6 +1859,10 @@ export class MyPaiRuntime {
             if (this._bridgeSignalId) {
                 this._bridgeProxy.disconnectSignal(this._bridgeSignalId);
                 this._bridgeSignalId = 0;
+            }
+            if (this._bridgeBannerSignalId) {
+                this._bridgeProxy.disconnectSignal(this._bridgeBannerSignalId);
+                this._bridgeBannerSignalId = 0;
             }
             if (this._bridgeOwnerId) {
                 this._bridgeProxy.disconnect(this._bridgeOwnerId);
@@ -1615,6 +1932,19 @@ export class MyPaiRuntime {
             );
             this._mypaiIndicator?.applyHalfPosition(this._halfPosition);
             this._repositionExistingDropdownWindows(true);
+        });
+        watch('bauchbinde-enabled', () => {
+            if (!this._settings.get_boolean('bauchbinde-enabled'))
+                this._bauchbinde?.hide(false);
+            this._syncBauchbindeRotationTimer();
+        });
+        watch('bauchbinde-source-file', () => {
+            this._bauchbindeLineIndex = 0;
+            this._syncBauchbindeRotationTimer();
+        });
+        watch('bauchbinde-interval-sec', () => this._syncBauchbindeRotationTimer());
+        watch('bauchbinde-duration-ms', () => {
+            // Takes effect on next Bauchbinde display
         });
     }
 
@@ -1836,6 +2166,17 @@ export class MyPaiRuntime {
                 return true;
             },
             GetGeometryMode: () => this._consoleMode,
+            ShowBanner: (text, title, level, durationMs, source) => this._showBauchbinde({
+                text,
+                title,
+                level,
+                duration_ms: durationMs,
+                source,
+            }),
+            HideBanner: () => {
+                this._bauchbinde?.hide(true);
+                return true;
+            },
         };
         try {
             this._shellDbus = Gio.DBusExportedObject.wrapJSObject(SHELL_IFACE_XML, impl);
@@ -1876,6 +2217,20 @@ export class MyPaiRuntime {
                     this._lastIndicatorState = stateDict ?? {};
                     if (this._mypaiIndicator)
                         this._mypaiIndicator.applyState(stateDict);
+                    if (this._isBauchbindePaused())
+                        this._bauchbinde?.hide(false);
+                }
+            );
+            this._bridgeBannerSignalId = this._bridgeProxy.connectSignal(
+                'BannerTriggered',
+                (_proxy, _sender, [text, title, level, durationMs, source]) => {
+                    this._showBauchbinde({
+                        text,
+                        title,
+                        level,
+                        duration_ms: durationMs,
+                        source,
+                    });
                 }
             );
             this._bridgeOwnerId = this._bridgeProxy.connect('notify::g-name-owner', () => {
@@ -2330,7 +2685,116 @@ export class MyPaiRuntime {
         if (!force && this._lastReportedCallActive === active)
             return;
         this._lastReportedCallActive = active;
+        if (active)
+            this._bauchbinde?.hide(false);
         const state = active ? 'ringing' : 'idle';
         this._callBridge('ReportPhoneCallState', new GLib.Variant('(bs)', [active, state]));
+    }
+
+    _resolveBauchbindeMonitor() {
+        const monitors = Main.layoutManager.monitors ?? [];
+        const currentIdx = global.display?.get_current_monitor?.() ?? 0;
+        const primaryIdx = Main.layoutManager.primaryIndex ?? 0;
+        return monitors[currentIdx] ?? monitors[primaryIdx] ?? Main.layoutManager.primaryMonitor ?? null;
+    }
+
+    _isBauchbindePaused() {
+        const enabled = Boolean(this._settings?.get_boolean('bauchbinde-enabled'));
+        const isLocked = Boolean(Main.sessionMode?.isLocked);
+        const normState = normalizeIndicatorState(this._lastIndicatorState);
+        const dnd = normState.routing_mode === 'dnd' || !readGnomeShowBanners();
+        const phoneCallActive = this._activeCallNotifications.size > 0 || normState.phone_call_active;
+        const monitor = this._resolveBauchbindeMonitor();
+        const focusWin = global.display?.get_focus_window?.();
+        const hasFullscreen = Boolean(monitor?.inFullscreen) || Boolean(focusWin?.is_fullscreen?.());
+        return shouldPauseBauchbinde({
+            enabled,
+            isLocked,
+            dnd,
+            phoneCallActive,
+            hasFullscreen,
+        });
+    }
+
+    _showBauchbinde(rawPayload) {
+        if (!this._bauchbinde || this._isBauchbindePaused())
+            return false;
+        const defaultDur = this._settings?.get_int('bauchbinde-duration-ms') || BAUCHBINDE_DEFAULT_DURATION_MS;
+        const payload = normalizeBauchbindePayload(rawPayload, defaultDur);
+        if (!payload.text)
+            return false;
+        const monitor = this._resolveBauchbindeMonitor();
+        if (!monitor)
+            return false;
+        return this._bauchbinde.show(payload, monitor);
+    }
+
+    _resolveBauchbindeSourcePath() {
+        const raw = (this._settings?.get_string('bauchbinde-source-file') ?? '').trim();
+        if (!raw)
+            return null;
+        if (raw.startsWith('~/'))
+            return GLib.build_filenamev([GLib.get_home_dir(), raw.slice(2)]);
+        return raw;
+    }
+
+    _stopBauchbindeRotationTimer() {
+        if (this._bauchbindeTimerId) {
+            try {
+                GLib.Source.remove(this._bauchbindeTimerId);
+            } catch (_err) {
+                // Ignore
+            }
+            this._bauchbindeTimerId = 0;
+        }
+    }
+
+    _syncBauchbindeRotationTimer() {
+        this._stopBauchbindeRotationTimer();
+        if (!this._settings?.get_boolean('bauchbinde-enabled') || Main.sessionMode?.isLocked)
+            return;
+        const sourcePath = this._resolveBauchbindeSourcePath();
+        if (!sourcePath)
+            return;
+        try {
+            if (!Gio.File.new_for_path(sourcePath).query_exists(null))
+                return;
+        } catch (_err) {
+            return;
+        }
+        const intervalSec = Math.max(
+            5,
+            Math.min(3600, this._settings.get_int('bauchbinde-interval-sec') || 30)
+        );
+        this._bauchbindeTimerId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_DEFAULT_IDLE,
+            intervalSec,
+            () => {
+                if (!this._settings?.get_boolean('bauchbinde-enabled') || Main.sessionMode?.isLocked) {
+                    this._bauchbindeTimerId = 0;
+                    return GLib.SOURCE_REMOVE;
+                }
+                const currentPath = this._resolveBauchbindeSourcePath();
+                if (!currentPath) {
+                    this._bauchbindeTimerId = 0;
+                    return GLib.SOURCE_REMOVE;
+                }
+                if (this._isBauchbindePaused())
+                    return GLib.SOURCE_CONTINUE;
+                const lines = parseBauchbindeLines(readTextFileSync(currentPath));
+                if (lines.length === 0)
+                    return GLib.SOURCE_CONTINUE;
+                const line = lines[this._bauchbindeLineIndex % lines.length];
+                this._bauchbindeLineIndex = (this._bauchbindeLineIndex + 1) % lines.length;
+                const label = GLib.path_get_basename(currentPath);
+                this._showBauchbinde({
+                    text: line,
+                    title: '',
+                    level: 'info',
+                    source: label,
+                });
+                return GLib.SOURCE_CONTINUE;
+            }
+        );
     }
 }

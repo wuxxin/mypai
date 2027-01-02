@@ -69,6 +69,12 @@ def test_gnome_extension_metadata_schema_and_stylesheet() -> None:
         ".mypai-agents-label",
         ".mypai-ap-badge",
         ".mypai-ak-badge",
+        ".mypai-bauchbinde",
+        ".mypai-bauchbinde-accent",
+        ".mypai-bauchbinde-level-info",
+        ".mypai-bauchbinde-level-success",
+        ".mypai-bauchbinde-level-warning",
+        ".mypai-bauchbinde-level-urgent",
     ):
         assert cls in css, f"Missing CSS class {cls} in stylesheet.css"
 
@@ -131,6 +137,13 @@ def test_gnome_extension_esm_syntax_and_contracts() -> None:
     assert "mypai-position" in js_text
     assert "ReportPhoneCallState" in js_text
     assert "IndicatorStateChanged" in js_text
+    assert "ShowBanner" in js_text
+    assert "BannerTriggered" in js_text
+    assert "BauchbindeOverlay" in js_text
+    assert "bauchbinde-enabled" in js_text and "bauchbinde-enabled" in prefs_text
+    assert "bauchbinde-source-file" in js_text and "bauchbinde-source-file" in prefs_text
+    assert "bauchbinde-interval-sec" in js_text and "bauchbinde-interval-sec" in prefs_text
+    assert "bauchbinde-duration-ms" in js_text and "bauchbinde-duration-ms" in prefs_text
 
     # 4. Right-click menu actions
     for label in (
@@ -187,6 +200,10 @@ def test_gnome_extension_pure_helpers_via_node() -> None:
         "const CONSOLE_MODES = ['half', 'full'];\n"
         "const HALF_CONSOLE_POSITIONS = ['left', 'center', 'right'];\n"
         "const DROPDOWN_APP_ID = 'org.mypai.Console';\n"
+        "const BAUCHBINDE_MIN_DURATION_MS = 1000;\n"
+        "const BAUCHBINDE_MAX_DURATION_MS = 60000;\n"
+        "const BAUCHBINDE_DEFAULT_DURATION_MS = 6000;\n"
+        "const BAUCHBINDE_LEVELS = ['info', 'success', 'warning', 'urgent'];\n"
         "const GIB = 1024 * 1024 * 1024;\n"
         "const WHOLE_DISK_RE = /^(?:nvme\\d+n\\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|mmcblk\\d+)$/;\n"
         "const IGNORED_NET_PREFIXES = ['lo', 'veth', 'docker', 'br-', 'virbr'];\n"
@@ -327,6 +344,40 @@ assert.ok(mk.igpuMarkup.includes('99%') && !mk.igpuMarkup.includes('100%') && mk
 assert.ok(mk.dgpuMarkup.includes(' 0%') && mk.dgpuMarkup.includes('600m') && mk.dgpuMarkup.includes('#ef4444'));
 assert.ok(mk.netMarkup.includes('#22c55e'));
 assert.ok(mk.diskMarkup.includes('#3b82f6') && mk.diskMarkup.includes('#22c55e'));
+
+// 8. Bauchbinde pure helpers (payload normalization, line parser, pause rules, lower-third geometry)
+const bn = normalizeBauchbindePayload({
+    text: '  Headache\\nlogged  ',
+    title: 'BioFeedback',
+    level: 'SUCCESS',
+    duration_ms: 4500,
+    source: 'voice_note',
+});
+assert.equal(bn.text, 'Headache logged');
+assert.equal(bn.title, 'BioFeedback');
+assert.equal(bn.level, 'success');
+assert.equal(bn.durationMs, 4500);
+assert.equal(bn.source, 'voice_note');
+
+const bnClamp = normalizeBauchbindePayload({text: 'Hi', level: 'invalid', duration_ms: 200});
+assert.equal(bnClamp.level, 'info');
+assert.equal(bnClamp.durationMs, 1000);
+
+const lines = parseBauchbindeLines('# comment\\n\\n  Stay hydrated  \\nFocus on one task\\n');
+assert.deepEqual(lines, ['Stay hydrated', 'Focus on one task']);
+
+assert.equal(shouldPauseBauchbinde({enabled: true, isLocked: false, dnd: false, phoneCallActive: false, hasFullscreen: false}), false);
+assert.equal(shouldPauseBauchbinde({enabled: false}), true);
+assert.equal(shouldPauseBauchbinde({enabled: true, dnd: true}), true);
+assert.equal(shouldPauseBauchbinde({enabled: true, phoneCallActive: true}), true);
+assert.equal(shouldPauseBauchbinde({enabled: true, hasFullscreen: true}), true);
+assert.equal(shouldPauseBauchbinde({enabled: true, isLocked: true}), true);
+
+const bGeom = computeBauchbindeGeometry({x: 0, y: 0, width: 1920, height: 1080}, 480, 64, 56);
+assert.equal(bGeom.x, 720);
+assert.equal(bGeom.y, 960);
+assert.equal(bGeom.enterOffsetY, 24);
+assert.equal(bGeom.exitOffsetY, 18);
 console.log('OK');
 """
     )
