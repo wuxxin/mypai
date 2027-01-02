@@ -110,6 +110,123 @@ def _is_private_dag_name(raw: Any) -> bool:
     return base.endswith("-local") or base.startswith(("lifeos-", "pim-", "personal-"))
 
 
+_DAG_NAME_RESULT_KEYS: tuple[str, ...] = (
+    "name",
+    "dagName",
+    "dag_name",
+    "fileName",
+    "file_name",
+    "dag",
+)
+_WORKFLOW_LIST_KEYS: tuple[str, ...] = (
+    "dags",
+    "dagRuns",
+    "dag_runs",
+    "runs",
+    "items",
+    "workflows",
+)
+
+
+def is_private_dag_entry(item: Any) -> bool:
+    """Return True if a Dagu DAG/run entry references a private/local DAG, queue, or path."""
+    if isinstance(item, str):
+        return _is_private_dag_name(item) or find_cloud_workflow_privacy_violation(item) is not None
+    if not isinstance(item, Mapping):
+        return False
+    for key in _DAG_NAME_RESULT_KEYS:
+        val = item.get(key)
+        if isinstance(val, str) and _is_private_dag_name(val):
+            return True
+    raw_queue = item.get("queue")
+    if isinstance(raw_queue, str) and raw_queue.strip().lower() in _CLOUD_BLOCKED_QUEUES:
+        return True
+    for nested_key in ("dag", "dagRun", "dag_run", "latestDAGRun", "latest_dag_run"):
+        nested = item.get(nested_key)
+        if isinstance(nested, Mapping) and is_private_dag_entry(nested):
+            return True
+    return find_cloud_workflow_privacy_violation(item) is not None
+
+
+def _sanitize_cloud_workflow_data(data: Any) -> tuple[Any, bool]:
+    """Filter private DAG entries from lists; return ``(None, True)`` if a single target is private."""
+    if isinstance(data, list):
+        return [item for item in data if not is_private_dag_entry(item)], False
+    if isinstance(data, Mapping):
+        out: dict[str, Any] = dict(data)
+        has_list_collection = False
+        for list_key in _WORKFLOW_LIST_KEYS:
+            raw_list = out.get(list_key)
+            if isinstance(raw_list, list):
+                has_list_collection = True
+                filtered = [item for item in raw_list if not is_private_dag_entry(item)]
+                out[list_key] = filtered
+                for count_key in ("count", "total", "totalCount"):
+                    if isinstance(out.get(count_key), int) and not isinstance(
+                        out.get(count_key), bool
+                    ):
+                        out[count_key] = len(filtered)
+        if has_list_collection:
+            return out, False
+        if is_private_dag_entry(out):
+            return None, True
+        return out, False
+    if isinstance(data, str):
+        if _is_private_dag_name(data) or find_cloud_workflow_privacy_violation(data) is not None:
+            return None, True
+        for token in data.replace(",", " ").replace(":", " ").replace(";", " ").split():
+            if _is_private_dag_name(token):
+                return None, True
+    return data, False
+
+
+def _sanitize_cloud_workflow_result(result: Any) -> tuple[Any, bool]:
+    """Filter/block private DAG metadata in MCP ``dagu_read`` / ``dagu_watch`` results for cloud callers."""
+    if result is None:
+        return None, False
+    if isinstance(result, Mapping):
+        out: dict[str, Any] = dict(result)
+        has_mcp_envelope = False
+        if isinstance(out.get("structuredContent"), (Mapping, list)):
+            has_mcp_envelope = True
+            clean_sc, blocked = _sanitize_cloud_workflow_data(out["structuredContent"])
+            if blocked:
+                return None, True
+            out["structuredContent"] = clean_sc
+        if isinstance(out.get("content"), list):
+            has_mcp_envelope = True
+            new_content: list[Any] = []
+            for block in out["content"]:
+                if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                    raw_text = block["text"]
+                    parsed: Any = None
+                    is_json = False
+                    try:
+                        parsed = json.loads(raw_text)
+                        is_json = isinstance(parsed, (dict, list))
+                    except (ValueError, TypeError):
+                        is_json = False
+                    if is_json:
+                        clean_parsed, blocked = _sanitize_cloud_workflow_data(parsed)
+                        if blocked:
+                            return None, True
+                        block_copy = dict(block)
+                        block_copy["text"] = json.dumps(clean_parsed)
+                        new_content.append(block_copy)
+                    else:
+                        _, blocked = _sanitize_cloud_workflow_data(raw_text)
+                        if blocked:
+                            return None, True
+                        new_content.append(dict(block))
+                else:
+                    new_content.append(block)
+            out["content"] = new_content
+        if has_mcp_envelope:
+            return out, False
+        return _sanitize_cloud_workflow_data(out)
+    return _sanitize_cloud_workflow_data(result)
+
+
 def _scan_cloud_privacy(
     payload: Any,
     *,
@@ -589,6 +706,21 @@ def build_workflow_proxy_routes(
 
             result = rpc_resp.get("result")
             is_tool_err = isinstance(result, Mapping) and bool(result.get("isError"))
+            if cloud_caller and op in ("read", "watch") and not is_tool_err:
+                result, blocked = _sanitize_cloud_workflow_result(result)
+                if blocked:
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "tool": tool_name,
+                            "error": (
+                                f"Blocked by cloud privacy boundary on '{tool_name}': "
+                                f"response references private/local DAG. {_CLOUD_PRIVACY_REDIRECT}"
+                            ),
+                        },
+                        status_code=403,
+                        headers=NO_STORE_HEADERS,
+                    )
             if op == "execute" and not is_tool_err and ctx.hitl_bridge is not None:
                 wake_fn = getattr(ctx.hitl_bridge, "wake", None)
                 if callable(wake_fn):
@@ -708,4 +840,5 @@ __all__ = [
     "build_workflow_proxy_routes",
     "evaluate_gateway_workflow_policy",
     "find_cloud_workflow_privacy_violation",
+    "is_private_dag_entry",
 ]

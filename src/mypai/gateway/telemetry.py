@@ -2384,15 +2384,44 @@ def build_call_tree_payload(
 
 
 _EPHEMERAL_LIVE_TRACE_KEYS: frozenset[str] = frozenset(
-    {"thinking", "text_preview", "tools", "live_trace", "prompt", "assistant_text"}
+    {
+        "thinking",
+        "text_preview",
+        "tools",
+        "live_trace",
+        "prompt",
+        "assistant_text",
+        "system_prompt",
+        "messages",
+        "raw_response",
+    }
 )
 
 
+def _strip_ephemeral_trace_value(value: Any, *, _depth: int = 0) -> Any:
+    if _depth > 16:
+        return None
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str.strip().lower() in _EPHEMERAL_LIVE_TRACE_KEYS:
+                continue
+            out[key_str] = _strip_ephemeral_trace_value(v, _depth=_depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_strip_ephemeral_trace_value(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return [_strip_ephemeral_trace_value(item, _depth=_depth + 1) for item in value]
+    return value
+
+
 def _strip_ephemeral_trace_metadata(meta: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Ensure Postgres ``principal_turn_telemetry.metadata`` never stores text/thinking/tool traces."""
+    """Recursively ensure Postgres ``principal_turn_telemetry.metadata`` never stores traces."""
     if not isinstance(meta, Mapping):
         return {}
-    return {str(k): v for k, v in meta.items() if str(k) not in _EPHEMERAL_LIVE_TRACE_KEYS}
+    cleaned = _strip_ephemeral_trace_value(meta, _depth=0)
+    return cleaned if isinstance(cleaned, dict) else {}
 
 
 class TurnTelemetryService:

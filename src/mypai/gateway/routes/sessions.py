@@ -2,18 +2,48 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mypai.gateway.context import GatewayContext
-from mypai.gateway.role_auth import is_reserved_principal_sender
+from mypai.gateway.role_auth import is_cloud_restricted, is_reserved_principal_sender
 from mypai.gateway.rpc_session_base import parent_call_scope
 from mypai.gateway.schemas import SessionSendRequest
 from mypai.gateway.sessions import SessionDisabledError, sanitize_peer_sender
 from mypai.gateway.telemetry import sanitize_call_id
 from mypai.gateway.watchdog import SessionKindClass, enrich_session_status
+from mypai.privacy import contains_private_path_cue, is_private_path
+
+_PRIVATE_SESSION_NAMES: frozenset[str] = frozenset({"principal-chat", "lifeos-ops"})
+
+
+def _is_private_session(name: str, status: dict[str, Any] | None = None) -> bool:
+    if name.strip().lower() in _PRIVATE_SESSION_NAMES:
+        return True
+    if isinstance(status, dict):
+        cwd = status.get("cwd")
+        if isinstance(cwd, str) and is_private_path(cwd):
+            return True
+    return False
+
+
+def _redact_session_for_cloud(item: dict[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    name = str(out.get("name") or "")
+    stitle = out.get("session_title")
+    is_priv = _is_private_session(name, out) or (
+        isinstance(stitle, str) and contains_private_path_cue(stitle) is not None
+    )
+    if is_priv:
+        out["cwd"] = None
+        out["session_title"] = None
+        if "session_file" in out:
+            out["session_file"] = None
+    return out
 
 
 def _caller_role(request: Request) -> str:
@@ -24,7 +54,7 @@ def _caller_role(request: Request) -> str:
 def build_session_routes(ctx: GatewayContext) -> list[Route]:
     """Build /v1/sessions lifecycle and messaging routes."""
 
-    async def list_sessions(_request: Request) -> JSONResponse:
+    async def list_sessions(request: Request) -> JSONResponse:
         raw_items = (
             ctx.sessions.status()
             if ctx.sessions is not None
@@ -34,26 +64,29 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
             enrich_session_status(item, session_class=SessionKindClass.NAMED_PERSISTENT)
             for item in raw_items
         ]
+        if is_cloud_restricted(request):
+            items = [_redact_session_for_cloud(item) for item in items]
         return JSONResponse({"sessions": items})
 
     async def get_session(request: Request) -> JSONResponse:
         name = request.path_params["name"]
+        cloud_restricted = is_cloud_restricted(request)
         if ctx.sessions is None:
             if ctx.chat is not None:
                 chat_st = ctx.chat.status()
                 if chat_st.get("name") == name:
+                    enriched = enrich_session_status(
+                        chat_st, session_class=SessionKindClass.NAMED_PERSISTENT
+                    )
                     return JSONResponse(
-                        enrich_session_status(
-                            chat_st, session_class=SessionKindClass.NAMED_PERSISTENT
-                        )
+                        _redact_session_for_cloud(enriched) if cloud_restricted else enriched
                     )
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
         item = ctx.sessions.get_status(name)
         if item is None:
             return JSONResponse({"error": f"Unknown session {name!r}"}, status_code=404)
-        return JSONResponse(
-            enrich_session_status(item, session_class=SessionKindClass.NAMED_PERSISTENT)
-        )
+        enriched = enrich_session_status(item, session_class=SessionKindClass.NAMED_PERSISTENT)
+        return JSONResponse(_redact_session_for_cloud(enriched) if cloud_restricted else enriched)
 
     async def start_session(request: Request) -> JSONResponse:
         if _caller_role(request) not in ("admin", "coordinator"):
@@ -179,6 +212,18 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
 
     async def list_session_turns(request: Request) -> JSONResponse:
         name = request.path_params["name"]
+        if is_cloud_restricted(request):
+            status = ctx.sessions.get_status(name) if ctx.sessions is not None else None
+            if _is_private_session(name, status):
+                return JSONResponse(
+                    {
+                        "error": (
+                            f"Reading turns for private session {name!r} is denied "
+                            "for cloud-restricted tokens"
+                        )
+                    },
+                    status_code=403,
+                )
         if ctx.sessions is None:
             return JSONResponse({"error": "Session manager not configured"}, status_code=503)
         raw_limit = request.query_params.get("limit", "20")
@@ -195,6 +240,18 @@ def build_session_routes(ctx: GatewayContext) -> list[Route]:
     async def get_session_turn(request: Request) -> JSONResponse:
         name = request.path_params["name"]
         turn_id = request.path_params["turn_id"]
+        if is_cloud_restricted(request):
+            status = ctx.sessions.get_status(name) if ctx.sessions is not None else None
+            if _is_private_session(name, status):
+                return JSONResponse(
+                    {
+                        "error": (
+                            f"Reading turns for private session {name!r} is denied "
+                            "for cloud-restricted tokens"
+                        )
+                    },
+                    status_code=403,
+                )
         if ctx.sessions is None:
             return JSONResponse({"error": "Session manager not configured"}, status_code=503)
         try:

@@ -65,6 +65,35 @@ _FLAGS_RE = re.compile(rb"FLAGS\s*\(([^)]*)\)", re.IGNORECASE)
 _UID_RE = re.compile(rb"UID\s+(\d+)", re.IGNORECASE)
 _CRLF_CONTROL_RE = re.compile(r"[\r\n\x00]")
 _XML_UNSAFE_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_AUTH_HEADER_SECRET_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_PIM_SECRET_ENV_NAMES: tuple[str, ...] = (
+    "PIM_IMAP_PASSWORD",
+    "PIM_CALDAV_PASSWORD",
+    "PIM_CALDAV_BEARER_TOKEN",
+    "PIM_CARDDAV_PASSWORD",
+    "PIM_CARDDAV_BEARER_TOKEN",
+)
+
+
+def scrub_pim_error_text(exc: Exception | str, secrets: Sequence[str] = ()) -> str:
+    """Scrub PIM credentials and auth headers from backend exception messages."""
+    text = str(exc).strip()
+    candidates: list[str] = []
+    for raw in secrets:
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(raw)
+            if raw.strip() != raw:
+                candidates.append(raw.strip())
+    for env_key in _PIM_SECRET_ENV_NAMES:
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            candidates.append(val)
+    for secret in sorted(set(candidates), key=len, reverse=True):
+        if secret in text:
+            text = text.replace(secret, "[REDACTED]")
+    text = _AUTH_HEADER_SECRET_RE.sub(r"\1 [REDACTED]", text)
+    return text[:240]
+
 
 _DAV_NS = "DAV:"
 _CALDAV_NS = "urn:ietf:params:xml:ns:caldav"
@@ -818,18 +847,32 @@ class ImapBackend:
             raise PimNotConfiguredError(
                 "IMAP backend is not configured (set PIM_IMAP_HOST, PIM_IMAP_USERNAME, PIM_IMAP_PASSWORD)"
             )
-        conn = self._factory(self._settings)
+        secrets = (self._settings.password,)
+        try:
+            conn = self._factory(self._settings)
+        except PimBackendError:
+            raise
+        except Exception as exc:
+            msg = scrub_pim_error_text(exc, secrets)
+            raise PimBackendError(f"IMAP connection failed: {msg}") from None
         try:
             typ, _ = conn.login(self._settings.username, self._settings.password)
             if typ != "OK":
                 raise PimBackendError("IMAP authentication failed")
             return conn
-        except Exception:
+        except PimBackendError:
             try:
                 conn.logout()
             except Exception:
                 pass
             raise
+        except Exception as exc:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+            msg = scrub_pim_error_text(exc, secrets)
+            raise PimBackendError(f"IMAP authentication failed: {msg}") from None
 
     @staticmethod
     def _close(conn: Any) -> None:
@@ -946,13 +989,19 @@ class ImapBackend:
         query: str | None = None,
         unread_only: bool = False,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            self._list_messages_sync,
-            folder=folder,
-            limit=limit,
-            query=query,
-            unread_only=unread_only,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._list_messages_sync,
+                folder=folder,
+                limit=limit,
+                query=query,
+                unread_only=unread_only,
+            )
+        except (PimBackendError, ValueError):
+            raise
+        except Exception as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password,))
+            raise PimBackendError(f"IMAP list_messages failed: {msg}") from None
 
     def _read_message_sync(
         self,
@@ -1018,12 +1067,18 @@ class ImapBackend:
         folder: str | None = None,
         max_body_chars: int = 32768,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            self._read_message_sync,
-            uid,
-            folder=folder,
-            max_body_chars=max_body_chars,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._read_message_sync,
+                uid,
+                folder=folder,
+                max_body_chars=max_body_chars,
+            )
+        except (PimBackendError, ValueError):
+            raise
+        except Exception as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password,))
+            raise PimBackendError(f"IMAP read_message failed: {msg}") from None
 
     def _create_draft_sync(
         self,
@@ -1096,15 +1151,21 @@ class ImapBackend:
         reply_to_message_id: str | None = None,
         drafts_folder: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            self._create_draft_sync,
-            to=to,
-            subject=subject,
-            body=body,
-            cc=cc,
-            reply_to_message_id=reply_to_message_id,
-            drafts_folder=drafts_folder,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._create_draft_sync,
+                to=to,
+                subject=subject,
+                body=body,
+                cc=cc,
+                reply_to_message_id=reply_to_message_id,
+                drafts_folder=drafts_folder,
+            )
+        except (PimBackendError, ValueError):
+            raise
+        except Exception as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password,))
+            raise PimBackendError(f"IMAP create_draft failed: {msg}") from None
 
     def _move_message_sync(
         self,
@@ -1167,12 +1228,18 @@ class ImapBackend:
         dest_folder: str,
         src_folder: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            self._move_message_sync,
-            uid,
-            dest_folder=dest_folder,
-            src_folder=src_folder,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._move_message_sync,
+                uid,
+                dest_folder=dest_folder,
+                src_folder=src_folder,
+            )
+        except (PimBackendError, ValueError):
+            raise
+        except Exception as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password,))
+            raise PimBackendError(f"IMAP move_message failed: {msg}") from None
 
     def _flag_message_sync(
         self,
@@ -1238,13 +1305,19 @@ class ImapBackend:
         add_flags: Sequence[str] = (),
         remove_flags: Sequence[str] = (),
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            self._flag_message_sync,
-            uid,
-            folder=folder,
-            add_flags=add_flags,
-            remove_flags=remove_flags,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._flag_message_sync,
+                uid,
+                folder=folder,
+                add_flags=add_flags,
+                remove_flags=remove_flags,
+            )
+        except (PimBackendError, ValueError):
+            raise
+        except Exception as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password,))
+            raise PimBackendError(f"IMAP flag_message failed: {msg}") from None
 
 
 def _dav_client_kwargs(
@@ -1323,8 +1396,12 @@ class CalDavBackend:
         kwargs["headers"]["Depth"] = "1"
         kwargs["headers"]["Content-Type"] = "application/xml; charset=utf-8"
 
-        async with httpx.AsyncClient(**kwargs) as client:
-            resp = await client.request("REPORT", f"{self._settings.url}/", content=report_xml)
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                resp = await client.request("REPORT", f"{self._settings.url}/", content=report_xml)
+        except httpx.HTTPError as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password, self._settings.bearer_token))
+            raise PimBackendError(f"CalDAV REPORT request failed: {msg}") from None
         if resp.status_code >= 400:
             raise PimBackendError(f"CalDAV REPORT returned HTTP {resp.status_code}")
 
@@ -1401,8 +1478,12 @@ class CalDavBackend:
         if etag and etag.strip():
             kwargs["headers"]["If-Match"] = f'"{etag.strip().strip(chr(34))}"'
 
-        async with httpx.AsyncClient(**kwargs) as client:
-            resp = await client.put(target_url, content=ics_payload.encode("utf-8"))
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                resp = await client.put(target_url, content=ics_payload.encode("utf-8"))
+        except httpx.HTTPError as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password, self._settings.bearer_token))
+            raise PimBackendError(f"CalDAV PUT request failed: {msg}") from None
         if resp.status_code >= 400:
             raise PimBackendError(f"CalDAV PUT returned HTTP {resp.status_code}")
 
@@ -1468,8 +1549,12 @@ class CardDavBackend:
         kwargs["headers"]["Depth"] = "1"
         kwargs["headers"]["Content-Type"] = "application/xml; charset=utf-8"
 
-        async with httpx.AsyncClient(**kwargs) as client:
-            resp = await client.request("REPORT", f"{self._settings.url}/", content=report_xml)
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                resp = await client.request("REPORT", f"{self._settings.url}/", content=report_xml)
+        except httpx.HTTPError as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password, self._settings.bearer_token))
+            raise PimBackendError(f"CardDAV REPORT request failed: {msg}") from None
         if resp.status_code >= 400:
             raise PimBackendError(f"CardDAV REPORT returned HTTP {resp.status_code}")
 
@@ -1538,8 +1623,12 @@ class CardDavBackend:
         if etag and etag.strip():
             kwargs["headers"]["If-Match"] = f'"{etag.strip().strip(chr(34))}"'
 
-        async with httpx.AsyncClient(**kwargs) as client:
-            resp = await client.put(target_url, content=vcf_payload.encode("utf-8"))
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                resp = await client.put(target_url, content=vcf_payload.encode("utf-8"))
+        except httpx.HTTPError as exc:
+            msg = scrub_pim_error_text(exc, (self._settings.password, self._settings.bearer_token))
+            raise PimBackendError(f"CardDAV PUT request failed: {msg}") from None
         if resp.status_code >= 400:
             raise PimBackendError(f"CardDAV PUT returned HTTP {resp.status_code}")
 
@@ -1568,4 +1657,5 @@ __all__ = [
     "build_vcard_contact",
     "parse_icalendar_events",
     "parse_vcard_contacts",
+    "scrub_pim_error_text",
 ]

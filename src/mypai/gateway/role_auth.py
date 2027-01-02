@@ -262,11 +262,23 @@ ROUTE_POLICIES: tuple[RoutePolicyRule, ...] = (
     RoutePolicyRule(
         name="pim_local_only",
         pattern=re.compile(r"^/v1/pim(?:/.*)?$"),
-        allowed_roles=frozenset(
-            {"admin", "coordinator", "peer", "dagu-internal", "desktop-bridge"}
-        ),
+        allowed_roles=LOCAL_ONLY_ROLES,
         deny_cloud_restricted=True,
         error="Route /v1/pim/* is strictly local-only and denied for cloud-restricted tokens",
+    ),
+    RoutePolicyRule(
+        name="chat_local_only",
+        pattern=re.compile(r"^/v1/chat/(?:turns|stream|starters)$"),
+        allowed_roles=LOCAL_ONLY_ROLES,
+        deny_cloud_restricted=True,
+        error="Route /v1/chat/* is strictly local-only and denied for cloud-restricted tokens",
+    ),
+    RoutePolicyRule(
+        name="voice_notes_local_only",
+        pattern=re.compile(r"^/v1/voice-notes$"),
+        allowed_roles=LOCAL_ONLY_ROLES,
+        deny_cloud_restricted=True,
+        error="Route /v1/voice-notes is strictly local-only and denied for cloud-restricted tokens",
     ),
     RoutePolicyRule(
         name="overview_deny_limited",
@@ -298,15 +310,17 @@ ROUTE_POLICIES: tuple[RoutePolicyRule, ...] = (
         name="session_manage",
         methods=frozenset({"POST"}),
         pattern=re.compile(r"^/v1/sessions/[^/]+/(?:start|stop|abort)$"),
-        allowed_roles=frozenset({"admin", "admin-cloud", "coordinator"}),
-        error="Session lifecycle route requires admin or coordinator role token",
+        allowed_roles=frozenset({"admin", "coordinator"}),
+        deny_cloud_restricted=True,
+        error="Session lifecycle route requires local admin or coordinator role token",
     ),
     RoutePolicyRule(
         name="presence_mutate",
         methods=frozenset({"POST"}),
         pattern=re.compile(r"^/v1/presence/(?:dnd|routing)$"),
-        allowed_roles=frozenset({"admin", "admin-cloud", "coordinator", "desktop-bridge"}),
-        error="Presence control route requires admin, coordinator, or desktop-bridge role token",
+        allowed_roles=frozenset({"admin", "coordinator", "desktop-bridge"}),
+        deny_cloud_restricted=True,
+        error="Presence control route requires local admin, coordinator, or desktop-bridge role token",
     ),
     RoutePolicyRule(
         name="biofeedback_local_only",
@@ -1020,27 +1034,18 @@ def sanitize_child_gateway_env(
     base_env: Mapping[str, str] | None = None,
     *,
     role: str | None = None,
-    include_pim: bool = False,
 ) -> dict[str, str]:
     """Build a child subprocess env stripping all Gateway server secrets and injecting one role token.
 
-    Never leaks ``MYPAI_TOKEN_*``, ``PIM_*_PASSWORD``, ``SIGNAL_OWNER_UUID``,
-    ``PRINCIPAL_GATEWAY_UI_PASSWORD``, ``DAGU_AUTH_BASIC_*``, or ``MYPAI_PULSE_TOKEN``
-    into child agents/sessions. When *role* is provided and the corresponding
-    ``MYPAI_TOKEN_<ROLE>`` is present in *base_env*, sets ``MYPAI_GATEWAY_TOKEN``
-    strictly to that scoped role token.
-
-    Set ``include_pim=True`` ONLY for strictly local-only PIM tasks with a non-limited
-    role (``admin``, ``coordinator``, or ``peer``); never permitted for ``limited`` or
-    unscoped child environments.
+    Unconditionally strips ``MYPAI_TOKEN_*``, ``PIM_*_PASSWORD``, ``SIGNAL_OWNER_UUID``,
+    ``PRINCIPAL_GATEWAY_UI_PASSWORD``, ``DAGU_AUTH_BASIC_*``, and ``MYPAI_PULSE_TOKEN``
+    from child agents/sessions (Gateway is the sole PIM credential vault). When *role* is
+    provided and the corresponding ``MYPAI_TOKEN_<ROLE>`` is present in *base_env*, sets
+    ``MYPAI_GATEWAY_TOKEN`` strictly to that scoped role token.
     """
     source = os.environ if base_env is None else base_env
     child = dict(source)
     norm_role = role.strip().lower() if isinstance(role, str) and role.strip() else ""
-    if include_pim and norm_role not in ("admin", "coordinator", "peer"):
-        raise ValueError(
-            "include_pim=True is only permitted for local non-limited roles (admin, coordinator, peer)"
-        )
     scoped_token = ""
     if norm_role:
         token_id = ROLE_TO_TOKEN_ID.get(norm_role)  # type: ignore[arg-type]
@@ -1048,8 +1053,6 @@ def sanitize_child_gateway_env(
             env_key = ROLE_TOKEN_ENV_VARS[token_id]
             scoped_token = (source.get(env_key) or "").strip()
     for secret_key in _GATEWAY_PRIVATE_ENV_KEYS:
-        if include_pim and secret_key in _PIM_SECRET_ENV_KEYS:
-            continue
         child.pop(secret_key, None)
     if scoped_token:
         child["MYPAI_GATEWAY_TOKEN"] = scoped_token

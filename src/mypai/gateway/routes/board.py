@@ -771,7 +771,11 @@ async def handle_board_reorder(
     return JSONResponse({"ok": True, "cards": cards}, headers=NO_STORE_HEADERS)
 
 
-async def handle_board_validity_calibration(ctx: GatewayContext) -> JSONResponse:
+async def handle_board_validity_calibration(
+    ctx: GatewayContext,
+    *,
+    cloud_restricted: bool = False,
+) -> JSONResponse:
     """Shared GET /{v1,ui}/board/validity-calibration handler."""
     board, err = _require_board(ctx)
     if err is not None:
@@ -781,8 +785,22 @@ async def handle_board_validity_calibration(ctx: GatewayContext) -> JSONResponse
     except Exception as exc:
         return _board_error_response(exc)
     payload = (
-        calibration.model_dump(mode="json") if hasattr(calibration, "model_dump") else calibration
+        calibration.model_dump(mode="json")
+        if hasattr(calibration, "model_dump")
+        else dict(calibration)
     )
+    if cloud_restricted and isinstance(payload, dict) and isinstance(payload.get("recent"), list):
+        try:
+            non_private_cards = await board.list_cards(privacy_scope="non_private", limit=500)
+            allowed_card_ids = {str(c["id"]) for c in non_private_cards if _is_non_private_card(c)}
+        except Exception:
+            allowed_card_ids = set()
+        payload = dict(payload)
+        payload["recent"] = [
+            entry
+            for entry in payload["recent"]
+            if isinstance(entry, dict) and str(entry.get("card_id") or "") in allowed_card_ids
+        ]
     return JSONResponse(payload, headers=NO_STORE_HEADERS)
 
 
@@ -1210,8 +1228,11 @@ def build_board_routes(ctx: GatewayContext) -> list[Route]:
         summary = await board.board_summary()
         return JSONResponse(summary, headers=NO_STORE_HEADERS)
 
-    async def validity_calibration(_request: Request) -> JSONResponse:
-        return await handle_board_validity_calibration(ctx)
+    async def validity_calibration(request: Request) -> JSONResponse:
+        return await handle_board_validity_calibration(
+            ctx,
+            cloud_restricted=is_cloud_restricted(request),
+        )
 
     async def reorder_backlog(request: Request) -> JSONResponse:
         return await handle_board_reorder(

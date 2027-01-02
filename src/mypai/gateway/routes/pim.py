@@ -39,6 +39,7 @@ from mypai.gateway.pim import (
     PimPolicyError,
     PimService,
 )
+from mypai.gateway.pim_backend import scrub_pim_error_text
 from mypai.gateway.routes.common import (
     NO_STORE_HEADERS,
     caller_role,
@@ -160,32 +161,42 @@ def _resolve_pim_service(ctx: GatewayContext) -> PimService:
     return svc
 
 
-def _map_pim_error(exc: Exception) -> JSONResponse:
+def _scrub_route_error(exc: Exception, svc: PimService | None = None) -> str:
+    if svc is not None and hasattr(svc, "_scrub_secret_error"):
+        scrubbed = str(svc._scrub_secret_error(exc))
+    else:
+        scrubbed = str(exc)
+    return scrub_pim_error_text(scrubbed)
+
+
+def _map_pim_error(exc: Exception, *, svc: PimService | None = None) -> JSONResponse:
+    clean_msg = _scrub_route_error(exc, svc)
     if isinstance(exc, PimPolicyError):
         return JSONResponse(
-            {"ok": False, "error": str(exc), "policy_violation": True},
+            {"ok": False, "error": clean_msg, "policy_violation": True},
             status_code=403,
             headers=NO_STORE_HEADERS,
         )
     if isinstance(exc, PimNotConfiguredError):
         return JSONResponse(
-            {"ok": False, "configured": False, "error": str(exc)},
+            {"ok": False, "configured": False, "error": clean_msg},
             status_code=503,
             headers=NO_STORE_HEADERS,
         )
     if isinstance(exc, ValueError):
         return JSONResponse(
-            {"ok": False, "error": str(exc)},
+            {"ok": False, "error": clean_msg},
             status_code=422,
             headers=NO_STORE_HEADERS,
         )
     if isinstance(exc, PimBackendError):
+        log.warning("PIM backend error: %s", clean_msg)
         return JSONResponse(
-            {"ok": False, "error": str(exc)},
+            {"ok": False, "error": clean_msg},
             status_code=502,
             headers=NO_STORE_HEADERS,
         )
-    log.warning("Unexpected PIM route error: %s", exc, exc_info=True)
+    log.warning("Unexpected PIM route error (%s): %s", type(exc).__name__, clean_msg)
     return JSONResponse(
         {"ok": False, "error": "PIM operation failed"},
         status_code=502,
@@ -254,7 +265,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def get_pim_mail_list(request: Request) -> JSONResponse:
@@ -280,7 +291,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def get_pim_mail_read(request: Request) -> JSONResponse:
@@ -297,7 +308,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def post_pim_mail_draft(request: Request) -> JSONResponse:
@@ -323,7 +334,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, status_code=201, headers=NO_STORE_HEADERS)
 
     async def post_pim_mail_move(request: Request) -> JSONResponse:
@@ -347,7 +358,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def post_pim_mail_flag(request: Request) -> JSONResponse:
@@ -372,7 +383,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def get_pim_calendar(request: Request) -> JSONResponse:
@@ -408,7 +419,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def post_pim_calendar_upsert(request: Request) -> JSONResponse:
@@ -437,7 +448,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def get_pim_contacts(request: Request) -> JSONResponse:
@@ -459,7 +470,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def post_pim_contacts_upsert(request: Request) -> JSONResponse:
@@ -486,7 +497,7 @@ def build_pim_routes(ctx: GatewayContext) -> list[Route]:
                 **_caller_audit_meta(request),
             )
         except Exception as exc:
-            return _map_pim_error(exc)
+            return _map_pim_error(exc, svc=svc)
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     return [
