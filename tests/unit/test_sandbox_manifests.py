@@ -488,7 +488,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
 
     # - sandbox-ctl is self-installed via `bin/sandbox-ctl scriptcopy` (and `system_ops.py`).
     # - Inference launchers/helpers are installed by local-inference.yml hooks.host_install.
-    # - signal-ctl, mypai-console, mypai-capture, and mypai-hotkey-setup are strictly host-only binaries.
+    # - signal-ctl, mypai-console, and mypai-capture are strictly host-only binaries.
     # - All remaining bin/ entries must appear in mypai.yml hooks.install.
     scriptcopy_bins = {"sandbox-ctl"}
     inference_bins = {
@@ -499,7 +499,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         "local-download",
         "strata-sleep-hook",
     }
-    host_only = {"signal-ctl", "mypai-console", "mypai-capture", "mypai-hotkey-setup"}
+    host_only = {"signal-ctl", "mypai-console", "mypai-capture"}
     for name in bin_entries:
         if name in scriptcopy_bins:
             continue
@@ -584,6 +584,9 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
         "lifeos-signal-harvest",
         "lifeos-state-prune",
         "local-pim",
+        "mypai-feedback",
+        "mypai-hotkey-setup",
+        "mypai-ui-open",
     ):
         assert retired_bin not in install_blob, f"Retired {retired_bin} still in hooks.install"
         assert retired_bin not in host_install_blob, (
@@ -606,7 +609,7 @@ def test_mypai_install_hooks_binary_parity_with_bin_dir() -> None:
     ):
         assert bin_name in install_blob, f"{bin_name} missing from hooks.install"
         assert bin_name in host_install_blob, f"{bin_name} missing from hooks.host_install"
-    for host_bin in ("mypai-console", "mypai-capture", "mypai-hotkey-setup"):
+    for host_bin in ("mypai-console", "mypai-capture"):
         assert host_bin in host_install_blob, f"{host_bin} missing from hooks.host_install"
         assert host_bin in host_uninstall_blob, f"{host_bin} missing from hooks.host_uninstall"
         assert host_bin not in install_blob, (

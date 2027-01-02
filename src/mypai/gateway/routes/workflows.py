@@ -107,7 +107,7 @@ def _is_private_dag_name(raw: Any) -> bool:
             base = base[: -len(ext)]
     if base in _CLOUD_BLOCKED_EXACT_DAGS:
         return True
-    return base.endswith("-local") or base.startswith(("lifeos-", "pim-"))
+    return base.endswith("-local") or base.startswith(("lifeos-", "pim-", "personal-"))
 
 
 def _scan_cloud_privacy(

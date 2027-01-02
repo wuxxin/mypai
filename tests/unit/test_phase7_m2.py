@@ -731,7 +731,8 @@ def test_mypai_yml_ui_password_strictly_isolated_to_gateway() -> None:
         )
 
     desktop_ids = [d["id"] for d in manifest.get("desktop", [])]
-    assert "mypai-control-plane" in desktop_ids
+    assert "org.mypai.Console" in desktop_ids
+    assert "mypai-control-plane" not in desktop_ids
 
 
 def test_ui_auth_ticket_expiry_and_session_expiry() -> None:

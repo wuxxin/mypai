@@ -269,6 +269,10 @@ def build_app(
         attachments=attachments,
         db=db,
         event_bus=event_bus,
+        gateway_llm=gateway_llm,
+        desktop_bridge=desktop_bridge,
+        biofeedback=biofeedback,
+        channel=channel,
     )
 
     async def _handle_instant_drop_digest(digest: str) -> None:
