@@ -13,11 +13,15 @@ Enforces a strict privacy split:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import math
+import os
 import re
+import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -29,6 +33,17 @@ from mypai.gateway.open_loops import (
     read_open_loops,
     resolve_open_loops_path,
     snapshot_to_context,
+)
+from mypai.gateway.pim_backend import (
+    CalDavBackend,
+    CalDavSettings,
+    CardDavBackend,
+    CardDavSettings,
+    ImapBackend,
+    ImapSettings,
+    PimBackendError,
+    PimNotConfiguredError,
+    PimPolicyError,
 )
 from mypai.gateway.schemas import PimSummaryResponse, PimUiSnapshotResponse
 
@@ -879,9 +894,878 @@ def build_ritual_pim_context(
     }
 
 
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+class PimService(PimSnapshotReader):
+    """Gateway-owned sole PIM vault service (pure-Python IMAP/CalDAV/CardDAV + snapshot).
+
+    Extends ``PimSnapshotReader`` so existing zero-LLM snapshot readers, lifecycle
+    reminders, and ritual briefings continue seamlessly while Gateway executes all
+    IMAP/CalDAV/CardDAV operations directly using Gateway-only ``PIM_*`` credentials.
+
+    HARD SECURITY INVARIANT: strictly read-only & reversible operations ONLY
+    (zero SMTP send, zero permanent mail deletion/expunge, zero DAV DELETE).
+    """
+
+    def __init__(
+        self,
+        config: PimConfig | None = None,
+        *,
+        db: Any = None,
+        event_bus: Any = None,
+        tz: tzinfo | None = None,
+        lifeos_cwd: Path | str | None = None,
+        open_loops_path: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
+        imap_backend: ImapBackend | None = None,
+        caldav_backend: CalDavBackend | None = None,
+        carddav_backend: CardDavBackend | None = None,
+    ) -> None:
+        super().__init__(
+            config=config,
+            tz=tz,
+            lifeos_cwd=lifeos_cwd,
+            open_loops_path=open_loops_path,
+        )
+        self._db = db
+        self._event_bus = event_bus
+        self._env = env
+        self._imap_override = imap_backend
+        self._caldav_override = caldav_backend
+        self._carddav_override = carddav_backend
+
+    @property
+    def root_dir(self) -> Path:
+        return self._cfg.root_dir
+
+    def _effective_env(self) -> Mapping[str, str]:
+        return os.environ if self._env is None else self._env
+
+    def _imap(self) -> ImapBackend:
+        if self._imap_override is not None:
+            return self._imap_override
+        return ImapBackend(ImapSettings.from_env(self._effective_env(), self._cfg))
+
+    def _caldav(self) -> CalDavBackend:
+        if self._caldav_override is not None:
+            return self._caldav_override
+        return CalDavBackend(CalDavSettings.from_env(self._effective_env(), self._cfg))
+
+    def _carddav(self) -> CardDavBackend:
+        if self._carddav_override is not None:
+            return self._carddav_override
+        return CardDavBackend(CardDavSettings.from_env(self._effective_env(), self._cfg))
+
+    def _scrub_secret_error(self, exc: Exception | str) -> str:
+        text = str(exc).strip()[:240]
+        env = self._effective_env()
+        for key in (
+            "PIM_IMAP_PASSWORD",
+            "PIM_CALDAV_PASSWORD",
+            "PIM_CALDAV_BEARER_TOKEN",
+            "PIM_CARDDAV_PASSWORD",
+            "PIM_CARDDAV_BEARER_TOKEN",
+        ):
+            secret = (env.get(key) or "").strip()
+            if secret and secret in text:
+                text = text.replace(secret, "[REDACTED]")
+        return text
+
+    async def _record_audit(
+        self,
+        action: str,
+        *,
+        status: Literal["ok", "error", "denied"],
+        account: str = "",
+        target_ref: str | None = None,
+        error_summary: str | None = None,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> None:
+        if self._db is None:
+            return
+        audit_id = f"PA-{uuid.uuid4().hex[:16]}"
+        clean_err = self._scrub_secret_error(error_summary) if error_summary else None
+        clean_target = (str(target_ref).strip()[:160]) if target_ref else None
+        record_fn = getattr(self._db, "record_pim_audit", None)
+        if callable(record_fn):
+            try:
+                await record_fn(
+                    id=audit_id,
+                    token_id=caller_token_id or f"role:{caller_role or 'unknown'}",
+                    role=caller_role or "unknown",
+                    caller_source=caller_source or "",
+                    action=action,
+                    account=account or "",
+                    target_ref=clean_target,
+                    status=status,
+                    error_summary=clean_err,
+                )
+            except Exception:
+                log.debug("Failed to record PIM audit via DB hook", exc_info=True)
+            return
+        if getattr(self._db, "_pool", None) is None:
+            return
+        try:
+            await self._db.pool.execute(
+                """
+                INSERT INTO pim_audit_log (
+                    id, token_id, role, caller_source, action, account,
+                    target_ref, status, error_summary
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                """,
+                audit_id,
+                caller_token_id or f"role:{caller_role or 'unknown'}",
+                caller_role or "unknown",
+                caller_source or "",
+                action,
+                account or "",
+                clean_target,
+                status,
+                clean_err,
+            )
+        except Exception:
+            log.debug("Failed to insert pim_audit_log row", exc_info=True)
+
+    async def _upsert_cache_state(
+        self,
+        cache_key: str,
+        *,
+        kind: Literal["mail", "calendar", "contacts", "snapshot"],
+        account: str = "",
+        etag: str | None = None,
+        item_count: int = 0,
+        status: Literal["ok", "stale", "degraded", "error"] = "ok",
+        error_summary: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        synced_at: datetime | None = None,
+        expires_at: datetime | None = None,
+    ) -> None:
+        if self._db is None:
+            return
+        clean_err = self._scrub_secret_error(error_summary) if error_summary else None
+        count = max(0, int(item_count))
+        meta = dict(metadata or {})
+        upsert_fn = getattr(self._db, "upsert_pim_cache_state", None)
+        if callable(upsert_fn):
+            try:
+                await upsert_fn(
+                    cache_key=cache_key,
+                    kind=kind,
+                    account=account or "",
+                    etag=etag,
+                    item_count=count,
+                    status=status,
+                    error_summary=clean_err,
+                    metadata_json=meta,
+                    last_synced_at=synced_at,
+                    expires_at=expires_at,
+                )
+            except Exception:
+                log.debug("Failed to upsert pim_cache_state via DB hook", exc_info=True)
+            return
+        if getattr(self._db, "_pool", None) is None:
+            return
+        try:
+            await self._db.pool.execute(
+                """
+                INSERT INTO pim_cache_state (
+                    cache_key, kind, account, etag, item_count, status,
+                    error_summary, metadata_json, last_synced_at, expires_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, now())
+                ON CONFLICT (cache_key) DO UPDATE
+                    SET kind = EXCLUDED.kind,
+                        account = EXCLUDED.account,
+                        etag = EXCLUDED.etag,
+                        item_count = EXCLUDED.item_count,
+                        status = EXCLUDED.status,
+                        error_summary = EXCLUDED.error_summary,
+                        metadata_json = EXCLUDED.metadata_json,
+                        last_synced_at = EXCLUDED.last_synced_at,
+                        expires_at = EXCLUDED.expires_at,
+                        updated_at = now()
+                """,
+                cache_key,
+                kind,
+                account or "",
+                etag,
+                count,
+                status,
+                clean_err,
+                meta,
+                synced_at,
+                expires_at,
+            )
+        except Exception:
+            log.debug("Failed to upsert pim_cache_state row", exc_info=True)
+
+    def _publish_event(self, action: str, data: dict[str, Any] | None = None) -> None:
+        if self._event_bus is not None and hasattr(self._event_bus, "publish"):
+            try:
+                self._event_bus.publish("pim", {"action": action, **(data or {})})
+            except Exception:
+                log.debug("Could not publish pim bus event", exc_info=True)
+
+    def status(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Return strictly non-secret configuration and snapshot health status."""
+        imap = self._imap()
+        caldav = self._caldav()
+        carddav = self._carddav()
+        snap_summary = self.summary(now=now)
+        any_backend = imap.configured or caldav.configured or carddav.configured
+        return {
+            "enabled": bool(self._cfg.enabled),
+            "configured": any_backend or snap_summary.configured,
+            "backends_configured": any_backend,
+            "root_dir": str(self._cfg.root_dir),
+            "snapshot_path": str(self.snapshot_path),
+            "snapshot_exists": self.snapshot_path.is_file(),
+            "domains": {
+                "mail": imap.settings.non_secret_status(),
+                "calendar": caldav.settings.non_secret_status(),
+                "contacts": carddav.settings.non_secret_status(),
+            },
+            "summary": snap_summary.model_dump(mode="json"),
+        }
+
+    async def sync(
+        self,
+        *,
+        days: int | None = None,
+        mail_limit: int | None = None,
+        now: datetime | None = None,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        """Pull fresh IMAP/CalDAV/CardDAV state, write ``latest.json``, and record DB metadata."""
+        if not self._cfg.enabled:
+            raise PimBackendError("PIM service is disabled in gateway config")
+
+        cur = _normalize_now(now)
+        eff_tz = self._effective_tz()
+        today_local = cur.astimezone(eff_tz).date()
+        eff_days = max(1, min(int(days if days is not None else self._cfg.sync_days), 90))
+        eff_mail_limit = max(
+            1, min(int(mail_limit if mail_limit is not None else self._cfg.mail_limit), 200)
+        )
+        expires_at = cur + timedelta(minutes=int(self._cfg.stale_after_minutes))
+
+        imap = self._imap()
+        caldav = self._caldav()
+        carddav = self._carddav()
+
+        errors: dict[str, str] = {}
+
+        # 1. Calendar (CalDAV)
+        cal_section: dict[str, Any] = {
+            "configured": caldav.configured,
+            "days": eff_days,
+            "today": [],
+            "upcoming": [],
+        }
+        if caldav.configured:
+            try:
+                day_start_local = datetime(
+                    today_local.year, today_local.month, today_local.day, tzinfo=eff_tz
+                )
+                cal_res = await caldav.list_events(
+                    start=day_start_local.astimezone(timezone.utc),
+                    end=(day_start_local + timedelta(days=eff_days)).astimezone(timezone.utc),
+                    days=eff_days,
+                )
+                all_events = cal_res.get("events") or []
+                today_list: list[dict[str, Any]] = []
+                upcoming_list: list[dict[str, Any]] = []
+                for raw_ev in all_events:
+                    # Strip description before persisting into UI snapshot to avoid leaking notes
+                    sanitized_ev = {
+                        "uid": str(raw_ev.get("uid") or ""),
+                        "title": str(raw_ev.get("title") or "(untitled)"),
+                        "start": str(raw_ev.get("start") or ""),
+                        "end": str(raw_ev.get("end") or ""),
+                        "start-long": str(raw_ev.get("start-long") or raw_ev.get("start") or ""),
+                        "end-long": str(raw_ev.get("end-long") or raw_ev.get("end") or ""),
+                        "calendar": str(raw_ev.get("calendar") or ""),
+                        "location": str(raw_ev.get("location") or ""),
+                        "all-day": bool(raw_ev.get("all_day", False)),
+                        "status": str(raw_ev.get("status") or ""),
+                        "transparency": str(raw_ev.get("transparency") or ""),
+                    }
+                    parsed_ev = _parse_event(sanitized_ev, default_tz=eff_tz)
+                    if parsed_ev is not None and parsed_ev.local_start_date(eff_tz) == today_local:
+                        today_list.append(sanitized_ev)
+                    upcoming_list.append(sanitized_ev)
+                cal_section["today"] = today_list
+                cal_section["upcoming"] = upcoming_list
+                await self._upsert_cache_state(
+                    f"calendar:{caldav.settings.calendar_name}",
+                    kind="calendar",
+                    account=caldav.settings.calendar_name,
+                    item_count=len(upcoming_list),
+                    status="ok",
+                    metadata={"today_count": len(today_list), "days": eff_days},
+                    synced_at=cur,
+                    expires_at=expires_at,
+                )
+            except Exception as exc:
+                err_msg = self._scrub_secret_error(exc)
+                errors["calendar"] = err_msg
+                await self._upsert_cache_state(
+                    f"calendar:{caldav.settings.calendar_name}",
+                    kind="calendar",
+                    account=caldav.settings.calendar_name,
+                    item_count=0,
+                    status="error",
+                    error_summary=err_msg,
+                    synced_at=cur,
+                )
+
+        # 2. Mail (IMAP)
+        mail_section: dict[str, Any] = {
+            "configured": imap.configured,
+            "unread_count": 0,
+            "envelopes": [],
+        }
+        if imap.configured:
+            try:
+                mail_res = await imap.list_messages(limit=eff_mail_limit)
+                envelopes = [
+                    {
+                        "id": str(env.get("id") or ""),
+                        "subject": str(env.get("subject") or "(no subject)"),
+                        "from": env.get("from") or "",
+                        "date": str(env.get("date") or ""),
+                        "flags": list(env.get("flags") or []),
+                    }
+                    for env in (mail_res.get("envelopes") or [])
+                ]
+                unread_count = int(mail_res.get("unread_count") or 0)
+                mail_section["unread_count"] = unread_count
+                mail_section["envelopes"] = envelopes
+                await self._upsert_cache_state(
+                    f"mail:{imap.settings.account}:{imap.settings.default_folder}",
+                    kind="mail",
+                    account=imap.settings.account,
+                    item_count=len(envelopes),
+                    status="ok",
+                    metadata={
+                        "folder": imap.settings.default_folder,
+                        "unread_count": unread_count,
+                    },
+                    synced_at=cur,
+                    expires_at=expires_at,
+                )
+            except Exception as exc:
+                err_msg = self._scrub_secret_error(exc)
+                errors["mail"] = err_msg
+                await self._upsert_cache_state(
+                    f"mail:{imap.settings.account}:{imap.settings.default_folder}",
+                    kind="mail",
+                    account=imap.settings.account,
+                    item_count=0,
+                    status="error",
+                    error_summary=err_msg,
+                    synced_at=cur,
+                )
+
+        # 3. Contacts (CardDAV)
+        contacts_section: dict[str, Any] = {
+            "configured": carddav.configured,
+            "count": 0,
+        }
+        if carddav.configured:
+            try:
+                contacts_res = await carddav.list_contacts(limit=1000)
+                c_count = int(contacts_res.get("count") or 0)
+                contacts_section["count"] = c_count
+                await self._upsert_cache_state(
+                    "contacts:default",
+                    kind="contacts",
+                    account="default",
+                    item_count=c_count,
+                    status="ok",
+                    synced_at=cur,
+                    expires_at=expires_at,
+                )
+            except Exception as exc:
+                err_msg = self._scrub_secret_error(exc)
+                errors["contacts"] = err_msg
+                await self._upsert_cache_state(
+                    "contacts:default",
+                    kind="contacts",
+                    account="default",
+                    item_count=0,
+                    status="error",
+                    error_summary=err_msg,
+                    synced_at=cur,
+                )
+
+        any_configured = imap.configured or caldav.configured or carddav.configured
+        snapshot_payload: dict[str, Any] = {
+            "schema_version": 1,
+            "generated_at": cur.isoformat(),
+            "configured": any_configured,
+            "calendar": cal_section,
+            "mail": mail_section,
+            "contacts": contacts_section,
+            "errors": errors,
+        }
+
+        if any_configured:
+            await asyncio.to_thread(_write_json_atomic, self.snapshot_path, snapshot_payload)
+            self._clear_cache()
+
+        snap_status: Literal["ok", "degraded"] = "degraded" if errors else "ok"
+        await self._upsert_cache_state(
+            "snapshot:latest",
+            kind="snapshot",
+            account="gateway",
+            item_count=len(cal_section["upcoming"]) + len(mail_section["envelopes"]),
+            status=snap_status,
+            error_summary="; ".join(f"{k}: {v}" for k, v in sorted(errors.items())) or None,
+            metadata={"configured": any_configured, "error_sources": sorted(errors.keys())},
+            synced_at=cur,
+            expires_at=expires_at,
+        )
+        await self._record_audit(
+            "snapshot_refresh",
+            status="error"
+            if (
+                any_configured
+                and len(errors)
+                == sum(1 for b in (imap.configured, caldav.configured, carddav.configured) if b)
+            )
+            else "ok",
+            account="gateway",
+            target_ref=str(self.snapshot_path.name),
+            error_summary="; ".join(f"{k}: {v}" for k, v in sorted(errors.items())) or None,
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+
+        summary_obj = self.summary(now=cur)
+        self._publish_event(
+            "synced",
+            {
+                "configured": summary_obj.configured,
+                "degraded": summary_obj.degraded,
+                "unread_count": summary_obj.unread_count,
+                "today_event_count": summary_obj.today_event_count,
+            },
+        )
+        return {
+            "ok": True,
+            "configured": any_configured,
+            "degraded": bool(errors),
+            "generated_at": cur.isoformat(),
+            "snapshot_path": str(self.snapshot_path),
+            "summary": summary_obj.model_dump(mode="json"),
+            "errors": errors,
+        }
+
+    async def mail_list(
+        self,
+        *,
+        folder: str | None = None,
+        limit: int = 20,
+        query: str | None = None,
+        unread_only: bool = False,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        imap = self._imap()
+        try:
+            res = await imap.list_messages(
+                folder=folder, limit=limit, query=query, unread_only=unread_only
+            )
+        except Exception as exc:
+            await self._record_audit(
+                "mail_list",
+                status="error",
+                account=imap.settings.account,
+                target_ref=folder or imap.settings.default_folder,
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "mail_list",
+            status="ok",
+            account=imap.settings.account,
+            target_ref=res.get("folder"),
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        return res
+
+    async def mail_read(
+        self,
+        message_id: str,
+        *,
+        folder: str | None = None,
+        max_body_chars: int = 32768,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        imap = self._imap()
+        try:
+            res = await imap.read_message(message_id, folder=folder, max_body_chars=max_body_chars)
+        except Exception as exc:
+            await self._record_audit(
+                "mail_read",
+                status="error",
+                account=imap.settings.account,
+                target_ref=f"{folder or imap.settings.default_folder}:{message_id}",
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "mail_read",
+            status="ok",
+            account=imap.settings.account,
+            target_ref=f"{res.get('folder')}:{res.get('uid')}",
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        return res
+
+    async def mail_draft(
+        self,
+        *,
+        to: str,
+        subject: str,
+        body: str,
+        cc: str | None = None,
+        reply_to_message_id: str | None = None,
+        drafts_folder: str | None = None,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        imap = self._imap()
+        try:
+            res = await imap.create_draft(
+                to=to,
+                subject=subject,
+                body=body,
+                cc=cc,
+                reply_to_message_id=reply_to_message_id,
+                drafts_folder=drafts_folder,
+            )
+        except Exception as exc:
+            await self._record_audit(
+                "mail_draft",
+                status="error",
+                account=imap.settings.account,
+                target_ref=drafts_folder or imap.settings.drafts_folder,
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "mail_draft",
+            status="ok",
+            account=imap.settings.account,
+            target_ref=f"{res.get('folder')}:{res.get('uid') or 'draft'}",
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        self._publish_event("mail_draft", {"folder": res.get("folder")})
+        return res
+
+    async def mail_move(
+        self,
+        message_id: str,
+        *,
+        dest_folder: str,
+        src_folder: str | None = None,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        imap = self._imap()
+        try:
+            res = await imap.move_message(
+                message_id, dest_folder=dest_folder, src_folder=src_folder
+            )
+        except Exception as exc:
+            await self._record_audit(
+                "mail_move",
+                status="error",
+                account=imap.settings.account,
+                target_ref=f"{src_folder or imap.settings.default_folder}:{message_id}->{dest_folder}",
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "mail_move",
+            status="ok",
+            account=imap.settings.account,
+            target_ref=f"{res.get('src_folder')}:{res.get('uid')}->{res.get('dest_folder')}",
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        self._publish_event("mail_move", {"dest_folder": res.get("dest_folder")})
+        return res
+
+    async def mail_flag(
+        self,
+        message_id: str,
+        *,
+        folder: str | None = None,
+        add_flags: Sequence[str] = (),
+        remove_flags: Sequence[str] = (),
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        imap = self._imap()
+        try:
+            res = await imap.flag_message(
+                message_id,
+                folder=folder,
+                add_flags=add_flags,
+                remove_flags=remove_flags,
+            )
+        except Exception as exc:
+            await self._record_audit(
+                "mail_flag",
+                status="denied" if isinstance(exc, PimPolicyError) else "error",
+                account=imap.settings.account,
+                target_ref=f"{folder or imap.settings.default_folder}:{message_id}",
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "mail_flag",
+            status="ok",
+            account=imap.settings.account,
+            target_ref=f"{res.get('folder')}:{res.get('uid')}",
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        self._publish_event("mail_flag", {"folder": res.get("folder")})
+        return res
+
+    async def calendar_list(
+        self,
+        *,
+        days: int = 7,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        query: str | None = None,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        caldav = self._caldav()
+        try:
+            res = await caldav.list_events(start=start, end=end, days=days, query=query)
+        except Exception as exc:
+            await self._record_audit(
+                "calendar_list",
+                status="error",
+                account=caldav.settings.calendar_name,
+                target_ref=f"days={days}",
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "calendar_list",
+            status="ok",
+            account=caldav.settings.calendar_name,
+            target_ref=f"days={days}",
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        return res
+
+    async def calendar_upsert(
+        self,
+        *,
+        title: str,
+        start: str,
+        end: str | None = None,
+        uid: str | None = None,
+        all_day: bool = False,
+        location: str = "",
+        description: str = "",
+        calendar: str | None = None,
+        etag: str | None = None,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        caldav = self._caldav()
+        try:
+            res = await caldav.upsert_event(
+                title=title,
+                start=start,
+                end=end,
+                uid=uid,
+                all_day=all_day,
+                location=location,
+                description=description,
+                calendar=calendar,
+                etag=etag,
+            )
+        except Exception as exc:
+            await self._record_audit(
+                "calendar_upsert",
+                status="error",
+                account=calendar or caldav.settings.calendar_name,
+                target_ref=uid or "new",
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "calendar_upsert",
+            status="ok",
+            account=calendar or caldav.settings.calendar_name,
+            target_ref=str(res.get("uid") or ""),
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        self._publish_event("calendar_upsert", {"uid": res.get("uid")})
+        return res
+
+    async def contacts_list(
+        self,
+        *,
+        query: str | None = None,
+        limit: int = 200,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        carddav = self._carddav()
+        try:
+            res = await carddav.list_contacts(query=query, limit=limit)
+        except Exception as exc:
+            await self._record_audit(
+                "contacts_list",
+                status="error",
+                account="default",
+                target_ref="contacts",
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "contacts_list",
+            status="ok",
+            account="default",
+            target_ref="contacts",
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        return res
+
+    async def contacts_upsert(
+        self,
+        *,
+        name: str,
+        emails: Sequence[str] = (),
+        phone_numbers: Sequence[str] = (),
+        org: str = "",
+        note: str = "",
+        uid: str | None = None,
+        etag: str | None = None,
+        caller_token_id: str = "",
+        caller_role: str = "",
+        caller_source: str = "",
+    ) -> dict[str, Any]:
+        carddav = self._carddav()
+        try:
+            res = await carddav.upsert_contact(
+                name=name,
+                emails=emails,
+                phone_numbers=phone_numbers,
+                org=org,
+                note=note,
+                uid=uid,
+                etag=etag,
+            )
+        except Exception as exc:
+            await self._record_audit(
+                "contacts_upsert",
+                status="error",
+                account="default",
+                target_ref=uid or "new",
+                error_summary=str(exc),
+                caller_token_id=caller_token_id,
+                caller_role=caller_role,
+                caller_source=caller_source,
+            )
+            raise
+        await self._record_audit(
+            "contacts_upsert",
+            status="ok",
+            account="default",
+            target_ref=str(res.get("uid") or ""),
+            caller_token_id=caller_token_id,
+            caller_role=caller_role,
+            caller_source=caller_source,
+        )
+        self._publish_event("contacts_upsert", {"uid": res.get("uid")})
+        return res
+
+
 __all__ = [
+    "KNOWN_PIM_ERROR_SOURCES",
     "ParsedPimEvent",
+    "PimBackendError",
+    "PimNotConfiguredError",
+    "PimPolicyError",
     "PimReminderCandidate",
+    "PimService",
     "PimSnapshotReader",
     "build_ritual_pim_context",
     "event_fingerprint",

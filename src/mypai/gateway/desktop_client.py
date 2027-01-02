@@ -363,3 +363,42 @@ class DesktopBridgeClient:
             "title": str(res.get("title") or ""),
             "artist": str(res.get("artist") or ""),
         }
+
+    async def get_preferences(self) -> tuple[int, dict[str, Any]]:
+        """Query host GSettings & Console preferences via ``GET /v1/preferences``."""
+        if not self.is_socket_present():
+            return 503, {"ok": False, "error": f"Desktop bridge socket {self._socket_path} missing"}
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=5.0
+            ) as client:
+                resp = await client.get("/v1/preferences")
+                data = resp.json() if resp.content else {}
+                if not isinstance(data, dict):
+                    data = {"raw": data}
+                return resp.status_code, data
+        except Exception as exc:
+            log.debug("Desktop bridge GET /v1/preferences unavailable: %s", exc)
+            return 503, {"ok": False, "error": f"Desktop bridge unavailable: {exc}"}
+
+    async def patch_preferences(
+        self,
+        updates: Mapping[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Update host GSettings & Console preferences via ``PATCH /v1/preferences``."""
+        if not self.is_socket_present():
+            return 503, {"ok": False, "error": f"Desktop bridge socket {self._socket_path} missing"}
+        transport = httpx.AsyncHTTPTransport(uds=str(self._socket_path))
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://desktop-bridge", timeout=5.0
+            ) as client:
+                resp = await client.patch("/v1/preferences", json=dict(updates))
+                data = resp.json() if resp.content else {}
+                if not isinstance(data, dict):
+                    data = {"raw": data}
+                return resp.status_code, data
+        except Exception as exc:
+            log.debug("Desktop bridge PATCH /v1/preferences unavailable: %s", exc)
+            return 503, {"ok": False, "error": f"Desktop bridge unavailable: {exc}"}

@@ -53,9 +53,7 @@ from mypai.defaults import (
     default_desktop_bridge_socket,
     default_gateway_config_path,
     default_lifeos_cwd,
-    default_local_work_root,
     default_omp_daemon_dir,
-    default_pim_snapshot_path,
     default_signal_inbox_dir,
     default_syncthing_inbox_dir,
     default_web_dist_dir,
@@ -410,8 +408,15 @@ class BoardStageTimeoutsConfig(BaseModel):
         return int(getattr(self, stage, self.build))
 
 
+def _default_pim_root() -> Path:
+    override = (os.environ.get("MYPAI_PIM_ROOT") or "").strip()
+    if override:
+        return _expand_path(override)
+    return Path.home() / "agent-private" / "pim"
+
+
 def _default_pim_snapshot_path() -> Path:
-    return default_pim_snapshot_path()
+    return _default_pim_root() / "state" / "latest.json"
 
 
 class UiConfig(BaseModel):
@@ -435,14 +440,36 @@ class UiConfig(BaseModel):
 
 
 class PimConfig(BaseModel):
-    """Zero-LLM strictly read-only Gateway <-> local-pim snapshot integration settings."""
+    """Gateway sole PIM vault settings (pure-Python IMAP/CalDAV/CardDAV + snapshot)."""
 
     enabled: bool = True
+    root_dir: Path = Field(default_factory=_default_pim_root)
     snapshot_path: Path = Field(default_factory=_default_pim_snapshot_path)
     stale_after_minutes: int = Field(default=90, ge=5, le=1440)
     reminder_enabled: bool = True
     reminder_lead_minutes: int = Field(default=15, ge=1, le=180)
     in_meeting_quiet_presence: bool = True
+    sync_days: int = Field(default=7, ge=1, le=90)
+    mail_limit: int = Field(default=20, ge=1, le=200)
+    timeout_seconds: float = Field(default=20.0, ge=2.0, le=120.0)
+    # Optional non-secret connection defaults (passwords remain strictly Gateway env-only)
+    imap_host: str | None = None
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    imap_username: str | None = None
+    imap_use_ssl: bool = True
+    imap_default_folder: str = "INBOX"
+    imap_drafts_folder: str = "Drafts"
+    caldav_url: str | None = None
+    caldav_username: str | None = None
+    carddav_url: str | None = None
+    carddav_username: str | None = None
+
+    @field_validator("root_dir", mode="before")
+    @classmethod
+    def _validate_root_dir(cls, v: Any) -> Path:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return _default_pim_root()
+        return _expand_path(v)
 
     @field_validator("snapshot_path", mode="before")
     @classmethod
@@ -450,6 +477,12 @@ class PimConfig(BaseModel):
         if v is None or (isinstance(v, str) and not v.strip()):
             return _default_pim_snapshot_path()
         return _expand_path(v)
+
+    @model_validator(mode="after")
+    def _derive_snapshot_from_root_dir(self) -> PimConfig:
+        if "root_dir" in self.model_fields_set and "snapshot_path" not in self.model_fields_set:
+            self.snapshot_path = self.root_dir / "state" / "latest.json"
+        return self
 
 
 class VoiceConfig(BaseModel):
@@ -606,7 +639,10 @@ class SystemOpsConfig(BaseModel):
 
 
 def _default_local_work_root() -> Path:
-    return default_local_work_root()
+    override = (os.environ.get("MYPAI_WORKBOARD_ROOT") or "").strip()
+    if override:
+        return _expand_path(override)
+    return Path.home() / "agent-private" / "workboard"
 
 
 def _default_cloud_work_root() -> Path:
