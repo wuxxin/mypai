@@ -1,4 +1,4 @@
-import { notifyDropdownPrefs } from './theme';
+import { notifyConsolePrefs } from './theme';
 import {
   ApiError,
   AuthRequiredError,
@@ -13,7 +13,6 @@ import {
   fetchBioFeedback,
   fetchBoardCardDetail,
   fetchChatCommands,
-  fetchChatSettings,
   fetchChatTurns,
   fetchOverview,
   fetchPim,
@@ -44,7 +43,6 @@ import {
   steerSession,
   triggerBioFeedbackCheckin,
   updateBoardPrivacyScope,
-  updateChatSettings,
   uploadChatAttachment,
   verifyAllBoardCards,
   verifyBoardCardApplicable,
@@ -68,7 +66,7 @@ import {
 import {
   buildHashRoute,
   buildPimTabHash,
-  detectDropdownSurface,
+  detectConsoleSurface,
   parseHashRoute,
 } from './router';
 import {
@@ -152,7 +150,7 @@ class AppStore {
   isWide = $derived<boolean>(this.consoleMode === 'full');
   halfPane = $state<'left' | 'right'>('left');
   inspectorFullscreen = $state<boolean>(false);
-  isDropdownSurface = $state<boolean>(false);
+  isConsoleSurface = $state<boolean>(false);
   shortcutsHelpOpen = $state<boolean>(false);
   hotkeysModalOpen = $state<boolean>(false);
   focusHaloEnabled = $state<boolean>(readFocusHaloPref(true));
@@ -348,7 +346,7 @@ class AppStore {
 
   syncRouteFromLocation(): void {
     if (typeof window === 'undefined') return;
-    this.isDropdownSurface = detectDropdownSurface(window.location.search, window.location.hash);
+    this.isConsoleSurface = detectConsoleSurface(window.location.search, window.location.hash);
     const parsed = parseHashRoute(window.location.hash);
     this.activeView = parsed.view;
     this.routeParams = parsed.params;
@@ -356,7 +354,7 @@ class AppStore {
 
     if (parsed.redirectedFrom) {
       const canonical = buildHashRoute('chat', {
-        surface: this.isDropdownSurface ? 'console' : null,
+        surface: this.isConsoleSurface ? 'console' : null,
       });
       if (window.history && typeof window.history.replaceState === 'function') {
         window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${canonical}`);
@@ -414,7 +412,7 @@ class AppStore {
 
   navigate(view: RouteView, params?: Record<string, string | null | undefined>): void {
     const mergedParams: Record<string, string | null | undefined> = { ...(params ?? {}) };
-    if (this.isDropdownSurface && !mergedParams.surface) {
+    if (this.isConsoleSurface && !mergedParams.surface) {
       mergedParams.surface = 'console';
     }
     const targetHash = buildHashRoute(view, mergedParams);
@@ -978,10 +976,9 @@ class AppStore {
       ...(this.uiPreferences ?? {}),
       ...patch,
     };
-    const nextTheme = patch.theme ?? patch.color_scheme;
+    const nextTheme = patch.theme;
     if (nextTheme === 'system' || nextTheme === 'light' || nextTheme === 'dark') {
       merged.theme = nextTheme;
-      merged.color_scheme = nextTheme;
       themeStore.setPreference(nextTheme);
     }
     if (typeof patch.font_scale === 'number') {
@@ -1047,7 +1044,7 @@ class AppStore {
     if (!this.consoleModeExplicit) {
       const saved = readConsoleModePref(wide ? 'full' : 'half');
       // Respect explicit localStorage choice unless running in dropdown surface without explicit override
-      this.consoleMode = this.isDropdownSurface && !wide ? 'half' : saved;
+      this.consoleMode = this.isConsoleSurface && !wide ? 'half' : saved;
     }
   }
 
@@ -1058,7 +1055,7 @@ class AppStore {
     if (mode === 'full' && this.activeDepth === 1) {
       this.halfPane = 'right';
     }
-    if (opts?.notifyHost !== false && this.isDropdownSurface && typeof window !== 'undefined') {
+    if (opts?.notifyHost !== false && this.isConsoleSurface && typeof window !== 'undefined') {
       const webkitHandlers = (
         window as Window & {
           webkit?: {
@@ -1079,8 +1076,8 @@ class AppStore {
   toggleFocusHalo(): void {
     this.focusHaloEnabled = !this.focusHaloEnabled;
     writeFocusHaloPref(this.focusHaloEnabled);
-    if (this.isDropdownSurface) {
-      notifyDropdownPrefs({ focus_halo: this.focusHaloEnabled });
+    if (this.isConsoleSurface) {
+      notifyConsolePrefs({ focus_halo: this.focusHaloEnabled });
     }
     this.pushToast(`Focus Halo ${this.focusHaloEnabled ? 'ON' : 'OFF'} (Alt+Shift+H)`, 'info');
   }
@@ -1088,8 +1085,8 @@ class AppStore {
   setFocusHaloEnabled(enabled: boolean): void {
     this.focusHaloEnabled = enabled;
     writeFocusHaloPref(enabled);
-    if (this.isDropdownSurface) {
-      notifyDropdownPrefs({ focus_halo: enabled });
+    if (this.isConsoleSurface) {
+      notifyConsolePrefs({ focus_halo: enabled });
     }
   }
 
@@ -1504,14 +1501,7 @@ class AppStore {
   }
 
   async loadChatSettings(): Promise<void> {
-    try {
-      const res = await fetchChatSettings({ redirectOn401: false });
-      if (typeof res?.friction_capture_enabled === 'boolean') {
-        this.frictionCaptureEnabled = res.friction_capture_enabled;
-      }
-    } catch {
-      // Fail-soft when backend chat settings endpoint is not yet enabled
-    }
+    await this.loadUiPreferences();
   }
 
   async setFrictionCapture(enabled: boolean): Promise<boolean> {
@@ -1520,8 +1510,13 @@ class AppStore {
     const prev = this.frictionCaptureEnabled;
     this.frictionCaptureEnabled = enabled;
     try {
-      const res = await updateChatSettings({ friction_capture_enabled: enabled });
-      this.frictionCaptureEnabled = Boolean(res.friction_capture_enabled);
+      const res = await patchUiPreferences({ friction_capture_enabled: enabled });
+      this.frictionCaptureEnabled = Boolean(
+        res.preferences?.friction_capture_enabled ?? enabled,
+      );
+      if (res.preferences) {
+        this.applyPreferencesPatchLocal(res.preferences);
+      }
       this.pushToast(
         `Friction & Issue Capture ${this.frictionCaptureEnabled ? 'enabled' : 'disabled'}`,
         'ok',
@@ -2124,7 +2119,7 @@ class AppStore {
     const attachmentIds = attachments.map((a) => a.id);
     const informId = this.replyInform?.inform_id ?? null;
     const savedDiscuss = this.discussContext;
-    const sourceChannel = this.isDropdownSurface ? 'console' : 'webui';
+    const sourceChannel = this.isConsoleSurface ? 'console' : 'webui';
 
     if (!trimmed && !attachmentIds.length && !informId && !savedDiscuss) return false;
 

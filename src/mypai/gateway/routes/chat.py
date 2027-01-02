@@ -17,7 +17,6 @@ from starlette.routing import Route
 
 from mypai.gateway.chat import PrincipalChatController, resolve_starter_surface
 from mypai.gateway.chat_memory import (
-    STATE_KEY_FRICTION_CAPTURE,
     append_timeline_fold,
     normalize_source_channel,
     persist_chat_turn,
@@ -26,7 +25,6 @@ from mypai.gateway.context import GatewayContext
 from mypai.gateway.formatting import format_markdown_for_signal
 from mypai.gateway.media import StagedAttachment
 from mypai.gateway.schemas import (
-    ChatSettingsUpdateRequest,
     ChatSourceChannel,
     ChatStarterCreateRequest,
     ChatTurnCreateRequest,
@@ -655,68 +653,6 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
             headers={"Cache-Control": "no-store"},
         )
 
-    async def ui_get_chat_settings(request: Request) -> Response:
-        _session, err = await ctx.require_ui_session(request, allow_html_redirect=False)
-        if err is not None:
-            return err
-        return JSONResponse(
-            {
-                "ok": True,
-                "friction_capture_enabled": bool(ctx.config.chat.friction_capture_enabled),
-                "restart_context_hours": int(ctx.config.chat.restart_context_hours),
-                "summary_model": str(ctx.config.chat.summary_model),
-            },
-            headers={"Cache-Control": "no-store"},
-        )
-
-    async def ui_update_chat_settings(request: Request) -> Response:
-        _session, err = await ctx.require_ui_mutation(request)
-        if err is not None:
-            return err
-        try:
-            raw_body = await request.json()
-        except Exception:
-            return JSONResponse({"error": "Invalid JSON body"}, status_code=422)
-        if not isinstance(raw_body, dict):
-            return JSONResponse({"error": "Request body must be a JSON object"}, status_code=422)
-        try:
-            body = ChatSettingsUpdateRequest.model_validate(raw_body)
-        except (ValidationError, ValueError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=422)
-
-        enabled = bool(body.friction_capture_enabled)
-        ctx.config.chat.friction_capture_enabled = enabled
-        if ctx.chat is not None and hasattr(ctx.chat, "set_friction_capture_enabled"):
-            await getattr(ctx.chat, "set_friction_capture_enabled")(enabled)
-        else:
-            if ctx.db is not None and hasattr(ctx.db, "set_state"):
-                try:
-                    await ctx.db.set_state(STATE_KEY_FRICTION_CAPTURE, enabled)
-                except Exception:
-                    log.debug("Could not persist friction_capture_enabled state", exc_info=True)
-            ctx.event_bus.publish(
-                "chat",
-                {
-                    "type": "chat_settings",
-                    "friction_capture_enabled": enabled,
-                    "ts": iso_utc(datetime.now(timezone.utc)),
-                },
-            )
-        await ctx.log_ui_mutation(
-            "chat_settings",
-            f"friction_capture_enabled={enabled}",
-            {"friction_capture_enabled": enabled},
-        )
-        return JSONResponse(
-            {
-                "ok": True,
-                "friction_capture_enabled": enabled,
-                "restart_context_hours": int(ctx.config.chat.restart_context_hours),
-                "summary_model": str(ctx.config.chat.summary_model),
-            },
-            headers={"Cache-Control": "no-store"},
-        )
-
     return [
         Route("/v1/chat/commands", v1_list_commands, methods=["GET"]),
         Route("/v1/chat/turns", v1_list_turns, methods=["GET"]),
@@ -726,7 +662,5 @@ def build_chat_routes(ctx: GatewayContext) -> list[Route]:
         Route("/ui/chat/commands", ui_list_commands, methods=["GET"]),
         Route("/ui/chat/turns", ui_list_turns, methods=["GET"]),
         Route("/ui/chat/turns", ui_create_turn, methods=["POST"]),
-        Route("/ui/chat/settings", ui_get_chat_settings, methods=["GET"]),
-        Route("/ui/chat/settings", ui_update_chat_settings, methods=["POST"]),
         Route("/ui/chat/attachments", ui_upload_attachment, methods=["POST"]),
     ]

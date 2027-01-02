@@ -2743,7 +2743,7 @@ def cmd_wake(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="board-stage",
+        prog="mypai board",
         description="Typed stage helper CLI for Principal Work Board Dagu DAGs.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -2994,12 +2994,12 @@ def main(
             raise BoardStageError(f"Unknown subcommand: {args.subcommand}")
     except BoardStageError as exc:
         if exc.error_class:
-            print(f"board-stage error ({exc.error_class}): {exc}", file=sys.stderr)
+            print(f"mypai board error ({exc.error_class}): {exc}", file=sys.stderr)
         else:
-            print(f"board-stage error: {exc}", file=sys.stderr)
+            print(f"mypai board error: {exc}", file=sys.stderr)
         return 1
     except ValueError as exc:
-        print(f"board-stage error: {exc}", file=sys.stderr)
+        print(f"mypai board error: {exc}", file=sys.stderr)
         return 1
     return 0
 

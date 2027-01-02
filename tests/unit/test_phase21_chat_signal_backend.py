@@ -904,7 +904,7 @@ async def test_friction_capture_settings_route_and_distillation_into_ideas_only(
         assert ok is True
         assert len(await board.list_cards()) == 1
 
-        # 2. Toggle ON via POST /ui/chat/settings (cookie + CSRF + Same-Origin)
+        # 2. Retired /ui/chat/settings returns 404; toggle ON strictly via PATCH /ui/preferences
         from mypai.gateway.ui_auth import UiAuthManager
 
         auth_mgr = UiAuthManager(db=None, ui_password="pw-1", username=cfg.ui.username)
@@ -919,7 +919,8 @@ async def test_friction_capture_settings_route_and_distillation_into_ideas_only(
             probe_external_overview=False,
         )
         tc = TestClient(app)
-        assert tc.get("/ui/chat/settings").status_code == 401
+        assert tc.get("/ui/chat/settings").status_code == 404
+        assert tc.get("/ui/preferences").status_code == 401
         login = tc.post(
             "/ui/login",
             data={"username": cfg.ui.username, "password": "pw-1"},
@@ -928,20 +929,25 @@ async def test_friction_capture_settings_route_and_distillation_into_ideas_only(
         assert login.status_code == 303
         csrf = tc.get("/ui/session").json()["csrf_token"]
 
-        st0 = tc.get("/ui/chat/settings")
-        assert st0.status_code == 200 and st0.json()["friction_capture_enabled"] is False
+        st0 = tc.get("/ui/preferences", headers={"Origin": "http://testserver"})
+        assert (
+            st0.status_code == 200
+            and st0.json()["preferences"]["friction_capture_enabled"] is False
+        )
 
         # Missing CSRF rejected with 403
         assert (
-            tc.post("/ui/chat/settings", json={"friction_capture_enabled": True}).status_code == 403
+            tc.patch("/ui/preferences", json={"friction_capture_enabled": True}).status_code == 403
         )
 
-        upd = tc.post(
-            "/ui/chat/settings",
+        upd = tc.patch(
+            "/ui/preferences",
             headers={"X-CSRF-Token": csrf, "Origin": "http://testserver"},
             json={"friction_capture_enabled": True},
         )
-        assert upd.status_code == 200 and upd.json()["friction_capture_enabled"] is True
+        assert (
+            upd.status_code == 200 and upd.json()["preferences"]["friction_capture_enabled"] is True
+        )
         assert cfg.chat.friction_capture_enabled is True
         assert db.state["chat_friction_capture_enabled"] is True
 

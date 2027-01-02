@@ -372,6 +372,36 @@ def resolve_gateway_token(*, env: Mapping[str, str] | None = None) -> str:
     return ""
 
 
+DESKTOP_BRIDGE_TOKEN_ENV_KEYS: tuple[str, ...] = (
+    "MYPAI_TOKEN_DESKTOP_BRIDGE",
+    "MYPAI_GATEWAY_TOKEN",
+)
+
+
+def resolve_desktop_bridge_token(
+    explicit_token: str = "",
+    *,
+    env: Mapping[str, str] | None = None,
+    allow_kpxc_fallback: bool = False,
+) -> str:
+    """Resolve role-bound desktop-bridge token cleanly (zero legacy fallback).
+
+    Precedence: explicit arg -> ``MYPAI_TOKEN_DESKTOP_BRIDGE`` -> ``MYPAI_GATEWAY_TOKEN``
+    -> optional host KeePassXC lookup outside a sandbox.
+    """
+    cleaned = explicit_token.strip()
+    if cleaned:
+        return cleaned
+    source = os.environ if env is None else env
+    for key in DESKTOP_BRIDGE_TOKEN_ENV_KEYS:
+        val = (source.get(key) or "").strip()
+        if val:
+            return val
+    if allow_kpxc_fallback:
+        return resolve_desktop_bridge_host_token(env=source)
+    return ""
+
+
 def resolve_desktop_bridge_host_token(*, env: Mapping[str, str] | None = None) -> str:
     """Return ``MYPAI_TOKEN_DESKTOP_BRIDGE`` (or host KeePassXC lookup outside a sandbox)."""
     source = os.environ if env is None else env

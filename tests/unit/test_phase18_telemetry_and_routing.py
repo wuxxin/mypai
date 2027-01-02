@@ -30,7 +30,6 @@ from mypai.gateway.presence import (
     STATE_KEY_ROUTING_MODE,
     PrincipalPresenceState,
 )
-from mypai.gateway.routes import ui_sessions as ui_routes_mod
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.rpc_session_base import SessionLiveTraceBuffer, redact_trace_preview
 from mypai.gateway.sessions import NamedSessionManager
@@ -1193,7 +1192,9 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
                 ],
             }
 
-        monkeypatch.setattr(ui_routes_mod, "_fetch_router_turn_requests", _ok_proxy)
+        import mypai.gateway.routes.telemetry as telemetry_routes_mod
+
+        monkeypatch.setattr(telemetry_routes_mod, "fetch_router_turn_requests", _ok_proxy)
         r_ok = await client.get(
             "/ui/telemetry/turns/CL-abc-123/requests?limit=25",
             headers=same_origin,
@@ -1211,7 +1212,7 @@ async def test_cookie_only_telemetry_requests_proxy_and_fail_soft(
                 "error": "local-router unreachable: refused",
             }
 
-        monkeypatch.setattr(ui_routes_mod, "_fetch_router_turn_requests", _down_proxy)
+        monkeypatch.setattr(telemetry_routes_mod, "fetch_router_turn_requests", _down_proxy)
         r_down = await client.get(
             "/ui/telemetry/turns/CL-abc-123/requests",
             headers=same_origin,

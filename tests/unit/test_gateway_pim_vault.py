@@ -712,7 +712,9 @@ def test_ui_preferences_facade_online_and_offline_bridge_and_shared_handlers() -
     assert cfg.chat.friction_capture_enabled is True
     assert db.kv["ui_preferences"]["theme"] == "dark"
     assert bridge.received_patches[-1]["half_console_position"] == "left"
-    assert bridge.received_patches[-1]["color_scheme"] == "dark"
+    assert bridge.received_patches[-1]["theme"] == "dark"
+    assert "color_scheme" not in bridge.received_patches[-1]
+    assert "color_scheme" not in p_data["preferences"]
 
     # Unknown preference field fails clearly (422)
     assert (

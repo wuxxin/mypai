@@ -954,6 +954,7 @@ async def build_restart_gateway_context(
     previous_session_file: str | None = None,
     informs: InformService | None = None,
     last_seen_event_id: int = 0,
+    gateway_llm: GatewayLlmRunner | None = None,
 ) -> tuple[str, int]:
     """Build strictly ephemeral ``<gateway-context>...</gateway-context>`` for an idle restart.
 
@@ -972,7 +973,11 @@ async def build_restart_gateway_context(
     if db is not None:
         # 1. Compact summary + hybrid RRF recall
         clean_query = query_text.strip()
-        query_vec = await embed_text(config, client, clean_query) if clean_query else None
+        query_vec = (
+            await embed_text(config, client, clean_query, gateway_llm=gateway_llm, db=db)
+            if clean_query
+            else None
+        )
         try:
             recalled = await db.hybrid_rrf_recall(
                 query_text=clean_query,

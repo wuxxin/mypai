@@ -539,7 +539,7 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_pat
         gateway_token="tok-123",
         afk_threshold_ms=300_000,
         dbus_backend=dbus,
-        dropdown_caller=fake_dropdown,
+        console_caller=fake_dropdown,
         http_client=client,
         attachments_dir=tmp_path / "attachments",
     )
@@ -1825,7 +1825,7 @@ async def test_desktop_bridge_dbus_indicator_export_non_pii_and_zero_attention_r
         gateway_url="http://gw",
         desktop_bridge_token="tok-bridge-secret",
         dbus_backend=dbus,
-        dropdown_caller=_fake_dd,
+        console_caller=_fake_dd,
         http_client=gw_client,
         attachments_dir=tmp_path / "att",
         presence_refresh_interval_seconds=0.0,
@@ -1878,9 +1878,11 @@ async def test_desktop_bridge_dbus_indicator_export_non_pii_and_zero_attention_r
     ):
         assert secret not in serialized
 
-    # D-Bus action dispatch calls dropdown controller cleanly
-    assert methods["ToggleDropdown"].fn(iface) is True
-    assert methods["ShowDropdown"].fn(iface, "inbox") is True
+    # D-Bus action dispatch calls console controller cleanly (legacy ToggleDropdown/ShowDropdown retired)
+    assert "ToggleDropdown" not in methods
+    assert "ShowDropdown" not in methods
+    assert methods["ToggleConsole"].fn(iface) is True
+    assert methods["FocusConsole"].fn(iface, "inbox") is True
     await asyncio.sleep(0.02)
     assert ("Toggle", "") in dropdown_calls
     assert ("Show", "inbox") in dropdown_calls

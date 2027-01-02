@@ -268,7 +268,8 @@ class RouterClient(_AsyncHttpBase):
         if path.startswith(("http://", "https://")):
             return path
         clean = path.lstrip("/")
-        if not str(self._client.base_url):
+        client_base = str(self._client.base_url).rstrip("/")
+        if not client_base or not client_base.endswith("/v1"):
             return f"{self.base_url}/{clean}"
         return clean
 

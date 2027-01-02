@@ -23,7 +23,6 @@ import type {
   BoardVerifyApplicableResponse,
   CallTreeApiResponse,
   ChatCommandsResponse,
-  ChatSettingsResponse,
   ChatSourceChannel,
   ChatTurnPostResponse,
   ChatTurnsResponse,
@@ -664,28 +663,6 @@ export function sendChatTurn(req: {
       inform_id: req.inform_id ?? null,
       mode: req.mode ?? 'steer',
     },
-  });
-}
-
-export function fetchChatSettings(
-  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
-): Promise<ChatSettingsResponse> {
-  return apiFetch<ChatSettingsResponse>('/ui/chat/settings', {
-    method: 'GET',
-    fetchImpl: opts?.fetchImpl,
-    redirectOn401: opts?.redirectOn401,
-  });
-}
-
-export function updateChatSettings(
-  req: { friction_capture_enabled: boolean },
-  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
-): Promise<ChatSettingsResponse> {
-  return apiFetch<ChatSettingsResponse>('/ui/chat/settings', {
-    method: 'POST',
-    body: req,
-    fetchImpl: opts?.fetchImpl,
-    redirectOn401: opts?.redirectOn401,
   });
 }
 

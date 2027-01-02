@@ -20,7 +20,6 @@ import yaml
 from mypai.cli import mypai_cli
 from mypai.gateway.channels.base import InboundEvent
 from mypai.gateway.config import GatewayConfig
-from mypai.gateway.schemas import VoiceNoteIngestRequest
 from mypai.ingest.adapters import (
     parse_subtitle_text,
     sync_github_stars,
@@ -197,19 +196,18 @@ async def test_instant_drop_watcher_settle_debounce_and_audionotes_channel_hint(
     existing = audionotes / "old_note.ogg"
     existing.write_bytes(b"OggS-old")
 
-    # Test W2-D-style VoiceNoteRouter accepting channel_hint kwarg
-    received_calls: list[tuple[VoiceNoteIngestRequest, str | None]] = []
+    # Test W2-D AudioIntentRouter.process_audio_file(..., channel_hint=...) direct call
+    received_calls: list[tuple[Path, str | None, dict[str, Any] | None]] = []
 
     class _W2DVoiceNoteRouter:
-        async def ingest(
+        async def process_audio_file(
             self,
-            req: VoiceNoteIngestRequest,
+            audio_path: Path,
             *,
-            forward_chat: bool = True,
             channel_hint: str | None = None,
+            metadata: dict[str, Any] | None = None,
         ) -> Any:
-            assert forward_chat is False
-            received_calls.append((req, channel_hint))
+            received_calls.append((audio_path, channel_hint, metadata))
             return type("Res", (), {"route": "note"})()
 
     digests: list[str] = []
@@ -266,9 +264,10 @@ async def test_instant_drop_watcher_settle_debounce_and_audionotes_channel_hint(
                 break
             await asyncio.sleep(0.01)
         assert len(received_calls) == 1
-        req, hint = received_calls[0]
+        rec_path, hint, rec_meta = received_calls[0]
+        assert rec_path == live_audio.resolve()
         assert hint == "device_audionotes"
-        assert req.metadata["channel_hint"] == "device_audionotes"
+        assert rec_meta is not None and rec_meta["channel_hint"] == "device_audionotes"
         assert len(digests) == 1
         assert "device_audionotes" in digests[0]
 

@@ -99,7 +99,7 @@
       <description>Locked German ISO QWERTZ central key (Super+Shift+&lt;) toggling the MyPAI Console.</description>
     </key>
 
-    <key name="keybinding-inbox-dropdown" type="as">
+    <key name="keybinding-inbox-console" type="as">
       <default>['&lt;Super&gt;&lt;Shift&gt;a']</default>
       <summary>Open Console focused on Attention Inbox</summary>
       <description>Locked global shortcut (Super+Shift+A) opening the Console on the Attention Inbox.</description>

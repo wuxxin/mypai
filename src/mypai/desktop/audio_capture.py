@@ -37,6 +37,7 @@ from mypai.defaults import (
     DEFAULT_STT_MODEL,
     expand_env_path,
 )
+from mypai.media_client import LocalMediaClient
 
 log = logging.getLogger("mypai.desktop.audio_capture")
 
@@ -469,55 +470,47 @@ class DictationTranscriptionClient:
         language: str = "auto",
         style: str = "clean",
         model: str = DEFAULT_STT_MODEL,
+        call_id: str | None = None,
     ) -> DictationTranscript:
-        """Upload WAV audio to ``POST /v1/audio/dictations`` and return cleaned transcript."""
+        """Upload WAV audio via ``LocalMediaClient.dictate_audio()`` and return cleaned transcript."""
         audio_bytes = wav_path.read_bytes()
         if not audio_bytes:
             return DictationTranscript(text="", raw_text="")
 
-        url = f"{self._base_url}/audio/dictations"
-        files = {"file": (wav_path.name, audio_bytes, "audio/wav")}
-        data = {"model": model, "language": language, "style": style}
-        headers = {"X-Client-Id": self._client_id}
-
-        owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
+        media_client = LocalMediaClient(
+            base_url=self._base_url,
+            http_client=self._http_client,
+            timeout_seconds=self._timeout,
+            client_id=self._client_id,
+            call_id=call_id,
+        )
         try:
-            resp = await client.post(
-                url,
-                files=files,
-                data=data,
-                headers=headers,
-                timeout=self._timeout,
+            body = await media_client.dictate_audio(
+                audio_bytes=audio_bytes,
+                filename=wav_path.name,
+                mime_type="audio/wav",
+                model=model,
+                language=language,
+                style=style,
+                call_id=call_id,
             )
-            if resp.status_code >= 400:
-                detail = resp.text[:240].strip()
-                raise AudioCaptureError(
-                    f"POST /v1/audio/dictations returned HTTP {resp.status_code}: {detail}"
-                )
-            body = resp.json()
-            if not isinstance(body, dict):
-                raise AudioCaptureError("POST /v1/audio/dictations returned non-object JSON")
-            text = str(body.get("text") or "").strip()
-            raw_text = str(body.get("raw_text") or text).strip()
-            cleanup_fallback = bool(body.get("cleanup_fallback", False))
-            dur = body.get("duration_s")
-            if dur is None:
-                dur = body.get("duration")
+            dur = body.get("duration")
             duration_s = float(dur) if isinstance(dur, (int, float)) else None
             return DictationTranscript(
-                text=text,
-                raw_text=raw_text,
-                cleanup_fallback=cleanup_fallback,
+                text=str(body.get("text") or "").strip(),
+                raw_text=str(body.get("raw_text") or "").strip(),
+                cleanup_fallback=bool(body.get("cleanup_fallback", False)),
                 duration_s=duration_s,
             )
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:240].strip()
+            raise AudioCaptureError(
+                f"POST /v1/audio/dictations returned HTTP {exc.response.status_code}: {detail}"
+            ) from exc
         except AudioCaptureError:
             raise
         except Exception as exc:
             raise AudioCaptureError(f"Dictation transcription failed: {exc}") from exc
-        finally:
-            if owns_client:
-                await client.aclose()
 
 
 class DesktopAudioCaptureController:

@@ -28,7 +28,7 @@ import httpx
 from mypai.defaults import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
-    resolve_desktop_bridge_host_token,
+    resolve_desktop_bridge_token,
     resolve_gateway_token,
 )
 
@@ -75,15 +75,14 @@ def resolve_capture_token(
     allow_kpxc_fallback: bool = True,
 ) -> str:
     """Resolve Gateway auth token: explicit arg > MYPAI_TOKEN_DESKTOP_BRIDGE > MYPAI_GATEWAY_TOKEN > host kpxc."""
-    cleaned = explicit_token.strip()
-    if cleaned:
-        return cleaned
-    for key in ("MYPAI_TOKEN_DESKTOP_BRIDGE", "MYPAI_GATEWAY_TOKEN"):
-        env_tok = os.environ.get(key, "").strip()
-        if env_tok:
-            return env_tok
+    token = resolve_desktop_bridge_token(
+        explicit_token,
+        allow_kpxc_fallback=allow_kpxc_fallback,
+    )
+    if token:
+        return token
     if allow_kpxc_fallback:
-        return resolve_desktop_bridge_host_token() or resolve_gateway_token()
+        return resolve_gateway_token()
     return ""
 
 

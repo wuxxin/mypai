@@ -139,7 +139,7 @@ describe('Phase 20 PimView degraded & error visibility', () => {
       mail: { configured: true, unread_count: 0, envelopes: [] },
       contacts: { configured: true, count: 0 },
       errors: {
-        mail: 'himalaya envelope list failed: IMAP auth failed',
+        mail: 'IMAP envelope list failed: IMAP auth failed',
         sync: 'Missing credential(s): PIM_CALDAV_PASSWORD',
       },
     };
@@ -176,7 +176,7 @@ describe('Phase 20 PimView degraded & error visibility', () => {
       degraded: true,
       calendar: { configured: true, today: [], upcoming: [] },
       errors: {
-        calendar: 'khal today failed: malformed ics',
+        calendar: 'CalDAV today query failed: malformed ics',
       },
     };
 

@@ -15,26 +15,26 @@ from dbus_fast import MessageFlag, MessageType
 
 from mypai.desktop import console as dd_mod
 from mypai.desktop.console import (
-    DEFAULT_DROPDOWN_HEIGHT_RATIO,
-    DEFAULT_DROPDOWN_NEXT,
-    DROPDOWN_APP_ID,
-    DROPDOWN_DBUS_INTERFACE,
-    DROPDOWN_DBUS_NAME,
-    DROPDOWN_DBUS_PATH,
-    DROPDOWN_GTK_CSS,
-    DropdownAuthError,
-    DropdownController,
-    DropdownError,
-    DropdownSandboxForbiddenError,
-    build_dropdown_next_path,
+    CONSOLE_APP_ID,
+    CONSOLE_DBUS_INTERFACE,
+    CONSOLE_DBUS_NAME,
+    CONSOLE_DBUS_PATH,
+    CONSOLE_GTK_CSS,
+    DEFAULT_CONSOLE_HEIGHT_RATIO,
+    DEFAULT_CONSOLE_NEXT,
+    ConsoleAuthError,
+    ConsoleController,
+    ConsoleError,
+    ConsoleSandboxForbiddenError,
+    build_console_next_path,
     build_focus_dispatch_js,
     clamp_height_ratio,
-    compute_dropdown_geometry,
+    compute_console_geometry,
     decide_navigation_action,
-    ensure_host_dropdown_environment,
+    ensure_host_console_environment,
     is_allowed_loopback_url,
-    resolve_dropdown_token,
-    run_dropdown_daemon,
+    resolve_console_token,
+    run_console_daemon,
     send_dbus_command,
     should_grant_permission,
 )
@@ -47,9 +47,9 @@ def test_dropdown_import_does_not_require_gtk_or_webkit() -> None:
     """Importing mypai.desktop.console headlessly must never eagerly import GTK4/WebKit6."""
     assert "gi.repository.Gtk" not in sys.modules
     assert "gi.repository.WebKit" not in sys.modules
-    assert DROPDOWN_APP_ID == "org.mypai.Console"
-    assert "border-radius: 0px" in DROPDOWN_GTK_CSS
-    assert "border-bottom: 1px solid" in DROPDOWN_GTK_CSS
+    assert CONSOLE_APP_ID == "org.mypai.Console"
+    assert "border-radius: 0px" in CONSOLE_GTK_CSS
+    assert "border-bottom: 1px solid" in CONSOLE_GTK_CSS
 
 
 def test_dropdown_sandbox_guard_and_role_token_resolution(
@@ -57,24 +57,24 @@ def test_dropdown_sandbox_guard_and_role_token_resolution(
 ) -> None:
     monkeypatch.delenv("SANDBOX", raising=False)
     monkeypatch.delenv("SANDBOX_NAME", raising=False)
-    ensure_host_dropdown_environment()
+    ensure_host_console_environment()
 
     monkeypatch.setenv("SANDBOX_NAME", "antigravity-gui")
-    with pytest.raises(DropdownSandboxForbiddenError):
-        ensure_host_dropdown_environment()
+    with pytest.raises(ConsoleSandboxForbiddenError):
+        ensure_host_console_environment()
     assert dropdown_main(["--toggle"]) == 3
     monkeypatch.delenv("SANDBOX_NAME", raising=False)
 
     # Role-bound desktop-bridge token precedence (never reads PRINCIPAL_GATEWAY_TOKEN)
     assert (
-        resolve_dropdown_token(
+        resolve_console_token(
             "explicit-tok",
             env={"MYPAI_TOKEN_DESKTOP_BRIDGE": "env-bridge"},
         )
         == "explicit-tok"
     )
     assert (
-        resolve_dropdown_token(
+        resolve_console_token(
             env={
                 "MYPAI_TOKEN_DESKTOP_BRIDGE": "bridge-tok",
                 "MYPAI_GATEWAY_TOKEN": "gw-tok",
@@ -84,12 +84,12 @@ def test_dropdown_sandbox_guard_and_role_token_resolution(
         == "bridge-tok"
     )
     assert (
-        resolve_dropdown_token(
+        resolve_console_token(
             env={"MYPAI_GATEWAY_TOKEN": "gw-tok", "PRINCIPAL_GATEWAY_TOKEN": "legacy-tok"}
         )
         == "gw-tok"
     )
-    assert resolve_dropdown_token(env={"PRINCIPAL_GATEWAY_TOKEN": "legacy-tok"}) == ""
+    assert resolve_console_token(env={"PRINCIPAL_GATEWAY_TOKEN": "legacy-tok"}) == ""
 
 
 def test_dropdown_geometry_clamping_and_routes() -> None:
@@ -98,7 +98,7 @@ def test_dropdown_geometry_clamping_and_routes() -> None:
     assert clamp_height_ratio(0.75) == 0.75
     assert clamp_height_ratio(1.0) == 1.0
 
-    geom = compute_dropdown_geometry(1920, 0, 2560, 1440, panel_height=32, height_ratio=0.75)
+    geom = compute_console_geometry(1920, 0, 2560, 1440, panel_height=32, height_ratio=0.75)
     assert geom.x == 1920
     assert geom.y == 32
     assert geom.width == 2560
@@ -106,12 +106,12 @@ def test_dropdown_geometry_clamping_and_routes() -> None:
     assert geom.corner_radius_px == 0
     assert geom.bottom_hairline_px == 1
 
-    assert build_dropdown_next_path("") == DEFAULT_DROPDOWN_NEXT
-    assert build_dropdown_next_path("chat") == "/ui#/chat?surface=console"
-    assert build_dropdown_next_path("inbox") == "/ui#/chat?surface=console&focus=inbox"
-    assert build_dropdown_next_path("wish") == "/ui#/chat?surface=console&modal=wish"
-    assert build_dropdown_next_path("voice_live") == "/ui#/chat?surface=console&audio=live"
-    assert build_dropdown_next_path("unknown-target") == "/ui#/chat?surface=console"
+    assert build_console_next_path("") == DEFAULT_CONSOLE_NEXT
+    assert build_console_next_path("chat") == "/ui#/chat?surface=console"
+    assert build_console_next_path("inbox") == "/ui#/chat?surface=console&focus=inbox"
+    assert build_console_next_path("wish") == "/ui#/chat?surface=console&modal=wish"
+    assert build_console_next_path("voice_live") == "/ui#/chat?surface=console&audio=live"
+    assert build_console_next_path("unknown-target") == "/ui#/chat?surface=console"
 
     js = build_focus_dispatch_js("inbox")
     assert "mypai:console-focus" in js
@@ -210,7 +210,7 @@ def test_dropdown_controller_ticket_auth_401_remint_and_dbus_methods() -> None:
         transport=httpx.MockTransport(_handler),
         base_url="http://127.0.0.1:22085",
     )
-    ctrl = DropdownController(
+    ctrl = ConsoleController(
         gateway_url="http://127.0.0.1:22085",
         token="tok-desktop-bridge-secret",
         http_client=client,
@@ -271,7 +271,7 @@ def test_dropdown_controller_ticket_auth_401_remint_and_dbus_methods() -> None:
 
     # 4. D-Bus method dispatch & properties
     assert ctrl.get_dbus_property("Visible") is False
-    assert ctrl.get_dbus_property("HeightRatio") == DEFAULT_DROPDOWN_HEIGHT_RATIO
+    assert ctrl.get_dbus_property("HeightRatio") == DEFAULT_CONSOLE_HEIGHT_RATIO
     assert ctrl.dispatch_dbus_method("Toggle") is True
     assert ctrl.visible is True
     assert shown_targets[-1] == "chat"
@@ -288,17 +288,17 @@ def test_dropdown_controller_ticket_auth_401_remint_and_dbus_methods() -> None:
     assert hide_count == 1
     assert vis_events == [True, False]
 
-    with pytest.raises(DropdownError):
+    with pytest.raises(ConsoleError):
         ctrl.dispatch_dbus_method("UnknownMethod")
-    with pytest.raises(DropdownError):
+    with pytest.raises(ConsoleError):
         ctrl.get_dbus_property("UnknownProp")
 
     client.close()
 
 
 def test_dropdown_rejects_non_loopback_ticket_url_and_missing_token() -> None:
-    ctrl_empty = DropdownController(gateway_url="http://127.0.0.1:22085", token="")
-    with pytest.raises(DropdownAuthError, match="Missing"):
+    ctrl_empty = ConsoleController(gateway_url="http://127.0.0.1:22085", token="")
+    with pytest.raises(ConsoleAuthError, match="Missing"):
         ctrl_empty.mint_launch_url()
     ctrl_empty.close()
 
@@ -308,12 +308,12 @@ def test_dropdown_rejects_non_loopback_ticket_url_and_missing_token() -> None:
         ),
         base_url="http://127.0.0.1:22085",
     )
-    ctrl_evil = DropdownController(
+    ctrl_evil = ConsoleController(
         gateway_url="http://127.0.0.1:22085",
         token="tok-bridge",
         http_client=evil_client,
     )
-    with pytest.raises(DropdownAuthError, match="non-loopback"):
+    with pytest.raises(ConsoleAuthError, match="non-loopback"):
         ctrl_evil.mint_launch_url()
     evil_client.close()
 
@@ -341,7 +341,7 @@ def test_dropdown_new_window_mints_ticket_and_hides_console() -> None:
         nonlocal hide_count
         hide_count += 1
 
-    ctrl = DropdownController(
+    ctrl = ConsoleController(
         gateway_url="http://127.0.0.1:22085",
         token="tok-desktop-bridge-secret",
         http_client=client,
@@ -399,9 +399,9 @@ async def test_send_dbus_command_wire_format() -> None:
 
     ok1, val1 = await send_dbus_command("Toggle", bus=_FakeBus())
     assert ok1 is True and val1 is True
-    assert sent_msgs[-1].destination == DROPDOWN_DBUS_NAME
-    assert sent_msgs[-1].path == DROPDOWN_DBUS_PATH
-    assert sent_msgs[-1].interface == DROPDOWN_DBUS_INTERFACE
+    assert sent_msgs[-1].destination == CONSOLE_DBUS_NAME
+    assert sent_msgs[-1].path == CONSOLE_DBUS_PATH
+    assert sent_msgs[-1].interface == CONSOLE_DBUS_INTERFACE
     assert sent_msgs[-1].member == "Toggle"
     assert sent_msgs[-1].flags == MessageFlag.NO_AUTOSTART
 
@@ -411,7 +411,7 @@ async def test_send_dbus_command_wire_format() -> None:
     assert sent_msgs[-1].body == ["inbox"]
 
 
-def test_run_dropdown_daemon_ephemeral_webkit_and_gtk_hooks_offline(
+def test_run_console_daemon_ephemeral_webkit_and_gtk_hooks_offline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify GTK4 + WebKitGTK 6.0 daemon uses ephemeral NetworkSession, borderless CSS, and D-Bus."""
@@ -610,16 +610,16 @@ def test_run_dropdown_daemon_ephemeral_webkit_and_gtk_hooks_offline(
         ),
         base_url="http://127.0.0.1:22085",
     )
-    ctrl = DropdownController(
+    ctrl = ConsoleController(
         gateway_url="http://127.0.0.1:22085",
         token="tok-bridge",
         http_client=client,
     )
 
-    rc = run_dropdown_daemon(ctrl, start_visible=False)
+    rc = run_console_daemon(ctrl, start_visible=False)
     assert rc == 0
     assert ephemeral_created == [True]
-    assert owned_names == [DROPDOWN_DBUS_NAME]
+    assert owned_names == [CONSOLE_DBUS_NAME]
     assert loaded_uris == ["http://127.0.0.1:22085/ui/auth?ticket=pre1"]
 
     win = windows[0]
@@ -676,7 +676,7 @@ def test_bin_mypai_dropdown_executable_and_help(tmp_path: Path) -> None:
     assert "--voice-live" in proc.stdout
 
 
-def test_run_dropdown_daemon_retries_initial_preload_when_gateway_booting(
+def test_run_console_daemon_retries_initial_preload_when_gateway_booting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When Gateway is still binding :22085 on startup, dropdown retries ticket mint instead of sticking."""
@@ -812,12 +812,12 @@ def test_run_dropdown_daemon_retries_initial_preload_when_gateway_booting(
         transport=httpx.MockTransport(_handler),
         base_url="http://127.0.0.1:22085",
     )
-    ctrl = DropdownController(
+    ctrl = ConsoleController(
         gateway_url="http://127.0.0.1:22085",
         token="tok-bridge",
         http_client=client,
     )
-    assert run_dropdown_daemon(ctrl, start_visible=False) == 0
+    assert run_console_daemon(ctrl, start_visible=False) == 0
     assert attempts == 1
     assert loaded_uris == []
     assert len(scheduled_timers) == 1
@@ -843,7 +843,7 @@ def test_console_prefs_autosave_roundtrip_and_bootstrap_js(tmp_path: Any) -> Non
 
     # Controller persists geometry mode, theme, zoom, and focus halo cleanly
     seen_updates: list[ConsolePrefs] = []
-    ctrl = DropdownController(
+    ctrl = ConsoleController(
         gateway_url="http://127.0.0.1:22085",
         token="tok-bridge",
         geometry_mode="half",

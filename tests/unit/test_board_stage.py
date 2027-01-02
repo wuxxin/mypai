@@ -1116,7 +1116,7 @@ def test_complete_sends_error_class_and_bounded_error_file_tail(
 
     probe_log = tmp_path / "probe-stderr.log"
     probe_log.write_text(
-        "board-stage error (infra_unavailable): runner unavailable: headless-agy probe failed (auth down)\n",
+        "mypai board error (infra_unavailable): runner unavailable: headless-agy probe failed (auth down)\n",
         encoding="utf-8",
     )
 
@@ -1480,7 +1480,7 @@ def test_build_runner_heartbeat_and_timeout_error_classification(
         env={**os.environ, "MYPAI_AGY_CALL_BIN": str(timeout_agy)},
     )
     assert rc_to == 1
-    assert "board-stage error (timeout):" in capsys.readouterr().err
+    assert "mypai board error (timeout):" in capsys.readouterr().err
 
 
 def test_verify_audit_measured_keep_and_stop_reasons(

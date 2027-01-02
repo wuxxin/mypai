@@ -154,6 +154,24 @@ async def _fetch_router_requests_for_call_ids(
     return requests_by_id, available, first_error
 
 
+async def fetch_router_turn_requests(
+    router_base_url: str,
+    *,
+    call_id: str,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Proxy ``local-router`` ``GET /v1/usage/requests`` fail-soft for UI turn drill-down."""
+    by_id, _available, err = await _fetch_router_requests_for_call_ids(
+        router_base_url,
+        [call_id],
+        limit=limit,
+    )
+    payload: dict[str, Any] = {"call_id": call_id, "requests": by_id.get(call_id, [])}
+    if err:
+        payload["error"] = err
+    return payload
+
+
 _require_ui_cookie_same_origin = require_ui_cookie_same_origin
 
 
@@ -495,12 +513,66 @@ def build_telemetry_routes(ctx: GatewayContext) -> list[Route]:
             headers=NO_STORE_HEADERS,
         )
 
+    async def ui_telemetry_summary(request: Request) -> Response:
+        """Strictly cookie-only Total MyPAI Usage summary (24h | 7d | 30d; 401 on Bearer)."""
+        err = await _require_ui_cookie_same_origin(ctx, request)
+        if err is not None:
+            return err
+        range_key = (request.query_params.get("range") or "7d").strip().lower()
+        if range_key not in TELEMETRY_SUMMARY_RANGES:
+            return JSONResponse(
+                {"error": "Query parameter 'range' must be one of: 24h, 7d, 30d"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        summary = await _service().summarize_turns(range_key=range_key)
+        return JSONResponse(
+            summary.model_dump(mode="json"),
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_telemetry_turn_requests(request: Request) -> Response:
+        err = await _require_ui_cookie_same_origin(ctx, request)
+        if err is not None:
+            return err
+        raw_call_id = str(request.path_params.get("call_id") or "")
+        call_id = sanitize_call_id(raw_call_id)
+        if call_id is None:
+            return JSONResponse(
+                {"error": "Invalid call_id (must match ^[A-Za-z0-9._:-]{1,128}$)"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+        limit_raw = request.query_params.get("limit", "").strip()
+        limit = 50
+        if limit_raw:
+            try:
+                limit = max(1, min(int(limit_raw), 200))
+            except ValueError:
+                return JSONResponse(
+                    {"error": "Query parameter 'limit' must be an integer"},
+                    status_code=422,
+                    headers=NO_STORE_HEADERS,
+                )
+        payload = await fetch_router_turn_requests(
+            ctx.config.router_base_url,
+            call_id=call_id,
+            limit=limit,
+        )
+        return JSONResponse(payload, headers=NO_STORE_HEADERS)
+
     return [
         Route("/v1/telemetry/turns", upsert_turn_telemetry, methods=["POST"]),
         Route("/v1/telemetry/turns/{call_id}/live", upsert_turn_telemetry_live, methods=["POST"]),
         Route("/v1/telemetry/turns", list_turn_telemetry, methods=["GET"]),
         Route("/v1/telemetry/tree/{call_id}", get_v1_telemetry_tree, methods=["GET"]),
         Route("/v1/telemetry/roi", get_v1_telemetry_roi, methods=["GET"]),
+        Route("/ui/telemetry/summary", ui_telemetry_summary, methods=["GET"]),
+        Route(
+            "/ui/telemetry/turns/{call_id}/requests",
+            ui_telemetry_turn_requests,
+            methods=["GET"],
+        ),
         Route("/ui/telemetry/weekly", ui_telemetry_weekly, methods=["GET"]),
         Route("/ui/telemetry/tree/{call_id}", get_ui_telemetry_tree, methods=["GET"]),
         Route("/ui/telemetry/roi", get_ui_telemetry_roi, methods=["GET"]),

@@ -25,7 +25,7 @@ from mypai.desktop.bridge import (
 )
 from mypai.desktop.console import (
     build_arg_parser,
-    build_dropdown_next_path,
+    build_console_next_path,
     load_console_prefs,
     normalize_focus_target,
     open_browser_ui,
@@ -578,10 +578,10 @@ def test_console_open_browser_and_item_focus_targeting(tmp_path: Path) -> None:
     assert normalize_focus_target("AP-123") == "approval:AP-123"
     assert normalize_focus_target("ask:AK-456") == "ask:AK-456"
     assert normalize_focus_target("AK-456") == "ask:AK-456"
-    assert build_dropdown_next_path("approval:AP-123") == (
+    assert build_console_next_path("approval:AP-123") == (
         "/ui#/chat?surface=console&focus=inbox&item=AP-123"
     )
-    assert build_dropdown_next_path("ask:AK-456") == (
+    assert build_console_next_path("ask:AK-456") == (
         "/ui#/chat?surface=console&focus=questions&item=AK-456"
     )
     assert console_mod.build_focus_dispatch_js("approval:AP-123")

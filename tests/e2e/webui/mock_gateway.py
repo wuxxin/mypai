@@ -1375,10 +1375,6 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
             return err
         body = await request.json()
         if isinstance(body, dict):
-            if "color_scheme" in body and "theme" not in body:
-                body["theme"] = body["color_scheme"]
-            if "theme" in body and "color_scheme" not in body:
-                body["color_scheme"] = body["theme"]
             for k, v in body.items():
                 if k in state.preferences:
                     state.preferences[k] = v
@@ -2308,7 +2304,6 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
         Route("/ui/chat/turns", ui_chat_turns_get, methods=["GET"]),
         Route("/ui/chat/turns", ui_chat_turns_post, methods=["POST"]),
         Route("/ui/chat/commands", ui_chat_commands, methods=["GET"]),
-        Route("/ui/chat/settings", ui_chat_settings, methods=["GET", "POST"]),
         Route("/ui/board/cards", ui_board_cards, methods=["GET", "POST"]),
         Route("/ui/board/verify-all", ui_board_verify_all, methods=["POST"]),
         Route("/ui/board/validity-calibration", ui_board_validity_calibration, methods=["GET"]),

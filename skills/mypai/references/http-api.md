@@ -170,7 +170,7 @@ curl -sf -X POST http://127.0.0.1:22085/v1/board/cards \
   - `GET /ui/telemetry/weekly?weeks=1..104` — 2-year ISO-week (`Mo–So`, `Europe/Berlin`) Gateway + fail-soft `local-router` rollup series for `#/sessions` (incl. `anomalies` & `by_root_session_class`).
   - `GET /ui/sessions/live/dagu/{dag_name}/{run_id}` — live Dagu run status and step stdout/stderr tail (zero stop/retry/approve controls).
   - `GET /ui/sessions/live/rpc/{session_name}` — bounded `redact_trace_preview()`-scrubbed live RPC thinking/tool trace (paired with SSE topic `"session_live"`; zero input/abort/send controls).
-  - `POST /ui/sessions/steer`, `POST /ui/sessions/abort`, `POST /ui/host/media`, `GET/POST /ui/chat/settings` (`friction_capture_enabled`), `POST /ui/biofeedback/{checkin,log}` (`log` returns full `snapshot`), `POST /ui/voice-notes`, `POST /ui/board/{reorder,verify-all}`, `POST /ui/board/cards/{card_id}/{verify-applicable,replan,merge}` — CSRF-protected WebUI mutations.
+  - `POST /ui/sessions/steer`, `POST /ui/sessions/abort`, `POST /ui/host/media`, `GET/PATCH /ui/preferences` (unified Gateway + host GSettings/Console preferences incl. `friction_capture_enabled`), `POST /ui/biofeedback/{checkin,log}` (`log` returns full `snapshot`), `POST /ui/voice-notes`, `POST /ui/board/{reorder,verify-all}`, `POST /ui/board/cards/{card_id}/{verify-applicable,replan,merge}` — CSRF-protected WebUI mutations.
   - `GET /ui/overview`, `GET /ui/attention`, `GET /ui/pim`, `GET /ui/biofeedback`, `GET /ui/events` (SSE), `WS /ui/voice/realtime`.
   - `/pulse/*` (HTTP + WS + SSE reverse proxy to `:31337` with server-side `X-Pulse-Token`, forced `Host: 127.0.0.1:31337`, stripped forwarding headers, `120s` idle timeout) and `/dagu/*` (Principal-only Dagu backhatch).
 

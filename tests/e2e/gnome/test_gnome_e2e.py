@@ -92,7 +92,7 @@ def test_gnome_schema_strict_compile_and_gsettings_lookup(tmp_path: Path) -> Non
         "bauchbinde-interval-sec",
         "bauchbinde-duration-ms",
         "keybinding-console-toggle",
-        "keybinding-inbox-dropdown",
+        "keybinding-inbox-console",
         "keybinding-console-half-full",
         "keybinding-capture-screen",
         "keybinding-dictation",

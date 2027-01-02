@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from mypai.gateway.board import BoardService
     from mypai.gateway.desktop_client import DesktopBridgeClient
     from mypai.gateway.events import UiEventBus
+    from mypai.gateway.gateway_llm import GatewayLlmRunner
     from mypai.gateway.informs import InformService
     from mypai.gateway.presence import PrincipalPresenceState
     from mypai.gateway.routing import PrincipalRoutingEngine
@@ -190,6 +191,7 @@ class PrincipalChatController(BaseRpcSession):
         attachments: AttachmentStore | None = None,
         informs: InformService | None = None,
         presence: PrincipalPresenceState | None = None,
+        gateway_llm: GatewayLlmRunner | None = None,
     ) -> None:
         default_preamble = (
             load_prompt_asset("principal-chat.md")
@@ -212,6 +214,7 @@ class PrincipalChatController(BaseRpcSession):
         self._attachments: AttachmentStore | None = attachments
         self._informs: InformService | None = informs
         self._presence: PrincipalPresenceState | None = presence
+        self._gateway_llm: GatewayLlmRunner | None = gateway_llm
         self._routing: PrincipalRoutingEngine | None = None
         self._board: BoardService | None = None
         self._desktop_bridge: DesktopBridgeClient | None = None
@@ -966,6 +969,7 @@ class PrincipalChatController(BaseRpcSession):
                         previous_session_file=self._previous_session_file,
                         informs=self._informs,
                         last_seen_event_id=self._last_seen_event_id,
+                        gateway_llm=self._gateway_llm,
                     )
                     if gw_ctx:
                         prefix_blocks.append(gw_ctx)
@@ -1077,7 +1081,14 @@ class PrincipalChatController(BaseRpcSession):
                 )
                 if principal_turn_id is not None:
                     self._spawn_bg(
-                        embed_turn(self._cfg, self._db, self._client, principal_turn_id, user_body)
+                        embed_turn(
+                            self._cfg,
+                            self._db,
+                            self._client,
+                            principal_turn_id,
+                            user_body,
+                            gateway_llm=self._gateway_llm,
+                        )
                     )
                     if (
                         source_channel == "signal"
@@ -1249,7 +1260,12 @@ class PrincipalChatController(BaseRpcSession):
                         self._last_assistant_turn_id = assistant_turn_id
                         self._spawn_bg(
                             embed_turn(
-                                self._cfg, self._db, self._client, assistant_turn_id, visible_reply
+                                self._cfg,
+                                self._db,
+                                self._client,
+                                assistant_turn_id,
+                                visible_reply,
+                                gateway_llm=self._gateway_llm,
                             )
                         )
 
@@ -1514,7 +1530,16 @@ class PrincipalChatController(BaseRpcSession):
         )
         if turn_id is not None:
             self._last_assistant_turn_id = turn_id
-            self._spawn_bg(embed_turn(self._cfg, self._db, self._client, turn_id, final_message))
+            self._spawn_bg(
+                embed_turn(
+                    self._cfg,
+                    self._db,
+                    self._client,
+                    turn_id,
+                    final_message,
+                    gateway_llm=self._gateway_llm,
+                )
+            )
 
         if self._db is not None and hasattr(self._db, "insert_gateway_event"):
             try:
@@ -1689,7 +1714,16 @@ class PrincipalChatController(BaseRpcSession):
                 attachments=att_json,
             )
             if turn_id is not None:
-                self._spawn_bg(embed_turn(self._cfg, self._db, self._client, turn_id, body))
+                self._spawn_bg(
+                    embed_turn(
+                        self._cfg,
+                        self._db,
+                        self._client,
+                        turn_id,
+                        body,
+                        gateway_llm=self._gateway_llm,
+                    )
+                )
 
         cmd: dict[str, Any] = {"type": "steer", "message": body}
         images = encode_rpc_images(attachments)
@@ -1738,7 +1772,16 @@ class PrincipalChatController(BaseRpcSession):
                 attachments=att_json,
             )
             if turn_id is not None:
-                self._spawn_bg(embed_turn(self._cfg, self._db, self._client, turn_id, body))
+                self._spawn_bg(
+                    embed_turn(
+                        self._cfg,
+                        self._db,
+                        self._client,
+                        turn_id,
+                        body,
+                        gateway_llm=self._gateway_llm,
+                    )
+                )
 
         cmd: dict[str, Any] = {"type": "follow_up", "message": body}
         images = encode_rpc_images(attachments)
@@ -1800,6 +1843,7 @@ class PrincipalChatController(BaseRpcSession):
                             started_at=started_at,
                             ended_at=ended_at,
                             board=self._board,
+                            gateway_llm=self._gateway_llm,
                         )
                     except Exception as exc:
                         log.warning("Clean DB-transcript summary failed for %s: %s", sid, exc)
@@ -1818,7 +1862,13 @@ class PrincipalChatController(BaseRpcSession):
                             raw_summary = str(sum_res.get("text") or "").strip()
                             if raw_summary:
                                 summary_text, topics = parse_summary_json(raw_summary)
-                                vec = await embed_text(self._cfg, self._client, summary_text)
+                                vec = await embed_text(
+                                    self._cfg,
+                                    self._client,
+                                    summary_text,
+                                    gateway_llm=self._gateway_llm,
+                                    db=self._db,
+                                )
                                 await self._db.upsert_chat_summary(
                                     session_id=sid,
                                     summary_text=summary_text,
@@ -1863,4 +1913,5 @@ class PrincipalChatController(BaseRpcSession):
             self._db,
             self._client,
             active_session_id=self._rpc.session_id,
+            gateway_llm=self._gateway_llm,
         )

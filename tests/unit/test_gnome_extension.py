@@ -199,7 +199,7 @@ def test_gnome_extension_pure_helpers_via_node() -> None:
         "const PANEL_POSITIONS = ['left', 'center', 'right'];\n"
         "const CONSOLE_MODES = ['half', 'full'];\n"
         "const HALF_CONSOLE_POSITIONS = ['left', 'center', 'right'];\n"
-        "const DROPDOWN_APP_ID = 'org.mypai.Console';\n"
+        "const CONSOLE_APP_ID = 'org.mypai.Console';\n"
         "const BAUCHBINDE_MIN_DURATION_MS = 1000;\n"
         "const BAUCHBINDE_MAX_DURATION_MS = 60000;\n"
         "const BAUCHBINDE_DEFAULT_DURATION_MS = 6000;\n"

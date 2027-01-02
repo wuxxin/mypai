@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import logging
 import mimetypes
 import time
@@ -29,7 +28,6 @@ from typing import Any
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
-from mypai.gateway.schemas import VoiceNoteIngestRequest
 from mypai.ingest.ledger import SignalIngestLedger, compute_sha256
 from mypai.ingest.settle import (
     chunk_feasible_blocks,
@@ -390,48 +388,18 @@ class InstantDropWatcher:
         await self.flush_pending()
 
     async def _dispatch_audionote(self, path: Path, sha256: str) -> dict[str, Any]:
-        """Dispatch a settled ``device_audionotes`` file to ``VoiceNoteRouter`` / ``AudioIntentRouter``."""
+        """Dispatch a settled ``device_audionotes`` file directly to ``VoiceNoteRouter``."""
         assert self._voice_notes is not None
-
-        # Prefer W2-D's dedicated process_audio_file(..., channel_hint="device_audionotes") seam.
-        process_fn = getattr(self._voice_notes, "process_audio_file", None)
-        if callable(process_fn):
-            sig = inspect.signature(process_fn)
-            kwargs: dict[str, Any] = {}
-            if "channel_hint" in sig.parameters:
-                kwargs["channel_hint"] = "device_audionotes"
-            if "metadata" in sig.parameters:
-                kwargs["metadata"] = {
-                    "channel_hint": "device_audionotes",
-                    "root_kind": "device_audionotes",
-                    "sha256": sha256,
-                }
-            res = await process_fn(path, **kwargs)
-            route = getattr(res, "route", "note") if res is not None else "note"
-            return {"route": str(route), "path": str(path)}
-
-        req_fields = getattr(VoiceNoteIngestRequest, "model_fields", {})
-        req_kwargs: dict[str, Any] = {
-            "audio_path": str(path),
-            "source": "syncthing",
-            "metadata": {
+        res = await self._voice_notes.process_audio_file(
+            path,
+            channel_hint="device_audionotes",
+            metadata={
                 "channel_hint": "device_audionotes",
                 "root_kind": "device_audionotes",
                 "sha256": sha256,
             },
-        }
-        if "channel_hint" in req_fields:
-            req_kwargs["channel_hint"] = "device_audionotes"
-        req = VoiceNoteIngestRequest(**req_kwargs)
-
-        ingest_fn = self._voice_notes.ingest
-        sig = inspect.signature(ingest_fn)
-        call_kwargs: dict[str, Any] = {"forward_chat": False}
-        if "channel_hint" in sig.parameters:
-            call_kwargs["channel_hint"] = "device_audionotes"
-
-        res = await ingest_fn(req, **call_kwargs)
-        route = getattr(res, "route", "chat") if res is not None else "chat"
+        )
+        route = getattr(res, "route", "note") if res is not None else "note"
         return {"route": str(route), "path": str(path)}
 
     async def flush_pending(self, *, force_settled: bool = False) -> dict[str, Any]:

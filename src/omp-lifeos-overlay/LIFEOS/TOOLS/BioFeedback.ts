@@ -401,6 +401,25 @@ export interface GatewayBioLogOptions {
 const DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085";
 
 /**
+ * Return true when live Principal Gateway writes should be used for `body.jsonl`
+ * (Gateway `biofeedback.py` is sole writer SSOT whenever `MYPAI_GATEWAY_TOKEN` is set,
+ * except when explicitly opted out or running inside hermetic `/tmp` / `LIFEOS_STATE_DIR` tests).
+ */
+export function shouldUseGatewayBioWriter(opts: {
+  gatewayToken?: string;
+  explicitDayOrTs?: boolean;
+} = {}): boolean {
+  if (process.env.BIOFEEDBACK_LOCAL_ONLY === "1") return false;
+  if (opts.explicitDayOrTs) return false;
+  const token = (opts.gatewayToken ?? process.env.MYPAI_GATEWAY_TOKEN ?? "").trim();
+  if (!token) return false;
+  const lifeosCwd = (process.env.LIFEOS_CWD || "").trim();
+  const isHermeticTmp = lifeosCwd.startsWith("/tmp/") || lifeosCwd.startsWith("/var/tmp/");
+  if (process.env.LIFEOS_STATE_DIR || isHermeticTmp) return false;
+  return true;
+}
+
+/**
  * Thin Gateway writer delegating canonical `body.jsonl` writes to `POST /v1/biofeedback/log`
  * (making Gateway `biofeedback.py` the sole schema & writer SSOT when a Gateway token is present).
  */
@@ -731,17 +750,21 @@ export interface CheckinCommitResult {
 /**
  * Commit structured A2UI form_answers.
  * Mind ratings ALWAYS delegate to `State.ts log` (never touching log.jsonl or current.json directly).
- * Body entries write via `logBody()` to body.jsonl + body-current.json.
+ * Body entries route through `POST /v1/biofeedback/log` when `MYPAI_GATEWAY_TOKEN` is configured
+ * (sole writer SSOT), falling back to local `logBody()` only when offline or in hermetic tests.
  */
-export function commitCheckinAnswers(
+export async function commitCheckinAnswers(
   answers: Record<string, unknown>,
   opts: {
     source?: string;
     review?: "morning" | "evening";
     stateTool?: string;
     bunBin?: string;
+    gatewayUrl?: string;
+    gatewayToken?: string;
+    fetchImpl?: typeof fetch;
   } = {},
-): CheckinCommitResult {
+): Promise<CheckinCommitResult> {
   const source = (opts.source || "biofeedback").trim() || "biofeedback";
   const note = typeof answers.note === "string" ? answers.note.trim() : "";
   const mindLogged: string[] = [];
@@ -781,7 +804,7 @@ export function commitCheckinAnswers(
     }
   }
 
-  // 2. Body/Pain — write via logBody() to body.jsonl + body-current.json
+  // 2. Body/Pain — delegate to POST /v1/biofeedback/log when MYPAI_GATEWAY_TOKEN is configured
   let bodyLogged: BodyLogRecord | null = null;
   const painFree = answers.body_pain_free === true || answers.body_pain_free === "true";
   const rawParts = Array.isArray(answers.body_parts)
@@ -790,10 +813,25 @@ export function commitCheckinAnswers(
       ? [answers.body_parts.trim()]
       : [];
   const rawLevel = answers.body_level;
+  const useGateway = shouldUseGatewayBioWriter({ gatewayToken: opts.gatewayToken });
+
+  async function writeBodyEntry(input: LogBodyInput): Promise<BodyLogRecord> {
+    if (useGateway) {
+      const gwRes = await postBioLogToGateway(input, {
+        gatewayUrl: opts.gatewayUrl,
+        gatewayToken: opts.gatewayToken,
+        fetchImpl: opts.fetchImpl,
+      });
+      if (gwRes.ok && gwRes.record) {
+        return gwRes.record as unknown as BodyLogRecord;
+      }
+    }
+    return logBody(input).record;
+  }
 
   if (painFree) {
     try {
-      bodyLogged = logBody({ painFree: true, entries: [], note, source }).record;
+      bodyLogged = await writeBodyEntry({ painFree: true, entries: [], note, source });
     } catch (err) {
       errors.push((err as Error).message);
     }
@@ -803,12 +841,12 @@ export function commitCheckinAnswers(
       errors.push("Body regions selected without a valid pain intensity (1–5).");
     } else {
       try {
-        bodyLogged = logBody({
+        bodyLogged = await writeBodyEntry({
           painFree: false,
           entries: rawParts.map((body_part) => ({ body_part, level: parsedLevel })),
           note,
           source,
-        }).record;
+        });
       } catch (err) {
         errors.push((err as Error).message);
       }
@@ -950,7 +988,7 @@ function parseLogBodyCliArgs(argv: string[]): LogBodyInput {
   return { painFree, entries, note, source, day, ts };
 }
 
-function runCheckinCli(argv: string[]): number {
+async function runCheckinCli(argv: string[]): Promise<number> {
   let source = "biofeedback";
   let review: "morning" | "evening" | undefined;
   let dryRun = false;
@@ -1027,7 +1065,7 @@ function runCheckinCli(argv: string[]): number {
   });
   if (proc.exitCode !== 0) {
     const err = proc.stderr.toString("utf8").trim();
-    console.error(`principal-ask failed (exit ${proc.exitCode}): ${err || "unknown error"}`);
+    console.error(`mypai ask failed (exit ${proc.exitCode}): ${err || "unknown error"}`);
     return 1;
   }
 
@@ -1036,7 +1074,7 @@ function runCheckinCli(argv: string[]): number {
   try {
     parsed = JSON.parse(rawStdout) as Record<string, unknown>;
   } catch (err) {
-    console.error(`Failed to parse principal-ask JSON response: ${(err as Error).message}`);
+    console.error(`Failed to parse mypai ask JSON response: ${(err as Error).message}`);
     return 1;
   }
 
@@ -1054,7 +1092,7 @@ function runCheckinCli(argv: string[]): number {
     return 0;
   }
 
-  const committed = commitCheckinAnswers(answers, { source, review });
+  const committed = await commitCheckinAnswers(answers, { source, review, gatewayUrl });
   console.log(JSON.stringify(committed, null, 2));
   return committed.ok ? 0 : 1;
 }
@@ -1075,15 +1113,9 @@ if (import.meta.main) {
       }
       case "log-body": {
         const parsed = parseLogBodyCliArgs(rest);
-        const lifeosCwd = (process.env.LIFEOS_CWD || "").trim();
-        const isHermeticTmp = lifeosCwd.startsWith("/tmp/") || lifeosCwd.startsWith("/var/tmp/");
-        const useGateway =
-          process.env.BIOFEEDBACK_LOCAL_ONLY !== "1" &&
-          Boolean((process.env.MYPAI_GATEWAY_TOKEN || "").trim()) &&
-          !process.env.LIFEOS_STATE_DIR &&
-          !isHermeticTmp &&
-          !parsed.day &&
-          !parsed.ts;
+        const useGateway = shouldUseGatewayBioWriter({
+          explicitDayOrTs: Boolean(parsed.day || parsed.ts),
+        });
         if (useGateway) {
           const gwRes = await postBioLogToGateway(parsed);
           if (gwRes.ok) {
@@ -1109,7 +1141,7 @@ if (import.meta.main) {
         break;
       }
       case "checkin": {
-        process.exit(runCheckinCli(rest));
+        process.exit(await runCheckinCli(rest));
       }
       case "export-welltrack": {
         const outIdx = rest.indexOf("--output");

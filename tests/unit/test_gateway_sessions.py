@@ -862,7 +862,7 @@ def test_prompts_principal_chat_and_lifeos_ops_contract() -> None:
     ops_prompt = ops_path.read_text(encoding="utf-8")
     assert "[peer:<caller>]" in ops_prompt
     assert ("policy-judge" in ops_prompt) or ("peer-controller" in ops_prompt)
-    assert "local-pim" in ops_prompt
+    assert "mypai pim" in ops_prompt
 
 
 @pytest.mark.asyncio

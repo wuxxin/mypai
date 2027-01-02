@@ -46,9 +46,12 @@ from mypai.defaults import (
     DEFAULT_ROUTER_BASE_URL,
     default_desktop_bridge_socket,
     normalize_router_base_url,
+    resolve_desktop_bridge_token,
 )
 from mypai.desktop.console import (
-    DROPDOWN_DBUS_NAME,
+    CONSOLE_DBUS_NAME,
+    MAX_FONT_SCALE,
+    MIN_FONT_SCALE,
     ConsolePrefs,
     default_console_prefs_path,
     load_console_prefs,
@@ -173,7 +176,6 @@ _PREF_KEY_ALIASES: dict[str, str] = {
     "bauchbinde-interval-sec": "bauchbinde_interval_seconds",
     "bauchbinde_interval_sec": "bauchbinde_interval_seconds",
     "bauchbinde-duration-ms": "bauchbinde_duration_ms",
-    "color_scheme": "theme",
 }
 _CONSOLE_PREF_KEYS: frozenset[str] = frozenset(
     {"default_console_mode", "theme", "font_scale", "focus_halo", "default_audio_player"}
@@ -289,19 +291,6 @@ def bind_unix_socket(socket_path: Path, *, mode: int = 0o600, backlog: int = 128
         sock.close()
         raise
     return sock
-
-
-def resolve_desktop_bridge_token(*, env: Mapping[str, str] | None = None) -> str:
-    """Resolve Phase 21 role-bound desktop-bridge token strictly (zero legacy fallback).
-
-    Precedence: ``MYPAI_TOKEN_DESKTOP_BRIDGE`` -> ``MYPAI_GATEWAY_TOKEN``.
-    """
-    source = os.environ if env is None else env
-    for key in ("MYPAI_TOKEN_DESKTOP_BRIDGE", "MYPAI_GATEWAY_TOKEN"):
-        val = (source.get(key) or "").strip()
-        if val:
-            return val
-    return ""
 
 
 def _open_mypai_gsettings() -> Any | None:
@@ -435,8 +424,28 @@ def _validate_host_pref_value(snake_key: str, raw_value: Any) -> Any:
             if not isinstance(raw_value, str):
                 raise ValueError(f"Preference '{snake_key}' must be a string")
             cleaned = raw_value.strip()
+            if not cleaned:
+                return ""
             if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned or len(cleaned) > 256:
                 raise ValueError(f"Invalid path string for '{snake_key}'")
+            raw_path = Path(cleaned)
+            if ".." in raw_path.parts:
+                raise ValueError(f"Preference '{snake_key}' must not contain '..' path segments")
+            expanded = raw_path.expanduser()
+            if not expanded.is_absolute():
+                raise ValueError(
+                    f"Preference '{snake_key}' must be an absolute or ~/ path under $HOME"
+                )
+            home = Path.home().resolve()
+            resolved = Path(os.path.realpath(str(expanded)))
+            if resolved == home or not resolved.is_relative_to(home):
+                raise ValueError(f"Preference '{snake_key}' must resolve inside $HOME")
+            if expanded.is_symlink() and not resolved.exists():
+                raise ValueError(f"Preference '{snake_key}' cannot point to a dangling symlink")
+            if resolved.exists():
+                st = resolved.stat()
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Preference '{snake_key}' must be a regular file")
             return cleaned
 
     if snake_key == "theme":
@@ -446,9 +455,13 @@ def _validate_host_pref_value(snake_key: str, raw_value: Any) -> Any:
         return val
     if snake_key == "font_scale":
         if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
-            raise ValueError("Preference 'font_scale' must be a number between 80 and 150")
-        if not (80 <= float(raw_value) <= 150):
-            raise ValueError("Preference 'font_scale' must be between 80 and 150")
+            raise ValueError(
+                f"Preference 'font_scale' must be a number between {MIN_FONT_SCALE} and {MAX_FONT_SCALE}"
+            )
+        if not (MIN_FONT_SCALE <= float(raw_value) <= MAX_FONT_SCALE):
+            raise ValueError(
+                f"Preference 'font_scale' must be between {MIN_FONT_SCALE} and {MAX_FONT_SCALE}"
+            )
         return normalize_font_scale(raw_value)
     if snake_key == "focus_halo":
         if not isinstance(raw_value, bool):
@@ -760,32 +773,20 @@ class DesktopBridgeDbusExporter:
 
             @method()
             @_dbus_bridge_sig("b")
-            def ToggleDropdown(self) -> bool:
-                exporter._spawn(svc.toggle_dropdown())
-                return True
-
-            @method()
-            @_dbus_bridge_sig("b")
             def ToggleConsole(self) -> bool:
-                exporter._spawn(svc.toggle_dropdown())
-                return True
-
-            @method()
-            @_dbus_bridge_sig("b", focus_target="s")
-            def ShowDropdown(self, focus_target: str) -> bool:
-                exporter._spawn(svc.show_dropdown(str(focus_target or "")))
+                exporter._spawn(svc.toggle_console())
                 return True
 
             @method()
             @_dbus_bridge_sig("b", focus_target="s")
             def FocusConsole(self, focus_target: str) -> bool:
-                exporter._spawn(svc.show_dropdown(str(focus_target or "")))
+                exporter._spawn(svc.show_console(str(focus_target or "")))
                 return True
 
             @method()
             @_dbus_bridge_sig("b")
             def ToggleHalfFull(self) -> bool:
-                exporter._spawn(svc.toggle_dropdown_half_full())
+                exporter._spawn(svc.toggle_console_half_full())
                 return True
 
             @method()
@@ -794,7 +795,7 @@ class DesktopBridgeDbusExporter:
                 clean = str(mode or "").strip().lower()
                 if clean not in ("half", "full"):
                     return False
-                exporter._spawn(svc.set_dropdown_geometry_mode(clean))
+                exporter._spawn(svc.set_console_geometry_mode(clean))
                 return True
 
             @method()
@@ -1070,7 +1071,7 @@ class DesktopBridgeService:
         dbus_backend: DesktopDbusBackend | None = None,
         gsconnect_monitor: GSConnectMonitor | None = None,
         attention_launcher: Callable[[], Any] | None = None,
-        dropdown_caller: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+        console_caller: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         capture_runner: Callable[[], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
         wish_capture_runner: Callable[[], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
         wish_dialog_launcher: Callable[[Path | None, str], Any] | None = None,
@@ -1179,12 +1180,12 @@ class DesktopBridgeService:
                     router_base_url=self._router_base_url,
                 ),
                 on_submit=lambda payload: self._gateway_post("/v1/voice-notes", payload),
-                on_open_dropdown=self.show_dropdown,
+                on_open_dropdown=self.show_console,
                 on_state_changed=self._on_voice_note_recording_changed,
                 on_notify=self._send_local_dictation_notice,
             )
         self._attention_launcher = attention_launcher
-        self._dropdown_caller = dropdown_caller
+        self._console_caller = console_caller
         self._capture_runner = capture_runner
         self._wish_capture_runner = wish_capture_runner
         self._wish_dialog_launcher = wish_dialog_launcher
@@ -1591,7 +1592,6 @@ class DesktopBridgeService:
                 gs_vals["default_console_mode"] if gsettings_ok else console_prefs.console_mode
             ),
             "theme": console_prefs.color_scheme,
-            "color_scheme": console_prefs.color_scheme,
             "font_scale": console_prefs.font_scale,
             "focus_halo": console_prefs.focus_halo,
             "default_audio_player": (
@@ -1644,7 +1644,7 @@ class DesktopBridgeService:
                 self._mpris.set_default_audio_player(next_prefs.default_audio_player)
             if "default_console_mode" in normalized and getattr(self._dbus, "bus", None):
                 with contextlib.suppress(Exception):
-                    await self.set_dropdown_geometry_mode(next_prefs.console_mode)
+                    await self.set_console_geometry_mode(next_prefs.console_mode)
 
         current = self.get_preferences()
         current["updated_keys"] = sorted(normalized.keys())
@@ -2553,9 +2553,9 @@ class DesktopBridgeService:
                 focus_target = f"approval:{req_id}" if req_id else "inbox"
             else:
                 focus_target = f"ask:{req_id}" if req_id else "questions"
-            await self.show_dropdown(focus_target)
+            await self.show_console(focus_target)
 
-    async def _call_dropdown(
+    async def _call_console(
         self,
         method: str,
         focus_target: str = "",
@@ -2563,9 +2563,9 @@ class DesktopBridgeService:
         geometry_mode: str = "",
     ) -> dict[str, Any]:
         """Invoke ``org.mypai.Console`` over session D-Bus (or injected test hook)."""
-        if self._dropdown_caller is not None:
+        if self._console_caller is not None:
             arg = geometry_mode if method == "SetGeometryMode" else focus_target
-            return await self._dropdown_caller(method, arg)
+            return await self._console_caller(method, arg)
         dbus_bus = getattr(self._dbus, "bus", None)
         if dbus_bus is not None and hasattr(dbus_bus, "call"):
             ok, detail = await send_dbus_command(
@@ -2580,11 +2580,11 @@ class DesktopBridgeService:
                 return {"ok": True, "method": method, "visible": bool(detail)}
             log.debug(
                 "%s.%s over session D-Bus failed (%s); falling back to browser",
-                DROPDOWN_DBUS_NAME,
+                CONSOLE_DBUS_NAME,
                 method,
                 detail,
             )
-        # Fallback if preloaded dropdown daemon is not running
+        # Fallback if preloaded console daemon is not running
         if method == "Hide":
             return {"ok": True, "method": method, "visible": False}
         if method in ("ToggleHalfFull", "SetGeometryMode"):
@@ -2604,7 +2604,7 @@ class DesktopBridgeService:
                 if item_id
                 else "/ui#/chat?focus=questions"
             )
-        elif method == "Show" and focus_target in ("host", "board", "sessions", "bio"):
+        elif method == "Show" and focus_target in ("host", "board", "sessions", "pim", "bio"):
             route = f"/ui#/{focus_target}"
         elif method == "ShowWishModal":
             route = "/ui#/chat?modal=wish"
@@ -2612,34 +2612,34 @@ class DesktopBridgeService:
             route = "/ui#/chat?audio=live"
         return await self.open_control_plane_ui(route)
 
-    async def toggle_dropdown(self) -> dict[str, Any]:
+    async def toggle_console(self) -> dict[str, Any]:
         """Toggle the preloaded GNOME Console (``org.mypai.Console.Toggle``)."""
-        return await self._call_dropdown("Toggle")
+        return await self._call_console("Toggle")
 
-    async def toggle_dropdown_half_full(self) -> dict[str, Any]:
+    async def toggle_console_half_full(self) -> dict[str, Any]:
         """Toggle the Console between Half-GUI (50%) and Full-GUI (100%)."""
-        return await self._call_dropdown("ToggleHalfFull")
+        return await self._call_console("ToggleHalfFull")
 
-    async def set_dropdown_geometry_mode(self, mode: str) -> dict[str, Any]:
+    async def set_console_geometry_mode(self, mode: str) -> dict[str, Any]:
         """Set the Console geometry mode to ``'half'`` or ``'full'``."""
         norm = normalize_geometry_mode(mode)
-        return await self._call_dropdown("SetGeometryMode", geometry_mode=norm)
+        return await self._call_console("SetGeometryMode", geometry_mode=norm)
 
-    async def show_dropdown(self, focus_target: str = "") -> dict[str, Any]:
+    async def show_console(self, focus_target: str = "") -> dict[str, Any]:
         """Show the preloaded GNOME Console focused on *focus_target*."""
-        return await self._call_dropdown("Show", focus_target)
+        return await self._call_console("Show", focus_target)
 
-    async def hide_dropdown(self) -> dict[str, Any]:
+    async def hide_console(self) -> dict[str, Any]:
         """Hide the preloaded GNOME Console."""
-        return await self._call_dropdown("Hide")
+        return await self._call_console("Hide")
 
     async def show_wish_modal(self) -> dict[str, Any]:
         """Open the Console directly to the WebUI Capture UI Wish modal."""
-        return await self._call_dropdown("ShowWishModal", "wish")
+        return await self._call_console("ShowWishModal", "wish")
 
     async def show_voice_live(self) -> dict[str, Any]:
         """Open the Console directly to the inline Live Voice / Audio Dock."""
-        return await self._call_dropdown("ShowVoiceLive", "voice_live")
+        return await self._call_console("ShowVoiceLive", "voice_live")
 
     async def open_attention_gui(self) -> dict[str, Any]:
         """Focus Unified Chat Approvals/Inbox inside the Console (replaces retired GTK4 GUI)."""
@@ -2650,10 +2650,10 @@ class DesktopBridgeService:
                 if asyncio.iscoroutine(res):
                     await res
                 return {"ok": True, "launched": True}
-            res = await self.show_dropdown("inbox")
+            res = await self.show_console("inbox")
             return {"ok": bool(res.get("ok")), "launched": bool(res.get("ok")), **res}
         except Exception as exc:
-            log.warning("Failed to open Unified Chat inbox dropdown: %s", exc)
+            log.warning("Failed to open Unified Chat inbox console: %s", exc)
             return {"ok": False, "launched": False, "error": str(exc)}
 
     async def open_control_plane_ui(self, next_path: str = "/ui") -> dict[str, Any]:
@@ -2685,7 +2685,7 @@ class DesktopBridgeService:
             return {"ok": False, "error": f"xdg-open failed: {exc}", "url": url}
         if getattr(self._dbus, "bus", None) is not None:
             with contextlib.suppress(Exception):
-                await self.hide_dropdown()
+                await self.hide_console()
         return {"ok": True, "url": url, "expires_in": res.get("expires_in")}
 
     async def capture_screen(self, *, timeout: float = 120.0) -> tuple[int, dict[str, Any]]:

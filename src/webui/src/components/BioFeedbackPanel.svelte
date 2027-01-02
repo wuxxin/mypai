@@ -172,7 +172,7 @@
     filteredHistory.map((entry, idx) => ({
       entry,
       idx,
-      chips: formatHistoryChips(entry),
+      chips: formatHistoryChips(entry, data?.body_part_labels),
     })),
   );
 
@@ -714,7 +714,7 @@
               </div>
               {#if peakRegion}
                 <div class="truncate text-[10px] text-amber-900/80 dark:text-amber-200/85">
-                  Peak {peakRegion.level} · {resolvePainLevelLabel(peakRegion.level, peakRegion.level_label)} ({resolveBodyPartLabel(peakRegion)})
+                  Peak {peakRegion.level} · {resolvePainLevelLabel(peakRegion.level, peakRegion.level_label)} ({resolveBodyPartLabel(peakRegion, data?.body_part_labels)})
                 </div>
               {/if}
             </div>
@@ -752,7 +752,7 @@
               <span
                 class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium {painLevelBadgeClass(region.level)}"
               >
-                <span>{resolveBodyPartLabel(region)}</span>
+                <span>{resolveBodyPartLabel(region, data?.body_part_labels)}</span>
                 <span class="font-mono font-semibold">
                   {region.level} · {resolvePainLevelLabel(region.level, region.level_label)}
                 </span>

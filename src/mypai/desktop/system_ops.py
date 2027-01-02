@@ -30,7 +30,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from mypai.defaults import DEFAULT_GATEWAY_URL, SYSTEM_MYPAI_SHARE_DIR
+from mypai.defaults import (
+    DEFAULT_GATEWAY_URL,
+    DESKTOP_BRIDGE_TOKEN_ENV_KEYS,
+    SYSTEM_MYPAI_SHARE_DIR,
+)
 from mypai.privileged_profiles import (
     PRIVILEGED_PROFILES as PRIVILEGED_PROFILES,
 )
@@ -990,8 +994,7 @@ class SystemOpsManager:
         ]
         # Pass gateway token & desktop session env via key-only --setenv (never values in argv)
         for env_key in (
-            "MYPAI_TOKEN_DESKTOP_BRIDGE",
-            "MYPAI_GATEWAY_TOKEN",
+            *DESKTOP_BRIDGE_TOKEN_ENV_KEYS,
             "DBUS_SESSION_BUS_ADDRESS",
             "WAYLAND_DISPLAY",
             "DISPLAY",

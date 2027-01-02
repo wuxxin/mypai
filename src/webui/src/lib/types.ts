@@ -830,9 +830,7 @@ export interface UiPreferencesHost {
   myinfo_refresh_seconds: number;
 }
 
-export interface UiPreferencesPayload extends UiPreferencesGateway, UiPreferencesHost {
-  color_scheme?: UiThemePref;
-}
+export type UiPreferencesPayload = UiPreferencesGateway & UiPreferencesHost;
 
 export type UiPreferencesPatch = Partial<UiPreferencesPayload>;
 
@@ -1622,6 +1620,7 @@ export interface BioFeedbackUiSnapshotResponse {
   body_logged_days_14d: number;
   history_14d: BioFeedbackHistoryEntry[];
   trend_14d?: BioFeedbackTrendPoint[];
+  body_part_labels?: Record<string, string>;
   errors: Record<string, string>;
 }
 

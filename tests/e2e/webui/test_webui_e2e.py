@@ -104,7 +104,7 @@ def test_login_and_ticket_auth_flow(
     try:
         ticket_page.goto(launch_url, wait_until="domcontentloaded")
         ticket_page.wait_for_selector('[data-testid="spatial-row-track"]', timeout=15_000)
-        assert ticket_page.locator('[data-surface="dropdown"]').count() == 1
+        assert ticket_page.locator('[data-surface="console"]').count() == 1
         assert ticket_page.locator('[data-spatial-row="board"]').count() == 1
 
         # Replay of consumed ticket fails closed (401 JSON for non-HTML Accept)

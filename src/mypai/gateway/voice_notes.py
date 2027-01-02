@@ -58,7 +58,9 @@ from mypai.gateway.schemas import (
     VoiceNoteSource,
 )
 from mypai.http_clients import strip_code_fence
-from mypai.ids import short_handle
+from mypai.ids import PREFIX_CALL, new_entity_id, short_handle
+from mypai.ingest.storage import load_storage_config
+from mypai.media_client import LocalMediaClient
 from mypai.privacy import contains_private_path_cue
 from mypai.prompts import load_prompt_asset
 
@@ -604,6 +606,10 @@ class AudioIntentRouter:
                 self._cfg.syncthing.inbox_dir,
                 self._cfg.attachments_dir,
             ]
+            try:
+                raw_roots.extend(load_storage_config().resolve_audionote_roots())
+            except Exception:
+                log.debug("Could not load storage.yml audionote roots", exc_info=True)
             xdg_runtime_raw = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
             if xdg_runtime_raw:
                 raw_roots.append(Path(xdg_runtime_raw) / "mypai" / "dictation")
@@ -689,8 +695,9 @@ class AudioIntentRouter:
         filename: str = "voice-note.wav",
         mime_type: str | None = None,
         language: str | None = None,
+        call_id: str | None = None,
     ) -> str:
-        """Transcribe raw audio bytes via ``local-router`` ``POST /v1/audio/dictations``."""
+        """Transcribe raw audio bytes via ``LocalMediaClient.dictate_audio()``."""
         if not audio_bytes:
             raise ValueError("Audio payload is empty")
         if len(audio_bytes) > self._cfg.max_attachment_bytes:
@@ -698,28 +705,23 @@ class AudioIntentRouter:
                 f"Audio payload exceeds max size ({len(audio_bytes)} > {self._cfg.max_attachment_bytes} bytes)"
             )
         eff_mime = mime_type or mimetypes.guess_type(filename)[0] or "audio/wav"
-        url = f"{self._cfg.router_base_url.rstrip('/')}/audio/dictations"
-        files = {"file": (filename, audio_bytes, eff_mime)}
-        data = {
-            "model": self._cfg.whisper_model,
-            "language": (language or "auto").strip() or "auto",
-            "style": "clean",
-        }
-        headers = {"X-Client-Id": "mypai"}
-
-        if self._http_client is not None:
-            resp = await self._http_client.post(
-                url,
-                files=files,
-                data=data,
-                headers=headers,
-                timeout=self._cfg.whisper_timeout_seconds,
-            )
-        else:
-            async with httpx.AsyncClient(timeout=self._cfg.whisper_timeout_seconds) as client:
-                resp = await client.post(url, files=files, data=data, headers=headers)
-        resp.raise_for_status()
-        body = resp.json()
+        eff_call_id = (call_id or "").strip() or new_entity_id(PREFIX_CALL)
+        media_client = LocalMediaClient(
+            base_url=self._cfg.router_base_url,
+            http_client=self._http_client,
+            timeout_seconds=self._cfg.whisper_timeout_seconds,
+            client_id="mypai",
+            call_id=eff_call_id,
+        )
+        body = await media_client.dictate_audio(
+            audio_bytes=audio_bytes,
+            filename=filename,
+            mime_type=eff_mime,
+            model=self._cfg.whisper_model,
+            language=(language or "auto").strip() or "auto",
+            style="clean",
+            call_id=eff_call_id,
+        )
         transcript = str(body.get("text") or body.get("raw_text") or "").strip()
         if not transcript:
             raise ValueError("Dictation returned an empty transcript")
