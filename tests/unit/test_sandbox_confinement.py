@@ -525,34 +525,31 @@ def test_local_pim_secret_skill_and_mount_confinement() -> None:
             f"{set(prof.secrets.keys()) & pim_secret_keys}"
         )
 
-    for forbidden_svc in ("mypai-dagu", "mypai-pulse"):
+    for forbidden_svc in ("mypai-dagu", "mypai-pulse", "mypai-dagu-local", "mypai-dagu-cron"):
         prof = sctl.build_effective_profile(mypai_cfg, service_name=forbidden_svc)
         assert set(prof.secrets.keys()).isdisjoint(pim_secret_keys), (
             f"PIM secrets leaked into service '{forbidden_svc}': "
             f"{set(prof.secrets.keys()) & pim_secret_keys}"
         )
 
-    # 2. PIM secrets declared ONLY with optional '?kpxc://' syntax in the 4 local-only targets
-    allowed_services = ("mypai-gateway", "mypai-dagu-local", "mypai-dagu-cron")
-    for svc_name in allowed_services:
-        prof = sctl.build_effective_profile(mypai_cfg, service_name=svc_name)
-        assert pim_secret_keys.issubset(set(prof.secrets.keys())), (
-            f"Service '{svc_name}' missing PIM secret placeholders: "
-            f"{pim_secret_keys - set(prof.secrets.keys())}"
+    # 2. Gateway is the SOLE PIM secret vault (optional '?kpxc://' syntax on mypai-gateway only)
+    gw_prof = sctl.build_effective_profile(mypai_cfg, service_name="mypai-gateway")
+    assert pim_secret_keys.issubset(set(gw_prof.secrets.keys())), (
+        f"Service 'mypai-gateway' missing PIM secret placeholders: "
+        f"{pim_secret_keys - set(gw_prof.secrets.keys())}"
+    )
+    for key in pim_secret_keys:
+        uri = gw_prof.secrets[key]
+        assert sctl.SecretResolver.is_optional_uri(uri), (
+            f"Service 'mypai-gateway' PIM secret '{key}' must be optional ('?kpxc://...'): {uri!r}"
         )
-        for key in pim_secret_keys:
-            uri = prof.secrets[key]
-            assert sctl.SecretResolver.is_optional_uri(uri), (
-                f"Service '{svc_name}' PIM secret '{key}' must be optional ('?kpxc://...'): {uri!r}"
-            )
-            assert sctl.SecretResolver.normalize_uri(uri).startswith("kpxc://")
+        assert sctl.SecretResolver.normalize_uri(uri).startswith("kpxc://")
 
     local_lifeos_prof = sctl.build_effective_profile(mypai_cfg, profile_name="local-lifeos")
-    assert pim_secret_keys.issubset(set(local_lifeos_prof.secrets.keys()))
-    for key in pim_secret_keys:
-        uri = local_lifeos_prof.secrets[key]
-        assert sctl.SecretResolver.is_optional_uri(uri)
-        assert sctl.SecretResolver.normalize_uri(uri).startswith("kpxc://")
+    assert set(local_lifeos_prof.secrets.keys()).isdisjoint(pim_secret_keys), (
+        f"local-lifeos must not hold PIM secrets directly (Gateway is sole PIM vault): "
+        f"{set(local_lifeos_prof.secrets.keys()) & pim_secret_keys}"
+    )
 
     # 3. Symmetric Private Tier mounts (lifeos, pim, workboard) stay confined to local-lifeos
     assert local_lifeos_prof.mounts.private == ["lifeos", "pim", "workboard"]

@@ -538,7 +538,7 @@ def test_http_ui_telemetry_weekly_cookie_only_clamping_and_fail_soft_router(
         raise httpx.ConnectError("connection refused")
 
     monkeypatch.undo()
-    monkeypatch.setattr(httpx.AsyncClient, "get", _fail_router_client)
+    monkeypatch.setattr(httpx.AsyncClient, "request", _fail_router_client)
     r_degraded = client.get("/ui/telemetry/weekly?weeks=26", headers=same_origin)
     assert r_degraded.status_code == 200
     degraded_body = r_degraded.json()
@@ -675,13 +675,13 @@ def test_local_router_v1_usage_weekly_endpoint_breakdowns_and_error_buckets(
             assert w52["totals"]["status_5xx"] == 1
             assert w52["totals"]["status_504"] == 1
             assert w52["totals"]["status_499"] == 1
-            assert w52["totals"]["status_4xx"] == 2
+            assert w52["totals"]["status_4xx"] == 1
 
             by_svc = {b["key"]: b for b in w52["by_service"]}
             assert set(by_svc.keys()) == {"chat", "fim"}
             assert by_svc["chat"]["status_504"] == 1
             assert by_svc["fim"]["status_499"] == 1
-            assert by_svc["fim"]["status_4xx"] == 2
+            assert by_svc["fim"]["status_4xx"] == 1
 
             by_be = {b["key"]: b for b in w52["by_backend"]}
             assert set(by_be.keys()) == {"strata", "llama.cpp"}

@@ -248,8 +248,10 @@ def test_repo_mypai_yml_and_mcp_configs_cutover_invariants() -> None:
     assert "DAGU_AUTH_BASIC_USERNAME" in gw_env
     for token_var in (
         "MYPAI_TOKEN_ADMIN",
+        "MYPAI_TOKEN_ADMIN_CLOUD",
         "MYPAI_TOKEN_COORDINATOR",
         "MYPAI_TOKEN_PEER",
+        "MYPAI_TOKEN_PEER_CLOUD",
         "MYPAI_TOKEN_LIMITED",
         "MYPAI_TOKEN_DAGU_INTERNAL",
         "MYPAI_TOKEN_DESKTOP_BRIDGE",
@@ -259,10 +261,10 @@ def test_repo_mypai_yml_and_mcp_configs_cutover_invariants() -> None:
 
     # Verify exact scoped role tokens on each sandbox/service/helper
     expected_tokens = {
-        ("profiles", "antigravity-gui"): "gateway-token-admin.localhost",
+        ("profiles", "antigravity-gui"): "gateway-token-admin-cloud.localhost",
         ("profiles", "local-lifeos"): "gateway-token-admin.localhost",
-        ("profiles", "headless-agy"): "gateway-token-peer.localhost",
-        ("services", "mypai-agy-ops"): "gateway-token-peer.localhost",
+        ("profiles", "headless-agy"): "gateway-token-peer-cloud.localhost",
+        ("services", "mypai-agy-ops"): "gateway-token-peer-cloud.localhost",
         ("services", "mypai-dagu"): "gateway-token-dagu-internal.localhost",
         ("services", "mypai-dagu-local"): "gateway-token-dagu-internal.localhost",
         ("services", "mypai-dagu-cron"): "gateway-token-dagu-internal.localhost",
@@ -277,6 +279,19 @@ def test_repo_mypai_yml_and_mcp_configs_cutover_invariants() -> None:
         assert "PRINCIPAL_GATEWAY_TOKEN" not in env
         assert "PRINCIPAL_GATEWAY_TOKEN" not in secrets
         assert "MYPAI_TOKEN_ADMIN" not in secrets
+
+    # Gateway is the sole PIM secret vault (zero PIM_* passwords in Dagu/agent sandboxes)
+    for section, name in (
+        ("services", "mypai-dagu"),
+        ("services", "mypai-dagu-local"),
+        ("services", "mypai-dagu-cron"),
+        ("profiles", "local-lifeos"),
+        ("profiles", "antigravity-gui"),
+        ("profiles", "headless-agy"),
+    ):
+        secrets = manifest[section][name].get("secrets", {})
+        for pim_key in ("PIM_IMAP_PASSWORD", "PIM_CALDAV_PASSWORD", "PIM_CARDDAV_PASSWORD"):
+            assert pim_key not in secrets, f"{section}.{name} must not carry {pim_key}"
 
     # Agent sandboxes must never receive Dagu Basic Auth credentials
     for sandbox_name in ("antigravity-gui", "headless-agy", "local-lifeos"):

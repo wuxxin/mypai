@@ -16,7 +16,7 @@ from starlette.routing import Route, WebSocketRoute
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.context import GatewayContext
 from mypai.gateway.pulse_proxy import PulseReverseProxy
-from mypai.gateway.role_auth import is_cloud_capable_identity
+from mypai.gateway.role_auth import is_cloud_capable_identity, is_cloud_restricted
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 from mypai.privacy import CLOUD_WORKFLOW_PRIVACY_PATTERNS
 
@@ -255,6 +255,8 @@ def _is_cloud_caller_request(
     """Fail-closed server-side cloud-caller classification (headers can only escalate, never downgrade)."""
     if default_cloud:
         return True
+    if is_cloud_restricted(request):
+        return True
     state_cloud = getattr(request.state, "is_cloud_caller", None)
     if state_cloud is True:
         return True
@@ -298,22 +300,27 @@ def evaluate_gateway_workflow_policy(
     role = (caller_role or "").strip().lower()
     if ephemeral or role in ("", "limited"):
         return "Workflow operations are denied for limited or ephemeral callers."
-    if role not in ("admin", "coordinator", "peer", "dagu-internal"):
+    if role not in ("admin", "admin-cloud", "coordinator", "peer", "peer-cloud", "dagu-internal"):
         return f"Workflow operation '{op}' is not permitted for role '{role}'."
+
+    if role in ("admin-cloud", "peer-cloud"):
+        cloud_caller = True
+    is_admin_role = role in ("admin", "admin-cloud")
+    is_change_role = role in ("admin", "admin-cloud", "coordinator")
 
     tool_name = WORKFLOW_TOOL_MAP.get(op)
     if tool_name is None:
         return f"Unknown workflow operation '{op}'."
 
     admin_op = _extract_admin_op(arguments)
-    if admin_op is not None and role != "admin":
+    if admin_op is not None and not is_admin_role:
         return (
             f"Admin workflow operation '{admin_op}' on '{tool_name}' requires token:admin "
             f"(caller role: '{role}')."
         )
 
     if op == "change":
-        if role not in ("admin", "coordinator"):
+        if not is_change_role:
             return f"Workflow '{tool_name}' requires coordinator or admin role (caller role: '{role}')."
         if cloud_caller:
             violation = find_cloud_workflow_privacy_violation(arguments)
@@ -325,12 +332,12 @@ def evaluate_gateway_workflow_policy(
         return None
 
     if op == "execute":
-        if _is_inline_spec_execute(arguments) and role not in ("admin", "coordinator"):
+        if _is_inline_spec_execute(arguments) and not is_change_role:
             return (
                 f"Workflow '{tool_name}' with inline_spec requires coordinator or admin role "
                 f"(caller role: '{role}')."
             )
-        if role != "admin" and _is_admin_dag_name(arguments):
+        if not is_admin_role and _is_admin_dag_name(arguments):
             return f"Execution of admin DAGs requires token:admin (caller role: '{role}')."
         if cloud_caller:
             violation = find_cloud_workflow_privacy_violation(arguments)

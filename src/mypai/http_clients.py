@@ -265,6 +265,8 @@ class RouterClient(_AsyncHttpBase):
         self.parent_call_id = parent_call_id
 
     def _resolve_url(self, path: str) -> str:
+        if path.startswith(("http://", "https://")):
+            return path
         clean = path.lstrip("/")
         if not str(self._client.base_url):
             return f"{self.base_url}/{clean}"

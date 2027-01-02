@@ -83,9 +83,11 @@ def test_token_and_ephemeral_resolution_ignores_legacy_shared_token() -> None:
 @pytest.mark.parametrize(
     ("role", "ephemeral", "expected_count"),
     [
-        ("admin", False, 35),
-        ("coordinator", False, 33),
-        ("peer", False, 27),
+        ("admin", False, 46),
+        ("admin-cloud", False, 35),
+        ("coordinator", False, 44),
+        ("peer", False, 38),
+        ("peer-cloud", False, 27),
         ("limited", False, 9),
         ("admin", True, 9),
         ("coordinator", True, 9),
@@ -460,7 +462,7 @@ async def test_unified_mcp_full_vertical_slice_against_mcp_bridge_asgi(tmp_path:
         await hub.start()
         transport = httpx.ASGITransport(app=app)
 
-        # Coordinator token gets 33 tools (no gateway_system_*) and can dispatch peers + MPRIS + sound
+        # Coordinator token gets 44 tools (incl. 11 local PIM tools, no gateway_system_*)
         coord_client = UnifiedGatewayClient(
             base_url="http://gateway",
             bearer_token="tok-coordinator",
@@ -468,7 +470,7 @@ async def test_unified_mcp_full_vertical_slice_against_mcp_bridge_asgi(tmp_path:
         )
         coord_mcp = build_server(coord_client)
         coord_tools = {t.name for t in await coord_mcp.list_tools()}
-        assert len(coord_tools) == 33
+        assert len(coord_tools) == 44
         assert "gateway_system_upgrade" not in coord_tools
         assert "desktop_mpris" in coord_tools
 

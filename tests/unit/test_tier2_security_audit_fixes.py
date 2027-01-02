@@ -61,8 +61,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 TOKENS: dict[str, str] = {
     "admin": "t2-admin-tok",
+    "admin-cloud": "t2-admin-cloud-tok",
     "coordinator": "t2-coord-tok",
     "peer": "t2-peer-tok",
+    "peer-cloud": "t2-peer-cloud-tok",
     "limited": "t2-limited-tok",
     "dagu-internal": "t2-dagu-tok",
     "desktop-bridge": "t2-bridge-tok",
@@ -558,10 +560,13 @@ def test_p0_3_workflows_fail_closed_cloud_classification_without_headers() -> No
         }
         private_dag = {"action": "start", "name": "lifeos-memory-consolidation"}
 
-        # 1. token:admin WITHOUT cloud headers AND WITH spoofed X-MyPAI-Caller-Llm: local -> STILL 403!
+        # 1. token:admin-cloud WITHOUT cloud headers AND WITH spoofed X-MyPAI-Caller-Llm: local -> STILL 403!
         for hdrs in (
-            _auth_hdr("admin"),
-            _auth_hdr("admin", {"X-MyPAI-Caller-Llm": "local", "X-MyPAI-Cloud-Harness": "0"}),
+            _auth_hdr("admin-cloud"),
+            _auth_hdr(
+                "admin-cloud",
+                {"X-MyPAI-Caller-Llm": "local", "X-MyPAI-Cloud-Harness": "0"},
+            ),
         ):
             r1 = client.post("/v1/workflows/execute", headers=hdrs, json=private_spec)
             assert r1.status_code == 403
@@ -571,38 +576,41 @@ def test_p0_3_workflows_fail_closed_cloud_classification_without_headers() -> No
             assert r2.status_code == 403
             assert "cloud privacy boundary" in r2.json()["error"].lower()
 
-        # 2. token:peer WITHOUT cloud headers AND WITH spoofed local header -> STILL 403 on private DAG!
+        # 2. token:peer-cloud WITHOUT cloud headers AND WITH spoofed local header -> STILL 403 on private DAG!
         for hdrs in (
-            _auth_hdr("peer"),
-            _auth_hdr("peer", {"X-MyPAI-Caller-Llm": "local"}),
+            _auth_hdr("peer-cloud"),
+            _auth_hdr("peer-cloud", {"X-MyPAI-Caller-Llm": "local"}),
         ):
             r_peer_priv = client.post("/v1/workflows/execute", headers=hdrs, json=private_dag)
             assert r_peer_priv.status_code == 403
             assert "cloud privacy boundary" in r_peer_priv.json()["error"].lower()
 
-        # Safe non-private DAG succeeds for token:peer
-        r_peer_ok = client.post(
-            "/v1/workflows/execute",
-            headers=_auth_hdr("peer"),
-            json={"action": "start", "name": "hitl-smoke"},
-        )
-        assert r_peer_ok.status_code == 200
+        # Safe non-private DAG succeeds for token:peer-cloud and token:admin-cloud
+        for role_name in ("peer-cloud", "admin-cloud"):
+            r_cloud_ok = client.post(
+                "/v1/workflows/execute",
+                headers=_auth_hdr(role_name),
+                json={"action": "start", "name": "hitl-smoke"},
+            )
+            assert r_cloud_ok.status_code == 200
 
-        # 3. Strictly local token:coordinator allowed private DAG when no cloud header is present
-        r_coord_ok = client.post(
-            "/v1/workflows/execute",
-            headers=_auth_hdr("coordinator"),
-            json=private_dag,
-        )
-        assert r_coord_ok.status_code == 200
+        # 3. Strictly local tokens (admin, coordinator, peer) allowed private DAG when no cloud header is present
+        for local_role in ("admin", "coordinator", "peer"):
+            r_local_ok = client.post(
+                "/v1/workflows/execute",
+                headers=_auth_hdr(local_role),
+                json=private_dag,
+            )
+            assert r_local_ok.status_code == 200
 
-        # 4. Cloud header can STILL escalate token:coordinator -> 403
-        r_coord_escalated = client.post(
-            "/v1/workflows/execute",
-            headers=_auth_hdr("coordinator", {"X-MyPAI-Caller-Llm": "cloud"}),
-            json=private_dag,
-        )
-        assert r_coord_escalated.status_code == 403
+        # 4. Cloud header can STILL escalate any local token -> 403
+        for local_role in ("admin", "coordinator", "peer"):
+            r_local_escalated = client.post(
+                "/v1/workflows/execute",
+                headers=_auth_hdr(local_role, {"X-MyPAI-Caller-Llm": "cloud"}),
+                json=private_dag,
+            )
+            assert r_local_escalated.status_code == 403
     finally:
         client.close()
 

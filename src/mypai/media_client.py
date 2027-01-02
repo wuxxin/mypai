@@ -238,11 +238,6 @@ class LocalMediaClient:
         clean_path = path.lstrip("/")
         eff_call_id = (call_id or self.call_id or "").strip() or None
         if self._external_client is not None:
-            target = (
-                clean_path
-                if str(self._external_client.base_url)
-                else f"{self.base_url}/{clean_path}"
-            )
             router = RouterClient(
                 base_url=self.base_url,
                 client_id=self.client_id,
@@ -250,7 +245,7 @@ class LocalMediaClient:
                 timeout=self._timeout,
                 client=self._external_client,
             )
-            return await router.request(method, target, **kwargs)
+            return await router.request(method, clean_path, **kwargs)
         async with RouterClient(
             base_url=self.base_url,
             client_id=self.client_id,

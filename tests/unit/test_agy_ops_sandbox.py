@@ -163,7 +163,7 @@ def test_mypai_yml_agy_ops_service_zero_private_mounts_and_isolation(
     assert "mypai-core.target" in svc.unit.wanted_by
     assert "mypai-core.target" in svc.unit.part_of
     assert svc.helpers == ["mypai-dbus-secrets-proxy"]
-    assert "gateway-token-peer.localhost" in str(svc.secrets.get("MYPAI_GATEWAY_TOKEN", ""))
+    assert "gateway-token-peer-cloud.localhost" in str(svc.secrets.get("MYPAI_GATEWAY_TOKEN", ""))
     assert svc.secrets.get("GH_TOKEN") is None
     assert svc.secrets.get("HF_TOKEN") is None
     assert "mypai-agy-ops" in svc.cmd

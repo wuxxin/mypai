@@ -348,8 +348,10 @@ def test_gateway_fronted_workflows_routes_role_and_cloud_privacy_guards() -> Non
 
     tokens = {
         "admin": "wf-admin-tok",
+        "admin-cloud": "wf-admin-cloud-tok",
         "coordinator": "wf-coord-tok",
         "peer": "wf-peer-tok",
+        "peer-cloud": "wf-peer-cloud-tok",
         "limited": "wf-limited-tok",
         "dagu-internal": "wf-dagu-tok",
         "desktop-bridge": "wf-bridge-tok",
