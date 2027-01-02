@@ -1,173 +1,112 @@
 # Principal Gateway & Work Board (`mypai-gateway`, `:22085`)
 
-`mypai-gateway` (`127.0.0.1:22085`, `bin/mypai-gateway`) is the deterministic, fail-closed, channel-agnostic control plane and I/O hub between the Principal and MyPAI (`omp`, `agy`, `lifeos`, Pulse, Dagu). It owns **Role-Bound Token Auth (`RoleBearerAuthMiddleware`)**, the **Unified `mypai` MCP Control Plane** (`GatewayMeshHub`, `/v1/workflows/*`, `/v1/media/*`, `/v1/privileged/run`), **Single-Origin Cookie Proxies (`/pulse/*`, `/dagu/*`)**, **Zero-Polling Wake Routes & Min-Heap Lifecycle**, **Formal Session Lifecycle & Two-Stage Stall Watchdog**, **Recursive Call-Tree, ROI & 2-Year ISO-Week Rollups**, **SSOT Pricing valuation**, **`DecisionEngine` (`llguidance`)**, **`HitlBridge`**, **PIM / `0`-LLM BioFeedback (`body.jsonl`) / `OpenLoops` projections**, and the **Auto-Decision-First Work Board** orchestrator (`WorkRedact`).
+`mypai-gateway` (`127.0.0.1:22085`, `bin/mypai-gateway`) is the deterministic, fail-closed control plane, **sole PIM secret vault**, and I/O hub between the Principal and MyPAI (`omp`, `agy`, `lifeos`, Pulse, Dagu). It owns **8-Token Role-Bound Auth (`RoleBearerAuthMiddleware` + `ROUTE_POLICIES`)**, the **Unified `mypai` MCP Control Plane (47 tools max)**, **Pure-Python PIM Backends (`ImapBackend`/`CalDavBackend`/`CardDavBackend`)**, **RAM-only `LiveCallRegistry` + `GatewayLlmRunner`**, **Unified `/ui/preferences` Facade**, **Single-Origin Cookie Proxies (`/pulse/*`, `/dagu/*`)**, **Instant Personal Signal Drop Watcher (`src/mypai/ingest/`)**, **6-Channel `AudioIntentRouter`**, **Auto-Decision Work Board**, **Recursive Call-Tree & ROI Telemetry**, **`0`-LLM BioFeedback (`body.jsonl`)**, and **2-Year ISO-Week Rollups**.
 
 ---
 
 ## 1. Architecture & Request Flow
 
-Every inbound event passes through deterministic zero-LLM fast paths first. Only explicit plain chat or policy-delegated judge decisions wake a model.
+Every inbound event passes through deterministic zero-LLM fast paths first. Only explicit plain chat, multi-intent audio classification, or policy-delegated judge decisions wake a model — and every Gateway-originated model call routes through one **`GatewayLlmRunner`** over `RouterClient`.
 
 ```mermaid
 flowchart LR
     IN["Inbound (WebUI · Console · Signal · mypai MCP)"]
-    AUTH["RoleBearerAuth / UI Cookie + CSRF"]
+    AUTH["RoleBearerAuth (8 Tokens) / UI Cookie + CSRF"]
     CMD["Slash Commands & Fast Paths (0 LLM)"]
-    PR["Presence, 4-Mode Router & Watchdog"]
-    DEC["DecisionEngine (review · policy)"]
+    PIM["Sole PIM Vault (IMAP/CalDAV/CardDAV)"]
+    GLR["GatewayLlmRunner + RAM LiveCallRegistry"]
     CHAT["Named Sessions (principal-chat · lifeos-ops)"]
     BRD["Work Board Dispatcher (8 stage DAGs)"]
-    PG[("PostgreSQL 18 (001–018)")]
+    PG[("PostgreSQL 18 (001–019)")]
 
     IN --> AUTH --> CMD
-    CMD --> PR
-    CMD --> CHAT
-    CMD --> BRD
-    PR <--> DEC
-    DEC & CHAT & BRD --> PG
+    CMD --> PIM & GLR & CHAT & BRD
+    PIM & CHAT & BRD --> PG
+    GLR -. "numeric only" .-> PG
 ```
 
-- **Canonical runtime config (`config/gateway.yml`):** Deployed to `~/.config/mypai/gateway.yml` and passed via `--config`. Fails closed if missing or invalid (zero repo-path lookups).
-- **Secrets (`%t/sandbox-ctl/mypai-gateway.env`):** `MYPAI_TOKEN_{ADMIN,COORDINATOR,PEER,LIMITED,DAGU_INTERNAL,DESKTOP_BRIDGE}`, `PRINCIPAL_GATEWAY_UI_PASSWORD` (strictly on `mypai-gateway`, never agent sandboxes), `SIGNAL_OWNER_UUID`, `DAGU_AUTH_BASIC_PASSWORD`, and `PULSE_AUTH_TOKEN`. `sanitize_child_gateway_env()` strips `MYPAI_TOKEN_*` from all spawned child processes; `GH_TOKEN` and `HF_TOKEN` are stripped from the gateway environment.
-- **PostgreSQL durability (`:5432`, `mypai_gateway`):** Prefixed RFC 9562 UUIDv7 IDs (`src/mypai/ids.py`: `IN-`, `AK-`, `AP-`, `AT-`, `CL-`, `WK-`, `EP-`, `PL-`, `TN-`, `FB-`) with trailing-4-hex fail-closed short handles and `LISTEN request_resolved` wakeups.
+- **Canonical runtime config (`config/gateway.yml`):** Deployed to `~/.config/mypai/gateway.yml` and passed via `--config`. Fails closed if missing or invalid.
+- **Secrets (`%t/sandbox-ctl/mypai-gateway.env`):** All 8 `MYPAI_TOKEN_*` values loaded from `role_auth.ROLE_TOKEN_ENV_VARS` SSOT, `PRINCIPAL_GATEWAY_UI_PASSWORD`, `SIGNAL_OWNER_UUID`, `DAGU_AUTH_BASIC_PASSWORD`, `PULSE_AUTH_TOKEN`, and **exclusively here** `PIM_{IMAP,CALDAV,CARDDAV}_PASSWORD`. `sanitize_child_gateway_env()` strips `MYPAI_TOKEN_*` from spawned children.
+- **PostgreSQL durability (`:5432`, `mypai_gateway`):** Prefixed RFC 9562 UUIDv7 IDs (`src/mypai/ids.py`: `IN-`, `AK-`, `AP-`, `AT-`, `CL-`, `WK-`, `EP-`, `PL-`, `TN-`) with `LISTEN request_resolved` wakeups.
 
 ---
 
-## 2. Six Role-Bound Tokens & Authentication Boundaries
+## 2. Eight Role-Bound Tokens, `ROUTE_POLICIES` & Auth Boundaries
 
-`RoleBearerAuthMiddleware` (`src/mypai/gateway/role_auth.py`) and `UiAuthManager` (`src/mypai/gateway/ui_auth.py`) enforce strict cryptographic identity boundaries (failing closed with `503` if server-side credentials are unset, `401` on missing auth, `403` on token/role/CSRF/Origin mismatch):
+`RoleBearerAuthMiddleware` (`src/mypai/gateway/role_auth.py`) and `UiAuthManager` (`src/mypai/gateway/ui_auth.py`) enforce strict cryptographic identity boundaries before route handlers run:
 
 - **Public:** `GET /health` only.
-- **UI Session Cookie (`/ui*`, `/pulse/*`, `/dagu/*`):** Authenticates the human Principal against `PRINCIPAL_GATEWAY_UI_PASSWORD` (or single-use `/v1/ui/tickets` minted by `token:desktop-bridge` for `mypai-console`) via PostgreSQL `principal_ui_sessions` (`mypai_ui_session`, `HttpOnly; SameSite=Strict; Path=/`). Mutating UI routes (including `POST /ui/sessions/steer`, `POST /ui/sessions/abort`, `POST /ui/host/media`, `POST /ui/chat/settings`, and `POST /ui/biofeedback/checkin`) require cookie + constant-time `X-CSRF-Token` + Same-Origin checks (`403` on failure) and audit-log to `principal_gateway_events`. Cookie-only read routes (`/pulse/*`, `/dagu/*`, `/ui/sessions/live/*`, `/ui/telemetry/*`, `/ui/pim`, `/ui/biofeedback`) reject Bearer tokens (`401`) and cross-origin requests (`403`).
-- **Six Cryptographically Role-Bound Bearer Tokens (`RoleTokenRegistry`):** Seeded from `MYPAI_TOKEN_*` with SHA-256 digests synced into `principal_role_tokens` (`CHECK (token_id = 'token:' || role)` and `CHECK (principal_verified = (token_id = 'token:desktop-bridge'))`). Every caller carries only its single `MYPAI_GATEWAY_TOKEN`; Gateway derives `(caller_role, principal_verified)` strictly via constant-time digest lookup (zero spoofable role headers):
+- **UI Session Cookie (`/ui*`, `/pulse/*`, `/dagu/*`):** PostgreSQL `principal_ui_sessions` (`HttpOnly; SameSite=Strict; Path=/`). **`POST /ui/login`** enforces in-memory brute-force backoff (`5` failures → `30s` HTTP `429`). Mutating UI routes require cookie + constant-time `X-CSRF-Token` + Same-Origin (`403` on mismatch). Cookie-only reads (`/pulse/*`, `/dagu/*`, `/ui/sessions/live/*`, `/ui/telemetry/*`, `/ui/pim*`, `/ui/biofeedback`) reject Bearer tokens (`401`).
+- **8 Role-Bound Bearer Tokens (`principal_role_tokens`, `019_phase23_m0.sql`):** Enforces DB `CHECK` invariants `cloud_restricted = (token_id IN ('token:admin-cloud', 'token:peer-cloud', 'token:limited'))` and `principal_verified = (token_id = 'token:desktop-bridge')`:
 
-  - `token:admin` (`antigravity-gui`, interactive `local-lifeos`/`omp`) — full 35-tool MCP + `POST /v1/system/{upgrade,restart}` (`HIGH-RISK` Principal-approved).
-  - `token:coordinator` (`session:principal-chat`) — 33-tool MCP (peers, workflows, board, media/MPRIS, privileged-run requests; no `/v1/system/*`).
-  - **`token:peer` (`session:lifeos-ops`, `session:agy-ops`, standard workers)** — 27-tool MCP (human I/O, board, media, read/send peers, non-admin DAG execute).
-  - `token:limited` (`AGY_EPHEMERAL=1`, `omp-call --ephemeral`) — 9-tool minimal inform/ask/health/media surface.
-  - `token:dagu-internal` (`mypai-dagu*`) — `/internal/board/*` Proof-of-Dispatch callbacks and `POST /internal/privileged/run`.
-  - `token:desktop-bridge` (`mypai-desktop-bridge` & `mypai-console` ticket mint) — sole Bearer identity with `principal_verified=True` (`/v1/approvals/{id}/resolve`, `/v1/asks/{id}/answer`, `/v1/presence/{desktop,mobile}`, `/v1/desktop/dismissed`, `/v1/ui/tickets`).
+  - **`token:admin`** (`47` tools, local-only) — full surface incl. 11 `pim_*` and `/v1/system/{upgrade,restart}`.
+  - **`token:admin-cloud`** (`36` tools, `cloud_restricted=True`) — `antigravity-gui`; zero `pim_*`.
+  - **`token:coordinator`** (`45` tools, local-only) — `session:principal-chat`; no `/v1/system/*`.
+  - **`token:peer`** (`38` tools, local-only) — `session:lifeos-ops`, local workers; incl. 11 `pim_*`.
+  - **`token:peer-cloud`** (`27` tools, `cloud_restricted=True`) — `session:agy-ops`, `headless-agy`, cloud Dagu workers; zero `pim_*`.
+  - **`token:limited`** (`9` tools, `cloud_restricted=True`) — `AGY_EPHEMERAL=1`, `omp-call --ephemeral`; denied on `/v1/overview` and `/v1/workflows/*`.
+  - **`token:dagu-internal`** (`31` tools) — `/internal/board/*`, wake routes, `POST /internal/privileged/run`.
+  - **`token:desktop-bridge`** (`9` tools) — sole **`principal_verified=True`** Bearer identity.
 
+- **Central Declarative `ROUTE_POLICIES` (`deny_cloud_restricted=True`):** Fails closed with HTTP `403` for `admin-cloud`, `peer-cloud`, and `limited` on `/v1/pim/*`, `/v1/chat/{turns,stream,starters}`, `/v1/voice-notes`, `/v1/biofeedback/{checkin,log}`, `/v1/presence/{dnd,routing}`, and `/v1/sessions/{name}/{start,stop,abort}` — plus row/handler-level blocking on `private_required` Board cards/plans, private session turns, bulk peer inbox history, private attachments (`GET /v1/attachments/{id}`), private media input roots (`inbox_dir`/`syncthing.inbox_dir`/`attachments_dir`), private attention/overview/validity-calibration records, `personal-*` DAG metadata, and `hotrun-omp-real-home`.
 - **Single-Origin Proxies:**
 
-  - **`/pulse/*` (`src/mypai/gateway/pulse_proxy.py`):** Cookie-only HTTP + WS + SSE reverse proxy to `127.0.0.1:31337` injecting `X-Pulse-Token`, forcing `Host: 127.0.0.1:31337`, stripping forwarding headers, disabling SSE/WS buffering (`120 s` idle), and rewriting Next.js `basePath: "/pulse"`.
-  - **`/dagu/*` (`src/mypai/gateway/dagu_proxy.py`):** Cookie-only Principal debug backhatch to `127.0.0.1:22080/dagu/*` injecting Basic Auth server-side (`DAGU_AUTH_BASIC_*` removed from all agent sandboxes).
-
-- **Containment invariants:** Reserved metadata stripping (`system_op`, `delegation_verdict`, `form_answers`, `desktop_answers`, `approver`); `callback_url` allowlist (`dagu://` or loopback `http://`); plan preview (`GET /v1/approvals/{id}/plan`) reads only registered `plan_file_path` after `realpath()` verification inside allowed roots; attachment and `artifact_dir` / `diff.html` symlink escapes fail with `400`/`403`.
+  - **`/pulse/*` (`pulse_proxy.py`):** Cookie-only HTTP + WS + SSE reverse proxy to `127.0.0.1:31337` injecting `X-Pulse-Token`, rewriting `basePath: "/pulse"`.
+  - **`/dagu/*` (`dagu_proxy.py`):** Cookie-only Principal debug backhatch to `127.0.0.1:22080/dagu/*` injecting Basic Auth server-side with strict **`Location` header confinement**.
 
 ---
 
-## 3. Unified Chat, Starters, Friction Loop & 20 Slash Commands
+## 3. Sole Gateway PIM Vault (`src/mypai/gateway/{pim_backend,pim}.py`)
 
-### Unified Timeline Fold-In, `ConversationStarter` & Friction Capture
+`mypai-gateway` is the **single PIM runtime and secret vault** (removing `PIM_*_PASSWORD` completely from `mypai-dagu-local`, `mypai-dagu-cron`, `local-lifeos`, and `pim-sync-local.yaml`):
 
-- **Canonical `source_channel` & `kind` (`017_phase21_m0.sql`):** `principal_chat_turns` records `source_channel` in `('webui', 'console', 'signal')` and `kind` in `('chat', 'slash_command', 'starter', 'action_resolution', 'inform_ack', 'media_inbound')` with indexed `ref_entity_id`.
-- **`0`-LLM Timeline Fold-In (`append_timeline_fold`):** Resolving `AP-`, `AK-`, Work Board gates, or marking `IN-` read persists a compact inline turn and broadcasts an SSE `chat` delta without waking the LLM. Passive `<gateway-context>` injects recent outcomes and unread `IN-` handles/titles and auto-marks explicitly referenced `IN-` notices read.
-- **`POST /v1/chat/starters` (`ConversationStarter`):** Persists a `kind: "starter"` turn and routes using `2h` (`7200 s`) surface continuity (`last_interaction_surface`), falling back to `preferred_if_unsure` while respecting DND/silent hours and notifying desktop via toast/LED only (never unsolicited Console auto-pop). Used by `morning-brief.yaml` and `evening-review.yaml`.
-- **Friction & Issue Capture (`GET/POST /ui/chat/settings` + `/friction [on|off]`):** Default `false` (`chat.friction_capture_enabled`). When enabled, `chat_memory.py` distills tool/workflow friction and spotted issues during context saves and files deduplicated cards into Work Board `ideas`.
-
-- **Single Slash Command Registry (`src/mypai/gateway/slash_commands.py`):** One canonical registry (`SLASH_COMMANDS`, exposed at `GET /{v1,ui}/chat/commands`) powers Signal (`inbound.py`) and WebUI/Console `#/chat` (`POST /{v1,ui}/chat/send` / `turns` with capture-phase `/` autocomplete). `/` slash commands execute even when `delivery_mode` is `steer` or `follow_up`. Zero commands use `shell=True`; `/system` stays strictly `HIGH-RISK` approval-gated:
-
-| Command | Aliases | Category | Behavior |
-| :--- | :--- | :--- | :--- |
-| `/help [cmd]` | — | `general` | Categorized overview or single-command usage |
-| `/status` | `/update` | `general` | Live digest of open approvals, board gates, questions, unread notices & status |
-| `/wish <note>` | — | `general` | File a `FB-<uuidv7>` visual UI wish |
-| `/hotkeys [filter]` | `/keys` | `general` | Open searchable Hotkeys modal or filter shortcut reference |
-| `/bio [+2 b1 neck note \| weight 78.4 fat 14.2 muscle 61.5]` | — | `general` | `0`-LLM BioFeedback & Bodyscale logging (`body.jsonl`) or 1-tap Signal poll |
-| `/mode [auto\|desktop\|mobile\|dnd [dur]]` | `/dnd` | `routing` | View or switch 4-mode routing (e.g. `/dnd 30m`) |
-| `/new` | — | `session` | Close active session cleanly and prepare a fresh `session:principal-chat` |
-| `/close` | — | `session` | Summarize (`tiny`) and return `session:principal-chat` to `standby` (`0 MiB`) |
-| `/abort` | `/stop` | `session` | Abort active turn & purge queued steers/outbound buffers |
-| `/queue <msg>` | — | `session` | Queue `follow_up` after active `session:principal-chat` turn |
-| `/friction [on\|off]` | — | `session` | Inspect or toggle Friction & Issue distillation into Work Board `ideas` |
-| `/approvals` | — | `decisions` | List open Principal approval requests |
-| `/ok [id] [note]` | `/approve` | `decisions` | 0-arg interactive stepper, or direct approval by handle/`AP-` ID |
-| `/no <id> [note]` | `/deny` | `decisions` | Deny pending request by short handle or `AP-` ID |
-| `/askme` | — | `decisions` | Interactive step-through of all waiting `AK-` questions |
-| `/board [list\|add\|promote\|ok\|ship\|changes\|merge\|verify\|park\|resume ...]` | — | `board` | Inspect, verify applicability, or transition Work Board cards |
-| `/ps` | — | `agents` | List live gateway sessions, `omp` mesh peers, and running workflows |
-| `/steer <target> <msg>` | — | `agents` | Live steer/follow-up into `session:<name>`, `pid:<N>`, or `self` (audit-logged) |
-| `/run [dag] [args]` | `/workflow`, `/workflows` | `workflows` | List Dagu workflows or trigger a run |
-| `/system [upgrade [target]\|restart <unit>]` | — | `system` | Request `HIGH-RISK` approval-gated host upgrade or restart |
+- **Pure-Python backends (`pim_backend.py`):** `ImapBackend`, `CalDavBackend`, and `CardDavBackend` manage `~/agent-private/pim/state/latest.json` and Postgres metadata tables **`pim_audit_log`** and **`pim_cache_state`** (zero raw bodies/secrets stored in Postgres).
+- **Strictly reversible/read-only:** Exposes sync, mail list/read, IMAP draft creation, folder move/flag, and CalDAV/CardDAV read/upsert. External SMTP send and permanent `EXPUNGE`/delete are **not wired** (deferred to M24's Sieve → Augment → Judge/Approval pipeline). All backend/route error messages are scrubbed before returning.
+- **Thin client:** `src/mypai/cli/local_pim.py` (invoked via `mypai pim`) is strictly a thin Gateway HTTP client.
 
 ---
 
-## 4. Zero-Wait Signal Ladder, Durable UX State & Presence Routing
+## 4. Modular UI Route Split & Unified `/ui/preferences`
 
-Allowlisted, deduplicated inbound Signal events flow through `InboundRouter.handle_event()` in strict priority order (with the legacy `2.5s`/`8s` plain-text coalescer deleted — plain text executes at **`0ms`**, keeping a `1.5s` grace strictly for bare attachment-only drops):
+The legacy 107 KB `routes/ui.py` monolith is split into 4 focused, cookie-only modules sharing `require_ui_cookie_same_origin()` and helpers (`caller_role`, `is_ephemeral_request`, `parse_limit_param`, `parse_since_param`) in `routes/common.py`:
 
-1. **Priority-0 emergency stop (`xxx` / `/stop`)** — `0 ms`, atomically aborts active turn, cancels grace timers, purges `SignalChannel._queue`, and confirms stop.
-2. **`✓✓` read receipts (`receiptMessage`), `editMessage` & `remoteDelete`** — `0 ms`, sets `read_at`, auto-cancels pending unread-timeout escalations, closes redundant GNOME banners, parses inbound edits/deletes, and emits SSE `chat_read_receipt`.
-3. **All-message actionable reactions (`👍`, `👎`, `🔍`, `⏸️`, `⏭️`, `❓`, `📌`, `👀`, `1️⃣`–`4️⃣`, `↩️`)** — `0 ms`, resolves approvals/board gates (`✅` ack), triggers `👎` 1-line note prompt, attaches plans/`diff.png`+`diff.html` (`🔍`), parks (`⏸️`), marks `IN-` silently read (`👀`), files to `ideas` (`📌`), or requests elaboration (`❓`).
-4. **Native poll vote (`pollVote`)** — `0 ms`, records answer in `principal_asks` (or `0`-LLM BioFeedback poll).
-5. **Deterministic swipe-replies (`1,2,4 <note>`, `adjust:|extend:|replan: <note>`, `y`/`n`)** — `0 ms`, resolves multi-select `AK-` answers (`✅` + `↩️` 2m edit window) or Board revisions in 1 step.
-6. **Slash command (`/...`)** — `0 ms`, dispatched through unified `slash_commands.py` (incl. `0`-LLM `/bio` shorthand & polls, `/board verify`, `/hotkeys`).
-7. **Voice note (`audio/*`)** — `0 ms`, transcribes via CPU `sherpa-onnx` (`:21080/v1/audio/transcriptions`), auto-logging bodyscale transcripts via `parse_bodyscale_transcript` directly to `body.jsonl` (`finally:` temp-file cleanup).
-8. **Zero-Wait Progress Choreography (`SignalChannel.promote_progress_bubble`, `SIGNAL_EDIT_MAX_CHARS = 3500`):** `0ms` `✓✓` + typing → `3.0s` minimal `⏳` → `8.0s` `⏳ Thinking…` → tool edit (`>= 2.0s` throttle) → steer `👀` on the same bubble → in-place `(edited)` final reply (`0 DELETED`), followed by a quiet `noUrgent` pending-decisions micro-notice (count-change or `15m` throttle).
+- **`routes/ui_shell.py`** *(renamed from `ui_chat.py`)* — overview, attention, SSE event stream, actions.
+- **`routes/ui_board.py`** — shares domain handlers directly with `routes/board.py`.
+- **`routes/ui_sessions.py`** — `mypai-gateway` live endpoints, Dagu live parity, steer/abort.
+- **`routes/ui_host.py`** — shares PIM/BioFeedback/Presence handlers with `routes/{pim,principal_io}.py` and serves **`GET/PATCH /ui/preferences`**.
 
-**Durable Signal UX State (`principal_signal_ux_state`):** Persists `kind IN ('stepper', 'deny_note', 'edit_window', 'pending_notice')` across restarts with expiry indexing and bounded TTL pruning.
-
-**Decoupled `0`-LLM BioFeedback & Bodyscale:** Logs directly to `$LIFEOS_CWD/USER/STATE/body.jsonl` via `POST /ui/biofeedback/log` (cookie+CSRF, returns full `snapshot`) and `POST /v1/biofeedback/log` (Bearer, strictly non-PII `summary` only), extending `GET /ui/biofeedback` with `trend_14d` and `latest_scale`.
-
-### Urgency × Channel Matrix & Enriched `PresenceSnapshot`
-
-| Urgency | Desktop Active & `!DND` & `!in_meeting` | Desktop Away / DND / Meeting, Signal `!silent` | Both Unavailable / DND / Silent |
-| :--- | :--- | :--- | :--- |
-| **`low`** | Quiet Unified Chat Inbox + top-bar LED | Quiet Unified Chat Inbox + top-bar LED | Quiet Unified Chat Inbox + top-bar LED |
-| **`normal`** | Single active channel (`desktop`, or `messenger` if `mobile`/sticky) | Signal (or `in_meeting_deferred` if active non-cancelled/non-free meeting) | Quiet Inbox (no later auto-flush) |
-| **`urgent`** | `cc_both` (Desktop banner + Signal; muted if in GSConnect phone call) | Signal (bypasses silent hours when configured) | Bypass silent hours if `high_risk_bypass_silent_hours: true` |
-
-`PresenceSnapshot` tracks canonical `last_interaction_surface` (`webui | console | signal`), `messenger_silent_hours.{enabled,start,end,timezone,active,next_change_at}`, `desktop_music` (MPRIS state + inline `POST /ui/host/media` control), `mic_recording`, and `in_meeting` (with cancelled/free event filtering and stale meeting-state clearing in `pim.py` & `lifecycle.py`).
+**Unified `GET/PATCH /ui/preferences` (replacing retired `GET/POST /ui/chat/settings` and `color_scheme` alias):** Aggregates Gateway DB preferences (`friction_capture_enabled`, etc.) and host `DesktopBridgeClient` preferences (`theme`, `font_scale` with shared **`MAX_FONT_SCALE = 140`**, `focus_halo`, `console_mode`, `half_console_position`, `show_myinfo`, `bauchbinde_*`). On read, the host bridge is authoritative for host-owned keys; updates fan out over the `preferences` SSE topic.
 
 ---
 
-## 5. Formal Session Lifecycle, Stall Watchdog, `DecisionEngine` & `HitlBridge`
+## 5. Unified Live Visibility (`LiveCallRegistry` + `GatewayLlmRunner`)
 
-### Formal Session Lifecycle & Two-Stage Stall Watchdog (`src/mypai/gateway/watchdog.py`)
-
-- **States (`SessionLifecycleState`):** `standby` (0 MiB process off) ↔ `idle` (warm with auto-standby timer) ↔ `waiting` (approval/ask) ↔ `running` (active turn) → `stalled` / `aborted` / `finished`.
-- **Two-Stage `SessionStallWatchdog`:** Stage 1 executes zero-LLM deterministic probes (PID liveness, orphaned `AP-`/`AK-` waits, recent stream activity); Stage 2 emits a Principal `IN-` alert with `[Live View] [Steer] [Abort]` actions, enforcing unified turn timeouts (`default_turn_timeout_seconds: 300`, `hard_abort_ceiling_seconds: 900`, `workflow_idle_stall_seconds: 120`) and fast graceful RPC shutdown under `TimeoutStopSec`.
-- **Server-computed steering (`steerable`, `steer_target`):** `GET /ui/sessions/live/*` returns server-computed steerability alongside `lifecycle_state` and `stall_reason`; `POST /ui/sessions/steer` and `POST /ui/sessions/abort` enforce UI cookie + `X-CSRF-Token` + Same-Origin and audit-log to `principal_gateway_events`.
-
-### Named RPC Sessions (`config/gateway.yml`)
-
-- **`session:principal-chat`:** `kind: chat`, `start: on_demand`, `unload_on_idle: 3600`, `token:coordinator`, `bin: lifeos`, overlay `principal-chat.yml`, preamble `prompts/principal-chat.md`, `300 s` turn / `900 s` hard ceiling, warm idle summary via `tiny`, hybrid `pgvector` + `pgroonga` RRF recall, `0 MiB` RAM in `standby`.
-- **`session:lifeos-ops`:** `kind: agent`, `start: on_demand`, `unload_on_idle: 1800`, `token:peer`, `bin: lifeos`, `cwd: $LIFEOS_CWD`, preamble `prompts/lifeos-ops.md`, serialized single-active-caller isolation with **auto-reset between unrelated callers or `>32k` ctx**.
-- **`session:agy-ops`:** Enabled via **`RemoteSocketSession`** (`sessions[].socket_path: $XDG_RUNTIME_DIR/mypai/agy-ops/agy-ops.sock`) connecting to the isolated non-private `mypai-agy-ops.service` unit (zero `mounts.private`, `mypai-dbus-secrets-proxy`, `token:peer`, pre-bound `0600` UDS).
-
-### Zero-Polling Internal Wake Routes, Min-Heap Lifecycle & Inline Cleanup (Milestone 22)
-
-- **Internal wake routes (`/internal/*`, `token:dagu-internal` / `token:desktop-bridge`):** `POST /internal/workflows/hitl/wake` wakes `HitlBridge` on Dagu `handler_on` and pre-gate `hitl-smoke` events; `POST /internal/board/wake` wakes `BoardDispatcher` on all 8 Work Board stage DAG `handler_on.{success,exit}` callbacks (via `board-stage wake`, zero raw `curl`).
-- **Event-driven runtime loops:** Replaced steady-state polling across `hitl_bridge.py`, `board_dispatcher.py` (with a bounded 2-retry `2.5 s → 5.0 s` post-exit drain check strictly for dispatchable local work, excluding unapproved `planned` cards), `sessions.py`, `approvals.py`/`asks.py` (PG `LISTEN request_resolved`), `mesh_client.py` (reader push callbacks + `watchfiles` `daemon.sock`), and `lifecycle.py` (min-heap next-deadline `loop.call_at` + `watchfiles.awatch` on `PIM/state/latest.json`). `mypai-gateway` also pushes debounced (`120 ms`) non-PII top-bar counters to `mypai-desktop-bridge` `POST /v1/indicator` on `UiEventBus` changes. See the [Polling Exception Register](naming-and-contracts.md#polling-exception-register-zero-polling-policy).
-- **Inline cleanup & bounded TTL retention:** Fixed inline UI session expiry revoke (`ui_auth.py`), unlinked RPC `_turn_context_file` on turn end/`close_session`, purged `principal_message_refs` on terminal approval/ask/board states, assigned boot orphan-summary reconciliation strictly to `PrincipalChatController.start()` (`LifecycleEngine` `reconcile_orphans=False`; `chat_memory.py` `tiny` summary capped at `384` tokens / `90 s` to prevent iGPU retry loops), added startup-only crash-safety sweep (`mypai-rpc-turns/*`, `.tts-tmp`/`*.tmp`, `agy-hook/*.json > 24h`), and pruned `principal_inbound_dedup`, `principal_outbound_dedup`, `principal_informs`, and `principal_signal_ux_state` via indexed TTL pruners.
-
-### Unified `DecisionEngine` (`src/mypai/gateway/decisions.py`) & `HitlBridge`
-
-- **Hard Python floor:** `risk_level == "high"` (including `/v1/system/{upgrade,restart}`, `/v1/privileged/run`, secret ops, destructive mutations, privacy downgrades) can **never** run in `delegate` mode.
-- **Two hardened judge profiles (`llguidance` enabled on local Strata):**
-
-  - `review-judge` (`direct_llm`, logical model `chat`, `reasoning_effort: medium`, **`max_tokens: 8192`** up to `32768` cap, `90 s` timeout, `0` tools): dropped `additionalProperties: False` on `REVIEW_JUDGE_JSON_SCHEMA` with automatic schema-relax retry on HTTP `502`/`structured_output_failed` or empty `finish_reason=length`.
-  - `policy-judge` (`tool_agent`, `omp-call --local --lifeos --workflow --no-lifeos-prompt --tools read,grep,glob` + `--no-tools`, `60 s` timeout): fail-closed `_assert_read_only_tool_agent_command()` enforces both `--no-tools` (zero MCP, extensions, or hooks) and read-only `--tools`; spawns in a dedicated process group (`start_new_session=True` + `os.killpg` on timeout) with explicit `MYPAI_CALL_ID`, `MYPAI_CALLER_TYPE=workflow`, `MYPAI_CALL_SOURCE`, and `MYPAI_SESSION_TITLE`, streaming live tokens/tools into Active & Named Sessions (`WK-xxxx · verify-applicable`) and marking timed-out turns `status="error"` cleanly.
-- **Policy modes:** `session:lifeos-ops` `low`/`normal` → `delegate` (`policy-judge`); Work Board `plan_review`/`ship_review` `low` → `delegate` (`review-judge`), `normal`/`high` → `advisory`; `terminal_escalate` `low`/`normal` → `delegate` while `afk`/`dnd`, else `human_only`; general `workflow_human_gate` `low`/`normal` → **opt-in `delegate` while `afk`/`dnd`** (high-confidence only; `high` risk strictly human-only), else `advisory`.
-- **General Dagu `HitlBridge` (`hitl_bridge.py`):** Event-driven via `POST /internal/workflows/hitl/wake` callbacks + per-step `loop.call_at` timeouts (no `10s` polling loop) for `waiting` `action: human.task` and `approval` steps (`hitl-smoke.yaml`), evaluating via `DecisionEngine` first before surfacing to Unified Chat & Signal.
+- **`src/mypai/gateway/gateway_llm.py` (`GatewayLlmRunner`):** Singleton wrapper over `RouterClient` threaded into `decisions.py`, `chat.py`, `chat_memory.py`, `voice_notes.py`, `biofeedback.py`, and ingestion classifiers. Mints `CL-*` IDs, propagates `X-MyPAI-Call-Id`, writes **strictly numeric/metadata rows** to `principal_turn_telemetry` (`root_session_class = 'gateway'`).
+- **`src/mypai/gateway/live_calls.py` (`LiveCallRegistry`):** RAM-only ring buffer with TTL eviction and recursive `_strip_ephemeral_trace_metadata()`, streaming scrubbed live traces (`tools[]`, `thinking`, `text_preview`, `tokens`) onto SSE (`GET /ui/sessions/live/gateway`, `GET /ui/sessions/live/call/{call_id}`, abort via `POST /ui/sessions/gateway/abort/{call_id}`).
+- **Dagu live parity:** `TelemetryReporter` pushes throttled (`~500ms` / tool-boundary) live snapshots to **`POST /v1/telemetry/turns/{call_id}/live`** (skipping Postgres writes on ticks). `GET /ui/sessions/live/dagu/{dag_name}/{run_id}` returns structured `active_calls[]` + linked `CL-*` Call-Trees + `local-router` requests alongside scrubbed step stdout/stderr logs.
 
 ---
 
-## 6. Recursive Call-Tree Telemetry, Hook ROI, 2-Year Weekly Rollups & SSOT Pricing
+## 6. Unified Chat, 20 Slash Commands, Signal Choreography & 6-Channel Audio
 
-`principal_turn_telemetry` (`009` + `016` + `018`) stores fine-grained 30-day turns (`telemetry.retention_days: 30`) with `root_session_class` (`interactive-terminal | workflow | chat | realtime-audio`), complemented by **2-year (`104`-week) ISO-week (`Monday–Sunday`, `Europe/Berlin`) weekly rollups** (`principal_weekly_telemetry_rollups`, `principal_weekly_activity_rollups`, `src/mypai/iso_week.py`):
-
-- **Single canonical `CL-*` Call-Tree & Live Workflow Streaming (`GET /{v1,ui}/telemetry/tree/{call_id}`):** Deleted duplicate `OmpRpcProcess.recent_turns` and `overview.py` `±5s` merge fuzz. `BaseRpcSession`, `omp/agent/models.yml` (`x-mypai-call-id` / `x-mypai-parent-call-id`), and `omp-call --workflow` (line-by-line NDJSON streaming via `TurnTelemetry.update()`) link every turn and `local-router` sub-request. `TurnTelemetry` auto-synthesizes `session_id="dagu:<dag>:<run_id>"` from Dagu env vars; `DaguWorkflowTrigger.active_runs()` queries active status codes (`1/7/5`) directly; `build_overview()` surfaces running `workflow`, `board:*`, and `decision:*` turns into **Active & Named Sessions**, collapses duplicate `/new` resets in `finished_agents` (preserving `session_id` for **`Live`** inspection), and `GatewayDatabase.get_turn_telemetry_tree()` runs a cycle-guarded PostgreSQL `WITH RECURSIVE` query joined fail-soft with `local-router` `/v1/usage/requests`.
-- **Hook & Guard ROI (`GET /{v1,ui}/telemetry/roi`):** Surfaces Cost-vs-Catch breakdowns plus `omp v19.9.1` `get_context_breakdown` telemetry alongside `bench_pipeline_cost.py` (`hook_roi`).
-- **Root-class filter & weekly rollups (`GET /ui/telemetry/weekly?weeks=1..104`):** `?root_session_class=` filters `/v1/telemetry/turns`; weekly rollups expose `anomalies` and `by_root_session_class` alongside fail-soft `local-router` `GET :21080/v1/usage/weekly`.
-- **SSOT pricing (`config/pricing.yml` + `src/mypai/pricing.py`):** Mounted read-only in both `mypai-gateway` and `local-router`. `GET /ui/telemetry/summary?range=24h|7d|30d` computes read-time `api_equiv_usd` alongside metered `cost_usd` (`$0.00` for local inference & `agy` plan) and `pricing_meta`. Monthly `pricing-check.yaml` files an idempotent `non_private` Work Board `ideas` card on drift/staleness (`>90d`) without auto-overwriting `pricing.yml`.
+- **20 canonical slash commands (`src/mypai/gateway/slash_commands.py`, `GET /{v1,ui}/chat/commands`):** `/help`, `/status` (`/update`), **`/wish`** (now creates `non_private` Work Board `ideas` **`WK-*`** cards; parallel `FB-*` queue retired), `/hotkeys` (`/keys`), `/bio`, `/mode` (`/dnd`), `/new`, `/close`, `/abort` (`/stop`), `/queue`, `/friction`, `/approvals`, `/ok` (`/approve`), `/no` (`/deny`), `/askme`, `/board`, `/ps`, `/steer`, `/run` (`/workflow`, `/workflows`), `/system`.
+- **Zero-Wait Signal Ladder:** `0ms` `✓✓` + typing → `3.0s` minimal `⏳` → `8.0s` `⏳ Thinking…` → tool edits (`>=2.0s` throttle) → steer `👀` → in-place `(edited)` final reply (`SIGNAL_EDIT_MAX_CHARS = 3500`) + quiet `noUrgent` pending-decisions micro-notice. Priority-0 `xxx` / `/stop` aborts immediately. Durable `principal_signal_ux_state` persists `stepper | deny_note | edit_window | pending_notice`.
+- **Instant Drop Watcher (`src/mypai/ingest/watcher.py`):** Absorbs and deletes legacy `gateway/channels/syncthing.py`. Watches **strictly** instant drop roots (`~/device/*/audionotes` + `~/device/inbox`) with settle-down debounce (`3–5s`, ignoring `.syncthing.*.tmp`/`*.part`/`*.tmp`), feeding `signal-ingest-ledger.db` (`0600` WAL). Bulk/archive roots run exclusively via scheduled Dagu `mypai ingest scan`.
+- **6-Channel `AudioIntentRouter` (`src/mypai/gateway/voice_notes.py`):** 3-stage pipeline (0-LLM fast-path → `GatewayLlmRunner` + `llguidance` multi-intent JSON → declarative `CHANNEL_POLICY`) reading `storage.yml` audionote roots dynamically via `_effective_audio_roots()`. Ch. 4 (`device_audionotes`) sets `quiet_ledger_only=True` (structurally blocking per-item `Bauchbinde`/Signal spam); Ch. 5 wired in `inbound.py`; Ch. 2 fires `Bauchbinde` confirm via `desktop_bridge.show_banner(...)`.
+- **`0`-LLM BioFeedback SSOT (`src/mypai/gateway/biofeedback.py`):** Sole schema & writer SSOT for `$LIFEOS_CWD/USER/STATE/body.jsonl` serving all 43 canonical WellTrack body-part labels directly to WebUI (`src/webui/src/lib/biofeedback.ts` aligned). `BioFeedback.ts:commitCheckinAnswers()` routes through `POST /v1/biofeedback/log`.
 
 ---
 
-## 7. Auto-Decision-First Work Board (`Verify → Merge → Rewind`), `OpenLoops` & `WorkRedact`
+## 7. Formal Session Lifecycle, `DecisionEngine` & `HitlBridge`
 
-Postgres + Gateway (`BoardDispatcher` + `BoardService`) orchestrates 8 stage DAGs (`intake-local`, `{plan,build,verify}-{local,cloud}`, `ship-serial`, all emitting `board-stage wake`) plus daily `board-dedup-triage.yaml` (`07:15`, Verify-Before-Merge ordering) and bounded local `hillclimb-local.yaml` (submitting winning held diffs as Gateway `AP-` approvals):
+- **Named RPC sessions (`config/gateway.yml`):** `session:principal-chat` (`token:coordinator`, `standby` `0 MiB`), `session:lifeos-ops` (`token:peer`, caller-switch / `>32k` auto-reset), and `session:agy-ops` (`RemoteSocketSession` → `mypai-agy-ops.service`, `token:peer-cloud`, zero `mounts.private`).
+- **Two-Stage `SessionStallWatchdog`:** Zero-LLM probes followed by actionable alerts (`[Live View] [Steer] [Abort]`).
+- **Zero-polling internal wake routes:** `POST /internal/workflows/hitl/wake` and `POST /internal/board/wake` triggered via `mypai workflow wake` (`base.yaml` exports `PRINCIPAL_GATEWAY_URL` once; zero raw HTTP calls in DAGs).
+- **`DecisionEngine` (`src/mypai/gateway/decisions.py`):** Hard Python floor prevents `risk_level == "high"` from running in `delegate` mode. `kind: "dagu_hitl"` is renamed cleanly to **`workflow_human_gate`** (`019_phase23_m0.sql`). `review-judge` (`direct_llm`, `max_tokens: 8192`) uses `GatewayLlmRunner`; `policy-judge` (`tool_agent`, `--no-tools --tools read,grep,glob`, `60 s` SLA, `os.killpg` cleanup) remains strictly read-only.
+
+---
+
+## 8. Auto-Decision Work Board (`Verify → Merge → Rewind`) & `WorkRedact`
 
 ```mermaid
 stateDiagram-v2
@@ -181,77 +120,57 @@ stateDiagram-v2
     review --> done : approve + ship-serial
 ```
 
-- **Auto-Decision Applicability, Verify-Before-Merge, Rewind & Inline Cleanup (Milestone 22):**
-
-  - **`Verify Still Applicable` (`POST /{v1,ui}/board/cards/{id}/verify-applicable`, `POST /{v1,ui}/board/verify-all`, `/board verify`):** Deterministic pre-check (`base_commit_sha`, referenced paths, recently `done` cards) → read-only `policy-judge` (`board-verify-applicable.md`, `llguidance` `json_schema`). `obsolete` + `high` (and non-`high` risk) auto-archives (`park_reason='obsolete'`, 1-click restore); `partially_valid` + `high` auto-rewrites in lane; `medium`/`low` annotates & parks (`paused-in-review`).
-  - **Verify-Before-Merge & Real Merge Callback:** `board-dedup-triage.yaml` runs applicability verification first, then dedups survivors; `board:dedup` asks execute `merge_cards()` with `swap: bool` Target↔Source toggle and rationale payload.
-  - **Rewind from `review`/`approved_to_ship`:** `POST /{v1,ui}/board/cards/{id}/replan` (`{mode: "fresh"|"extend", note?}`) and `request-changes` accept `approved_to_ship` (cancelling pending `ship-serial` dispatch).
-  - **Synchronous `_cleanup_card_resources()`:** Invoked inline on delete, merge (`source`), scope change, `replan` (`fresh`), and `ship` — removing git worktrees (`--force`), `board/<id>` branches (`-D`), `<work_root>/<card_id>/`, and `principal_message_refs`.
-- **Hybrid `privacy_scope`, `WorkRedact` & `OpenLoops`:**
-
-  - `private_required`: DB constraint `chk_private_local_only` locks all 5 stages to `LOCAL / lifeos-local` (`$LIFEOS_CWD/WORK/<card_id>/`).
-  - `non_private`: Default `intake=LOCAL`, `plan/build/verify=CLOUD/agy`, `ship=LOCAL` (`~/.local/state/mypai/work/<card_id>/`). **`src/mypai/gateway/work_redact.py`** automatically scrubs PII, secrets, and private paths at the Work Board write boundary (`board.py` & `board_schemas.py`). Downgrading `private_required → non_private` requires `actor="principal"` + `confirm_downgrade=true`.
-  - **`src/mypai/gateway/open_loops.py`** provides mtime-cached fail-soft LifeOS OpenLoops briefing signals for rituals (`PimSnapshotReader` / `ritual_context()` in `pim.py`).
-- **Measured-keep verify discipline:** `board-stage verify-audit` and `verify-{local,cloud}.yaml` emit explicit `VERIFY_STOP_REASONS` (`plateau | target | budget | abort | reviewed`).
-- **6-class failure router (`error_class`):** `verify_error` (rewind to `building`, `max_attempts: 3`), `infra_unavailable` (backoff `60s → 180s → 600s`, `agy-call --probe` fast-fail), `build_error`/`timeout` (retry up to `3`), `policy_violation` (immediate `blocked`), `unknown` (bounded triage/park).
+- **Shared `/v1` ↔ `/ui` handlers** across `routes/board.py` and `routes/ui_board.py`.
+- **`Verify Still Applicable` (`verify-applicable`, `verify-all`), `Replan Fresh`/`Extend` (`replan`), `Merge` (`swap`), and synchronous `_cleanup_card_resources()`** remove worktrees, `board/<id>` branches, work dirs, and `principal_message_refs` inline.
+- **`work_redact.py`** scrubs PII/secrets/private paths on non-private/hybrid cards; `private_required` cards are DB-locked to local lane and filtered/denied (`403`) for `cloud_restricted` callers.
+- **Measured-keep verify discipline:** `VERIFY_STOP_REASONS` (`plateau | target | budget | abort | reviewed`).
 
 ---
 
-## 8. HTTP, SSE & WebSocket API Reference (`http://127.0.0.1:22085`)
+## 9. HTTP, SSE & WebSocket API Reference (`http://127.0.0.1:22085`)
 
-### Auth, Proxies, UI, Telemetry, Live View, PIM & Bio-Feedback
+### Auth, Proxies, UI, Preferences, Live Visibility, Telemetry, PIM & BioFeedback
 
 | Method & Path | Auth | Behavior |
 | :--- | :---: | :--- |
-| `GET /health` | None | `{ok, db, channel, sse_connected, chat_state}` (`200` / `503`) |
-| `GET /ui` · `/ui/app/*` · `/ui/assets/*` | UI Cookie | Svelte 5 50/50 SPA under strict CSP (`script-src 'self'`) |
-| `GET/POST /ui/login` · `GET /ui/auth` · `POST /ui/logout` · `GET /ui/session` | Mixed | Password/ticket login (`principal_ui_sessions`), CSRF token & logout |
-| `GET /ui/overview` · `GET /ui/events` | UI Cookie | Snapshot + zero-polling SSE (`approvals`, `asks`, `informs`, `chat`, `chat_read_receipt`, `session_live`, `sessions`, `telemetry`, `board`, `presence`, `inference`, `events`) |
-| `ANY /pulse/{path:path}` · `ANY /dagu/{path:path}` | UI Cookie (+Origin on writes) | Single-origin cookie-only proxies (`401` on Bearer; server-side `X-Pulse-Token` / Basic Auth) |
-| `GET /ui/pim` · `GET /ui/biofeedback` | UI Cookie | Read-only PIM & BioFeedback snapshots (incl. `trend_14d`, `latest_scale`; `401` on Bearer) |
-| `POST /ui/biofeedback/log` · `POST /v1/biofeedback/log` | Cookie+CSRF / Bearer | `0`-LLM log to `body.jsonl` (`ui` returns full `snapshot`; Bearer returns strictly non-PII `summary`) |
-| `POST /ui/biofeedback/checkin` · `POST /v1/biofeedback/checkin` | Cookie+CSRF / Bearer | Trigger async `BioFeedback.ts checkin` (`202`) |
-| `GET /ui/telemetry/summary` · `.../turns/{call_id}/requests` · **`GET /ui/telemetry/weekly`** | UI Cookie + Origin | 24h/7d/30d summary (`api_equiv_usd`, `pricing_meta`), router drill-down & 104-week ISO-week rollups (incl. `anomalies`, `by_root_session_class`; `401` on Bearer) |
-| `GET /{v1,ui}/telemetry/tree/{call_id}` · `GET /{v1,ui}/telemetry/roi` | Bearer / UI Cookie | Recursive Call-Tree (`WITH RECURSIVE` + router join) & Hook/Guard ROI + `get_context_breakdown` (`ui` `401` on Bearer) |
-| `GET /ui/sessions/live/{rpc,dagu}/*` | UI Cookie + Origin | Scrubbed live trace + server-computed `steerable`, `steer_target`, `lifecycle_state`, `stall_reason` (`401` on Bearer) |
-| `POST /ui/sessions/{steer,abort}` · `POST /ui/host/media` | UI Cookie + CSRF + Origin | Live steering/abort (validated steerable targets only) & inline MPRIS controls |
-| `GET/POST /ui/chat/settings` · `POST /ui/capture` · `POST /ui/devices/{id}/action` | UI Cookie + CSRF + Origin | Friction capture toggle, portal capture (`AT-`) & GSConnect quick actions |
-| `WS /ui/voice/realtime` | UI Cookie + Origin | Authenticated proxy to `ws://127.0.0.1:21080/v1/realtime` |
+| `GET /health` | None | `{ok, db, channel, sse_connected, chat_state}` |
+| `GET/POST /ui/login` · `POST /ui/logout` · `GET /ui/session` | Mixed | Password/ticket login (`5` failures → `30s` `429`), CSRF & logout |
+| `GET /ui/overview` · `GET /ui/events` | UI Cookie | Snapshot + SSE (incl. `preferences` & `live_calls` topics) |
+| `GET/PATCH /ui/preferences` | UI Cookie (+CSRF) | Unified Gateway + host `DesktopBridgeClient` prefs facade (`MAX_FONT_SCALE = 140`; replaces retired `/ui/chat/settings`) |
+| `ANY /pulse/{path:path}` · `ANY /dagu/{path:path}` | UI Cookie | Cookie-only proxies (`401` on Bearer; Dagu `Location` confinement) |
+| `GET /v1/pim/{summary,status,mail,mail/{id},calendar,contacts}` · `POST /v1/pim/{sync,mail/drafts,mail/{id}/move,mail/{id}/flag,calendar/events,contacts}` | Local Bearer | Sole PIM vault (`403` for `cloud_restricted`; reversible/read-only) |
+| `GET /ui/pim` · `GET /ui/pim/summary` · `GET /ui/biofeedback` | UI Cookie | Cookie-only snapshots (`401` on Bearer) |
+| `POST /{v1,ui}/biofeedback/{log,checkin}` | Local Bearer / Cookie+CSRF | `0`-LLM `body.jsonl` log & check-in (`403` for `cloud_restricted`) |
+| `POST /v1/telemetry/turns/{call_id}/live` | Role Bearer | Throttled RAM-only live trace push into `LiveCallRegistry` |
+| `GET /ui/sessions/live/{rpc,dagu,gateway,call}/*` | UI Cookie | Live view incl. `mypai-gateway` & Dagu parity (`401` on Bearer) |
+| `POST /ui/sessions/{steer,abort}` · `POST /ui/sessions/gateway/abort/{call_id}` · `POST /ui/host/media` | UI Cookie + CSRF + Origin | Steer/abort (`mypai-gateway` + sessions) & MPRIS+ control |
+| `GET /{v1,ui}/telemetry/{tree/{call_id},roi}` · `GET /ui/telemetry/{summary,weekly}` | Bearer / UI Cookie | Call-Tree, Hook/Guard ROI, 24h/7d/30d & 104-week ISO-week rollups (`routes/telemetry.py`) |
+| `WS /ui/voice/realtime` | UI Cookie + Origin | Proxy to `ws://127.0.0.1:21080/v1/realtime` |
 
-### Control Plane, Chat, Principal I/O, Presence, Sessions, Board, Privileged & System Ops
+### Control Plane, Chat, Principal I/O, Board, Privileged & System Ops
 
 | Method & Path | Auth | Behavior |
 | :--- | :---: | :--- |
-| `GET /v1/mcp/capabilities` | Role Bearer | Server-computed tool surface (`admin` 35, `coordinator` 33, `peer` 27, `limited`/ephemeral 9) |
-| `GET/POST /v1/peers/*` | Role Bearer | Gateway-owned `daemon.sock` mesh (`GatewayMeshHub`) |
-| `POST /v1/workflows/{read,change,execute,watch}` | Role Bearer | Gateway-fronted Dagu API with server-side role & fail-closed cloud privacy guard |
-| `GET /v1/media/models` · `POST /v1/media/{stt,tts,embedding,image,extract-document,desktop-sound,mpris}` | Role Bearer | Local inference media, `xberg`, and desktop-bridge audio/MPRIS |
-| `GET /{v1,ui}/chat/commands` · `GET/POST /{v1,ui}/chat/turns` · `GET /v1/chat/stream` | Role Bearer / Cookie (+CSRF) | 20 slash commands (`/` works during `steer`/`follow_up`), canonical `webui\|console\|signal` turns, SSE deltas |
-| `POST /v1/chat/starters` | Role Bearer | `ConversationStarter` (`2h` surface continuity, `preferred_if_unsure`) |
-| `GET /v1/attention` · `POST /ui/actions` · `GET/POST /v1/{informs,approvals,asks}` | Role Bearer / Cookie (+CSRF) | Unified attention queue, informs (`IN-`), approvals (`AP-`), asks (`AK-`) |
-| `POST /v1/approvals/{id}/resolve` · `/v1/asks/{id}/answer` · `/v1/presence/{desktop,mobile}` · `/v1/desktop/dismissed` · `/v1/ui/tickets` | **`token:desktop-bridge`** | Sole `principal_verified=True` Bearer endpoints (`403` to all other tokens) |
-| `GET /v1/presence` · `POST /{v1,ui}/presence/{routing,dnd}` · `GET /v1/{pim,biofeedback}/summary` | Role Bearer / Cookie | Enriched presence, 4-mode routing & strictly non-PII PIM/Bio summaries |
-| `GET /v1/sessions` · `POST /v1/sessions/{name}/{start,stop,send,abort}` · `GET/POST /v1/telemetry/turns` | Role Bearer | Named RPC sessions (`TN-` turns, `202` active timeout) & monotonic `CL-` telemetry (`?root_session_class=`) |
-| `GET/POST/PATCH/DELETE /v1/board/cards*` · `POST /{v1,ui}/board/verify-all` · `.../verify-applicable` · `.../replan` · `.../merge` | Role Bearer / UI Cookie | Work Board CRUD, `Verify Still Applicable`, `Replan Fresh`/`Extend`, `Merge` (`swap`), `diff.html`, `WorkRedact` & `_cleanup_card_resources()` |
-| `POST /internal/board/cards/{id}/{authorize-stage,stage-complete}` · `POST /internal/{workflows/hitl,board}/wake` | `token:dagu-internal` / `token:desktop-bridge` | Proof-of-Dispatch callbacks & zero-polling Dagu wake signals |
-| `POST /{v1,internal}/privileged/run` | Role Bearer / `token:dagu-internal` | Pre-declared capability profile (`src/mypai/privileged_profiles.py`) + TOCTOU digest + `HIGH-RISK` approval |
-| `POST /v1/system/{restart,upgrade}` | **`token:admin`** | Isolated preflight + SHA-256 digest + `HIGH-RISK` `cc_both` approval (`202`) |
+| `GET /v1/mcp/capabilities` | Role Bearer | Server-computed 8-token tool surface (`47`/`45`/`38`/`36`/`31`/`27`/`9`) |
+| `GET/POST /v1/peers/*` | Role Bearer | Gateway-owned `daemon.sock` mesh (bulk inbox redacted for cloud) |
+| `POST /v1/workflows/{read,change,execute,watch}` | Role Bearer | Dagu proxy blocking `lifeos=true`, private paths, `mypai pim`/`lifeos`, & `personal-*` DAGs for cloud |
+| `GET /v1/media/models` · `POST /v1/media/{stt,tts,embedding,image,extract-document,desktop-sound,desktop-banner,mpris}` | Role Bearer | Local media, `xberg`, audio, `Bauchbinde` & MPRIS+ |
+| `GET /{v1,ui}/chat/commands` · `GET/POST /{v1,ui}/chat/turns` · `POST /v1/chat/starters` · `POST /v1/voice-notes` | Local Bearer / Cookie+CSRF | 20 slash commands, chat & multi-intent audio (`403` for `cloud_restricted`) |
+| `POST /v1/approvals/{id}/resolve` · `/v1/asks/{id}/answer` · `/v1/presence/{desktop,mobile}` · `/v1/desktop/dismissed` · `/v1/ui/tickets` | `token:desktop-bridge` | Sole `principal_verified=True` Bearer endpoints |
+| `POST /{v1,ui}/board/*` | Role Bearer / UI Cookie | Shared Work Board handlers (cloud filtered/denied on `private_required`) |
+| `POST /internal/board/cards/{id}/{authorize-stage,stage-complete}` · `POST /internal/{workflows/hitl,board}/wake` | `token:dagu-internal` / `token:desktop-bridge` | Proof-of-Dispatch & zero-polling wakes |
+| `POST /{v1,internal}/privileged/run` | Role Bearer / `token:dagu-internal` | `PRIVILEGED_PROFILES` (`hotrun-omp-real-home` blocked for cloud) + TOCTOU + `HIGH-RISK` |
+| `POST /v1/system/{restart,upgrade}` | `token:admin` / `token:admin-cloud` | Preflight + SHA-256 digest + `HIGH-RISK` approval |
 
 ---
 
-## 9. PostgreSQL Schema (`001`–`018`)
+## 10. PostgreSQL Schema (`001`–`019`)
 
-`GatewayDatabase` applies migrations `001`–`018` idempotently (`schema_migrations`):
+- **`001`–`018`:** Core dedup, `principal_approvals`, `principal_asks`, `principal_informs`, `principal_attachments`, `principal_message_refs`, `principal_chat_turns`, `principal_chat_summaries` (`pgvector` + `pgroonga`), `principal_gateway_events`, `principal_ui_sessions`, `principal_turn_telemetry` (`CL-` PK, recursive Call-Tree indexes, `root_session_class`), `board_{cards,evidence_packs,events}`, `validity_calibration`, `decision_audit`, `principal_role_tokens`, `principal_weekly_{telemetry,activity}_rollups`, and `principal_signal_ux_state`.
+- **`019_phase23_m0.sql`:**
 
-- **`001`–`007`:** Core dedup, `principal_approvals`, `principal_chat_turns`, `principal_chat_summaries` (`vector(1024)` HNSW + `pgroonga`), `principal_gateway_events`, `principal_asks` (`ui_surface` JSONB), `session_id`/`session_title`, `principal_ui_sessions`.
-- **`008`–`010`:** `principal_informs`, `principal_attachments`, `principal_message_refs`, `principal_gateway_state`, `principal_turn_telemetry` (`CL-` PK, `parent_call_id`), `board_cards`, `board_evidence_packs`, `board_events`.
-- **`011`–`016`:** `urgency`, `privacy_scope`, `stage_routes` (`chk_private_local_only`), `validity_json`/`validity_calibration`, `workflow_failure_cooldowns`, `decision_audit`, telemetry `title`/`harness_call`/`session_size_bytes`/`cost_usd`/`resolved_model` (with retired `mood_reviews` cleanly dropped in `016`).
-- **`017_phase21_m0.sql`:** Canonicalizes `principal_chat_turns.source_channel` to `('webui', 'console', 'signal')`, adds `kind` + indexed `ref_entity_id`, adds `principal_role_tokens` (6 role-bound tokens with DB `CHECK` invariants), and adds `principal_weekly_telemetry_rollups` & `principal_weekly_activity_rollups` (104-week ISO-week retention).
-- **`018_phase22_m0.sql`:** Adds `principal_turn_telemetry.root_session_class` + recursive Call-Tree indexes (`idx_turn_telemetry_parent_started`, `idx_turn_telemetry_roots`, `idx_turn_telemetry_root_class`), durable `principal_signal_ux_state` (`stepper | deny_note | edit_window | pending_notice`), `principal_message_refs` `'board_card'` target + created index, `board_cards.{applicability_json,applicability_checked_at,plan_base_commit_sha}` + `park_reason='obsolete'` + `resume_status='approved_to_ship'`, and TTL pruning indexes on `principal_inbound_dedup`, `principal_outbound_dedup`, and `principal_informs`.
-
----
-
-## 10. Verified GNOME Shell 51 & Signal Formatting
-
-- **GNOME Shell 51 (`format_for_desktop()`):** `MAX_TITLE_LENGTH = 150`, `MAX_BODY_LENGTH = 850`, `MAX_NOTIFICATION_BUTTONS = 3`. Line 1 carries a `<= 60`-char standalone punchline; details use `• ` bullets (`<= 360` chars, XML-escaped body). Strips Markdown, color-circle emojis, and `Inference: <model>` lines; maps symbolic Freedesktop icons (`dialog-error-symbolic`, `dialog-warning-symbolic`, `dialog-question-symbolic`, `mail-unread-symbolic`).
-- **Signal (`signal-cli master` + `libsignal-client 0.109.2` JSON-RPC + SSE):** Executive summary above the ~`750–800`-char fold; `3,500`-char chunking; UTF-16 `textStyle` (`**bold**`, `*italic*`, `~strike~`, `` `mono` ``, `||spoiler||`); always use `http://127.0.0.1:<port>/...` (Signal Desktop skips `localhost` links); sanitizes leading `◆` → `💎`. Badges: `💎` LifeOS, `🏠` `omp`, `☁️` `agy`, `⚡` workflow; `🟡` normal, `🔴` high-risk, `🟢` approved, `⛔` denied, `⏱️` expired.
+  - Migrates `principal_chat_turns.source_channel` (`'gnome-webview'` → `'console'`) and renames `principal_weekly_activity_rollups.chat_turns_gnome_webview` → `chat_turns_console`.
+  - Migrates `decision_audit.kind` (`'dagu_hitl'` → `'workflow_human_gate'`).
+  - Extends `principal_role_tokens` to **8 tokens** (`token:admin-cloud`, `token:peer-cloud`) with `cloud_restricted BOOLEAN` `CHECK` invariant (`cloud_restricted = (token_id IN ('token:admin-cloud', 'token:peer-cloud', 'token:limited'))`).
+  - Adds `root_session_class = 'gateway'` to `principal_turn_telemetry`.
+  - Adds sole Gateway PIM vault metadata tables **`pim_audit_log`** and **`pim_cache_state`** (zero raw bodies/secrets).

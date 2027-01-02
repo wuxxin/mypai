@@ -9,9 +9,9 @@ flowchart LR
     STR["Strata v0.2.48 dGPU hip0 (:20080)"]
     TNY["local-tiny iGPU (:20081)"]
     EMB["local-embedding iGPU (:20082)"]
-    FIM["local-fim iGPU (:20083)"]
-    STT["sherpa-stt CPU (:20090)"]
-    TTS["kokoro-tts CPU (:20095)"]
+    FIM["local-fim (paused M23 :20083)"]
+    STT["local-stt CPU (:20090)"]
+    TTS["local-tts CPU (:20095)"]
 
     CLR --> RTR
     RTR --> STR & TNY & EMB & FIM & STT & TTS
@@ -29,9 +29,9 @@ Every backend is addressed strictly by its **logical alias** in `config/inferenc
 | **`local-chat-strata`** | `20080` | `chat` | `strata` `v0.2.48` + `python-llguidance 1.11.0` (`qwen3.8-flash-next` + vision) | dGPU `gfx1100` (`hip0`, `concurrency=1`) |
 | **`local-tiny`** | `20081` | `tiny` | `llama-server` (`Nanbeige4.3-3B-Q4_K_M`, `ggml 1.3.0` / `llama-cpp 1.2.0`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
 | **`local-embedding`** | `20082` | `embedding` | `llama-server` (`Qwen3-Embedding-0.6B-Q8_0`) | iGPU `Vulkan0` (`0 MiB` dGPU) |
-| **`local-fim`** | `20083` | `fim` | `llama-server` (`Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV) | iGPU `Vulkan0` (`0 MiB` dGPU) |
-| **`local-stt`** | `20090` | `stt` | `local-stt` (`parakeet-tdt-0.6b-v3-int8`) | CPU (`OMP_NUM_THREADS=6`, `PASSIVE`) |
-| **`local-tts`** | `20095` | `tts` | `local-tts` (`kokoro-onnx` 82M) | CPU (`OMP_NUM_THREADS=8`, `PASSIVE`) |
+| **`local-fim`** *(disabled M23)* | `20083` | `fim` | `llama-server` (`Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV) | iGPU `Vulkan0` (`enabled: false` to free audio headroom) |
+| **`local-stt`** | `20090` | `stt` | `bin/local-stt` (`parakeet-tdt-0.6b-v3-int8`) | CPU (`OMP_NUM_THREADS=6`, `PASSIVE`) |
+| **`local-tts`** | `20095` | `tts` | `bin/local-tts` (`kokoro-onnx` 82M) | CPU (`OMP_NUM_THREADS=8`, `PASSIVE`) |
 | `local-rerank` *(disabled)* | `20086` | `rerank` | `llama-server` (`Qwen3-Reranker-0.6B`) | iGPU `Vulkan0` (on-demand) |
 | `local-image` *(disabled)* | `20100` | `image` | `sd-server` (`z_image_turbo-Q8_0`) | `vulkan0,te=cpu` (on-demand) |
 
@@ -42,7 +42,7 @@ Every backend is addressed strictly by its **logical alias** in `config/inferenc
 Target host: AMD RX 7900 XTX (**24,560 MiB** dGPU VRAM, `gfx1100` / `hip0`), integrated Radeon Graphics (**8,192 MiB** UMA iGPU VRAM, `Vulkan0`), and **117.76 GiB** DDR4 ECC host RAM.
 
 - **dGPU (`hip0`, `~23,978–24,116 MiB` used):** Exclusively `local-chat-strata` (`--vram-reserve-mib 576`, `concurrency=1`). Zero other services touch `hip0`.
-- **iGPU (`Vulkan0`, `ROCR_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=""`, `GGML_VK_VISIBLE_DEVICES="0"`):** `local-tiny`, `local-embedding` (`~2,010 MiB`), and `local-fim` (`~1,475 MiB` with `f16` KV) coexist with GNOME Wayland (`~1,120 MiB`) inside `8,192 MiB` UMA with `0 MiB` dGPU leakage.
+- **iGPU (`Vulkan0`, `ROCR_VISIBLE_DEVICES=""`, `HIP_VISIBLE_DEVICES=""`, `GGML_VK_VISIBLE_DEVICES="0"`):** `local-tiny` and `local-embedding` (`~2,010 MiB`) coexist with GNOME Wayland (`~1,120 MiB`) inside `8,192 MiB` UMA with `0 MiB` dGPU leakage. `local-fim` (`enabled: false` in `local-inference.yml` and `config/inference/router.yml`) is paused in Milestone 23 to free iGPU VRAM/Vulkan headroom for audio benchmarks while keeping its config ready for opt-in reuse.
 - **CPU (`0 MiB` VRAM, `OMP_WAIT_POLICY=PASSIVE`):** `local-stt` (`~350 MiB` RSS steady), `local-tts` (`~84 MiB` RSS steady), and `local-router` (`~39 MiB` RSS).
 
 ---
@@ -57,11 +57,12 @@ Target host: AMD RX 7900 XTX (**24,560 MiB** dGPU VRAM, `gfx1100` / `hip0`), int
   - **Systemd D-Bus watcher:** Replaces `60s` backend probe loops with systemd D-Bus `PropertiesChanged`/`JobRemoved` unit signals plus passive offline transitions on `ECONNREFUSED`.
   - **Dirty-flag debounced save:** Replaces periodic `10m` unconditional saves with dirty-flag debounced persistence (`LROUT_SAVE_DEBOUNCE_SECONDS`, default `30s`).
   - **SQLite TTL retention:** Automatically prunes expired raw `request_events` (**`30d`**) and `daily_aggregates` (**`90d`**) after rolling up into 104-week `weekly_aggregates`.
-- **Timeout, disconnect & FIM fast-shed resilience:**
+- **Timeout, disconnect, overflow escalation & FIM fast-shed resilience:**
 
   - Catches `httpx.TimeoutException` cleanly as HTTP **`504`** (instead of generic `500 proxy_error`).
-  - Detects client disconnects as HTTP **`499`** with immediate concurrency-slot release.
-  - Fast-sheds saturated `fim` queues with HTTP **`429`** so background editor completions never pile up behind 30 s read timeouts.
+  - Separates benign client disconnects (**HTTP `499`**) cleanly from real router errors in usage/weekly metrics and normalizes `range=24h` alongside `range=1d`.
+  - Escalates **`local-tiny` `16k` context overflow** automatically to `chat` (`X-MyPAI-Fallback-From: tiny`).
+  - Fast-sheds saturated `fim` queues with HTTP **`429`** when `local-fim` is enabled.
 - **Explicit token budgets (Milestone 21 Live Bug #4 & #5 fix):** `omp/agent/models.yml` enables `compat.alwaysSendMaxTokens: true` on `chat` and `tiny`, `llm-call --local` and `dictation.py` send explicit role-aware `max_tokens` (with `/v1` URL normalization), and zero callers POST to bare `/v1`.
 - **Correlation & SSOT pricing (`config/pricing.yml`):** Extracts `X-Client-Id`, `X-MyPAI-Call-Id`, and `X-MyPAI-Parent-Call-Id` (`^[A-Za-z0-9._:-]{1,128}$`) into SQLite `request_events` (gating periodic flushes on `_db_dirty` for zero idle disk writes). Loads reference rates exclusively from `~/.config/mypai/pricing.yml` (`src/mypai/pricing.py`); monthly `pricing-check.yaml` checks drift without auto-overwriting.
 
@@ -83,15 +84,16 @@ Configured via `config/inference/strata.json` and 48-row `gfx1100` `hipBLASLt 10
 
 - **`local-tiny` (`:20081`, `Nanbeige4.3-3B-Q4_K_M`):** `--ctx-size 16384 --parallel 2 --cache-type-k q4_0 --cache-type-v q4_0 --jinja --reasoning-format deepseek --reasoning auto --reasoning-budget 0`. Powers `omp` utility roles, Gateway idle summaries (`chat.summary_model: tiny`), `intake-local` privacy classification, dictation cleanup, and **lightweight LifeOS hooks** (`PromptProcessing.hook.ts`, lightweight `MicroIntegrity.hook.ts`) — dropping hook stalls from `~18.6 s` dGPU contention to `<2 s` on `Vulkan0`. *Security note: `DecisionEngine` judges stay pinned to `chat` (`medium` reasoning).*
 - **`local-embedding` (`:20082`, `Qwen3-Embedding-0.6B-Q8_0`):** L2-normalized **1024-dim** vectors (`--pooling last --embd-normalize 2`, `iyanello` GGUF with `add_eos_token`). Feeds Postgres `pgvector` RRF recall, Mnemopi, and unified `mypai` MCP `embed_text`.
-- **`local-fim` (`:20083`, `Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV):** **Invariant:** Keep `--cache-type-k f16 --cache-type-v f16` (`q4_0` breaks attention on 2-KV-head GQA). Merge `config/zed/settings.example.json` into Zed with `"mode": "subtle"`, full `api_url: "http://127.0.0.1:21080/v1/completions"`, `"prompt_format": "qwen"`, and dummy `ZED_OPEN_AI_COMPATIBLE_EDIT_PREDICTION_API_KEY="local-router"`.
+- **`local-fim` (`:20083`, `Qwen2.5-Coder-1.5B-Q4_K_M`, `f16` KV — paused in M23):** Disabled via `enabled: false` in `local-inference.yml` and `config/inference/router.yml` to free iGPU VRAM/Vulkan headroom for STT/TTS testing. When re-enabled, keep `--cache-type-k f16 --cache-type-v f16` (`q4_0` breaks attention on 2-KV-head GQA) and use unified **`config/zed/settings.example.json`** (Local Chat `local-inference` → `chat`/`tiny` with `X-Client-Id: zed`, Agent defaults, and optional `"mode": "manual"` FIM).
 
 ---
 
 ## 6. CPU Voice & Realtime Audio (`:20090` / `:20095`)
 
-- **`local-stt` (`:20090`, `sherpa-onnx` Parakeet-TDT-0.6B-v3-int8):** Auto-detects 25 European languages (DE/EN) at 17–21× real-time on CPU; 3-stage decode (`wave` → `soundfile` → `ffmpeg`) + valley-RMS auto-chunking over `30 s`.
-- **`local-tts` (`:20095`, `kokoro-onnx` 82M):** Kept after head-to-head German A/B evaluation vs. Piper/Thorsten High (Kokoro `df_victoria` achieved ~2× better round-trip intelligibility: WER `0.109` vs `0.215`, CER `0.042` vs `0.087`, single bilingual EN/DE server with `<250 ms` streaming TTFA, voice blending, and `[voice:...]` / `[pause:...]` tags).
-- **Dictation (`POST /v1/audio/dictations`):** `sherpa-onnx` → `tiny` cleanup (`clean | verbatim | notes`, `15 s` timeout, fails safe to raw STT with `cleanup_fallback: true`).
+- **`local-stt` (`:20090`, `bin/local-stt`, `sherpa-onnx` Parakeet-TDT-0.6B-v3-int8):** Engine-agnostic CLI (renamed from `bin/sherpa-stt-ctl`). Auto-detects 25 European languages (DE/EN) at 17–21× real-time on CPU; 3-stage decode (`wave` → `soundfile` → `ffmpeg`) + valley-RMS auto-chunking over `30 s`.
+- **`local-tts` (`:20095`, `bin/local-tts`, `kokoro-onnx` 82M):** Engine-agnostic CLI (renamed from `bin/kokoro-ctl`). Kept after head-to-head German A/B evaluation vs. Piper/Thorsten High (Kokoro `df_victoria` achieved ~2× better round-trip intelligibility: WER `0.109` vs `0.215`, CER `0.042` vs `0.087`, single bilingual EN/DE server with `<250 ms` streaming TTFA, voice blending, and `[voice:...]` / `[pause:...]` tags).
+- **iGPU STT/TTS Benchmark (`benchmarks/bench_audio_igpu.py`):** Probes ONNXRuntime Execution Providers dynamically (CPU, ROCm, MIGraphX, Vulkan) to measure STT/TTS latency and Real-Time Factor (RTF) on freed iGPU headroom (supports `--mock` / `--dry-run` for offline CI) informing Milestone 24 realtime voice deployment.
+- **Dictation (`POST /v1/audio/dictations`):** Accessed via single shared client `LocalMediaClient.dictate_audio()` (bypasses Gateway, zero side-effects): `local-stt` → `tiny` cleanup (`clean | verbatim | notes`, `15 s` timeout, fails safe to raw STT with `cleanup_fallback: true`).
 - **Realtime Voice (`WS /ui/voice/realtime` ↔ `WS /v1/realtime`):** Both endpoints enforce CSWSH `Origin` checks before `websocket.accept()`.
 
 ```mermaid
@@ -99,9 +101,9 @@ sequenceDiagram
     participant User as WebUI / Console Audio Dock
     participant Gateway as Gateway WS /ui/voice/realtime
     participant Router as Router WS /v1/realtime
-    participant STT as sherpa-stt (:20090)
+    participant STT as local-stt (:20090)
     participant LLM as Strata (:20080)
-    participant TTS as kokoro-tts (:20095)
+    participant TTS as local-tts (:20095)
 
     User->>Gateway: PCM16 16 kHz audio (UI cookie + Origin)
     Gateway->>Router: Loopback WS + PIM/Attention context
@@ -126,5 +128,7 @@ local-download active-models --only fim,stt     # subset download
 curl -sf http://127.0.0.1:21080/health | jq
 curl -sf "http://127.0.0.1:21080/v1/usage/weekly?weeks=12" | jq
 curl -sf "http://127.0.0.1:21080/usage?range=today&format=text"
-python3 -m mypai.pricing check --json           # validate SSOT config/pricing.yml bounds
+mypai pricing check --json                      # validate SSOT config/pricing.yml bounds
+local-media models --quiet                      # verify active router models
+python3 benchmarks/bench_audio_igpu.py --mock   # offline smoke of STT/TTS EP benchmark
 ```

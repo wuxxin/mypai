@@ -47,24 +47,17 @@ nav:
       - Core Technologies & Pins: core-technologies.md
       - Naming & Contracts SSOT: naming-and-contracts.md
       - Milestone Design Playbook: milestone-playbook.md
-      - "Milestone 23 Design Spec": milestone23-design-spec.md
-      - "Milestone 23 Changes": milestone23-changes.md
       - History & Decisions: history.md
       - Backlog & TODO: todo.md
-  - NotebookLM Packs:
-      - Intro Pack (Round 2):
+  - NotebookLM Pack:
+      - Milestone 23 Video Pack:
           - Pack Guide: notebooklm/README.md
           - Video Overview Prompt: notebooklm/VIDEO_PROMPT.md
           - "01 · Vision & Daily Experience": notebooklm/01-mypai-vision-and-daily-experience.md
           - "02 · Architecture & Security": notebooklm/02-architecture-local-vs-cloud-and-security.md
           - "03 · Inference, Workflows & Arc": notebooklm/03-local-inference-workflows-and-story-arc.md
-      - Milestone 21 Catch-Up Pack:
-          - Pack Guide: notebooklm/milestone21-catchup/README.md
-          - Video Overview Prompt: notebooklm/milestone21-catchup/VIDEO_PROMPT.md
-          - "01 · Architecture & Security Changes": notebooklm/milestone21-catchup/01-architecture-and-security-changes.md
-          - "02 · Dev-Infra & Bug Fixes": notebooklm/milestone21-catchup/02-dev-infra-and-bug-fixes.md
-          - "03 · User & UX Changes": notebooklm/milestone21-catchup/03-user-and-ux-changes.md
   - Archive:
+      - "Milestone 23 Design Spec": archive/milestone23-design-spec.md
       - "Milestone 22–24: Target Architecture": archive/milestone22-target-architecture.md
       - "Milestone 21: Target Architecture": archive/milestone21-target-architecture.md
       - "Milestone 21 (Part 1): Unified Chat & Signal": archive/milestone21-unified-chat-spec.md
