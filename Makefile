@@ -16,7 +16,7 @@ RUFF = $(if $(wildcard $(VENV_BIN)/ruff),$(VENV_BIN)/ruff,ruff)
 TY = $(if $(wildcard $(VENV_BIN)/ty),$(VENV_BIN)/ty,ty)
 TSC ?= $(if $(wildcard node_modules/.bin/tsc),node_modules/.bin/tsc,tsc)
 
-.PHONY: help buildenv test test-pg bridge-test ts-typecheck web-build web-check web-test overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv ci all
+.PHONY: help buildenv test test-pg web-e2e console-e2e gnome-e2e e2e bridge-test ts-typecheck web-build web-check web-test overlay-test bridge-smoke lint format typecheck docs docs-online-build docs-serve docs-clean clean cleanenv ci all
 
 ## Help & Target Reconstruction
 help: ## Show this help message and reconstruct all primary targets
@@ -43,9 +43,30 @@ buildenv: ## Provision local virtual environment with uv and install test and do
 	@echo "==> Environment ready: $(VENV_BIN)/python"
 
 ## Testing Targets
-test: ## Run Python unit test suite in parallel (pytest-xdist)
+test: ## Run Python unit test suite in parallel (pytest-xdist, excludes E2E layers)
 	@echo "==> Running Python unit test suite..."
-	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_XDIST_PLUGINS) -n auto -q tests
+	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_XDIST_PLUGINS) -n auto -q tests --ignore=tests/e2e
+
+web-e2e: web-build ## Run Layer 2 Playwright WebKit WebUI E2E suite (axe-core + Half/Full screenshots)
+	@echo "==> Running Layer 2 Playwright WebUI E2E suite..."
+	@cd tests/e2e/webui && { [ -d node_modules ] && [ ! bun.lock -nt node_modules ] || bun install --frozen-lockfile; }
+	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_ASYNC_PLUGINS) -v tests/e2e/webui
+
+console-e2e: web-build ## Run Layer 3 real mypai-console (GTK4 + WebKitGTK 6.0) headless Weston E2E suite
+	@echo "==> Running Layer 3 real mypai-console headless Weston E2E suite..."
+	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_ASYNC_PLUGINS) -v tests/e2e/console
+
+gnome-e2e: ## Run Layer 4 headless GNOME Shell 51 E2E suite for mypai@mypai (local Arch host)
+	@echo "==> Running Layer 4 headless GNOME Shell 51 E2E suite..."
+	@$(PYTEST_ENV) $(PYTEST) $(PYTEST_ASYNC_PLUGINS) -v tests/e2e/gnome
+
+e2e: web-e2e console-e2e ## Run full E2E matrix (Layers 2-3 everywhere + Layer 4 when gnome-shell is available)
+	@if command -v gnome-shell >/dev/null 2>&1; then \
+		$(MAKE) gnome-e2e; \
+	else \
+		echo "==> Skipping Layer 4 gnome-e2e (gnome-shell not present in this environment)"; \
+	fi
+	@echo "==> E2E matrix completed successfully!"
 
 test-pg: ## Run isolated Postgres live_db tests against mypai_gateway_test
 	@echo "==> Running isolated Postgres live_db tests..."

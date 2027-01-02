@@ -1,0 +1,9 @@
+{
+  "name": "mypai-webui-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Offline axe-core dependency for MyPAI Layer 2 Playwright WebUI E2E harness",
+  "devDependencies": {
+    "axe-core": "^4.10.2"
+  }
+}
