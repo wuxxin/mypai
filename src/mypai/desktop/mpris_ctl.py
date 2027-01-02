@@ -73,7 +73,6 @@ MPRIS_MATCH_RULES: tuple[str, ...] = (
     f"type='signal',interface='{PROPERTIES_INTERFACE}',member='PropertiesChanged',path='{MPRIS_OBJECT_PATH}',arg0='{MPRIS_PLAYER_INTERFACE}'",
 )
 SAFE_PLAYER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
-SAFE_DESKTOP_ID_RE = re.compile(r"^[A-Za-z0-9._-]{2,100}\.desktop$")
 
 # Allowlisted local audio/media players for auto-launch (executable name -> candidate binaries/desktop IDs)
 ALLOWED_AUDIO_PLAYER_LAUNCHERS: dict[str, tuple[str, ...]] = {
@@ -93,6 +92,16 @@ ALLOWED_AUDIO_PLAYER_LAUNCHERS: dict[str, tuple[str, ...]] = {
     "clementine": ("clementine", "clementine.desktop"),
     "celluloid": ("celluloid", "io.github.celluloid_player.Celluloid.desktop"),
     "mpv": ("mpv", "mpv.desktop"),
+}
+
+ALLOWED_AUDIO_PLAYER_DESKTOP_IDS: frozenset[str] = frozenset(
+    cand
+    for candidates in ALLOWED_AUDIO_PLAYER_LAUNCHERS.values()
+    for cand in candidates
+    if cand.endswith(".desktop")
+)
+_ALLOWED_DESKTOP_ID_BY_LOWER: dict[str, str] = {
+    desktop_id.lower(): desktop_id for desktop_id in ALLOWED_AUDIO_PLAYER_DESKTOP_IDS
 }
 
 CommandRunner = Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
@@ -152,11 +161,12 @@ def validate_default_audio_player(player: str | None) -> str:
     norm = cleaned.lower()
     if norm in ALLOWED_AUDIO_PLAYER_LAUNCHERS:
         return norm
-    if SAFE_DESKTOP_ID_RE.fullmatch(cleaned):
-        return cleaned
+    allowed_desktop = _ALLOWED_DESKTOP_ID_BY_LOWER.get(norm)
+    if allowed_desktop is not None:
+        return allowed_desktop
     raise ValueError(
         f"Unsupported default_audio_player {player!r}; use a known player "
-        f"({', '.join(sorted(ALLOWED_AUDIO_PLAYER_LAUNCHERS))}) or a *.desktop ID"
+        f"({', '.join(sorted(ALLOWED_AUDIO_PLAYER_LAUNCHERS))}) or an allowlisted audio player *.desktop ID"
     )
 
 
@@ -682,6 +692,7 @@ class MprisController:
 
 
 __all__ = [
+    "ALLOWED_AUDIO_PLAYER_DESKTOP_IDS",
     "ALLOWED_AUDIO_PLAYER_LAUNCHERS",
     "MPRIS_ACTION_TO_DBUS_METHOD",
     "MPRIS_ACTION_TO_PLAYERCTL",
@@ -690,7 +701,6 @@ __all__ = [
     "MPRIS_ROOT_INTERFACE",
     "MprisController",
     "MusicPlaybackStatus",
-    "SAFE_DESKTOP_ID_RE",
     "SAFE_PLAYER_NAME_RE",
     "VALID_MEDIA_ACTIONS",
     "clean_mpris_player_name",

@@ -379,20 +379,10 @@ def test_p0_2_sanitize_child_gateway_env_strips_pim_and_signal_secrets() -> None
         ):
             assert key not in child, f"{key} leaked for role={role!r}"
 
-    # include_pim=True is FORBIDDEN for limited or unscoped role
-    with pytest.raises(ValueError, match="include_pim=True"):
-        sanitize_child_gateway_env(parent_env, role="limited", include_pim=True)
-    with pytest.raises(ValueError, match="include_pim=True"):
-        sanitize_child_gateway_env(parent_env, role=None, include_pim=True)
-
-    # Explicit opt-in include_pim=True for local peer preserves PIM_* only
-    pim_child = sanitize_child_gateway_env(parent_env, role="peer", include_pim=True)
-    assert pim_child["PIM_IMAP_PASSWORD"] == "imap-secret-pw"
-    assert pim_child["PIM_CALDAV_PASSWORD"] == "caldav-secret-pw"
-    assert pim_child["PIM_CARDDAV_PASSWORD"] == "carddav-secret-pw"
-    assert "SIGNAL_OWNER_UUID" not in pim_child
-    assert "DAGU_AUTH_BASIC_USERNAME" not in pim_child
-    assert "MYPAI_TOKEN_ADMIN" not in pim_child
+    # include_pim escape hatch was removed (Gateway is sole PIM vault — always strips PIM_*)
+    extra_kwargs: dict[str, Any] = {"include_pim": True}
+    with pytest.raises(TypeError):
+        sanitize_child_gateway_env(parent_env, role="peer", **extra_kwargs)
 
     # sanitize_agy_child_env also strips PIM_*, SIGNAL_OWNER_UUID, DAGU_AUTH_BASIC_*
     agy_env = sanitize_agy_child_env(

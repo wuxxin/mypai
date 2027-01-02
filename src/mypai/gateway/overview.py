@@ -640,7 +640,33 @@ _PRIVATE_OVERVIEW_SOURCES: frozenset[str] = frozenset(
         "session:principal-chat",
         "signal",
         "syncthing",
+        "voice-notes",
+        "voice_notes",
     }
+)
+
+_PRIVATE_SOURCE_PREFIXES: tuple[str, ...] = (
+    "pim",
+    "biofeedback",
+    "lifeos",
+    "session:lifeos",
+    "session:principal-chat",
+    "principal-chat",
+    "signal",
+    "syncthing",
+    "voice-notes",
+    "voice_notes",
+    "personal-",
+)
+
+_PRIVATE_PROC_MARKERS: tuple[str, ...] = (
+    "agent-private",
+    "lifeos",
+    "principal-chat",
+    "signal-cli",
+    "syncthing",
+    "biofeedback",
+    "mypai-pim",
 )
 
 _CHAT_PREVIEW_KEYS: frozenset[str] = frozenset(
@@ -658,22 +684,162 @@ _CHAT_PREVIEW_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _is_private_overview_item(item: dict[str, Any]) -> bool:
-    """Return True if an overview item belongs to a private source or references private paths."""
-    src = str(item.get("source") or "").strip().lower()
-    if src in _PRIVATE_OVERVIEW_SOURCES or any(
-        src.startswith(prefix)
-        for prefix in ("pim", "biofeedback", "lifeos", "session:lifeos", "session:principal-chat")
+def _is_private_source_str(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    src = raw.strip().lower()
+    if not src:
+        return False
+    if src in _PRIVATE_OVERVIEW_SOURCES or src.startswith(_PRIVATE_SOURCE_PREFIXES):
+        return True
+    if any(
+        token in src for token in ("lifeos-ops", "principal-chat", ":lifeos", "/lifeos", "pim-sync")
     ):
         return True
-    chan = str(item.get("channel") or "").strip().lower()
-    if chan in ("signal", "messenger", "syncthing"):
+    return False
+
+
+def _is_private_overview_item(item: dict[str, Any]) -> bool:
+    """Return True if an overview item belongs to a private source or references private paths."""
+    if str(item.get("privacy_scope") or "").strip().lower() == "private_required":
         return True
-    for key in ("title", "body", "summary", "question", "note", "session_title", "plan_file_path"):
+    for src_key in ("source", "agent_id", "session_id", "harness_call"):
+        if _is_private_source_str(item.get(src_key)):
+            return True
+    for chan_key in ("channel", "source_channel", "target_channel", "routing_target"):
+        chan = str(item.get(chan_key) or "").strip().lower()
+        if chan in ("signal", "messenger", "syncthing"):
+            return True
+    meta = item.get("metadata")
+    if isinstance(meta, dict):
+        if str(meta.get("privacy_scope") or "").strip().lower() == "private_required":
+            return True
+        if meta.get("private") is True:
+            return True
+        if _is_private_source_str(meta.get("session")):
+            return True
+        if str(meta.get("source_channel") or "").strip().lower() in (
+            "signal",
+            "messenger",
+            "syncthing",
+        ):
+            return True
+        meta_plan = meta.get("plan_file_path")
+        if isinstance(meta_plan, str) and (
+            is_private_path(meta_plan) or contains_private_path_cue(meta_plan) is not None
+        ):
+            return True
+    for path_key in ("plan_file_path", "cwd"):
+        pval = item.get(path_key)
+        if isinstance(pval, str) and is_private_path(pval):
+            return True
+    for key in (
+        "title",
+        "body",
+        "summary",
+        "question",
+        "note",
+        "session_title",
+        "plan_file_path",
+        "error_summary",
+        "harness_call",
+        "cwd",
+    ):
         val = item.get(key)
-        if isinstance(val, str) and contains_private_path_cue(val):
+        if isinstance(val, str) and contains_private_path_cue(val) is not None:
             return True
     return False
+
+
+def _is_private_proc_entry(proc: Any) -> bool:
+    if not isinstance(proc, dict):
+        return False
+    for key in ("unit", "name", "comm", "exe", "cwd", "cmd", "cmdline"):
+        val = proc.get(key)
+        if isinstance(val, str):
+            low = val.lower()
+            if (
+                any(marker in low for marker in _PRIVATE_PROC_MARKERS)
+                or contains_private_path_cue(val) is not None
+                or (key in ("cwd", "exe") and is_private_path(val))
+            ):
+                return True
+        elif isinstance(val, list):
+            joined = " ".join(str(x) for x in val)
+            low = joined.lower()
+            if (
+                any(marker in low for marker in _PRIVATE_PROC_MARKERS)
+                or contains_private_path_cue(joined) is not None
+            ):
+                return True
+    args = proc.get("args")
+    if isinstance(args, list):
+        joined = " ".join(str(x) for x in args)
+        low = joined.lower()
+        if (
+            any(marker in low for marker in _PRIVATE_PROC_MARKERS)
+            or contains_private_path_cue(joined) is not None
+        ):
+            return True
+    return False
+
+
+def _filter_proc_tree_for_cloud(nodes: list[Any]) -> list[Any]:
+    out: list[Any] = []
+    for node in nodes:
+        if _is_private_proc_entry(node):
+            continue
+        if isinstance(node, dict) and isinstance(node.get("children"), list):
+            copy = dict(node)
+            copy["children"] = _filter_proc_tree_for_cloud(node["children"])
+            out.append(copy)
+        else:
+            out.append(node)
+    return out
+
+
+def _redact_procs_for_cloud(procs_data: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Filter private host processes and command lines from mypai_procs for cloud callers."""
+    if not isinstance(procs_data, dict):
+        return procs_data
+    out = dict(procs_data)
+    out["redacted"] = True
+    if isinstance(out.get("processes"), list):
+        filtered = [p for p in out["processes"] if not _is_private_proc_entry(p)]
+        out["processes"] = filtered
+        if isinstance(out.get("summary"), dict):
+            summary = dict(out["summary"])
+            summary["total_processes"] = len(filtered)
+            out["summary"] = summary
+    if isinstance(out.get("procs"), list):
+        out["procs"] = [p for p in out["procs"] if not _is_private_proc_entry(p)]
+    if isinstance(out.get("tree"), list):
+        out["tree"] = _filter_proc_tree_for_cloud(out["tree"])
+    if isinstance(out.get("by_unit"), dict):
+        clean_units: dict[str, Any] = {}
+        for unit_name, unit_val in out["by_unit"].items():
+            unit_low = str(unit_name).lower()
+            if any(marker in unit_low for marker in _PRIVATE_PROC_MARKERS):
+                continue
+            if isinstance(unit_val, list):
+                kept = [p for p in unit_val if not _is_private_proc_entry(p)]
+                if kept:
+                    clean_units[unit_name] = kept
+            elif isinstance(unit_val, dict):
+                if _is_private_proc_entry(unit_val):
+                    continue
+                unit_copy = dict(unit_val)
+                if isinstance(unit_copy.get("processes"), list):
+                    unit_copy["processes"] = [
+                        p for p in unit_copy["processes"] if not _is_private_proc_entry(p)
+                    ]
+                clean_units[unit_name] = unit_copy
+            else:
+                clean_units[unit_name] = unit_val
+        out["by_unit"] = clean_units
+    if isinstance(out.get("mypai"), dict):
+        out["mypai"] = _redact_procs_for_cloud(out["mypai"])
+    return out
 
 
 def _redact_chat_summary_for_cloud(chat_summary: dict[str, Any]) -> dict[str, Any]:
@@ -690,6 +856,8 @@ def _redact_agent_for_cloud(agent: dict[str, Any]) -> dict[str, Any]:
     aid = str(out.get("id") or "").lower()
     is_priv = (
         aid in ("session:principal-chat", "session:lifeos-ops")
+        or _is_private_source_str(aid)
+        or _is_private_source_str(out.get("source"))
         or (isinstance(cwd, str) and is_private_path(cwd))
         or contains_private_path_cue(str(out.get("title") or "")) is not None
         or contains_private_path_cue(str(out.get("session_title") or "")) is not None
@@ -1551,6 +1719,10 @@ async def build_overview(
         recent_history = [h for h in recent_history if not _is_private_overview_item(h)]
         decision_audit = [d for d in decision_audit if not _is_private_overview_item(d)]
         recent_events = [ev for ev in recent_events if not _is_private_overview_item(ev)]
+        unified_turns = [t for t in unified_turns if not _is_private_overview_item(t)]
+        finished_agents = [fa for fa in finished_agents if not _is_private_overview_item(fa)]
+        oneoffs = [t for t in oneoffs if not _is_private_overview_item(t)]
+        mypai_procs = _redact_procs_for_cloud(mypai_procs)
         status_summary = compute_status_summary(
             agents=agents,
             running_workflows=running_workflows_count,

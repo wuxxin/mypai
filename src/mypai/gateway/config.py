@@ -755,15 +755,21 @@ class GatewayConfig(BaseSettings):
     )
     session_supervisor_interval_seconds: float = 30.0
 
-    # Role-bound Gateway token secrets (6 cryptographic role identities, zero shared tokens)
+    # Role-bound Gateway token secrets (8 cryptographic role identities, zero shared tokens)
     token_admin: str = Field(
         default_factory=lambda: os.environ.get("MYPAI_TOKEN_ADMIN", ""),
+    )
+    token_admin_cloud: str = Field(
+        default_factory=lambda: os.environ.get("MYPAI_TOKEN_ADMIN_CLOUD", ""),
     )
     token_coordinator: str = Field(
         default_factory=lambda: os.environ.get("MYPAI_TOKEN_COORDINATOR", ""),
     )
     token_peer: str = Field(
         default_factory=lambda: os.environ.get("MYPAI_TOKEN_PEER", ""),
+    )
+    token_peer_cloud: str = Field(
+        default_factory=lambda: os.environ.get("MYPAI_TOKEN_PEER_CLOUD", ""),
     )
     token_limited: str = Field(
         default_factory=lambda: os.environ.get("MYPAI_TOKEN_LIMITED", ""),
@@ -872,29 +878,30 @@ class GatewayConfig(BaseSettings):
     watchdog: WatchdogSectionConfig = Field(default_factory=WatchdogSectionConfig)
 
     def role_token_env_map(self) -> dict[str, str]:
-        """Return configured MYPAI_TOKEN_* mapping from this GatewayConfig."""
-        pairs = (
-            ("MYPAI_TOKEN_ADMIN", self.token_admin),
-            ("MYPAI_TOKEN_COORDINATOR", self.token_coordinator),
-            ("MYPAI_TOKEN_PEER", self.token_peer),
-            ("MYPAI_TOKEN_LIMITED", self.token_limited),
-            ("MYPAI_TOKEN_DAGU_INTERNAL", self.token_dagu_internal),
-            ("MYPAI_TOKEN_DESKTOP_BRIDGE", self.token_desktop_bridge),
-        )
-        return {key: val.strip() for key, val in pairs if isinstance(val, str) and val.strip()}
+        """Return configured MYPAI_TOKEN_* mapping derived from role_auth.ROLE_TOKEN_ENV_VARS SSOT."""
+        from mypai.gateway.role_auth import ROLE_TOKEN_ENV_VARS, TOKEN_ID_TO_ROLE
+
+        out: dict[str, str] = {}
+        for token_id, env_var in ROLE_TOKEN_ENV_VARS.items():
+            role = TOKEN_ID_TO_ROLE[token_id]
+            attr_name = f"token_{role.replace('-', '_')}"
+            val = getattr(self, attr_name, "")
+            if isinstance(val, str) and val.strip():
+                out[env_var] = val.strip()
+        return out
 
     def token_for_role(self, role: str) -> str:
         """Return raw token string configured for a specific role (empty if unconfigured)."""
+        from mypai.gateway.role_auth import ROLE_TO_TOKEN_ID
+
         norm = (role or "").strip().lower()
-        mapping = {
-            "admin": self.token_admin,
-            "coordinator": self.token_coordinator,
-            "peer": self.token_peer,
-            "limited": self.token_limited,
-            "dagu-internal": self.token_dagu_internal,
-            "desktop-bridge": self.token_desktop_bridge,
-        }
-        return (mapping.get(norm) or "").strip()
+        if norm.startswith("token:"):
+            norm = norm[len("token:") :]
+        if norm not in ROLE_TO_TOKEN_ID:
+            return ""
+        attr_name = f"token_{norm.replace('-', '_')}"
+        val = getattr(self, attr_name, "")
+        return val.strip() if isinstance(val, str) else ""
 
     def build_role_token_registry(self, *, db: Any = None) -> Any:
         """Construct a ``RoleTokenRegistry`` seeded strictly from configured role tokens."""

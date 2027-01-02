@@ -12,9 +12,14 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mypai.gateway.context import GatewayContext
-from mypai.gateway.overview import build_overview, get_cached_headless_agy_probe
+from mypai.gateway.overview import (
+    _redact_procs_for_cloud,
+    build_overview,
+    get_cached_headless_agy_probe,
+)
 from mypai.gateway.role_auth import is_cloud_restricted
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
+from mypai.gateway.routes.workflows import is_private_dag_entry
 from mypai.gateway.schemas import (
     CallerType,
     DeviceActionRequest,
@@ -114,6 +119,8 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse(
                 {"ok": False, "error": "mypai-desktop-bridge unavailable"}, status_code=503
             )
+        if is_cloud_restricted(request) and isinstance(data, dict):
+            data = _redact_procs_for_cloud(data)
         return JSONResponse(data)
 
     async def api_inference_host(_request: Request) -> JSONResponse:
@@ -344,6 +351,18 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                 status_code=422,
                 headers=NO_STORE_HEADERS,
             )
+        if raw_profile.strip().lower() == "hotrun-omp-real-home" and is_cloud_restricted(request):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": (
+                        "Privileged profile 'hotrun-omp-real-home' is strictly local-only "
+                        "and denied for cloud-restricted tokens"
+                    ),
+                },
+                status_code=403,
+                headers=NO_STORE_HEADERS,
+            )
         raw_args = body.get("args", [])
         if raw_args is None:
             raw_args = []
@@ -488,6 +507,8 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                 status_code=502,
                 headers=NO_STORE_HEADERS,
             )
+        if is_cloud_restricted(request):
+            dags = [d for d in dags if not is_private_dag_entry(d)]
         return JSONResponse(
             {
                 "ok": True,

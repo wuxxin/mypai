@@ -41,6 +41,7 @@ from mypai.gateway.role_auth import (
 )
 from mypai.gateway.role_auth import (
     compute_mcp_tool_surface,
+    is_cloud_restricted,
     is_reserved_principal_sender,
 )
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
@@ -60,6 +61,7 @@ from mypai.media_client import (
     validate_media_input_path,
     validate_media_output_path,
 )
+from mypai.privacy import contains_private_path_cue, is_private_path
 
 log = logging.getLogger(__name__)
 
@@ -231,6 +233,83 @@ def build_mcp_bridge_routes(
 
     lazy_hub: list[GatewayMeshHub | None] = [mesh_hub]
     lazy_media: list[LocalMediaClient | None] = [media_client]
+    cloud_owned_session_turns: dict[str, list[tuple[str, str]]] = {}
+
+    def _record_cloud_owned_turn(request: Request, sess_name: str, turn_id: Any) -> None:
+        if not isinstance(turn_id, str) or not turn_id.strip():
+            return
+        token_id = str(getattr(request.state, "token_id", "") or "").strip()
+        if not token_id:
+            return
+        key = (sess_name.strip().lower(), turn_id.strip())
+        bucket = cloud_owned_session_turns.setdefault(token_id, [])
+        if key not in bucket:
+            bucket.append(key)
+            if len(bucket) > 512:
+                del bucket[:-512]
+
+    def _is_cloud_owned_turn(
+        request: Request,
+        caller_key: str,
+        sess_name: str,
+        turn_id: str,
+        turn: Any,
+    ) -> bool:
+        token_id = str(getattr(request.state, "token_id", "") or "").strip()
+        norm_key = (sess_name.strip().lower(), turn_id.strip())
+        if token_id and norm_key in cloud_owned_session_turns.get(token_id, ()):
+            return True
+        if isinstance(turn, dict):
+            sender = str(turn.get("sender") or "").strip()
+            if sender and sender in {token_id, caller_key}:
+                return True
+        return False
+
+    def _is_private_session_name(sess_name: str) -> bool:
+        norm = sess_name.strip().lower()
+        if norm in ("principal-chat", "lifeos-ops"):
+            return True
+        if ctx.sessions is not None:
+            st = ctx.sessions.get_status(sess_name)
+            if (
+                isinstance(st, dict)
+                and isinstance(st.get("cwd"), str)
+                and is_private_path(st["cwd"])
+            ):
+                return True
+        return False
+
+    def _redact_peer_agent_for_cloud(agent: dict[str, Any]) -> dict[str, Any]:
+        out = dict(agent)
+        aid = str(out.get("id") or "")
+        aid_low = aid.lower()
+        meta = out.get("meta")
+        meta_dict = dict(meta) if isinstance(meta, dict) else None
+        cwd = out.get("cwd")
+        meta_cwd = meta_dict.get("cwd") if meta_dict is not None else None
+        is_priv = (
+            aid_low in ("session:principal-chat", "session:lifeos-ops")
+            or (isinstance(cwd, str) and is_private_path(cwd))
+            or (isinstance(meta_cwd, str) and is_private_path(meta_cwd))
+            or contains_private_path_cue(str(out.get("title") or "")) is not None
+            or contains_private_path_cue(str(out.get("session_title") or "")) is not None
+            or (
+                meta_dict is not None
+                and contains_private_path_cue(str(meta_dict.get("session_title") or "")) is not None
+            )
+        )
+        if is_priv:
+            out["cwd"] = None
+            out["session_title"] = None
+            out["title"] = (
+                aid.split(":", 1)[1] if aid.startswith("session:") else (aid or "local-agent")
+            )
+            if meta_dict is not None:
+                meta_dict["cwd"] = None
+                meta_dict["session_title"] = None
+                meta_dict.pop("session_file", None)
+                out["meta"] = meta_dict
+        return out
 
     def _get_hub() -> GatewayMeshHub:
         if lazy_hub[0] is not None:
@@ -243,8 +322,18 @@ def build_mcp_bridge_routes(
         lazy_hub[0] = hub
         return hub
 
-    def _allowed_media_input_roots(media: LocalMediaClient) -> tuple[Path, ...]:
+    def _allowed_media_input_roots(
+        media: LocalMediaClient,
+        *,
+        cloud_restricted: bool = False,
+    ) -> tuple[Path, ...]:
         """Strict allowlist for caller-supplied /v1/media/{stt,extract-document} paths."""
+        if cloud_restricted:
+            return (
+                (Path.home() / "agent-shared").resolve(),
+                _default_output_dir(),
+                media.output_dir.expanduser().resolve(),
+            )
         return (
             (Path.home() / "agent-shared").resolve(),
             ctx.config.inbox_dir.expanduser().resolve(),
@@ -351,6 +440,11 @@ def build_mcp_bridge_routes(
                 meta["lane"] = eff_lane
                 if backend:
                     meta["backend"] = backend
+        if is_cloud_restricted(request) and isinstance(payload.get("agents"), list):
+            payload["agents"] = [
+                _redact_peer_agent_for_cloud(a) if isinstance(a, dict) else a
+                for a in payload["agents"]
+            ]
         return JSONResponse(_json_safe(payload), headers=NO_STORE_HEADERS)
 
     async def peers_send(request: Request) -> JSONResponse:
@@ -429,11 +523,13 @@ def build_mcp_bridge_routes(
             )
 
         if SESSION_ADDR_RE.match(target):
+            sess_name = target.split(":", 1)[1]
+            _record_cloud_owned_turn(request, sess_name, res.get("turn_id"))
             ctx.event_bus.publish(
                 "sessions",
                 {
                     "action": "send",
-                    "name": target.split(":", 1)[1],
+                    "name": sess_name,
                     "turn_id": res.get("turn_id"),
                     "status": res.get("status"),
                 },
@@ -456,6 +552,40 @@ def build_mcp_bridge_routes(
                 status_code=422,
                 headers=NO_STORE_HEADERS,
             )
+
+        cloud_restricted = is_cloud_restricted(request)
+        private_sess_name: str | None = None
+        if cloud_restricted and peer_id:
+            sess_match = SESSION_ADDR_RE.match(peer_id)
+            if sess_match:
+                sess_name = sess_match.group(1).strip().lower()
+                if sess_name == "principal-chat":
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "error": (
+                                "Reading inbox/turns for session:principal-chat is denied "
+                                "for cloud-restricted tokens"
+                            ),
+                        },
+                        status_code=403,
+                        headers=NO_STORE_HEADERS,
+                    )
+                if _is_private_session_name(sess_name):
+                    if not turn_id:
+                        return JSONResponse(
+                            {
+                                "ok": False,
+                                "error": (
+                                    f"Bulk turn history for private session '{peer_id}' is denied "
+                                    "for cloud-restricted tokens; specify your own turn_id"
+                                ),
+                            },
+                            status_code=403,
+                            headers=NO_STORE_HEADERS,
+                        )
+                    private_sess_name = sess_name
+
         hub = _get_hub()
         try:
             res = await hub.read_inbox(
@@ -473,6 +603,21 @@ def build_mcp_bridge_routes(
                 status_code=exc.status_code,
                 headers=NO_STORE_HEADERS,
             )
+
+        if cloud_restricted and private_sess_name is not None:
+            turn_obj = res.get("turn") if isinstance(res, dict) else None
+            if not _is_cloud_owned_turn(request, caller_key, private_sess_name, turn_id, turn_obj):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Turn {turn_id!r} on private session '{peer_id}' is not owned "
+                            "by caller and is denied for cloud-restricted tokens"
+                        ),
+                    },
+                    status_code=403,
+                    headers=NO_STORE_HEADERS,
+                )
         return JSONResponse(res, headers=NO_STORE_HEADERS)
 
     async def peers_start(request: Request) -> JSONResponse:
@@ -698,7 +843,9 @@ def build_mcp_bridge_routes(
                 audio_path = str(
                     validate_media_input_path(
                         raw_audio_path,
-                        allowed_roots=_allowed_media_input_roots(media),
+                        allowed_roots=_allowed_media_input_roots(
+                            media, cloud_restricted=is_cloud_restricted(request)
+                        ),
                     )
                 )
 
@@ -929,7 +1076,9 @@ def build_mcp_bridge_routes(
         try:
             validated_doc = validate_media_input_path(
                 document_path,
-                allowed_roots=_allowed_media_input_roots(media),
+                allowed_roots=_allowed_media_input_roots(
+                    media, cloud_restricted=is_cloud_restricted(request)
+                ),
             )
             if output_path is not None:
                 output_path = str(

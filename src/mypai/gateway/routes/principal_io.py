@@ -19,6 +19,8 @@ from mypai.defaults import default_lifeos_cwd
 from mypai.gateway.biofeedback import BioFeedbackSnapshotReader, spawn_biofeedback_checkin
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.context import GatewayContext
+from mypai.gateway.overview import _is_private_overview_item
+from mypai.gateway.role_auth import is_cloud_restricted
 from mypai.gateway.routes.common import NO_STORE_HEADERS, caller_role, read_json_dict
 from mypai.gateway.schemas import (
     ApprovalCreateRequest,
@@ -48,11 +50,15 @@ from mypai.gateway.schemas import (
     strip_reserved_metadata,
 )
 from mypai.ids import short_handle
+from mypai.privacy import is_private_path
 
 log = logging.getLogger(__name__)
 
 PLAN_PREVIEW_MAX_BYTES = 128 * 1024  # 128 KiB cap
 _URGENCY_RANK: dict[str, int] = {"urgent": 3, "normal": 2, "low": 1}
+_PRIVATE_ATTACHMENT_CHANNELS: frozenset[str] = frozenset(
+    {"messenger", "signal", "ui", "console", "syncthing"}
+)
 
 
 def _allowed_plan_static_roots(config: GatewayConfig | None = None) -> list[Path]:
@@ -129,11 +135,18 @@ def resolve_allowed_plan_path(
 async def read_approval_plan(
     ctx: GatewayContext,
     approval_id: str,
+    *,
+    cloud_restricted: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Safely read the registered plan_file_path for *approval_id* (never client-supplied)."""
     approval = await ctx.approvals.get_approval(approval_id)
     if approval is None:
         return 404, {"error": "Approval not found"}
+
+    if cloud_restricted and _is_private_overview_item(approval):
+        return 403, {
+            "error": "Access to private approval plan is denied for cloud-restricted tokens"
+        }
 
     raw_plan_path = approval.get("plan_file_path")
     if not isinstance(raw_plan_path, str) or not raw_plan_path.strip():
@@ -149,6 +162,19 @@ async def read_approval_plan(
         return 400, {"error": str(exc)}
     except PermissionError as exc:
         return 403, {"error": str(exc)}
+
+    if cloud_restricted:
+        local_work_root = Path(os.path.realpath(str(ctx.config.board.local_work_root.expanduser())))
+        if (
+            is_private_path(resolved)
+            or is_private_path(raw_plan_path)
+            or resolved == local_work_root
+            or resolved.is_relative_to(local_work_root)
+        ):
+            return (
+                403,
+                {"error": "Access to private plan file is denied for cloud-restricted tokens"},
+            )
 
     try:
         st = resolved.stat()
@@ -187,6 +213,7 @@ async def build_attention_queue(
     ctx: GatewayContext,
     *,
     include_informs: bool = False,
+    cloud_restricted: bool = False,
 ) -> AttentionQueueResponse:
     """Build the unified Principal Attention Queue sorted by (urgency_rank DESC, created_at ASC)."""
     items: list[AttentionItemResponse] = []
@@ -206,6 +233,8 @@ async def build_attention_queue(
 
     for ap in open_approvals:
         if str(ap.get("status") or "pending") != "pending":
+            continue
+        if cloud_restricted and _is_private_overview_item(ap):
             continue
         ap_id = str(ap["id"])
         raw_risk = str(ap.get("risk") or "normal")
@@ -249,6 +278,8 @@ async def build_attention_queue(
     for ak in open_asks:
         if str(ak.get("status") or "pending") != "pending":
             continue
+        if cloud_restricted and _is_private_overview_item(ak):
+            continue
         ak_id = str(ak["id"])
         raw_urg = ak.get("urgency")
         eff_urg = resolve_ask_urgency(raw_urg if raw_urg in ("low", "normal", "urgent") else None)
@@ -289,6 +320,12 @@ async def build_attention_queue(
             board_cards = []
 
     for card in board_cards:
+        if (
+            cloud_restricted
+            and str(card.get("privacy_scope") or "private_required").strip().lower()
+            != "non_private"
+        ):
+            continue
         st = str(card.get("status") or "")
         needs_plan = (
             st == "needs_plan_approval"
@@ -344,6 +381,8 @@ async def build_attention_queue(
             unread = []
         for inf in unread:
             if inf.get("delivery_status") == "suppressed":
+                continue
+            if cloud_restricted and _is_private_overview_item(inf):
                 continue
             raw_tier = str(inf.get("tier") or "info")
             eff_tier: Literal["work_complete", "alert", "info"] = (
@@ -699,6 +738,8 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             tier=tier,
             limit=limit,
         )
+        if is_cloud_restricted(request):
+            items = [it for it in items if not _is_private_overview_item(it)]
         return JSONResponse({"informs": items})
 
     async def get_inform(request: Request) -> JSONResponse:
@@ -708,6 +749,12 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         item = await ctx.informs.get_inform(inform_id)
         if item is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
+        if is_cloud_restricted(request) and _is_private_overview_item(item):
+            return JSONResponse(
+                {"error": "Access to private inform is denied for cloud-restricted tokens"},
+                status_code=403,
+                headers=NO_STORE_HEADERS,
+            )
         return JSONResponse(item)
 
     async def delete_inform(request: Request) -> JSONResponse:
@@ -817,6 +864,27 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         rec = await ctx.attachments.get(att_id)
         if rec is None:
             return JSONResponse({"error": "Attachment not found"}, status_code=404)
+        if is_cloud_restricted(request):
+            src_ch = str(rec.source_channel or "").strip().lower()
+            owner_k = str(rec.owner_kind or "").strip().lower()
+            if src_ch in _PRIVATE_ATTACHMENT_CHANNELS or owner_k == "chat_turn":
+                return JSONResponse(
+                    {"error": "Access to private attachment is denied for cloud-restricted tokens"},
+                    status_code=403,
+                    headers=NO_STORE_HEADERS,
+                )
+            if owner_k == "inform" and rec.owner_id and ctx.informs is not None:
+                inf = await ctx.informs.get_inform(rec.owner_id)
+                if inf is not None and _is_private_overview_item(inf):
+                    return JSONResponse(
+                        {
+                            "error": (
+                                "Access to private attachment is denied for cloud-restricted tokens"
+                            )
+                        },
+                        status_code=403,
+                        headers=NO_STORE_HEADERS,
+                    )
         try:
             data = ctx.attachments.read_bytes(rec)
         except OSError:
@@ -974,6 +1042,8 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
     async def list_approvals(request: Request) -> JSONResponse:
         status = request.query_params.get("status")
         items = await ctx.approvals.list_approvals(status=status)
+        if is_cloud_restricted(request):
+            items = [it for it in items if not _is_private_overview_item(it)]
         return JSONResponse({"approvals": items})
 
     async def get_approval(request: Request) -> JSONResponse:
@@ -981,11 +1051,21 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         item = await ctx.approvals.get_approval(approval_id)
         if item is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
+        if is_cloud_restricted(request) and _is_private_overview_item(item):
+            return JSONResponse(
+                {"error": "Access to private approval is denied for cloud-restricted tokens"},
+                status_code=403,
+                headers=NO_STORE_HEADERS,
+            )
         return JSONResponse(item)
 
     async def get_approval_plan(request: Request) -> JSONResponse:
         approval_id = request.path_params["approval_id"]
-        status_code, payload = await read_approval_plan(ctx, approval_id)
+        status_code, payload = await read_approval_plan(
+            ctx,
+            approval_id,
+            cloud_restricted=is_cloud_restricted(request),
+        )
         return JSONResponse(
             payload,
             status_code=status_code,
@@ -1163,6 +1243,8 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             return JSONResponse({"asks": []})
         status = request.query_params.get("status")
         items = await ctx.asks.list_asks(status=status)
+        if is_cloud_restricted(request):
+            items = [it for it in items if not _is_private_overview_item(it)]
         return JSONResponse({"asks": items})
 
     async def get_ask(request: Request) -> JSONResponse:
@@ -1172,6 +1254,12 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
         item = await ctx.asks.get_ask(ask_id)
         if item is None:
             return JSONResponse({"error": "Not found"}, status_code=404)
+        if is_cloud_restricted(request) and _is_private_overview_item(item):
+            return JSONResponse(
+                {"error": "Access to private ask is denied for cloud-restricted tokens"},
+                status_code=403,
+                headers=NO_STORE_HEADERS,
+            )
         return JSONResponse(item)
 
     async def answer_ask(request: Request) -> JSONResponse:
@@ -1222,7 +1310,11 @@ def build_principal_io_routes(ctx: GatewayContext) -> list[Route]:
             "true",
             "yes",
         )
-        queue = await build_attention_queue(ctx, include_informs=include_informs)
+        queue = await build_attention_queue(
+            ctx,
+            include_informs=include_informs,
+            cloud_restricted=is_cloud_restricted(request),
+        )
         return JSONResponse(
             queue.model_dump(mode="json"),
             headers={"Cache-Control": "no-store"},
