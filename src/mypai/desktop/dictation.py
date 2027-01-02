@@ -1,24 +1,20 @@
-"""Host-only media-muting voice dictation pipeline for ``mypai-desktop-bridge``.
+"""Channel 1 — Host-only Desktop Dictate (``Ctrl+Alt+Space``) paste pipeline.
 
-STRICT SECURITY INVARIANTS (Phase 18 §2):
+Delegates PipeWire capture, MPRIS/sink auto-mute, safety-cap timer, and temp WAV
+finalization to the single shared ``DesktopAudioCaptureController`` in
+``mypai.desktop.audio_capture``.
+
+STRICT SECURITY INVARIANTS:
+- Channel 1 (``desktop_dictate``) is strictly deterministic text paste only:
+  bypasses Gateway directly to ``local-router`` ``POST /v1/audio/dictations``
+  with zero Gateway routing and zero side-effects.
 - Dictation capture, clipboard write, and XDG ``RemoteDesktop`` paste MUST ONLY be
-  initiated locally via host keyboard shortcut (``Ctrl+Alt+Space``) or native SNI
-  tray menu — NEVER exposed over ``desktop-bridge.sock`` or callable by sandboxed
-  agents.
-- Temporary WAV files live strictly inside ``0700`` ``$XDG_RUNTIME_DIR/mypai/dictation/``
-  and are unlinked in a ``finally:`` block immediately after ``POST /v1/audio/dictations``
-  returns (success or error).
-- PipeWire sink mute state and previously-playing MPRIS players are restored in
-  ``finally:`` on stop, error, safety-cap timeout, or bridge shutdown.
+  initiated locally via host keyboard shortcut (``Ctrl+Alt+Space``) — NEVER exposed
+  over ``desktop-bridge.sock`` or callable by sandboxed agents.
 - XDG ``org.freedesktop.portal.RemoteDesktop`` injects strictly a single
   ``Ctrl+V`` paste chord (evdev ``KEY_LEFTCTRL`` + ``KEY_V``) after ``wl-copy`` —
   NEVER arbitrary keystroke typing of model output — and persists only the opaque
   portal ``restore_token`` in ``0600`` ``$XDG_STATE_HOME/mypai/remote-desktop-token``.
-
-Cleanly separates audio capture (``PipeWireAudioRecorder``), media mute/resume
-(``MediaMuteController``), transcription (``DictationTranscriptionClient``), and
-Wayland paste (``WaylandPasteController``) so Phase 19 voice-note ingestion can
-reuse the transcription client directly.
 """
 
 from __future__ import annotations
@@ -29,38 +25,58 @@ import logging
 import os
 import secrets
 import shutil
-import signal
 import tempfile
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from mypai.defaults import (
-    DEFAULT_ROUTER_BASE_URL,
-    DEFAULT_STT_MODEL,
-    default_xdg_state_home,
-    expand_env_path,
+from mypai.defaults import default_xdg_state_home
+from mypai.desktop.audio_capture import (
+    CAPTURE_CHANNELS as DICTATION_CHANNELS,
+)
+from mypai.desktop.audio_capture import (
+    CAPTURE_FORMAT as DICTATION_FORMAT,
+)
+from mypai.desktop.audio_capture import (
+    CAPTURE_SAMPLE_RATE as DICTATION_SAMPLE_RATE,
+)
+from mypai.desktop.audio_capture import (
+    DBUS_BUS_NAME,
+    DBUS_INTERFACE,
+    DBUS_OBJECT_PATH,
+    MPRIS_BUS_PREFIX,
+    MPRIS_OBJECT_PATH,
+    MPRIS_PLAYER_INTERFACE,
+    PROPERTIES_INTERFACE,
+    AudioCaptureError,
+    CommandRunner,
+    DesktopAudioCaptureController,
+    DictationTranscript,
+    DictationTranscriptionClient,
+    MediaMuteController,
+    MediaMuteSnapshot,
+    PipeWireAudioRecorder,
+    SandboxForbiddenError,
+    parse_wpctl_muted,
+    unwrap_dbus_variant,
+)
+from mypai.desktop.audio_capture import (
+    DEFAULT_MAX_CAPTURE_SECONDS as DEFAULT_MAX_DICTATION_SECONDS,
+)
+from mypai.desktop.audio_capture import (
+    DEFAULT_TRANSCRIPTION_TIMEOUT_SECONDS as DEFAULT_DICTATION_TIMEOUT_SECONDS,
+)
+from mypai.desktop.audio_capture import (
+    default_audio_capture_runtime_dir as default_dictation_runtime_dir,
+)
+from mypai.desktop.audio_capture import (
+    ensure_host_audio_environment as ensure_host_dictation_environment,
 )
 
 log = logging.getLogger("mypai.desktop.dictation")
 
-DEFAULT_MAX_DICTATION_SECONDS = 180.0
-DEFAULT_DICTATION_TIMEOUT_SECONDS = 60.0
-DICTATION_SAMPLE_RATE = 16000
-DICTATION_CHANNELS = 1
-DICTATION_FORMAT = "s16"
-
-DBUS_BUS_NAME = "org.freedesktop.DBus"
-DBUS_OBJECT_PATH = "/org/freedesktop/DBus"
-DBUS_INTERFACE = "org.freedesktop.DBus"
-PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties"
-
-MPRIS_BUS_PREFIX = "org.mpris.MediaPlayer2."
-MPRIS_OBJECT_PATH = "/org/mpris/MediaPlayer2"
-MPRIS_PLAYER_INTERFACE = "org.mpris.MediaPlayer2.Player"
+DICTATION_CHANNEL_HINT = "desktop_dictate"
 
 PORTAL_BUS_NAME = "org.freedesktop.portal.Desktop"
 PORTAL_OBJECT_PATH = "/org/freedesktop/portal/desktop"
@@ -85,9 +101,16 @@ KEY_STATE_PRESSED = 1
 FALLBACK_COPY_NOTIFICATION_TITLE = "Dictation copied"
 FALLBACK_COPY_NOTIFICATION_BODY = "Dictation copied — press Ctrl+V"
 
+DictationError = AudioCaptureError
+
 __all__ = [
+    "CommandRunner",
+    "DBUS_BUS_NAME",
+    "DBUS_INTERFACE",
+    "DBUS_OBJECT_PATH",
     "DEFAULT_DICTATION_TIMEOUT_SECONDS",
     "DEFAULT_MAX_DICTATION_SECONDS",
+    "DICTATION_CHANNEL_HINT",
     "DICTATION_CHANNELS",
     "DICTATION_FORMAT",
     "DICTATION_SAMPLE_RATE",
@@ -100,8 +123,20 @@ __all__ = [
     "EVDEV_KEY_V",
     "FALLBACK_COPY_NOTIFICATION_BODY",
     "FALLBACK_COPY_NOTIFICATION_TITLE",
+    "KEY_STATE_PRESSED",
+    "KEY_STATE_RELEASED",
+    "MPRIS_BUS_PREFIX",
+    "MPRIS_OBJECT_PATH",
+    "MPRIS_PLAYER_INTERFACE",
     "MediaMuteController",
     "MediaMuteSnapshot",
+    "PORTAL_BUS_NAME",
+    "PORTAL_OBJECT_PATH",
+    "PORTAL_REMOTE_DESKTOP_INTERFACE",
+    "PORTAL_REQUEST_INTERFACE",
+    "PORTAL_REQUEST_MATCH_RULE",
+    "PORTAL_SESSION_INTERFACE",
+    "PROPERTIES_INTERFACE",
     "PasteResult",
     "PipeWireAudioRecorder",
     "REMOTE_DESKTOP_DEVICE_KEYBOARD",
@@ -115,62 +150,9 @@ __all__ = [
 ]
 
 
-class DictationError(RuntimeError):
-    """Raised on local dictation pipeline errors."""
-
-
-class SandboxForbiddenError(DictationError):
-    """Raised if host-only dictation is invoked inside a sandbox."""
-
-
-def ensure_host_dictation_environment() -> None:
-    """Enforce that voice dictation runs strictly on the host (never inside a sandbox)."""
-    sandbox = (os.environ.get("SANDBOX") or os.environ.get("SANDBOX_NAME") or "").strip()
-    if sandbox:
-        raise SandboxForbiddenError(
-            f"Voice dictation is host-only and cannot run inside sandbox '{sandbox}'"
-        )
-
-
-def default_dictation_runtime_dir() -> Path:
-    """Return ``$XDG_RUNTIME_DIR/mypai/dictation`` (host runtime tmpfs)."""
-    return expand_env_path("$XDG_RUNTIME_DIR/mypai/dictation")
-
-
 def default_remote_desktop_token_path() -> Path:
     """Return ``$XDG_STATE_HOME/mypai/remote-desktop-token`` (0600 opaque portal restore token)."""
     return default_xdg_state_home() / "mypai" / "remote-desktop-token"
-
-
-def parse_wpctl_muted(stdout: str) -> bool:
-    """Parse ``wpctl get-volume @DEFAULT_AUDIO_SINK@`` output (e.g. ``Volume: 0.65 [MUTED]``)."""
-    return "[MUTED]" in (stdout or "").upper()
-
-
-def _unwrap_variant(value: Any) -> Any:
-    while hasattr(value, "signature") and hasattr(value, "value"):
-        value = value.value
-    return value
-
-
-@dataclass
-class MediaMuteSnapshot:
-    """Captured pre-dictation audio state for guaranteed restoration in ``finally:``."""
-
-    sink_was_muted: bool = False
-    sink_muted_by_us: bool = False
-    paused_players: list[str] = field(default_factory=list)
-    restored: bool = False
-
-
-@dataclass(frozen=True)
-class DictationTranscript:
-    """Structured transcription result from ``POST /v1/audio/dictations``."""
-
-    text: str
-    raw_text: str
-    cleanup_fallback: bool = False
-    duration_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -184,7 +166,7 @@ class PasteResult:
 
 @dataclass(frozen=True)
 class DictationResult:
-    """End-to-end result of one dictation toggle/stop cycle."""
+    """End-to-end result of one Channel 1 dictation toggle/stop cycle."""
 
     ok: bool
     text: str = ""
@@ -193,363 +175,6 @@ class DictationResult:
     pasted: bool = False
     fallback_notified: bool = False
     error: str | None = None
-
-
-CommandRunner = Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
-
-
-async def _default_run_command(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.wait()
-        return 124, "", "command timed out"
-    return (
-        proc.returncode if proc.returncode is not None else 1,
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
-    )
-
-
-class MediaMuteController:
-    """Snapshots and pauses active MPRIS players + mutes PipeWire default sink, then restores cleanly."""
-
-    def __init__(
-        self,
-        *,
-        bus_getter: Callable[[], Any] | None = None,
-        command_runner: CommandRunner | None = None,
-        which: Callable[[str], str | None] = shutil.which,
-        timeout: float = 2.0,
-    ) -> None:
-        self._bus_getter = bus_getter
-        self._run_cmd = command_runner or _default_run_command
-        self._which = which
-        self._timeout = max(0.2, float(timeout))
-        self._snapshot: MediaMuteSnapshot | None = None
-
-    @property
-    def active_snapshot(self) -> MediaMuteSnapshot | None:
-        return self._snapshot
-
-    async def _list_playing_mpris_players(self, bus: Any) -> list[str]:
-        from dbus_fast import Message, MessageFlag, MessageType
-
-        list_msg = Message(
-            destination=DBUS_BUS_NAME,
-            path=DBUS_OBJECT_PATH,
-            interface=DBUS_INTERFACE,
-            member="ListNames",
-            flags=MessageFlag.NO_AUTOSTART,
-        )
-        reply = await asyncio.wait_for(bus.call(list_msg), timeout=self._timeout)
-        if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
-            return []
-        body = getattr(reply, "body", None) or []
-        names = body[0] if body and isinstance(body[0], (list, tuple)) else []
-        mpris_names = [
-            str(n) for n in names if isinstance(n, str) and n.startswith(MPRIS_BUS_PREFIX)
-        ]
-
-        playing: list[str] = []
-        for player_bus in mpris_names:
-            try:
-                prop_msg = Message(
-                    destination=player_bus,
-                    path=MPRIS_OBJECT_PATH,
-                    interface=PROPERTIES_INTERFACE,
-                    member="Get",
-                    signature="ss",
-                    body=[MPRIS_PLAYER_INTERFACE, "PlaybackStatus"],
-                    flags=MessageFlag.NO_AUTOSTART,
-                )
-                p_reply = await asyncio.wait_for(bus.call(prop_msg), timeout=self._timeout)
-                if getattr(p_reply, "message_type", None) != MessageType.METHOD_RETURN:
-                    continue
-                p_body = getattr(p_reply, "body", None) or []
-                status = str(_unwrap_variant(p_body[0]) if p_body else "").strip()
-                if status == "Playing":
-                    playing.append(player_bus)
-            except Exception:
-                continue
-        return playing
-
-    async def _mpris_call(self, bus: Any, player_bus: str, member: str) -> bool:
-        from dbus_fast import Message, MessageFlag, MessageType
-
-        try:
-            msg = Message(
-                destination=player_bus,
-                path=MPRIS_OBJECT_PATH,
-                interface=MPRIS_PLAYER_INTERFACE,
-                member=member,
-                flags=MessageFlag.NO_AUTOSTART,
-            )
-            reply = await asyncio.wait_for(bus.call(msg), timeout=self._timeout)
-            return getattr(reply, "message_type", None) == MessageType.METHOD_RETURN
-        except Exception:
-            return False
-
-    async def mute_and_pause(self) -> MediaMuteSnapshot:
-        """Snapshot playing MPRIS players + PipeWire sink mute, pause players, and mute sink."""
-        snap = MediaMuteSnapshot()
-        self._snapshot = snap
-
-        # 1. Pause only MPRIS players currently in PlaybackStatus == "Playing"
-        bus = self._bus_getter() if self._bus_getter is not None else None
-        if bus is not None and hasattr(bus, "call"):
-            with contextlib.suppress(Exception):
-                playing = await self._list_playing_mpris_players(bus)
-                for player in playing:
-                    if await self._mpris_call(bus, player, "Pause"):
-                        snap.paused_players.append(player)
-
-        # 2. Snapshot PipeWire @DEFAULT_AUDIO_SINK@ mute state and mute it
-        wpctl = self._which("wpctl")
-        if wpctl:
-            with contextlib.suppress(Exception):
-                rc, stdout, _stderr = await self._run_cmd(
-                    [wpctl, "get-volume", "@DEFAULT_AUDIO_SINK@"], self._timeout
-                )
-                if rc == 0:
-                    snap.sink_was_muted = parse_wpctl_muted(stdout)
-                if not snap.sink_was_muted:
-                    rc_mute, _o, _e = await self._run_cmd(
-                        [wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", "1"], self._timeout
-                    )
-                    if rc_mute == 0:
-                        snap.sink_muted_by_us = True
-        return snap
-
-    async def restore(self) -> MediaMuteSnapshot | None:
-        """Idempotently restore PipeWire mute state and resume only previously-playing MPRIS players."""
-        snap = self._snapshot
-        if snap is None or snap.restored:
-            return snap
-        snap.restored = True
-        self._snapshot = None
-
-        # 1. Restore PipeWire sink mute state ONLY if we muted it
-        if snap.sink_muted_by_us and not snap.sink_was_muted:
-            wpctl = self._which("wpctl")
-            if wpctl:
-                with contextlib.suppress(Exception):
-                    await self._run_cmd(
-                        [wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], self._timeout
-                    )
-
-        # 2. Resume ONLY players we paused
-        bus = self._bus_getter() if self._bus_getter is not None else None
-        if bus is not None and hasattr(bus, "call"):
-            for player in snap.paused_players:
-                with contextlib.suppress(Exception):
-                    await self._mpris_call(bus, player, "Play")
-        return snap
-
-
-class PipeWireAudioRecorder:
-    """Records mono 16kHz s16 PCM WAV via ``pw-record`` strictly inside ``0700`` runtime dir."""
-
-    def __init__(
-        self,
-        *,
-        runtime_dir: Path | None = None,
-        which: Callable[[str], str | None] = shutil.which,
-        process_spawner: Callable[..., Awaitable[Any]] | None = None,
-    ) -> None:
-        self._runtime_dir = (runtime_dir or default_dictation_runtime_dir()).expanduser()
-        self._which = which
-        self._spawner = process_spawner or asyncio.create_subprocess_exec
-        self._proc: Any = None
-        self._wav_path: Path | None = None
-
-    @property
-    def recording(self) -> bool:
-        return self._proc is not None and getattr(self._proc, "returncode", None) is None
-
-    @property
-    def wav_path(self) -> Path | None:
-        return self._wav_path
-
-    def _prepare_wav_path(self) -> Path:
-        self._runtime_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self._runtime_dir, 0o700)
-        fd, raw_path = tempfile.mkstemp(
-            prefix="dictation-",
-            suffix=".wav",
-            dir=str(self._runtime_dir),
-        )
-        try:
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        return Path(raw_path)
-
-    async def start(self) -> Path:
-        """Start ``pw-record --rate 16000 --channels 1 --format s16 <wav_path>``."""
-        ensure_host_dictation_environment()
-        if self.recording:
-            raise DictationError("Dictation recording already in progress")
-
-        pw_record = self._which("pw-record")
-        if not pw_record:
-            raise DictationError("'pw-record' executable not found on PATH")
-
-        wav_path = self._prepare_wav_path()
-        cmd = [
-            pw_record,
-            "--rate",
-            str(DICTATION_SAMPLE_RATE),
-            "--channels",
-            str(DICTATION_CHANNELS),
-            "--format",
-            DICTATION_FORMAT,
-            str(wav_path),
-        ]
-        try:
-            proc = await self._spawner(
-                *cmd,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except Exception as exc:
-            with contextlib.suppress(OSError):
-                wav_path.unlink(missing_ok=True)
-            raise DictationError(f"Failed to start pw-record: {exc}") from exc
-        except BaseException:
-            with contextlib.suppress(OSError):
-                wav_path.unlink(missing_ok=True)
-            raise
-
-        self._proc = proc
-        self._wav_path = wav_path
-        return wav_path
-
-    async def stop(self) -> Path | None:
-        """Cleanly terminate ``pw-record`` (SIGINT -> SIGTERM -> SIGKILL) and return WAV path."""
-        proc = self._proc
-        wav_path = self._wav_path
-        if proc is None:
-            self._wav_path = None
-            return wav_path
-
-        try:
-            if getattr(proc, "returncode", None) is None:
-                with contextlib.suppress(ProcessLookupError, AttributeError):
-                    proc.send_signal(signal.SIGINT)
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError, AttributeError):
-                        proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except TimeoutError:
-                        with contextlib.suppress(ProcessLookupError, AttributeError):
-                            proc.kill()
-                        with contextlib.suppress(Exception):
-                            await proc.wait()
-        except BaseException:
-            if getattr(proc, "returncode", None) is None:
-                with contextlib.suppress(ProcessLookupError, AttributeError):
-                    proc.kill()
-            if wav_path is not None:
-                with contextlib.suppress(OSError):
-                    wav_path.unlink(missing_ok=True)
-            self._proc = None
-            self._wav_path = None
-            raise
-
-        self._proc = None
-        self._wav_path = None
-        return wav_path
-
-
-class DictationTranscriptionClient:
-    """Reusable HTTP client posting WAV audio to ``POST /v1/audio/dictations`` (Phase 18 + 19 seam)."""
-
-    def __init__(
-        self,
-        *,
-        router_base_url: str = DEFAULT_ROUTER_BASE_URL,
-        http_client: httpx.AsyncClient | None = None,
-        timeout: float = DEFAULT_DICTATION_TIMEOUT_SECONDS,
-        client_id: str = "mypai-desktop-bridge",
-    ) -> None:
-        base = router_base_url.rstrip("/")
-        if not base.endswith("/v1"):
-            base = f"{base}/v1"
-        self._base_url = base
-        self._http_client = http_client
-        self._timeout = max(5.0, float(timeout))
-        self._client_id = client_id
-
-    async def transcribe_wav(
-        self,
-        wav_path: Path,
-        *,
-        language: str = "auto",
-        style: str = "clean",
-        model: str = DEFAULT_STT_MODEL,
-    ) -> DictationTranscript:
-        """Upload WAV audio to ``POST /v1/audio/dictations`` and return cleaned transcript."""
-        audio_bytes = wav_path.read_bytes()
-        if not audio_bytes:
-            return DictationTranscript(text="", raw_text="")
-
-        url = f"{self._base_url}/audio/dictations"
-        files = {"file": (wav_path.name, audio_bytes, "audio/wav")}
-        data = {"model": model, "language": language, "style": style}
-        headers = {"X-Client-Id": self._client_id}
-
-        owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
-        try:
-            resp = await client.post(
-                url,
-                files=files,
-                data=data,
-                headers=headers,
-                timeout=self._timeout,
-            )
-            if resp.status_code >= 400:
-                detail = resp.text[:240].strip()
-                raise DictationError(
-                    f"POST /v1/audio/dictations returned HTTP {resp.status_code}: {detail}"
-                )
-            body = resp.json()
-            if not isinstance(body, dict):
-                raise DictationError("POST /v1/audio/dictations returned non-object JSON")
-            text = str(body.get("text") or "").strip()
-            raw_text = str(body.get("raw_text") or text).strip()
-            cleanup_fallback = bool(body.get("cleanup_fallback", False))
-            dur = body.get("duration_s")
-            if dur is None:
-                dur = body.get("duration")
-            duration_s = float(dur) if isinstance(dur, (int, float)) else None
-            return DictationTranscript(
-                text=text,
-                raw_text=raw_text,
-                cleanup_fallback=cleanup_fallback,
-                duration_s=duration_s,
-            )
-        except DictationError:
-            raise
-        except Exception as exc:
-            raise DictationError(f"Dictation transcription failed: {exc}") from exc
-        finally:
-            if owns_client:
-                await client.aclose()
 
 
 class WaylandPasteController:
@@ -660,8 +285,8 @@ class WaylandPasteController:
                 fut = pending.get(path)
                 body = getattr(msg, "body", None) or []
                 if fut is not None and not fut.done() and len(body) >= 2:
-                    code = int(_unwrap_variant(body[0]))
-                    res = _unwrap_variant(body[1])
+                    code = int(unwrap_dbus_variant(body[0]))
+                    res = unwrap_dbus_variant(body[1])
                     fut.set_result((code, res if isinstance(res, dict) else {}))
             return None
 
@@ -748,7 +373,7 @@ class WaylandPasteController:
             )
             if c1 != 0:
                 return False, f"RemoteDesktop CreateSession declined (code={c1})"
-            raw_sh = _unwrap_variant(r1.get("session_handle"))
+            raw_sh = unwrap_dbus_variant(r1.get("session_handle"))
             if not raw_sh:
                 return False, "RemoteDesktop returned empty session_handle"
             session_handle = str(raw_sh)
@@ -778,12 +403,12 @@ class WaylandPasteController:
             if c3 != 0:
                 return False, f"RemoteDesktop Start declined (code={c3})"
 
-            new_token = _unwrap_variant(r3.get("restore_token"))
+            new_token = unwrap_dbus_variant(r3.get("restore_token"))
             if isinstance(new_token, str) and new_token.strip():
                 with contextlib.suppress(OSError):
                     self.write_restore_token(new_token.strip())
 
-            devices_mask = int(_unwrap_variant(r3.get("devices")) or 0)
+            devices_mask = int(unwrap_dbus_variant(r3.get("devices")) or 0)
             if not (devices_mask & REMOTE_DESKTOP_DEVICE_KEYBOARD):
                 return False, "RemoteDesktop keyboard permission not granted"
 
@@ -824,7 +449,11 @@ class WaylandPasteController:
 
 
 class DictationController:
-    """Local toggle controller coordinating media mute, PipeWire capture, STT cleanup & paste."""
+    """Channel 1 local paste-only toggle controller backed by ``DesktopAudioCaptureController``.
+
+    Bypasses Gateway directly to ``local-router`` ``/v1/audio/dictations`` and pastes
+    deterministic cleaned text with zero Gateway side-effects.
+    """
 
     def __init__(
         self,
@@ -837,121 +466,57 @@ class DictationController:
         on_state_changed: Callable[[bool], Any] | None = None,
         on_notify: Callable[[str, str], Awaitable[Any]] | None = None,
     ) -> None:
-        self._media_mute = media_mute or MediaMuteController()
-        self._recorder = recorder or PipeWireAudioRecorder()
-        self._transcriber = transcriber or DictationTranscriptionClient()
+        self._capture = DesktopAudioCaptureController(
+            label="Dictation",
+            task_name="mypai-dictation-safety-cap",
+            media_mute=media_mute,
+            recorder=recorder,
+            transcriber=transcriber,
+            max_duration_seconds=max_duration_seconds,
+            on_state_changed=on_state_changed,
+            on_cap_reached=self.stop,
+        )
         self._paster = paster or WaylandPasteController()
-        self._max_duration_seconds = max(1.0, float(max_duration_seconds))
-        self._on_state_changed = on_state_changed
         self._on_notify = on_notify
-
-        self._lock = asyncio.Lock()
-        self._recording = False
-        self._cap_task: asyncio.Task[None] | None = None
 
     @property
     def recording(self) -> bool:
-        return self._recording
+        return self._capture.recording
 
     @property
     def max_duration_seconds(self) -> float:
-        return self._max_duration_seconds
+        return self._capture.max_duration_seconds
 
-    def _emit_recording_state(self, active: bool) -> None:
-        self._recording = active
-        if self._on_state_changed is not None:
-            with contextlib.suppress(Exception):
-                self._on_state_changed(active)
-
-    def _cancel_cap_timer(self) -> None:
-        task = self._cap_task
-        self._cap_task = None
-        if task is not None and not task.done():
-            current = asyncio.current_task()
-            if task is not current:
-                task.cancel()
-
-    async def _cap_timer_runner(self) -> None:
-        try:
-            await asyncio.sleep(self._max_duration_seconds)
-            if self._recording:
-                log.info(
-                    "Dictation reached safety cap (%.0fs); stopping automatically",
-                    self._max_duration_seconds,
-                )
-                await self.stop()
-        except asyncio.CancelledError:
-            return
+    @property
+    def capture(self) -> DesktopAudioCaptureController:
+        return self._capture
 
     async def toggle(self) -> DictationResult:
         """Toggle voice dictation: Press 1 starts recording, Press 2 stops, transcribes & pastes."""
-        if not self._recording:
+        if not self.recording:
             return await self.start()
         return await self.stop()
 
     async def start(self) -> DictationResult:
         """Start media-muting dictation capture (Press 1)."""
-        async with self._lock:
-            if self._recording:
-                return DictationResult(ok=True)
-            ensure_host_dictation_environment()
-            try:
-                await self._media_mute.mute_and_pause()
-                await self._recorder.start()
-            except Exception as exc:
-                await self._media_mute.restore()
-                self._emit_recording_state(False)
-                if self._on_notify is not None:
-                    with contextlib.suppress(Exception):
-                        await self._on_notify("Dictation unavailable", str(exc))
-                return DictationResult(ok=False, error=str(exc))
-            except BaseException:
-                await self._media_mute.restore()
-                self._emit_recording_state(False)
-                raise
-
-            self._emit_recording_state(True)
-            self._cap_task = asyncio.create_task(
-                self._cap_timer_runner(),
-                name="mypai-dictation-safety-cap",
-            )
-            return DictationResult(ok=True)
+        ok, err = await self._capture.start()
+        if not ok:
+            if self._on_notify is not None and err:
+                with contextlib.suppress(Exception):
+                    await self._on_notify("Dictation unavailable", err)
+            return DictationResult(ok=False, error=err)
+        return DictationResult(ok=True)
 
     async def stop(self) -> DictationResult:
         """Stop capture, immediately restore media/mute, transcribe, unlink WAV, and paste."""
-        wav_path: Path | None = None
-        async with self._lock:
-            if not self._recording and not self._recorder.recording:
-                return DictationResult(ok=True)
-            self._cancel_cap_timer()
-            wav_hint = self._recorder.wav_path
-            try:
-                wav_path = await self._recorder.stop()
-            except BaseException:
-                if wav_hint is not None:
-                    with contextlib.suppress(OSError):
-                        wav_hint.unlink(missing_ok=True)
-                raise
-            finally:
-                # Guaranteed immediate media & tray state restoration on stop or error
-                await self._media_mute.restore()
-                self._emit_recording_state(False)
-
-        if wav_path is None or not wav_path.is_file():
-            return DictationResult(ok=False, error="No recorded dictation audio found")
-
-        try:
-            transcript = await self._transcriber.transcribe_wav(wav_path)
-        except Exception as exc:
-            log.warning("Dictation transcription failed: %s", exc)
-            if self._on_notify is not None:
+        was_active, transcript, err = await self._capture.stop_and_transcribe()
+        if not was_active:
+            return DictationResult(ok=True)
+        if err is not None or transcript is None:
+            if self._on_notify is not None and err:
                 with contextlib.suppress(Exception):
-                    await self._on_notify("Dictation failed", str(exc))
-            return DictationResult(ok=False, error=str(exc))
-        finally:
-            # Strict invariant: unlink temp WAV immediately after /v1/audio/dictations returns
-            with contextlib.suppress(OSError):
-                wav_path.unlink(missing_ok=True)
+                    await self._on_notify("Dictation failed", err)
+            return DictationResult(ok=False, error=err or "Dictation transcription failed")
 
         cleaned = transcript.text.strip()
         if not cleaned:
@@ -979,17 +544,4 @@ class DictationController:
 
     async def shutdown(self) -> None:
         """Abort any active recording during bridge shutdown, restoring media and unlinking WAV."""
-        async with self._lock:
-            self._cancel_cap_timer()
-            wav_path: Path | None = self._recorder.wav_path
-            try:
-                if self._recording or self._recorder.recording:
-                    stopped_path = await self._recorder.stop()
-                    if stopped_path is not None:
-                        wav_path = stopped_path
-            finally:
-                await self._media_mute.restore()
-                self._emit_recording_state(False)
-                if wav_path is not None:
-                    with contextlib.suppress(OSError):
-                        wav_path.unlink(missing_ok=True)
+        await self._capture.shutdown()

@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -599,6 +600,128 @@ def parse_bodyscale_transcript(
             body_fat_pct=body_fat_pct,
             muscle_mass_kg=muscle_mass_kg,
             note=note,
+            source=source,
+        )
+    except ValueError:
+        return None
+
+
+_SYMPTOM_REGION_CUES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:headache|migraine|kopfschmerz\w*|kopfweh|forehead|temple)\b", re.IGNORECASE
+        ),
+        "front_head",
+    ),
+    (re.compile(r"\b(?:neck|nacken|cervical|hws)\b", re.IGNORECASE), "back_neck"),
+    (
+        re.compile(r"\b(?:lower\s*back|lumbar|lws|kreuzschmerz\w*)\b", re.IGNORECASE),
+        "back_lower_back_middle",
+    ),
+    (re.compile(r"\b(?:upper\s*back|thoracic|bws)\b", re.IGNORECASE), "back_upper_back_middle"),
+    (
+        re.compile(r"\b(?:back\s*pain|r[uü]ckenschmerz\w*)\b", re.IGNORECASE),
+        "back_lower_back_middle",
+    ),
+    (re.compile(r"\b(?:shoulder|schulter)\b", re.IGNORECASE), "back_left_shoulder"),
+    (re.compile(r"\b(?:knee|knie)\b", re.IGNORECASE), "front_left_knee"),
+    (re.compile(r"\b(?:chest|brust)\b", re.IGNORECASE), "front_chest"),
+    (re.compile(r"\b(?:stomach|abdomen|bauch)\b", re.IGNORECASE), "front_lower_abdomen"),
+)
+_SEVERE_PAIN_RE = re.compile(
+    r"\b(?:severe|bad|pounding|intense|terrible|stark\w*|heftig\w*|schlimm\w*)\b", re.IGNORECASE
+)
+_MILD_PAIN_RE = re.compile(r"\b(?:mild|slight|light|minor|leicht\w*|bisschen)\b", re.IGNORECASE)
+
+
+def build_biofeedback_request_from_intent(
+    payload: Mapping[str, Any] | None,
+    *,
+    fallback_note: str = "",
+    source: str = "voice",
+) -> BioFeedbackLogRequest | None:
+    """Build a validated ``BioFeedbackLogRequest`` from a Stage-2 multi-intent biofeedback payload.
+
+    Keeps ``biofeedback.py`` as the sole schema & validation SSOT for ``body.jsonl`` writes.
+    Returns ``None`` (fail-closed) if no valid metric or body symptom can be extracted.
+    """
+    data = payload if isinstance(payload, Mapping) else {}
+    note = str(data.get("note") or "").strip() or fallback_note.strip()
+
+    raw_mind = data.get("mind")
+    mind: int | None = None
+    if (
+        isinstance(raw_mind, int)
+        and not isinstance(raw_mind, bool)
+        and -3 <= raw_mind <= 3
+        and raw_mind != 0
+    ):
+        mind = raw_mind
+
+    raw_body = data.get("body")
+    body: int | None = None
+    if isinstance(raw_body, int) and not isinstance(raw_body, bool) and 0 <= raw_body <= 5:
+        body = raw_body
+
+    weight_kg = _safe_float(data.get("weight_kg"))
+    body_fat_pct = _safe_float(data.get("body_fat_pct"))
+    muscle_mass_kg = _safe_float(data.get("muscle_mass_kg"))
+
+    raw_regions = data.get("regions")
+    regions: list[str] = []
+    if isinstance(raw_regions, list):
+        for item in raw_regions:
+            cleaned = str(item).strip().lower()
+            if cleaned and cleaned not in regions:
+                regions.append(cleaned)
+
+    if not regions and note:
+        for pattern, region_id in _SYMPTOM_REGION_CUES:
+            if pattern.search(note) and region_id not in regions:
+                regions.append(region_id)
+
+    # If the model put a scale reading only in text, extract it cleanly.
+    if weight_kg is None and body_fat_pct is None and muscle_mass_kg is None and note:
+        scale_probe = parse_bodyscale_transcript(note, source=source)
+        if scale_probe is not None:
+            weight_kg = scale_probe.weight_kg
+            body_fat_pct = scale_probe.body_fat_pct
+            muscle_mass_kg = scale_probe.muscle_mass_kg
+
+    # Physical symptom with identified region but omitted numeric intensity -> default WellTrack intensity.
+    if (
+        mind is None
+        and body is None
+        and weight_kg is None
+        and body_fat_pct is None
+        and muscle_mass_kg is None
+        and regions
+    ):
+        if _SEVERE_PAIN_RE.search(note):
+            body = 3
+        elif _MILD_PAIN_RE.search(note):
+            body = 1
+        else:
+            body = 2
+
+    if (
+        mind is None
+        and body is None
+        and weight_kg is None
+        and body_fat_pct is None
+        and muscle_mass_kg is None
+    ):
+        return None
+
+    try:
+        return BioFeedbackLogRequest(
+            mind=mind,
+            body=body,
+            regions=regions,
+            note=note,
+            weight_kg=weight_kg,
+            body_fat_pct=body_fat_pct,
+            muscle_mass_kg=muscle_mass_kg,
             source=source,
         )
     except ValueError:
@@ -1768,6 +1891,7 @@ __all__ = [
     "biofeedback_schema_payload",
     "body_part_label",
     "build_biofeedback_checkin_surface",
+    "build_biofeedback_request_from_intent",
     "build_body_parts_catalog",
     "compute_welltrack_day",
     "format_bio_log_confirmation",

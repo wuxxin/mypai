@@ -1995,19 +1995,113 @@ class InboundRouter:
         )
 
         try:
-            # Decoupled 0-LLM bodyscale voice-note parse ("weight 78.4 fat 14.2" -> body.jsonl)
-            if self._cfg.biofeedback.enabled and result.raw_text.strip():
+            # Route through unified 6-channel AudioIntentRouter when enabled & configured.
+            # Channel 5 (signal_voice_note) enforces explicit-cue filing + fast-path biofeedback;
+            # Channel 4 (device_audionotes) enforces quiet_ledger_only (zero Signal/banner spam).
+            if (
+                self._voice_notes is not None
+                and self._cfg.voice_notes.enabled
+                and result.raw_text.strip()
+            ):
+                is_device_drop = event.channel == "syncthing"
+                vn_source = "syncthing" if is_device_drop else "signal"
+                vn_channel_hint = "device_audionotes" if is_device_drop else "signal_voice_note"
+                eff_cue_only = (
+                    bool(signal_explicit_cue_only)
+                    if signal_explicit_cue_only is not None
+                    else (
+                        vn_channel_hint == "signal_voice_note"
+                        and self._cfg.voice_notes.signal_explicit_cue_only
+                    )
+                )
+                try:
+                    outcome = await self._voice_notes.route_transcript(
+                        result.raw_text,
+                        source=vn_source,
+                        channel_hint=vn_channel_hint,
+                        signal_explicit_cue_only=eff_cue_only,
+                        forward_chat=False,
+                        metadata={
+                            "filename": voice_att.filename,
+                            "local_path": (
+                                str(voice_att.local_path) if voice_att.local_path else None
+                            ),
+                        },
+                    )
+                    if outcome.auto_filed:
+                        await self._log_system_event(
+                            f"[voice-note:{vn_channel_hint}] Auto-filed to {outcome.route} "
+                            f"({outcome.target_entity_id or 'ok'}): {outcome.title}"
+                        )
+                        sig_reply = getattr(outcome, "signal_reply", None)
+                        sig_reply_sent = bool(getattr(outcome, "signal_reply_sent", False))
+                        if (
+                            vn_channel_hint == "signal_voice_note"
+                            and event.channel in ("signal", "messenger")
+                            and sig_reply
+                            and not sig_reply_sent
+                        ):
+                            await self._channel.send_reaction("✅", event.envelope_ts)
+                            await self._channel.send_message(
+                                str(sig_reply),
+                                text_mode="styled",
+                                no_urgent=True,
+                            )
+
+                        chat_rem = getattr(outcome, "chat_remainder", None)
+                        if isinstance(chat_rem, str) and chat_rem.strip():
+                            # Mixed Signal prompt: side-effect logged + forward conversational remainder
+                            combined_rem = (
+                                f"{chat_rem.strip()}\n{event.text}".strip()
+                                if event.text.strip()
+                                else chat_rem.strip()
+                            )
+                            reentered_rem = InboundEvent(
+                                channel=event.channel,
+                                sender_id=event.sender_id,
+                                envelope_ts=event.envelope_ts,
+                                event_kind="message",
+                                text=combined_rem,
+                                quote_target_ts=event.quote_target_ts,
+                                quote_text=event.quote_text,
+                                attachments=effective_remaining,
+                            )
+                            await self.handle_event(reentered_rem)
+                            return
+
+                        if effective_remaining:
+                            remainder = InboundEvent(
+                                channel=event.channel,
+                                sender_id=event.sender_id,
+                                envelope_ts=event.envelope_ts,
+                                event_kind="message",
+                                text=event.text,
+                                quote_target_ts=event.quote_target_ts,
+                                quote_text=event.quote_text,
+                                attachments=effective_remaining,
+                            )
+                            await self.handle_event(remainder)
+                        return
+                except Exception:
+                    log.warning(
+                        "AudioIntentRouter failed for %s; falling back safely to chat",
+                        voice_att.filename,
+                        exc_info=True,
+                    )
+
+            # Fallback 0-LLM bodyscale parse when AudioIntentRouter is not attached
+            elif self._cfg.biofeedback.enabled and result.raw_text.strip():
                 scale_req = parse_bodyscale_transcript(result.raw_text, source="voice")
                 if scale_req is not None:
                     reader = self._get_biofeedback_reader()
                     entry, _snap = reader.log_entry(scale_req)
                     if event.channel in ("signal", "messenger"):
                         await self._channel.send_reaction("✅", event.envelope_ts)
-                    await self._channel.send_message(
-                        format_bio_log_confirmation(entry),
-                        text_mode="styled",
-                        no_urgent=True,
-                    )
+                        await self._channel.send_message(
+                            format_bio_log_confirmation(entry),
+                            text_mode="styled",
+                            no_urgent=True,
+                        )
                     if self._event_bus is not None and hasattr(self._event_bus, "publish"):
                         try:
                             self._event_bus.publish(
@@ -2036,57 +2130,6 @@ class InboundRouter:
                         )
                         await self.handle_event(remainder)
                     return
-
-            # Route through contextual VoiceNoteRouter when enabled & configured.
-            # Signal voice notes enforce signal_explicit_cue_only=True; Syncthing allows full routing.
-            if (
-                self._voice_notes is not None
-                and self._cfg.voice_notes.enabled
-                and result.raw_text.strip()
-            ):
-                vn_source = "syncthing" if event.channel == "syncthing" else "signal"
-                eff_cue_only = (
-                    bool(signal_explicit_cue_only)
-                    if signal_explicit_cue_only is not None
-                    else (vn_source == "signal" and self._cfg.voice_notes.signal_explicit_cue_only)
-                )
-                try:
-                    outcome = await self._voice_notes.route_transcript(
-                        result.raw_text,
-                        source=vn_source,
-                        signal_explicit_cue_only=eff_cue_only,
-                        forward_chat=False,
-                        metadata={
-                            "filename": voice_att.filename,
-                            "local_path": (
-                                str(voice_att.local_path) if voice_att.local_path else None
-                            ),
-                        },
-                    )
-                    if outcome.auto_filed:
-                        await self._log_system_event(
-                            f"[voice-note:{vn_source}] Auto-filed to {outcome.route} "
-                            f"({outcome.target_entity_id or 'ok'}): {outcome.title}"
-                        )
-                        if effective_remaining:
-                            remainder = InboundEvent(
-                                channel=event.channel,
-                                sender_id=event.sender_id,
-                                envelope_ts=event.envelope_ts,
-                                event_kind="message",
-                                text=event.text,
-                                quote_target_ts=event.quote_target_ts,
-                                quote_text=event.quote_text,
-                                attachments=effective_remaining,
-                            )
-                            await self.handle_event(remainder)
-                        return
-                except Exception:
-                    log.warning(
-                        "VoiceNoteRouter failed for %s; falling back safely to chat",
-                        voice_att.filename,
-                        exc_info=True,
-                    )
 
             # Re-enter router with dictated text (preserving quote context & remaining attachments)
             combined_text = (
