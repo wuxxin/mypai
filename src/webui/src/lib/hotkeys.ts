@@ -96,7 +96,7 @@ export const IN_APP_HOTKEYS: readonly HotkeyEntry[] = [
     id: 'spatial-vertical',
     chords: ['Alt+Shift+W/S', 'Alt+Shift+↑/↓'],
     label: 'Move vertically across rows',
-    description: 'Slides smoothly across Sessions ↑ Chat (home) ↓ Board ↓ PIM+Bio ↓ Host.',
+    description: 'Slides smoothly across Chat (1) ↓ Board (2) ↓ PIM (3) ↓ Sessions (4) ↓ Host (5).',
     category: 'spatial',
     categoryLabel: HOTKEY_CATEGORY_LABELS.spatial,
     scope: 'in-app',
@@ -112,9 +112,9 @@ export const IN_APP_HOTKEYS: readonly HotkeyEntry[] = [
   },
   {
     id: 'spatial-jump',
-    chords: ['Alt+Shift+1..5'],
-    label: 'Direct row jump',
-    description: '1 Sessions · 2 Chat · 3 Board · 4 PIM+Bio · 5 Host.',
+    chords: ['F1–F5', 'Alt+1..5 (Console)', 'Alt+Shift+1..5'],
+    label: 'Direct view jump (works inside inputs)',
+    description: '1 Chat · 2 Board · 3 PIM · 4 Sessions · 5 Host. Plain 1..5 stays free for sub-tabs & Ask options.',
     category: 'spatial',
     categoryLabel: HOTKEY_CATEGORY_LABELS.spatial,
     scope: 'in-app',
@@ -168,7 +168,16 @@ export const IN_APP_HOTKEYS: readonly HotkeyEntry[] = [
     id: 'nav-composer',
     chords: ['i'],
     label: 'Focus Chat composer',
-    description: 'Jumps to Chat (row 2) and places the cursor inside the message composer.',
+    description: 'Jumps to Chat (1) and places the cursor inside the message composer.',
+    category: 'navigation',
+    categoryLabel: HOTKEY_CATEGORY_LABELS.navigation,
+    scope: 'in-app',
+  },
+  {
+    id: 'nav-composer-scroll',
+    chords: ['PgUp / PgDn', 'Shift+PgUp / Shift+PgDn'],
+    label: 'Scroll Chat timeline while typing',
+    description: 'Smoothly scrolls chat history even while the composer textarea has focus.',
     category: 'navigation',
     categoryLabel: HOTKEY_CATEGORY_LABELS.navigation,
     scope: 'in-app',
@@ -186,16 +195,16 @@ export const IN_APP_HOTKEYS: readonly HotkeyEntry[] = [
     id: 'nav-halo-toggle',
     chords: ['Alt+Shift+H'],
     label: 'Toggle Focus Halo ON/OFF',
-    description: 'Enables or hides the high-contrast focus halo following keyboard selection.',
+    description: 'Enables or hides the focus halo ring (also configurable in Host → Presence & Config).',
     category: 'navigation',
     categoryLabel: HOTKEY_CATEGORY_LABELS.navigation,
     scope: 'in-app',
   },
   {
     id: 'nav-subtabs',
-    chords: ['1..5'],
+    chords: ['1..4'],
     label: 'Remembered sub-tabs / Ask options',
-    description: 'Switches Board card detail tabs (remembered across cards) or picks Ask option.',
+    description: '1 Overview · 2 Plan · 3 Evidence & Diff · 4 Activity on Board cards, or picks Ask option.',
     category: 'navigation',
     categoryLabel: HOTKEY_CATEGORY_LABELS.navigation,
     scope: 'in-app',
@@ -374,6 +383,43 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
+const VIEW_BY_SLOT: readonly RouteView[] = ['chat', 'board', 'pim', 'sessions', 'host'];
+
+/**
+ * Resolve F1–F5 everywhere (Console + WebUI, even inside inputs/textareas):
+ * F1=Chat · F2=Board · F3=PIM · F4=Sessions · F5=Host.
+ */
+export function resolveFunctionKeyRowJump(
+  ev: Pick<KeyboardEvent, 'altKey' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'key' | 'code'>,
+): RouteView | null {
+  if (ev.altKey || ev.shiftKey || ev.ctrlKey || ev.metaKey) return null;
+  const fMap: Record<string, RouteView> = {
+    F1: 'chat',
+    F2: 'board',
+    F3: 'pim',
+    F4: 'sessions',
+    F5: 'host',
+  };
+  return fMap[ev.key] ?? fMap[ev.code] ?? null;
+}
+
+/**
+ * Resolve Alt+1..5 inside standalone Console (`?surface=console`), where browser tab
+ * switching does not compete.
+ */
+export function resolveAltRowJump(
+  ev: Pick<KeyboardEvent, 'altKey' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'code' | 'key'>,
+  isConsoleSurface: boolean,
+): RouteView | null {
+  if (!isConsoleSurface || !ev.altKey || ev.shiftKey || ev.ctrlKey || ev.metaKey) return null;
+  if (ev.code === 'Digit1' || ev.key === '1') return VIEW_BY_SLOT[0];
+  if (ev.code === 'Digit2' || ev.key === '2') return VIEW_BY_SLOT[1];
+  if (ev.code === 'Digit3' || ev.key === '3') return VIEW_BY_SLOT[2];
+  if (ev.code === 'Digit4' || ev.key === '4') return VIEW_BY_SLOT[3];
+  if (ev.code === 'Digit5' || ev.key === '5') return VIEW_BY_SLOT[4];
+  return null;
+}
+
 /**
  * Resolve Alt+Shift+1..5 to the exact 5 spatial rows using `ev.code` first
  * for conflict-free German ISO QWERTZ (`1..5` shifted produce `!"§$%`).
@@ -382,11 +428,11 @@ export function resolveAltShiftRowJump(
   ev: Pick<KeyboardEvent, 'altKey' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'code' | 'key'>,
 ): RouteView | null {
   if (!ev.altKey || !ev.shiftKey || ev.ctrlKey || ev.metaKey) return null;
-  if (ev.code === 'Digit1' || ev.key === '1' || ev.key === '!') return 'sessions';
-  if (ev.code === 'Digit2' || ev.key === '2' || ev.key === '"') return 'chat';
-  if (ev.code === 'Digit3' || ev.key === '3' || ev.key === '§') return 'board';
-  if (ev.code === 'Digit4' || ev.key === '4' || ev.key === '$') return 'pim';
-  if (ev.code === 'Digit5' || ev.key === '5' || ev.key === '%') return 'host';
+  if (ev.code === 'Digit1' || ev.key === '1' || ev.key === '!') return VIEW_BY_SLOT[0];
+  if (ev.code === 'Digit2' || ev.key === '2' || ev.key === '"') return VIEW_BY_SLOT[1];
+  if (ev.code === 'Digit3' || ev.key === '3' || ev.key === '§') return VIEW_BY_SLOT[2];
+  if (ev.code === 'Digit4' || ev.key === '4' || ev.key === '$') return VIEW_BY_SLOT[3];
+  if (ev.code === 'Digit5' || ev.key === '5' || ev.key === '%') return VIEW_BY_SLOT[4];
   return null;
 }
 

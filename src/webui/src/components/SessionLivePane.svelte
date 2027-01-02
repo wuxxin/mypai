@@ -1,11 +1,13 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
-  import { ApiError, fetchSessionLiveDagu, fetchSessionLiveRpc } from '../lib/api';
+  import { ApiError, fetchSessionLiveDagu, fetchSessionLiveGateway, fetchSessionLiveRpc } from '../lib/api';
   import { clockStore } from '../lib/clock.svelte';
-  import { fmtRelativeTime, fmtShortDateTime } from '../lib/format';
+  import { fmtCompactNumber, fmtRelativeTime, fmtShortDateTime } from '../lib/format';
   import { appStore } from '../lib/store.svelte';
   import { resolveLivePayloadSteerability } from '../lib/telemetry';
   import type {
+    GatewayLiveRosterResponse,
+    LiveCallSnapshot,
     SessionLiveDaguResponse,
     SessionLiveRpcResponse,
     SessionLiveTarget,
@@ -18,6 +20,7 @@
     fullscreen?: boolean;
     initialDagu?: SessionLiveDaguResponse | null;
     initialRpc?: SessionLiveRpcResponse | null;
+    initialGateway?: GatewayLiveRosterResponse | null;
     onToggleFullscreen?: () => void;
     onSessionChanged?: () => void;
   }
@@ -27,12 +30,15 @@
     fullscreen = false,
     initialDagu = null,
     initialRpc = null,
+    initialGateway = null,
     onToggleFullscreen,
     onSessionChanged,
   }: Props = $props();
 
   let daguData = $state<SessionLiveDaguResponse | null>(null);
   let rpcData = $state<SessionLiveRpcResponse | null>(null);
+  let gatewayData = $state<GatewayLiveRosterResponse | null>(null);
+  let abortingCallId = $state<string | null>(null);
   let loading = $state<boolean>(false);
   let error = $state<string | null>(null);
   let autoScroll = $state<boolean>(true);
@@ -48,6 +54,9 @@
   let actionFeedback = $state<{ tone: 'ok' | 'bad'; text: string } | null>(null);
 
   const effectiveDagu = $derived(target?.kind === 'dagu' ? (daguData ?? initialDagu) : null);
+  const effectiveGateway = $derived<GatewayLiveRosterResponse | null>(
+    target?.kind === 'gateway' ? (gatewayData ?? appStore.gatewayLive ?? initialGateway) : null,
+  );
   const effectiveRpc = $derived.by(() => {
     if (target?.kind !== 'rpc') return null;
     return rpcData ?? initialRpc ?? appStore.sessionLiveMap[target.sessionName] ?? null;
@@ -82,6 +91,7 @@
 
   const targetTitle = $derived.by(() => {
     if (!target) return 'No target selected';
+    if (target.kind === 'gateway') return target.title || 'mypai-gateway';
     if (target.kind === 'dagu') return target.title || `dagu:${target.dagName}/${target.runId}`;
     return target.title || `session:${target.sessionName}`;
   });
@@ -89,7 +99,9 @@
   const activePayloadRecord = $derived<Record<string, unknown> | null>(
     target?.kind === 'dagu'
       ? ((effectiveDagu as unknown as Record<string, unknown>) ?? null)
-      : ((mergedRpc as unknown as Record<string, unknown>) ?? null),
+      : target?.kind === 'gateway'
+        ? ((effectiveGateway as unknown as Record<string, unknown>) ?? null)
+        : ((mergedRpc as unknown as Record<string, unknown>) ?? null),
   );
 
   const steerability = $derived(
@@ -101,7 +113,11 @@
   const liveStatus = $derived(
     String(
       activePayloadRecord?.lifecycle_state ??
-        (target?.kind === 'dagu' ? effectiveDagu?.status : mergedRpc?.status) ??
+        (target?.kind === 'dagu'
+          ? effectiveDagu?.status
+          : target?.kind === 'gateway'
+            ? effectiveGateway?.state
+            : mergedRpc?.status) ??
         '',
     ).trim(),
   );
@@ -116,7 +132,11 @@
     loading = true;
     error = null;
     try {
-      if (t.kind === 'dagu') {
+      if (t.kind === 'gateway') {
+        const snap = await fetchSessionLiveGateway();
+        gatewayData = snap;
+        appStore.gatewayLive = snap;
+      } else if (t.kind === 'dagu') {
         daguData = await fetchSessionLiveDagu(t.dagName, t.runId);
       } else {
         const snap = await fetchSessionLiveRpc(t.sessionName);
@@ -135,22 +155,43 @@
     }
   }
 
+  async function handleAbortGatewayCall(callId: string): Promise<void> {
+    if (abortingCallId) return;
+    abortingCallId = callId;
+    try {
+      const ok = await appStore.abortGatewayLiveCall(callId);
+      if (ok && target?.kind === 'gateway') {
+        await loadTarget(target);
+        onSessionChanged?.();
+      }
+    } finally {
+      abortingCallId = null;
+    }
+  }
+
   $effect(() => {
     if (!target) {
       lastTargetKey = '';
       daguData = null;
       rpcData = null;
+      gatewayData = null;
       error = null;
       actionFeedback = null;
       return;
     }
     const key =
-      target.kind === 'dagu'
-        ? `dagu:${target.dagName}:${target.runId}:${Boolean(initialDagu)}`
-        : `rpc:${target.sessionName}:${Boolean(initialRpc)}`;
+      target.kind === 'gateway'
+        ? `gateway:${Boolean(initialGateway)}`
+        : target.kind === 'dagu'
+          ? `dagu:${target.dagName}:${target.runId}:${Boolean(initialDagu)}`
+          : `rpc:${target.sessionName}:${Boolean(initialRpc)}`;
     if (key === lastTargetKey) return;
     lastTargetKey = key;
     actionFeedback = null;
+    if (target.kind === 'gateway' && initialGateway) {
+      gatewayData = initialGateway;
+      return;
+    }
     if (target.kind === 'dagu' && initialDagu) {
       daguData = initialDagu;
       return;
@@ -281,6 +322,93 @@
   }
 </script>
 
+{#snippet liveCallCard(call: LiveCallSnapshot, showAbort: boolean)}
+  <div
+    data-live-call-id={call.call_id}
+    class="space-y-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-elevated)] p-2.5 text-xs"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+        <span
+          class="h-1.5 w-1.5 shrink-0 rounded-full {call.status === 'running'
+            ? 'animate-pulse bg-emerald-500 dark:bg-emerald-400'
+            : call.status === 'error'
+              ? 'bg-rose-500'
+              : 'bg-slate-400'}"
+        ></span>
+        <code class="font-mono text-[11px] font-semibold text-[var(--accent)]">{call.call_id}</code>
+        <span class="rounded border px-1.5 py-0.2 text-[9px] font-semibold uppercase {statusBadgeClasses(call.status)}">
+          {call.status}
+        </span>
+        {#if call.resolved_model || call.model}
+          <span class="truncate font-mono text-[10px] text-[var(--text-muted)]">
+            {call.resolved_model || call.model}
+          </span>
+        {/if}
+      </div>
+
+      <div class="flex shrink-0 items-center gap-1.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+        {#if call.tokens && call.tokens.total > 0}
+          <span>{fmtCompactNumber(call.tokens.total)} tok</span>
+        {/if}
+        {#if call.duration_ms !== null && call.duration_ms !== undefined}
+          <span>{formatMs(call.duration_ms)}</span>
+        {/if}
+        {#if showAbort && call.status === 'running'}
+          <button
+            type="button"
+            disabled={abortingCallId === call.call_id}
+            onclick={() => void handleAbortGatewayCall(call.call_id)}
+            aria-label={`Abort call ${call.call_id}`}
+            class="rounded border border-[var(--bad-border)] bg-[var(--bad-surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--tone-bad)] disabled:opacity-45"
+          >
+            {abortingCallId === call.call_id ? '…' : '■ Abort'}
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    {#if call.title || call.actor}
+      <div class="truncate text-[11px] text-[var(--text-primary)]">
+        {call.title || call.actor}
+      </div>
+    {/if}
+
+    {#if call.tools && call.tools.length > 0}
+      <div class="flex flex-wrap gap-1">
+        {#each call.tools as tool (tool.id)}
+          <span class="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-1.5 py-0.5 font-mono text-[10px]">
+            <span
+              class="h-1.5 w-1.5 rounded-full {tool.status === 'running'
+                ? 'animate-pulse bg-sky-400'
+                : tool.status === 'error'
+                  ? 'bg-rose-500'
+                  : 'bg-emerald-500'}"
+            ></span>
+            <span>{tool.name}</span>
+          </span>
+        {/each}
+      </div>
+    {/if}
+
+    {#if call.thinking}
+      <pre class="thin-scroll max-h-24 overflow-auto rounded border border-[var(--border-hairline)] bg-[var(--surface-canvas)] p-2 font-mono text-[10px] leading-snug whitespace-pre-wrap text-[var(--text-muted)]">{call.thinking}</pre>
+    {/if}
+
+    {#if call.text_preview}
+      <div class="rounded border border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-2 py-1 text-[11px] text-[var(--text-primary)]">
+        {call.text_preview}
+      </div>
+    {/if}
+
+    {#if call.error_summary}
+      <div class="rounded border border-[var(--bad-border)] bg-[var(--bad-surface)] px-2 py-1 text-[10px] text-[var(--tone-bad)]">
+        {call.error_summary}
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
 <div data-testid="session-live-pane" class="flex h-full min-h-0 flex-col overflow-hidden">
   {#if !target}
     <div class="flex flex-1 flex-col items-center justify-center p-6 text-center">
@@ -364,10 +492,66 @@
       <div role="alert" class="m-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-200">
         {error}
       </div>
-    {:else if loading && !effectiveDagu && !mergedRpc}
-      <div class="flex flex-1 items-center justify-center p-6 text-xs text-slate-500 dark:text-slate-400">
+    {:else if loading && !effectiveDagu && !mergedRpc && !effectiveGateway}
+      <div class="flex flex-1 items-center justify-center p-6 text-xs text-[var(--text-muted)]">
         Loading live stream…
       </div>
+    {:else if target.kind === 'gateway' && effectiveGateway}
+      <!-- MYPAI-GATEWAY CONTROL-PLANE LIVE VIEW -->
+      <div
+        data-testid="gateway-live-pane"
+        class="thin-scroll min-h-0 flex-1 space-y-3 overflow-y-auto p-3"
+      >
+        <div class="grid grid-cols-2 gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-canvas)] p-2.5 text-[11px] sm:grid-cols-4">
+          <div>
+            <div class="text-[9px] font-semibold text-[var(--text-muted)] uppercase">State</div>
+            <div class="font-mono font-semibold text-[var(--text-heading)]">{effectiveGateway.state}</div>
+          </div>
+          <div>
+            <div class="text-[9px] font-semibold text-[var(--text-muted)] uppercase">In-Flight</div>
+            <div class="font-mono font-semibold tabular-nums text-[var(--text-heading)]">{effectiveGateway.in_flight_count}</div>
+          </div>
+          <div>
+            <div class="text-[9px] font-semibold text-[var(--text-muted)] uppercase">Active Model</div>
+            <div class="truncate font-mono text-[var(--text-primary)]">{effectiveGateway.active_model || '—'}</div>
+          </div>
+          <div>
+            <div class="text-[9px] font-semibold text-[var(--text-muted)] uppercase">Active Tokens</div>
+            <div class="font-mono tabular-nums text-[var(--text-primary)]">
+              {effectiveGateway.active_tokens?.total ? fmtCompactNumber(effectiveGateway.active_tokens.total) : '0'}
+            </div>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+            Active Calls ({effectiveGateway.active_calls.length})
+          </div>
+          {#if effectiveGateway.active_calls.length === 0}
+            <p class="rounded-lg border border-dashed border-[var(--border-hairline)] px-3 py-3 text-center text-xs text-[var(--text-muted)]">
+              mypai-gateway is idle — no internal LLM calls in flight.
+            </p>
+          {:else}
+            {#each effectiveGateway.active_calls as call (call.call_id)}
+              {@render liveCallCard(call, true)}
+            {/each}
+          {/if}
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+            Recent Calls ({effectiveGateway.recent_calls.length})
+          </div>
+          {#if effectiveGateway.recent_calls.length === 0}
+            <p class="text-xs text-[var(--text-muted)]">No recent Gateway LLM calls buffered in RAM.</p>
+          {:else}
+            {#each effectiveGateway.recent_calls as call (call.call_id)}
+              {@render liveCallCard(call, false)}
+            {/each}
+          {/if}
+        </div>
+      </div>
+
     {:else if target.kind === 'dagu' && effectiveDagu}
       <!-- DAGU WORKFLOW LIVE VIEW (Always Read-Only; Fullscreen splits Steps Left / Log Tail Right) -->
       <div
@@ -400,12 +584,72 @@
           </div>
 
           {#if effectiveDagu.error}
-            <div class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-200">
+            <div class="rounded-lg border border-[var(--bad-border)] bg-[var(--bad-surface)] p-2.5 text-xs text-[var(--tone-bad)]">
               {effectiveDagu.error}
             </div>
           {/if}
 
-          <div class="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+          {#if (effectiveDagu.active_calls?.length ?? 0) > 0}
+            <div class="space-y-2" data-testid="dagu-active-calls">
+              <div class="text-[10px] font-semibold tracking-wider text-[var(--accent)] uppercase">
+                Active Harness &amp; LLM Calls ({effectiveDagu.active_calls?.length ?? 0})
+              </div>
+              {#each effectiveDagu.active_calls ?? [] as call (call.call_id)}
+                {@render liveCallCard(call, false)}
+              {/each}
+            </div>
+          {/if}
+
+          {#if (effectiveDagu.call_trees?.length ?? 0) > 0}
+            <div class="space-y-1.5" data-testid="dagu-call-trees">
+              <div class="text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+                Linked Call-Trees ({effectiveDagu.call_trees?.length ?? 0})
+              </div>
+              <div class="space-y-1">
+                {#each effectiveDagu.call_trees ?? [] as tree (tree.root_call_id)}
+                  <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-2.5 py-1.5 text-[11px]">
+                    <div class="flex items-center gap-2">
+                      <code class="font-mono font-semibold text-[var(--accent)]">{tree.root_call_id}</code>
+                      <span class="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                        {tree.node_count} nodes · depth {tree.max_depth}
+                      </span>
+                    </div>
+                    <span class="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                      {tree.router?.requests_total ?? 0} router reqs
+                    </span>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+
+          {#if (effectiveDagu.router_requests?.length ?? 0) > 0}
+            <div class="space-y-1.5" data-testid="dagu-router-requests">
+              <div class="text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+                local-router Requests ({effectiveDagu.router_requests?.length ?? 0})
+              </div>
+              <div class="space-y-1 font-mono text-[10px]">
+                {#each effectiveDagu.router_requests ?? [] as req, idx (req.id ?? idx)}
+                  <div class="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-2 py-1 tabular-nums">
+                    <span class="truncate text-[var(--accent)]">{req.resolved_model || req.model || '—'}</span>
+                    <div class="flex items-center gap-2">
+                      <span class={req.status_code && req.status_code >= 400 ? 'text-[var(--tone-bad)]' : 'text-[var(--tone-ok)]'}>
+                        {req.status_code ?? '—'}
+                      </span>
+                      <span class="text-[var(--text-muted)]">
+                        {typeof req.tok_per_sec === 'number' ? `${req.tok_per_sec.toFixed(1)} t/s` : '—'}
+                      </span>
+                      <span class="text-[var(--text-muted)]">
+                        {typeof req.duration_ms === 'number' ? formatMs(req.duration_ms) : '—'}
+                      </span>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+
+          <div class="text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
             Steps ({effectiveDagu.steps.length})
           </div>
           {#if effectiveDagu.steps.length === 0}

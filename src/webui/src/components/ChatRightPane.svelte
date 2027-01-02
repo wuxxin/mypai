@@ -374,7 +374,7 @@
 
 <aside
   data-chat-right-pane="true"
-  class="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white/90 dark:border-slate-800 dark:bg-slate-900/70"
+  class="ui-panel flex h-full min-h-0 flex-col overflow-hidden"
 >
   <!-- Sub-tabs: Inbox | Media | Decisions -->
   <div class="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-2.5 py-1.5 dark:border-slate-800">

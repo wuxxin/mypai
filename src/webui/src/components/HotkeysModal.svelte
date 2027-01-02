@@ -63,11 +63,11 @@
     <div class="space-y-2.5">
       <div class="flex items-center justify-between gap-2">
         <div>
-          <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <h2 class="text-sm font-semibold text-[var(--text-heading)]">
             /hotkeys · Keyboard Reference
           </h2>
-          <p class="text-[11px] text-slate-500 dark:text-slate-400">
-            Conflict-free German ISO QWERTZ keymap · Press <kbd class="rounded border border-slate-300 bg-slate-100 px-1 py-0.2 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-800">?</kbd> anytime · <kbd class="rounded border border-slate-300 bg-slate-100 px-1 py-0.2 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-800">Esc</kbd> closes
+          <p class="text-[11px] text-[var(--text-muted)]">
+            F1–F5 everywhere · Alt+1..5 in Console · PgUp/PgDn scrolls Chat while typing · <kbd class="rounded border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-1 py-0.2 font-mono text-[10px]">Esc</kbd> closes
           </p>
         </div>
         <button

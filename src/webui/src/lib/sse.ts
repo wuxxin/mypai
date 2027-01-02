@@ -9,6 +9,8 @@ export const SSE_TOPICS = [
   'telemetry',
   'sessions',
   'session_live',
+  'live_calls',
+  'preferences',
   'board',
   'inference',
   'pim',

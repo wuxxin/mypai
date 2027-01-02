@@ -23,6 +23,7 @@
     getBoardDecisionOptions,
     getCardApplicabilityBadge,
     getCardFailureBadge,
+    getCardLifecycleSummary,
     getEligibleMergeTargets,
     isDiffHtmlArtifact,
     isObsoleteParkedCard,
@@ -207,6 +208,9 @@
     ['done', 'shipped'].includes(String(card?.status ?? '').toLowerCase()),
   );
 
+  const lifecycleSummary = $derived(
+    card ? getCardLifecycleSummary(card, clockStore.nowMs) : null,
+  );
   const activeReasoningPreview = $derived(
     activePack?.validity_json?.reasoning
       ? truncateAtWordBoundary(activePack.validity_json.reasoning, 260)
@@ -405,7 +409,7 @@
     }
 
     draftScope = card.privacy_scope;
-    draftRoutes = structuredClone(card.stage_routes);
+    draftRoutes = structuredClone($state.snapshot(card.stage_routes));
     confirmDowngrade = false;
     selectedPackId = packs[0]?.id ?? null;
     reasoningExpanded = false;
@@ -442,7 +446,7 @@
   });
 
   $effect(() => {
-    if (!card || currentTab !== 'run' || isPreviewMode || initialRun) return;
+    if (!card || currentTab !== 'activity' || isPreviewMode || initialRun) return;
     if (card.id !== untrack(() => lastRunCardId)) {
       lastRunCardId = card.id;
       void loadRun(card.id);
@@ -755,7 +759,7 @@
 
 <div
   data-testid="board-inspector-pane"
-  class="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85"
+  class="ui-panel flex h-full min-h-0 flex-col overflow-hidden"
 >
   {#if !card}
     <div class="flex flex-1 flex-col items-center justify-center p-6 text-center">
@@ -822,7 +826,39 @@
         </div>
       </div>
 
-      <!-- 5-Tab Bar + Zero-Value-Suppressed Right Metadata -->
+      <!-- Pinned Lifecycle Header: [Current Step] -> Next: [Expected Next Step] · In status: <duration> -->
+      {#if lifecycleSummary}
+        <div
+          data-testid="board-lifecycle-header"
+          class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-2.5 py-1.5 text-[11px]"
+        >
+          <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span class="rounded border border-[var(--accent-border)] bg-[var(--accent-surface)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--accent)]">
+              {lifecycleSummary.currentLabel}
+            </span>
+            <span class="text-[var(--text-muted)]" aria-hidden="true">→</span>
+            <span class="text-[var(--text-muted)]">
+              Next: <strong class="font-semibold text-[var(--text-primary)]">{lifecycleSummary.nextLabel}</strong>
+            </span>
+            <span class="text-[var(--border-strong)]" aria-hidden="true">·</span>
+            <span class="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+              ⏱ In status: {lifecycleSummary.inStatusText}
+            </span>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5 font-mono text-[10px]">
+            <span
+              class="rounded border px-1.5 py-0.2 font-semibold {lifecycleSummary.privacyLabel === 'PRIVATE'
+                ? 'border-[var(--accent-border)] bg-[var(--accent-surface)] text-[var(--accent)]'
+                : 'border-violet-500/35 bg-violet-500/10 text-violet-700 dark:text-violet-300'}"
+            >
+              {lifecycleSummary.privacyLabel}
+            </span>
+            <span class="text-[var(--text-muted)]">{lifecycleSummary.laneLabel}</span>
+          </div>
+        </div>
+      {/if}
+
+      <!-- 4 Remembered Sub-Tabs (1 Overview · 2 Plan · 3 Evidence & Diff · 4 Activity) -->
       <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
         <div role="tablist" aria-label="Card inspector tabs" class="flex flex-wrap items-center gap-1">
           {#each BOARD_INSPECTOR_TABS as tab (tab.key)}
@@ -832,10 +868,10 @@
               aria-selected={currentTab === tab.key}
               onclick={() => setTab(tab.key)}
               class="rounded-md border px-2 py-0.5 text-[11px] font-medium transition {currentTab === tab.key
-                ? 'border-sky-500/60 bg-sky-500/15 text-sky-800 dark:border-sky-400/60 dark:bg-sky-500/20 dark:text-sky-100'
-                : 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'}"
+                ? 'border-[var(--accent-border)] bg-[var(--accent-surface)] text-[var(--text-heading)]'
+                : 'border-transparent text-[var(--text-muted)] hover:bg-[color-mix(in_oklab,var(--text-primary)_6%,transparent)] hover:text-[var(--text-primary)]'}"
             >
-              <span class="mr-1 font-mono text-[10px] opacity-70">{tab.hotkey}</span>{tab.label}
+              <span class="mr-1 font-mono text-[10px] tabular-nums opacity-70">{tab.hotkey}</span>{tab.label}
             </button>
           {/each}
         </div>
@@ -1434,12 +1470,12 @@
           {/if}
         </div>
 
-      {:else if currentTab === 'run'}
-        <!-- Tab 4: Run Log (Read-only Dagu step tails — zero mutating Dagu buttons) -->
-        <div class="space-y-3">
+      {:else}
+        <!-- Tab 4: Activity (Unified Run Log + Stage Timeline + Revisions + Per-Stage Routing) -->
+        <div class="space-y-3" data-testid="board-activity-tab">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              <span class="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              <span class="text-xs font-semibold text-[var(--text-heading)]">
                 Pipeline Run Log
               </span>
               {#if effectiveRun?.status}
@@ -1454,7 +1490,7 @@
                   href={safeDaguUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 dark:text-sky-200"
+                  class="rounded-md border border-[var(--accent-border)] bg-[var(--accent-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:opacity-90"
                 >
                   Open in Dagu ↗
                 </a>
@@ -1463,7 +1499,7 @@
                 type="button"
                 disabled={runLoading}
                 onclick={() => void loadRun(card.id)}
-                class="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                class="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-50"
               >
                 {runLoading ? 'Refreshing…' : '↻ Refresh'}
               </button>
@@ -1471,83 +1507,79 @@
           </div>
 
           {#if runError}
-            <div class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-200">
+            <div class="rounded-lg border border-[var(--bad-border)] bg-[var(--bad-surface)] p-3 text-xs text-[var(--tone-bad)]">
               {runError}
             </div>
           {:else if runLoading && !effectiveRun}
-            <p class="py-6 text-center text-xs text-slate-500 dark:text-slate-400">Loading run status…</p>
+            <p class="py-4 text-center text-xs text-[var(--text-muted)]">Loading run status…</p>
           {:else if !effectiveRun || (!effectiveRun.run_id && !effectiveRun.dag_name && effectiveRun.steps.length === 0)}
-            <div class="rounded-lg border border-dashed border-slate-300 py-8 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            <div class="rounded-lg border border-dashed border-[var(--border-subtle)] py-5 text-center text-xs text-[var(--text-muted)]">
               No Dagu run attached to this card yet.
             </div>
           {:else}
-            <div class="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs sm:grid-cols-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <div class="grid grid-cols-2 gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-canvas)] p-2.5 text-xs sm:grid-cols-4">
               <div>
-                <div class="text-[10px] font-semibold text-slate-500 uppercase">DAG</div>
-                <div class="truncate font-mono text-slate-900 dark:text-slate-100">{effectiveRun.dag_name ?? '—'}</div>
+                <div class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">DAG</div>
+                <div class="truncate font-mono text-[var(--text-primary)]">{effectiveRun.dag_name ?? '—'}</div>
               </div>
               <div>
-                <div class="text-[10px] font-semibold text-slate-500 uppercase">Run ID</div>
-                <div class="truncate font-mono text-slate-900 dark:text-slate-100">{effectiveRun.run_id ?? '—'}</div>
+                <div class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">Run ID</div>
+                <div class="truncate font-mono text-[var(--text-primary)]">{effectiveRun.run_id ?? '—'}</div>
               </div>
               <div>
-                <div class="text-[10px] font-semibold text-slate-500 uppercase">Started</div>
-                <div class="text-slate-700 dark:text-slate-300" title={fmtShortDateTime(effectiveRun.started_at)}>
+                <div class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">Started</div>
+                <div class="tabular-nums text-[var(--text-primary)]" title={fmtShortDateTime(effectiveRun.started_at)}>
                   {fmtRelativeTime(effectiveRun.started_at, clockStore.nowMs)}
                 </div>
               </div>
               <div>
-                <div class="text-[10px] font-semibold text-slate-500 uppercase">Finished</div>
-                <div class="text-slate-700 dark:text-slate-300" title={fmtShortDateTime(effectiveRun.finished_at)}>
+                <div class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">Finished</div>
+                <div class="tabular-nums text-[var(--text-primary)]" title={fmtShortDateTime(effectiveRun.finished_at)}>
                   {effectiveRun.finished_at ? fmtRelativeTime(effectiveRun.finished_at, clockStore.nowMs) : 'In progress'}
                 </div>
               </div>
             </div>
 
             {#if effectiveRun.error}
-              <div class="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-700 dark:text-rose-200">
+              <div class="rounded-lg border border-[var(--bad-border)] bg-[var(--bad-surface)] p-2.5 text-xs text-[var(--tone-bad)]">
                 {effectiveRun.error}
               </div>
             {/if}
 
             <div class="space-y-2.5">
               {#each effectiveRun.steps as step (step.name)}
-                <div class="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950/80">
-                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-900/70">
+                <div class="overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-elevated)]">
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-3 py-1.5 text-xs">
                     <div class="flex items-center gap-2">
-                      <code class="font-semibold text-slate-900 dark:text-slate-100">{step.name}</code>
+                      <code class="font-semibold text-[var(--text-heading)]">{step.name}</code>
                       <span class="rounded-full border px-2 py-0.2 text-[10px] font-semibold uppercase {runStatusClasses(step.status)}">
                         {step.status}
                       </span>
                       {#if step.exit_code !== null && step.exit_code !== undefined}
-                        <span class="font-mono text-[10px] text-slate-500">exit {step.exit_code}</span>
+                        <span class="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">exit {step.exit_code}</span>
                       {/if}
                     </div>
-                    <span class="text-[10px] text-slate-500">
+                    <span class="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                       {#if step.started_at}{fmtRelativeTime(step.started_at, clockStore.nowMs)}{/if}
                     </span>
                   </div>
                   <div class="space-y-2 p-2.5">
                     {#if step.stdout_tail}
-                      <pre class="thin-scroll max-h-52 overflow-auto rounded border border-slate-200 bg-slate-50 p-2 font-mono text-[11px] leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">{step.stdout_tail}</pre>
+                      <pre class="thin-scroll max-h-52 overflow-auto rounded border border-[var(--border-hairline)] bg-[var(--surface-canvas)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">{step.stdout_tail}</pre>
                     {/if}
                     {#if step.stderr_tail}
-                      <pre class="thin-scroll max-h-52 overflow-auto rounded border border-rose-500/30 bg-rose-500/5 p-2 font-mono text-[11px] leading-relaxed text-rose-800 dark:bg-rose-950/30 dark:text-rose-200">{step.stderr_tail}</pre>
+                      <pre class="thin-scroll max-h-52 overflow-auto rounded border border-[var(--bad-border)] bg-[var(--bad-surface)] p-2 font-mono text-[11px] leading-relaxed text-[var(--tone-bad)]">{step.stderr_tail}</pre>
                     {/if}
                     {#if !step.stdout_tail && !step.stderr_tail}
-                      <p class="text-[11px] text-slate-500 dark:text-slate-400">No step log output yet.</p>
+                      <p class="text-[11px] text-[var(--text-muted)]">No step log output yet.</p>
                     {/if}
                   </div>
                 </div>
               {/each}
             </div>
           {/if}
-        </div>
 
-      {:else}
-        <!-- Tab 5: Routing & History (Per-stage LOCAL/CLOUD editor + Revisions + Stage Timeline) -->
-        <div class="space-y-3">
-          <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+          <div class="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-canvas)] p-3">
             <div class="mb-2 flex items-center justify-between gap-2">
               <span class="text-xs font-semibold text-slate-800 dark:text-slate-200">
                 Per-Stage Hybrid Routing
@@ -1680,31 +1712,31 @@
             </div>
           {/if}
 
-          <!-- Stage Timeline (Strictly in Tab 5 per §2.4!) -->
+          <!-- Stage Timeline (consolidated in Tab 4: Activity) -->
           <div
             data-testid="board-stage-timeline"
-            class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50"
+            class="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-canvas)] p-3"
           >
-            <div class="mb-2 text-[11px] font-semibold tracking-wider text-slate-600 uppercase dark:text-slate-400">
+            <div class="mb-2 text-[11px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
               Stage Timeline ({compactTimelineRows.length})
             </div>
             {#if compactTimelineRows.length === 0}
-              <p class="text-xs text-slate-500 dark:text-slate-400">No stage events recorded yet.</p>
+              <p class="text-xs text-[var(--text-muted)]">No stage events recorded yet.</p>
             {:else}
               <div class="space-y-1 font-mono text-[11px]">
                 {#each compactTimelineRows as row (row.id)}
-                  <div class="flex items-center justify-between gap-2 rounded bg-white/80 px-2 py-1 dark:bg-slate-900/70">
+                  <div class="flex items-center justify-between gap-2 rounded bg-[var(--surface-elevated)] px-2 py-1">
                     <div class="flex min-w-0 items-center gap-2">
-                      <span class="shrink-0 text-slate-500">{row.relativeTime}</span>
-                      <span class="font-semibold text-slate-900 dark:text-slate-100">{row.eventType}</span>
+                      <span class="shrink-0 tabular-nums text-[var(--text-muted)]">{row.relativeTime}</span>
+                      <span class="font-semibold text-[var(--text-primary)]">{row.eventType}</span>
                       {#if row.stage}
-                        <span class="rounded bg-slate-200/70 px-1 text-[10px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        <span class="rounded bg-[color-mix(in_oklab,var(--text-primary)_8%,transparent)] px-1 text-[10px] text-[var(--text-primary)]">
                           {row.stage}
                         </span>
                       {/if}
-                      <span class="truncate text-slate-600 dark:text-slate-400">{row.actor}</span>
+                      <span class="truncate text-[var(--text-muted)]">{row.actor}</span>
                       {#if row.errorClass}
-                        <span class="rounded bg-rose-500/15 px-1 text-[10px] text-rose-700 dark:text-rose-200">
+                        <span class="rounded bg-[var(--bad-surface)] px-1 text-[10px] text-[var(--tone-bad)]">
                           {row.errorClass}
                         </span>
                       {/if}
@@ -1721,7 +1753,7 @@
     <!-- Sticky Bottom Action Bar (Zero Flat Inputs — Clustered Modal Triggers!) -->
     <div
       data-testid="board-decision-bar"
-      class="shrink-0 border-t border-slate-200 bg-slate-50/90 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/85"
+      class="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-3 py-2"
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
         <!-- Left Cluster: Edit (e), Verify (v), Merge (m), Delete (Del) -->

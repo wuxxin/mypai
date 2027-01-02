@@ -818,7 +818,10 @@ describe('Phase 20 #/board search, sort, whole-header collapse, quick actions & 
     expect(body).toContain('aria-label="Toggle Needs You group"');
     expect(body).toContain('aria-label="Toggle Backlog group"');
     expect(body).toContain('aria-label="Toggle Ideas group"');
-    expect(body).toContain('SHIPPED (0) · PARKED (1)');
+    expect(body).toContain('data-testid="board-parked-toggle"');
+    expect(body).toContain('data-testid="board-shipped-toggle"');
+    expect(body).toContain('aria-label="Toggle Parked group"');
+    expect(body).toContain('aria-label="Toggle Shipped group"');
 
     // Quick-action buttons
     expect(body).toContain('>Promote<');

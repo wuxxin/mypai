@@ -29,8 +29,10 @@ import type {
   ChatTurnsResponse,
   DeviceActionRequest,
   DeviceActionResponse,
+  GatewayLiveRosterResponse,
   HostMediaAction,
   HostMediaControlResponse,
+  LiveCallSnapshot,
   OverviewResponse,
   PimUiSnapshotResponse,
   RoutingMode,
@@ -44,6 +46,8 @@ import type {
   TelemetrySummaryResponse,
   TurnRouterRequestsResponse,
   UiCaptureResponse,
+  UiPreferencesPatch,
+  UiPreferencesResponse,
   UiSessionResponse,
   ValidityCalibrationResponse,
   WeeklyRollupsResponse,
@@ -98,6 +102,7 @@ export interface ApiFetchOptions {
   formData?: FormData;
   redirectOn401?: boolean;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export async function apiFetch<T>(path: string, opts: ApiFetchOptions = {}): Promise<T> {
@@ -126,6 +131,7 @@ export async function apiFetch<T>(path: string, opts: ApiFetchOptions = {}): Pro
     cache: 'no-store',
     headers,
     body: bodyPayload,
+    signal: opts.signal,
   });
 
   if (resp.status === 401) {
@@ -256,12 +262,86 @@ export function fetchSessionLiveRpc(
   );
 }
 
+export function fetchSessionLiveGateway(
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401' | 'signal'>,
+): Promise<GatewayLiveRosterResponse> {
+  return apiFetch<GatewayLiveRosterResponse>('/ui/sessions/live/gateway', {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+    signal: opts?.signal,
+  });
+}
+
+export function fetchSessionLiveCall(
+  callId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401' | 'signal'>,
+): Promise<{
+  call_id: string;
+  live: LiveCallSnapshot | null;
+  call_tree: CallTreeApiResponse | null;
+  router_requests: TurnRouterRequestsResponse['requests'];
+  router_available: boolean;
+  router_error?: string | null;
+  read_only: boolean;
+}> {
+  return apiFetch(`/ui/sessions/live/call/${encodeURIComponent(callId)}`, {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+    signal: opts?.signal,
+  });
+}
+
+export function abortGatewayCall(
+  callId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<{ ok: boolean; call_id: string; aborted?: boolean; status?: string; error?: string }> {
+  return apiFetch(`/ui/sessions/gateway/abort/${encodeURIComponent(callId)}`, {
+    method: 'POST',
+    body: {},
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
+export function fetchUiPreferences(
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401' | 'signal'>,
+): Promise<UiPreferencesResponse> {
+  return apiFetch<UiPreferencesResponse>('/ui/preferences', {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+    signal: opts?.signal,
+  });
+}
+
+export function patchUiPreferences(
+  patch: UiPreferencesPatch,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401'>,
+): Promise<UiPreferencesResponse> {
+  return apiFetch<UiPreferencesResponse>('/ui/preferences', {
+    method: 'PATCH',
+    body: patch,
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+  });
+}
+
 export function fetchBoardCards(): Promise<{ cards: BoardCard[] }> {
   return apiFetch<{ cards: BoardCard[] }>('/ui/board/cards');
 }
 
-export function fetchBoardCardDetail(cardId: string): Promise<BoardCardDetailResponse> {
-  return apiFetch<BoardCardDetailResponse>(`/ui/board/cards/${encodeURIComponent(cardId)}`);
+export function fetchBoardCardDetail(
+  cardId: string,
+  opts?: Pick<ApiFetchOptions, 'fetchImpl' | 'redirectOn401' | 'signal'>,
+): Promise<BoardCardDetailResponse> {
+  return apiFetch<BoardCardDetailResponse>(`/ui/board/cards/${encodeURIComponent(cardId)}`, {
+    method: 'GET',
+    fetchImpl: opts?.fetchImpl,
+    redirectOn401: opts?.redirectOn401,
+    signal: opts?.signal,
+  });
 }
 
 export function createBoardCard(req: {

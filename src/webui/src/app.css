@@ -4,25 +4,60 @@
 @layer base {
   :root {
     color-scheme: light dark;
-    --surface-page: light-dark(#f8fafc, #020617);
-    --surface-card: light-dark(#ffffff, #0f172a);
-    --text-primary: light-dark(#0f172a, #f1f5f9);
-    --text-heading: light-dark(#020617, #f8fafc);
-    --text-muted: light-dark(#475569, #94a3b8);
-    --prose-body: light-dark(#1e293b, #e2e8f0);
-    --prose-code-bg: light-dark(rgba(241, 245, 249, 0.95), rgba(30, 41, 59, 0.9));
-    --prose-code-border: light-dark(rgba(203, 213, 225, 0.9), rgba(51, 65, 85, 0.7));
-    --prose-code-text: light-dark(#0369a1, #7dd3fc);
-    --prose-pre-bg: light-dark(#f1f5f9, rgba(2, 6, 23, 0.9));
-    --prose-pre-border: light-dark(rgba(203, 213, 225, 0.95), rgba(51, 65, 85, 0.8));
-    --prose-pre-text: light-dark(#0f172a, #e2e8f0);
-    --prose-link: light-dark(#0284c7, #38bdf8);
-    --prose-th-bg: light-dark(#f1f5f9, rgba(15, 23, 42, 0.85));
-    --prose-th-text: light-dark(#334155, #cbd5e1);
-    --prose-cell-border: light-dark(rgba(203, 213, 225, 0.9), rgba(51, 65, 85, 0.8));
+
+    /* 4 Calm OKLCH Surface Elevation Tiers (ultra-low chroma <= 0.012) */
+    --surface-canvas: light-dark(oklch(0.965 0.004 250), oklch(0.145 0.008 255));
+    --surface-panel: light-dark(oklch(0.99 0.002 250), oklch(0.185 0.01 255));
+    --surface-elevated: light-dark(oklch(1 0 0), oklch(0.225 0.011 255));
+    --surface-overlay: light-dark(oklch(1 0 0), oklch(0.26 0.012 255));
+
+    /* Legacy aliases mapped onto canonical elevation tiers */
+    --surface-page: var(--surface-canvas);
+    --surface-card: var(--surface-panel);
+
+    /* Foreground & muted ink (WCAG AA >= 4.5:1 across Tiers 0-2 in both themes) */
+    --text-primary: light-dark(oklch(0.2 0.014 255), oklch(0.93 0.008 250));
+    --text-heading: light-dark(oklch(0.14 0.016 255), oklch(0.97 0.006 250));
+    --text-muted: light-dark(oklch(0.45 0.015 255), oklch(0.72 0.012 250));
+
+    /* Bounded-chroma semantic accents */
+    --accent: light-dark(oklch(0.54 0.14 240), oklch(0.72 0.13 235));
+    --tone-ok: light-dark(oklch(0.5 0.13 155), oklch(0.73 0.13 155));
+    --tone-warn: light-dark(oklch(0.52 0.13 70), oklch(0.78 0.13 80));
+    --tone-bad: light-dark(oklch(0.52 0.18 25), oklch(0.71 0.17 25));
+
+    /* Subtle low-chroma hairlines via color-mix(in oklab, ...) to avoid Chromium neutral-hue bug */
+    --border-hairline: color-mix(in oklab, var(--text-primary) 9%, transparent);
+    --border-subtle: color-mix(in oklab, var(--text-primary) 13%, transparent);
+    --border-strong: color-mix(in oklab, var(--text-primary) 22%, transparent);
+    --accent-surface: color-mix(in oklab, var(--accent) 12%, transparent);
+    --accent-border: color-mix(in oklab, var(--accent) 34%, transparent);
+    --ok-surface: color-mix(in oklab, var(--tone-ok) 12%, transparent);
+    --ok-border: color-mix(in oklab, var(--tone-ok) 32%, transparent);
+    --warn-surface: color-mix(in oklab, var(--tone-warn) 13%, transparent);
+    --warn-border: color-mix(in oklab, var(--tone-warn) 34%, transparent);
+    --bad-surface: color-mix(in oklab, var(--tone-bad) 12%, transparent);
+    --bad-border: color-mix(in oklab, var(--tone-bad) 34%, transparent);
+
+    /* Markdown prose tokens */
+    --prose-body: light-dark(oklch(0.24 0.015 255), oklch(0.89 0.008 250));
+    --prose-code-bg: color-mix(in oklab, var(--text-primary) 6%, transparent);
+    --prose-code-border: var(--border-subtle);
+    --prose-code-text: light-dark(oklch(0.45 0.13 240), oklch(0.8 0.11 230));
+    --prose-pre-bg: light-dark(oklch(0.955 0.004 250), oklch(0.135 0.008 255));
+    --prose-pre-border: var(--border-subtle);
+    --prose-pre-text: var(--text-primary);
+    --prose-link: var(--accent);
+    --prose-th-bg: color-mix(in oklab, var(--text-primary) 5%, transparent);
+    --prose-th-text: var(--text-primary);
+    --prose-cell-border: var(--border-subtle);
+
+    /* Scrollbars */
     --scrollbar-track: transparent;
-    --scrollbar-thumb: light-dark(rgba(100, 116, 139, 0.45), rgba(71, 85, 105, 0.65));
-    --scrollbar-thumb-hover: light-dark(rgba(71, 85, 105, 0.7), rgba(100, 116, 139, 0.85));
+    --scrollbar-thumb: color-mix(in oklab, var(--text-primary) 24%, transparent);
+    --scrollbar-thumb-hover: color-mix(in oklab, var(--text-primary) 40%, transparent);
+
+    accent-color: var(--accent);
   }
 
   html.light {
@@ -34,7 +69,7 @@
   }
 
   body {
-    background-color: var(--surface-page);
+    background-color: var(--surface-canvas);
     color: var(--text-primary);
     font-family:
       ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
@@ -50,10 +85,43 @@
   }
 }
 
+/* Calm OKLCH Elevation Primitives (low-chroma hairlines, zero neon grid noise) */
+.ui-panel {
+  background-color: var(--surface-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 0.75rem;
+}
+
+.ui-card {
+  background-color: var(--surface-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: 0.5rem;
+}
+
+.ui-card:hover {
+  border-color: var(--border-subtle);
+}
+
+.ui-card-selected {
+  background-color: var(--accent-surface);
+  border: 1px solid var(--accent-border);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.ui-inset {
+  background-color: color-mix(in oklab, var(--surface-canvas) 82%, var(--surface-panel));
+  border: 1px solid var(--border-hairline);
+  border-radius: 0.5rem;
+}
+
+.ui-divider {
+  border-color: var(--border-hairline);
+}
+
 /* Markdown prose rendering (strictly sanitized via DOMPurify) */
 .md-prose {
   font-size: 0.875rem;
-  line-height: 1.6;
+  line-height: 1.58;
   color: var(--prose-body);
   word-break: break-word;
 }
@@ -63,27 +131,27 @@
 .md-prose h4 {
   color: var(--text-heading);
   font-weight: 600;
-  margin-top: 1rem;
-  margin-bottom: 0.4rem;
+  margin-top: 0.9rem;
+  margin-bottom: 0.35rem;
 }
 .md-prose h1 {
-  font-size: 1.25rem;
+  font-size: 1.2rem;
 }
 .md-prose h2 {
-  font-size: 1.075rem;
+  font-size: 1.05rem;
 }
 .md-prose h3 {
-  font-size: 0.975rem;
+  font-size: 0.95rem;
 }
 .md-prose p {
-  margin-bottom: 0.55rem;
+  margin-bottom: 0.5rem;
 }
 .md-prose p:last-child {
   margin-bottom: 0;
 }
 .md-prose ul,
 .md-prose ol {
-  margin: 0.4rem 0 0.65rem 1.25rem;
+  margin: 0.35rem 0 0.6rem 1.25rem;
 }
 .md-prose ul {
   list-style-type: disc;
@@ -97,8 +165,8 @@
 .md-prose code {
   background: var(--prose-code-bg);
   border: 1px solid var(--prose-code-border);
-  border-radius: 0.3rem;
-  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+  padding: 0.08rem 0.3rem;
   font-size: 0.8em;
   color: var(--prose-code-text);
 }
@@ -106,9 +174,9 @@
   background: var(--prose-pre-bg);
   border: 1px solid var(--prose-pre-border);
   border-radius: 0.5rem;
-  padding: 0.75rem 0.9rem;
+  padding: 0.7rem 0.85rem;
   overflow-x: auto;
-  margin: 0.55rem 0;
+  margin: 0.5rem 0;
 }
 .md-prose pre code {
   background: transparent;
@@ -117,7 +185,7 @@
   color: var(--prose-pre-text);
 }
 .md-prose blockquote {
-  border-left: 3px solid var(--prose-link);
+  border-left: 2px solid var(--prose-link);
   padding-left: 0.75rem;
   color: var(--text-muted);
   margin: 0.5rem 0;
@@ -130,7 +198,7 @@
 .md-prose table {
   width: 100%;
   border-collapse: collapse;
-  margin: 0.6rem 0;
+  margin: 0.55rem 0;
   font-size: 0.82rem;
 }
 .md-prose th,
@@ -170,7 +238,7 @@
   }
 }
 
-/* Milestone 22 2D Spatial Slide Engine (GPU-composited translate3d, <16ms switch) */
+/* 2D Spatial Slide Engine (GPU-composited translate3d, <16ms switch) */
 .mypai-spatial-track {
   display: flex;
   flex-direction: column;
@@ -203,27 +271,28 @@
   }
 }
 
-/* Configurable Focus Halo (Alt+Shift+H) — inset outline + glow so overflow-hidden never clips */
+/* Configurable Focus Halo — crisp inset OKLCH ring (no neon bloom, never clipped) */
 [data-focus-halo="on"] .mypai-focus-halo {
-  border-color: rgb(56 189 248 / 0.95) !important;
-  outline: 2px solid rgb(56 189 248 / 0.9);
+  border-color: color-mix(in oklab, var(--accent) 62%, transparent) !important;
+  outline: 2px solid color-mix(in oklab, var(--accent) 75%, transparent);
   outline-offset: -2px;
-  box-shadow:
-    inset 0 0 0 1px rgb(125 211 252 / 0.55),
-    0 0 16px rgb(14 165 233 / 0.42);
-}
-
-html.light [data-focus-halo="on"] .mypai-focus-halo {
-  border-color: rgb(2 132 199 / 0.95) !important;
-  outline: 2px solid rgb(2 132 199 / 0.85);
-  outline-offset: -2px;
-  box-shadow:
-    inset 0 0 0 1px rgb(56 189 248 / 0.45),
-    0 0 14px rgb(14 165 233 / 0.3);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 [data-focus-halo="off"] .mypai-focus-halo {
-  border-color: rgb(14 165 233 / 0.45);
+  border-color: var(--accent-border);
+  box-shadow: inset 2px 0 0 color-mix(in oklab, var(--accent) 55%, transparent);
   outline: none;
-  box-shadow: none;
+}
+
+@media (forced-colors: active) {
+  [data-focus-halo="on"] .mypai-focus-halo {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .ui-panel,
+  .ui-card,
+  .ui-inset {
+    border-color: CanvasText;
+  }
 }

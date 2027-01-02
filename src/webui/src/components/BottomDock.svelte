@@ -2,6 +2,7 @@
   import { buildHashRoute } from '../lib/router';
   import { appStore } from '../lib/store.svelte';
   import type { RouteView, RoutingMode } from '../lib/types';
+  import MypaiLogo from './MypaiLogo.svelte';
 
   interface Props {
     activeView?: RouteView;
@@ -87,7 +88,10 @@
   const isHostOpen = $derived<boolean>(hostOpen ?? appStore.drawerOpen);
   const curSseStatus = $derived<string>(sseStatus ?? appStore.sseStatus);
   const curConsoleMode = $derived<'half' | 'full'>(consoleMode ?? appStore.consoleMode);
-  const curFocusHalo = $derived<boolean>(focusHaloEnabled ?? appStore.focusHaloEnabled);
+  const _unusedFocusHaloProp = $derived(focusHaloEnabled);
+  $effect(() => {
+    void _unusedFocusHaloProp;
+  });
 
   const effectiveAutoShort = $derived(curPreferredChannel === 'messenger' ? 'Mob' : 'Desk');
 
@@ -172,15 +176,15 @@
   const pillToneClass = $derived.by(() => {
     switch (centerStatus.tone) {
       case 'rose':
-        return 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-200';
+        return 'border-[var(--bad-border)] bg-[var(--bad-surface)] text-[var(--tone-bad)]';
       case 'amber':
-        return 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200';
+        return 'border-[var(--warn-border)] bg-[var(--warn-surface)] text-[var(--tone-warn)]';
       case 'emerald':
-        return 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-200';
+        return 'border-[var(--ok-border)] bg-[var(--ok-surface)] text-[var(--tone-ok)]';
       case 'sky':
-        return 'border-sky-500/45 bg-sky-500/12 text-sky-700 dark:text-sky-200';
+        return 'border-[var(--accent-border)] bg-[var(--accent-surface)] text-[var(--accent)]';
       default:
-        return 'border-slate-200/80 bg-slate-100/80 text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400';
+        return 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] text-[var(--text-muted)]';
     }
   });
 
@@ -201,8 +205,8 @@
 
   function navBtnClass(view: RouteView): string {
     return curView === view
-      ? 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:border-sky-400/50 dark:bg-sky-500/20 dark:text-sky-200'
-      : 'border-transparent text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100';
+      ? 'border-[var(--accent-border)] bg-[var(--accent-surface)] text-[var(--text-heading)]'
+      : 'border-transparent text-[var(--text-muted)] hover:bg-[color-mix(in_oklab,var(--text-primary)_6%,transparent)] hover:text-[var(--text-primary)]';
   }
 
   function selectRouting(mode: RoutingMode): void {
@@ -247,9 +251,9 @@
 
 <footer
   aria-label="Global navigation dock"
-  class="z-30 flex h-[30px] shrink-0 items-center justify-between gap-2 border-t border-slate-200/90 bg-white/95 px-2.5 text-[11px] select-none backdrop-blur-md dark:border-slate-800/90 dark:bg-slate-950/95"
+  class="z-30 flex h-[30px] shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--surface-panel)] px-2.5 text-[11px] select-none"
 >
-  <!-- Left: MP mark + 4 Primary Views (zero-value badge suppression) -->
+  <!-- Left: MyPAI small logo + 5 Primary Views (Chat · Board · PIM · Sessions · Host) -->
   <div class="flex min-w-0 items-center gap-1">
     <a
       href="#/chat"
@@ -260,23 +264,14 @@
       title={appStore.lastEventTs
         ? `MyPAI · SSE ${curSseStatus} · ${appStore.lastEventTs}`
         : `MyPAI · SSE ${curSseStatus}`}
-      class="mr-0.5 inline-flex items-center gap-1 rounded px-1 py-0.5 font-bold tracking-tight text-slate-900 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800/80"
+      class="mr-0.5 inline-flex items-center gap-1.5 rounded px-1 py-0.5 font-semibold tracking-tight text-[var(--text-primary)] hover:bg-[color-mix(in_oklab,var(--text-primary)_6%,transparent)]"
     >
-      <span
-        class="inline-flex h-4 w-4 items-center justify-center rounded bg-gradient-to-br from-sky-500 to-indigo-600 text-[9px] font-bold text-white"
-      >
-        MP
-      </span>
-      {#if dropdown}
-        <span class="text-[11px] font-semibold tracking-tight text-slate-800 dark:text-slate-100">
-          Console
-        </span>
-      {/if}
+      <MypaiLogo size={16} />
       <span
         class="h-1.5 w-1.5 rounded-full {curSseStatus === 'live'
-          ? 'bg-emerald-400'
+          ? 'bg-emerald-500 dark:bg-emerald-400'
           : curSseStatus === 'reconnecting'
-            ? 'animate-pulse bg-amber-400'
+            ? 'animate-pulse bg-amber-500 dark:bg-amber-400'
             : 'bg-slate-400 dark:bg-slate-600'}"
         aria-label={`SSE status: ${curSseStatus}`}
       ></span>
@@ -284,35 +279,9 @@
 
     <nav aria-label="Primary spatial rows" class="flex items-center gap-0.5">
       <a
-        href="#/sessions"
-        aria-current={curView === 'sessions' ? 'page' : undefined}
-        onclick={(e) => {
-          e.preventDefault();
-          appStore.navigate('sessions');
-        }}
-        class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium transition {navBtnClass('sessions')}"
-      >
-        <span>Sess{#if curView === 'chat'} <span class="opacity-60">↑</span>{/if}</span>
-        {#if stalledCount > 0}
-          <span
-            data-badge="sessions-stalled"
-            class="rounded-full bg-rose-500/20 px-1 font-mono text-[9px] font-semibold text-rose-700 dark:text-rose-200"
-          >
-            {stalledCount}
-          </span>
-        {:else if runningCount > 0}
-          <span
-            data-badge="sessions-running"
-            class="rounded-full bg-emerald-500/20 px-1 font-mono text-[9px] font-semibold text-emerald-700 dark:text-emerald-200"
-          >
-            {runningCount}
-          </span>
-        {/if}
-      </a>
-
-      <a
         href="#/chat"
         aria-current={curView === 'chat' ? 'page' : undefined}
+        title={dropdown ? 'Chat (F1 / Alt+1 / Alt+Shift+1)' : 'Chat (F1 / Alt+Shift+1)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('chat');
@@ -325,6 +294,7 @@
       <a
         href="#/board"
         aria-current={curView === 'board' ? 'page' : undefined}
+        title={dropdown ? 'Board (F2 / Alt+2 / Alt+Shift+2)' : 'Board (F2 / Alt+Shift+2)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('board');
@@ -335,7 +305,7 @@
         {#if boardCount > 0}
           <span
             data-badge="board"
-            class="rounded-full bg-amber-500/20 px-1 font-mono text-[9px] font-semibold text-amber-800 dark:text-amber-200"
+            class="rounded-full bg-[var(--warn-surface)] px-1 font-mono text-[9px] font-semibold tabular-nums text-[var(--tone-warn)]"
           >
             {boardCount}
           </span>
@@ -345,6 +315,7 @@
       <a
         href="#/pim"
         aria-current={curView === 'pim' ? 'page' : undefined}
+        title={dropdown ? 'PIM + Bio (F3 / Alt+3 / Alt+Shift+3)' : 'PIM + Bio (F3 / Alt+Shift+3)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('pim');
@@ -355,7 +326,7 @@
         {#if pimCount > 0}
           <span
             data-badge="pim"
-            class="rounded-full bg-sky-500/20 px-1 font-mono text-[9px] font-semibold text-sky-700 dark:text-sky-200"
+            class="rounded-full bg-[var(--accent-surface)] px-1 font-mono text-[9px] font-semibold tabular-nums text-[var(--accent)]"
           >
             {pimCount}
           </span>
@@ -363,15 +334,44 @@
       </a>
 
       <a
+        href="#/sessions"
+        aria-current={curView === 'sessions' ? 'page' : undefined}
+        title={dropdown ? 'Sessions (F4 / Alt+4 / Alt+Shift+4)' : 'Sessions (F4 / Alt+Shift+4)'}
+        onclick={(e) => {
+          e.preventDefault();
+          appStore.navigate('sessions');
+        }}
+        class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium transition {navBtnClass('sessions')}"
+      >
+        <span>Sessions</span>
+        {#if stalledCount > 0}
+          <span
+            data-badge="sessions-stalled"
+            class="rounded-full bg-[var(--bad-surface)] px-1 font-mono text-[9px] font-semibold tabular-nums text-[var(--tone-bad)]"
+          >
+            {stalledCount}
+          </span>
+        {:else if runningCount > 0}
+          <span
+            data-badge="sessions-running"
+            class="rounded-full bg-[var(--ok-surface)] px-1 font-mono text-[9px] font-semibold tabular-nums text-[var(--tone-ok)]"
+          >
+            {runningCount}
+          </span>
+        {/if}
+      </a>
+
+      <a
         href="#/host"
         aria-current={curView === 'host' ? 'page' : undefined}
+        title={dropdown ? 'Host & Config (F5 / Alt+5 / Alt+Shift+5)' : 'Host & Config (F5 / Alt+Shift+5)'}
         onclick={(e) => {
           e.preventDefault();
           appStore.navigate('host');
         }}
         class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium transition {navBtnClass('host')}"
       >
-        <span>Host{#if curView === 'chat' || curView === 'board' || curView === 'pim'} <span class="opacity-60">↓</span>{/if}</span>
+        <span>Host</span>
       </a>
     </nav>
   </div>
@@ -437,23 +437,9 @@
       onclick={() => appStore.toggleConsoleMode()}
       aria-pressed={curConsoleMode === 'full'}
       title="Toggle Half (50%) / Full (100%) Console (Alt+Shift+F or f)"
-      class="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+      class="inline-flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
     >
       <span>{curConsoleMode === 'full' ? 'Full' : 'Half'}</span>
-    </button>
-
-    <!-- Focus Halo Toggle -->
-    <button
-      type="button"
-      data-testid="dock-halo-toggle"
-      onclick={() => appStore.toggleFocusHalo()}
-      aria-pressed={curFocusHalo}
-      title="Toggle Focus Halo (Alt+Shift+H)"
-      class="hidden items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-medium transition md:inline-flex {curFocusHalo
-        ? 'border-sky-500/45 bg-sky-500/15 text-sky-700 dark:text-sky-200'
-        : 'border-slate-300 bg-white text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'}"
-    >
-      <span>Halo {curFocusHalo ? 'ON' : 'OFF'}</span>
     </button>
 
     <!-- Always-available searchable /hotkeys (?) button -->
@@ -462,9 +448,9 @@
       data-testid="dock-hotkeys-btn"
       onclick={() => appStore.toggleHotkeysModal()}
       title="Searchable Hotkeys Reference (?)"
-      class="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+      class="inline-flex items-center gap-0.5 rounded border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
     >
-      <span>? Hotkeys</span>
+      <span>?</span>
     </button>
 
     <!-- 4-Mode Routing Popover (opens upward) -->

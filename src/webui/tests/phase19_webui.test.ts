@@ -415,7 +415,7 @@ function makeDedupAsk(overrides: Partial<AttentionItem> = {}): AttentionItem {
 
 describe('Phase 19/21 routing & BottomDock 4-view constraint', () => {
   test('#/bio deep-links cleanly to PIM Bio-Feedback half without adding top-level nav views', () => {
-    expect(ROUTE_VIEWS).toEqual(['sessions', 'chat', 'board', 'pim', 'host']);
+    expect(ROUTE_VIEWS).toEqual(['chat', 'board', 'pim', 'sessions', 'host']);
     const bioRoute = parseHashRoute('#/bio');
     expect(bioRoute.view).toBe('pim');
     expect(bioRoute.params.get('tab')).toBe('bio');
@@ -853,6 +853,9 @@ describe('Phase 19 Work Board independent column collapse & persistence', () => 
     expect(body).toContain('aria-label="Toggle Backlog group"');
     expect(body).toContain('aria-label="Toggle Needs You group"');
     expect(body).toContain('aria-expanded="true"');
-    expect(body).toContain('SHIPPED (0) · PARKED (0)');
+    expect(body).toContain('data-testid="board-parked-toggle"');
+    expect(body).toContain('data-testid="board-shipped-toggle"');
+    expect(body).toContain('PARKED');
+    expect(body).toContain('SHIPPED');
   });
 });

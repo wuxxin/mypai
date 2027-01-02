@@ -71,7 +71,9 @@ export function planRefreshForTopic(
       plan.refreshOverview = true;
       break;
     case 'session_live':
-      // Live session traces are patched in-place without triggering overview reloads.
+    case 'live_calls':
+    case 'preferences':
+      // Live session traces, gateway calls, and preference updates patch in-place.
       break;
     case 'connected':
       plan.refreshOverview = true;

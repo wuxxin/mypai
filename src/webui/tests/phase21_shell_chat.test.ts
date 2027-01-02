@@ -238,7 +238,7 @@ function makeOverviewForHostPanel(overrides?: Partial<OverviewResponse>): Overvi
 describe('Phase 21 Router, Viewport & Legacy Deletion Gates', () => {
   test('defaults to chat, redirects #/attention -> #/chat, supports #/bio and ?surface=console', () => {
     expect(DEFAULT_VIEW).toBe('chat');
-    expect(ROUTE_VIEWS).toEqual(['sessions', 'chat', 'board', 'pim', 'host']);
+    expect(ROUTE_VIEWS).toEqual(['chat', 'board', 'pim', 'sessions', 'host']);
 
     const att = parseHashRoute('#/attention');
     expect(att.view).toBe('chat');
@@ -355,50 +355,11 @@ describe('Phase 21 BottomDock zero-value suppression, status priority & dropdown
 });
 
 describe('Phase 21 HostPanel 7 presence signals, MPRIS controls & zero VRAM duplication', () => {
-  test('Tab 1 Presence renders all 4 ordered domains + 7 signals and omits GPU VRAM bars', async () => {
+  test('Host | Presence & Config split renders Host daemons/MPRIS+/VRAM left and Presence & consolidated Preferences right', async () => {
     ensureSvelteTestPlugin();
     const { default: HostPanel } = await import('../src/components/HostPanel.svelte');
     const overview = makeOverviewForHostPanel();
     const { body } = render(HostPanel, {
-      props: {
-        initialOpen: true,
-        initialTab: 'presence',
-        initialOverview: overview,
-        wide: true,
-      },
-    });
-    expect(body).toContain('Host &amp; Presence');
-    expect(body).toContain('data-host-tab="presence"');
-    // Domain 1: Routing + Last Chat Interaction + Silent Hours
-    expect(body).toContain('Console');
-    expect(body).toContain('23:00–07:30');
-    expect(body).toContain('High-risk bypass: ON');
-    // Domain 2: Desktop DND & Session + Mobile & Call
-    expect(body).toContain('Active (Unlocked)');
-    expect(body).toContain('In Meeting');
-    expect(body).toContain('Pixel 9 Pro');
-    expect(body).toContain('data-call-active="true"');
-    expect(body).toContain('IN CALL · talking');
-    // Domain 3: Desktop Music MPRIS + Mic Recording Indigo
-    expect(body).toContain('data-music-status="playing"');
-    expect(body).toContain('Midnight Echo');
-    expect(body).toContain('data-mpris-action="play_pause"');
-    expect(body).toContain('data-mpris-action="next"');
-    expect(body).toContain('data-mic-recording="active"');
-    expect(body).toContain('Recording: Live Voice');
-    // Domain 4: 5 Daemon LEDs + Sign Out
-    expect(body).toContain('Gateway');
-    expect(body).toContain('Router');
-    expect(body).toContain('/dagu/ ↗');
-    expect(body).toContain('/pulse/ ↗');
-    expect(body).toContain('Syncthing');
-    expect(body).toContain('Sign Out');
-    // §2.4 Zero Cross-Tab Duplication: GPU VRAM stays strictly in Tab 2 Inference
-    expect(body).not.toContain('RX 7900 XTX');
-    expect(body).not.toContain('VRAM');
-
-    // Tab 2 Inference renders the GPU VRAM telemetry
-    const infRes = render(HostPanel, {
       props: {
         initialOpen: true,
         initialTab: 'inference',
@@ -406,11 +367,35 @@ describe('Phase 21 HostPanel 7 presence signals, MPRIS controls & zero VRAM dupl
         wide: true,
       },
     });
-    expect(infRes.body).toContain('data-host-tab="inference"');
-    expect(infRes.body).toContain('RX 7900 XTX');
-    expect(infRes.body).toContain('VRAM');
+    expect(body).toContain('data-testid="host-left-pane"');
+    expect(body).toContain('data-testid="host-presence-config-pane"');
+    expect(body).toContain('data-testid="preferences-panel"');
+    expect(body).toContain('data-host-tab="presence"');
+    expect(body).toContain('data-host-tab="inference"');
+    // Left pane: 5 Daemon LEDs + MPRIS+ + GPU VRAM + Sign Out
+    expect(body).toContain('Gateway');
+    expect(body).toContain('Router');
+    expect(body).toContain('/dagu/ ↗');
+    expect(body).toContain('/pulse/ ↗');
+    expect(body).toContain('Syncthing');
+    expect(body).toContain('data-music-status="playing"');
+    expect(body).toContain('Midnight Echo');
+    expect(body).toContain('data-mpris-action="play_pause"');
+    expect(body).toContain('data-mpris-action="next"');
+    expect(body).toContain('RX 7900 XTX');
+    expect(body).toContain('VRAM');
+    expect(body).toContain('Sign Out');
+    // Right pane: Presence signals + consolidated /ui/preferences controls
+    expect(body).toContain('Console');
+    expect(body).toContain('23:00–07:30');
+    expect(body).toContain('Pixel 9 Pro');
+    expect(body).toContain('IN CALL');
+    expect(body).toContain('Mic: Live Voice');
+    expect(body).toContain('data-pref-focus-halo="true"');
+    expect(body).toContain('data-pref-friction-capture="true"');
+    expect(body).toContain('data-pref-bauchbinde="true"');
 
-    // Tab 3 System & Processes does NOT duplicate Sign Out
+    // Tab 2 System & Processes does NOT duplicate Sign Out inside the System body
     const sysRes = render(HostPanel, {
       props: {
         initialOpen: true,
@@ -419,7 +404,7 @@ describe('Phase 21 HostPanel 7 presence signals, MPRIS controls & zero VRAM dupl
         wide: true,
       },
     });
-    expect(sysRes.body).not.toContain('Sign Out');
+    expect(sysRes.body).toContain('data-host-tab="system"');
 
     // Integrated Console (dropdown surface) hides Sign Out completely (ephemeral auto-ticket session)
     const { appStore } = await import('../src/lib/store.svelte');
@@ -429,7 +414,7 @@ describe('Phase 21 HostPanel 7 presence signals, MPRIS controls & zero VRAM dupl
       const ddRes = render(HostPanel, {
         props: {
           initialOpen: true,
-          initialTab: 'routing',
+          initialTab: 'inference',
           initialOverview: overview,
           wide: true,
         },

@@ -11,9 +11,11 @@
   import { clockStore } from './lib/clock.svelte';
   import {
     isEditableEventTarget,
+    resolveAltRowJump,
     resolveAltShiftHorizontalDelta,
     resolveAltShiftRowJump,
     resolveAltShiftVerticalDelta,
+    resolveFunctionKeyRowJump,
   } from './lib/hotkeys';
   import { isWideViewport } from './lib/router';
   import { rowTrackTransform, spatialRowIndex } from './lib/spatial';
@@ -67,7 +69,23 @@
 
     const editable = isEditableEventTarget(ev.target);
 
-    // Alt+Shift+1..5: direct row jump (1=Sessions, 2=Chat, 3=Board, 4=PIM+Bio, 5=Host)
+    // F1–F5 everywhere (Console + WebUI, even inside <input>/<textarea>)
+    const fJump = resolveFunctionKeyRowJump(ev);
+    if (fJump) {
+      ev.preventDefault();
+      appStore.navigate(fJump);
+      return;
+    }
+
+    // Alt+1..5 inside standalone Console (?surface=console, works inside inputs)
+    const altJump = resolveAltRowJump(ev, appStore.isDropdownSurface);
+    if (altJump) {
+      ev.preventDefault();
+      appStore.navigate(altJump);
+      return;
+    }
+
+    // Alt+Shift+1..5: direct row jump (1=Chat, 2=Board, 3=PIM, 4=Sessions, 5=Host)
     const rowJump = resolveAltShiftRowJump(ev);
     if (rowJump) {
       ev.preventDefault();
@@ -280,7 +298,7 @@
     data-spatial-row={appStore.activeView}
     data-spatial-row-index={activeRowIdx}
     data-spatial-depth={appStore.activeDepth}
-    class="flex h-[100dvh] w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100"
+    class="flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]"
   >
     <main
       bind:this={mainViewportEl}
@@ -292,26 +310,9 @@
         class="mypai-spatial-track"
         style={`transform: ${trackTransform};`}
       >
-        <!-- Row 1 (index 0): Sessions -->
+        <!-- Row 1 (index 0, HOME): Chat -->
         <div
-          class="mypai-spatial-row p-2.5"
-          data-row-view="sessions"
-          aria-hidden={appStore.activeView !== 'sessions'}
-          inert={appStore.activeView !== 'sessions'}
-        >
-          <SessionsPane
-            wide={appStore.isWide}
-            halfPane={appStore.halfPane}
-            onHalfPaneChange={(p) => appStore.setHalfPane(p)}
-            inspectorFullscreen={appStore.inspectorFullscreen}
-            onInspectorFullscreenChange={(o) => appStore.setInspectorFullscreen(o)}
-            onDiscussItem={handleDiscussItem}
-          />
-        </div>
-
-        <!-- Row 2 (index 1, HOME): Unified Chat -->
-        <div
-          class="mypai-spatial-row p-2.5"
+          class="mypai-spatial-row p-2"
           data-row-view="chat"
           aria-hidden={appStore.activeView !== 'chat'}
           inert={appStore.activeView !== 'chat'}
@@ -319,9 +320,9 @@
           <ChatView wide={appStore.isWide} />
         </div>
 
-        <!-- Row 3 (index 2): Work Board -->
+        <!-- Row 2 (index 1): Board -->
         <div
-          class="mypai-spatial-row p-2.5"
+          class="mypai-spatial-row p-2"
           data-row-view="board"
           aria-hidden={appStore.activeView !== 'board'}
           inert={appStore.activeView !== 'board'}
@@ -336,9 +337,9 @@
           />
         </div>
 
-        <!-- Row 4 (index 3): PIM + BioFeedback -->
+        <!-- Row 3 (index 2): PIM + BioFeedback -->
         <div
-          class="mypai-spatial-row p-2.5"
+          class="mypai-spatial-row p-2"
           data-row-view="pim"
           aria-hidden={appStore.activeView !== 'pim'}
           inert={appStore.activeView !== 'pim'}
@@ -352,14 +353,36 @@
           />
         </div>
 
-        <!-- Row 5 (index 4): Host & Presence -->
+        <!-- Row 4 (index 3): Sessions -->
         <div
-          class="mypai-spatial-row p-2.5"
+          class="mypai-spatial-row p-2"
+          data-row-view="sessions"
+          aria-hidden={appStore.activeView !== 'sessions'}
+          inert={appStore.activeView !== 'sessions'}
+        >
+          <SessionsPane
+            wide={appStore.isWide}
+            halfPane={appStore.halfPane}
+            onHalfPaneChange={(p) => appStore.setHalfPane(p)}
+            inspectorFullscreen={appStore.inspectorFullscreen}
+            onInspectorFullscreenChange={(o) => appStore.setInspectorFullscreen(o)}
+            onDiscussItem={handleDiscussItem}
+          />
+        </div>
+
+        <!-- Row 5 (index 4): Host | Presence & Config -->
+        <div
+          class="mypai-spatial-row p-2"
           data-row-view="host"
           aria-hidden={appStore.activeView !== 'host'}
           inert={appStore.activeView !== 'host'}
         >
-          <HostPanel inline={true} wide={appStore.isWide} />
+          <HostPanel
+            inline={true}
+            wide={appStore.isWide}
+            halfPane={appStore.halfPane}
+            onHalfPaneChange={(p) => appStore.setHalfPane(p)}
+          />
         </div>
       </div>
     </main>

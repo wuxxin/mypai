@@ -178,21 +178,21 @@ function makeCard(overrides: Partial<BoardCard> = {}): BoardCard {
 }
 
 describe('M22 Seam 5: 2D Spatial Slide Matrix, Half/Full Mode & Focus Halo', () => {
-  test('enforces exact 5-row vertical stack (Sessions ↑ Chat home ↓ Board ↓ PIM+Bio ↓ Host)', () => {
-    expect(SPATIAL_ROWS).toEqual(['sessions', 'chat', 'board', 'pim', 'host']);
+  test('enforces exact 5-row vertical stack (Chat home ↓ Board ↓ PIM ↓ Sessions ↓ Host)', () => {
+    expect(SPATIAL_ROWS).toEqual(['chat', 'board', 'pim', 'sessions', 'host']);
     expect(SPATIAL_HOME_ROW).toBe('chat');
 
-    expect(stepSpatialRow('chat', -1)).toBe('sessions');
-    expect(stepSpatialRow('sessions', -1)).toBe('sessions');
+    expect(stepSpatialRow('chat', -1)).toBe('chat');
     expect(stepSpatialRow('chat', 1)).toBe('board');
     expect(stepSpatialRow('board', 1)).toBe('pim');
-    expect(stepSpatialRow('pim', 1)).toBe('host');
+    expect(stepSpatialRow('pim', 1)).toBe('sessions');
+    expect(stepSpatialRow('sessions', 1)).toBe('host');
     expect(stepSpatialRow('host', 1)).toBe('host');
 
-    expect(rowTrackTransform('sessions')).toBe('translate3d(0, 0%, 0)');
-    expect(rowTrackTransform('chat')).toBe('translate3d(0, -100%, 0)');
-    expect(rowTrackTransform('board')).toBe('translate3d(0, -200%, 0)');
-    expect(rowTrackTransform('pim')).toBe('translate3d(0, -300%, 0)');
+    expect(rowTrackTransform('chat')).toBe('translate3d(0, 0%, 0)');
+    expect(rowTrackTransform('board')).toBe('translate3d(0, -100%, 0)');
+    expect(rowTrackTransform('pim')).toBe('translate3d(0, -200%, 0)');
+    expect(rowTrackTransform('sessions')).toBe('translate3d(0, -300%, 0)');
     expect(rowTrackTransform('host')).toBe('translate3d(0, -400%, 0)');
 
     expect(stepSpatialDepth(0, 1)).toBe(1);
@@ -222,7 +222,7 @@ describe('M22 Seam 5: 2D Spatial Slide Matrix, Half/Full Mode & Focus Halo', () 
     expect(readRememberedBoardTab(null, store)).toBe('diff');
   });
 
-  test('BottomDock renders Half/Full toggle, Focus Halo toggle, and ? Hotkeys button', async () => {
+  test('BottomDock renders MyPAI logo, 5-view order, Half/Full toggle, and ? Hotkeys button without duplicate Halo toggle', async () => {
     ensureSvelteTestPlugin();
     const { default: BottomDock } = await import('../src/components/BottomDock.svelte');
     const { body } = render(BottomDock, {
@@ -230,10 +230,12 @@ describe('M22 Seam 5: 2D Spatial Slide Matrix, Half/Full Mode & Focus Halo', () 
     });
     expect(body).toContain('data-testid="dock-mode-toggle"');
     expect(body).toContain('Half');
-    expect(body).toContain('data-testid="dock-halo-toggle"');
-    expect(body).toContain('Halo ON');
+    expect(body).not.toContain('data-testid="dock-halo-toggle"');
     expect(body).toContain('data-testid="dock-hotkeys-btn"');
-    expect(body).toContain('? Hotkeys');
+    expect(body.indexOf('href="#/chat"')).toBeLessThan(body.indexOf('href="#/board"'));
+    expect(body.indexOf('href="#/board"')).toBeLessThan(body.indexOf('href="#/pim"'));
+    expect(body.indexOf('href="#/pim"')).toBeLessThan(body.indexOf('href="#/sessions"'));
+    expect(body.indexOf('href="#/sessions"')).toBeLessThan(body.indexOf('href="#/host"'));
   });
 });
 
@@ -242,19 +244,19 @@ describe('M22 Seam 5: Conflict-Free German ISO QWERTZ Keymap & Searchable /hotke
     expect(GLOBAL_DESKTOP_HOTKEYS).toHaveLength(7);
     expect(GLOBAL_DESKTOP_HOTKEYS.some((h) => h.chords.includes('Super+Shift+<'))).toBe(true);
 
-    // German ISO QWERTZ shifted 1..5 produce !"§$%
+    // German ISO QWERTZ shifted 1..5 produce !"§$% -> Chat(1), Board(2), PIM(3), Sessions(4), Host(5)
     expect(
       resolveAltShiftRowJump({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, code: 'Digit1', key: '!' }),
-    ).toBe('sessions');
-    expect(
-      resolveAltShiftRowJump({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, code: 'Digit2', key: '"' }),
     ).toBe('chat');
     expect(
-      resolveAltShiftRowJump({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, code: 'Digit3', key: '§' }),
+      resolveAltShiftRowJump({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, code: 'Digit2', key: '"' }),
     ).toBe('board');
     expect(
-      resolveAltShiftRowJump({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, code: 'Digit4', key: '$' }),
+      resolveAltShiftRowJump({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, code: 'Digit3', key: '§' }),
     ).toBe('pim');
+    expect(
+      resolveAltShiftRowJump({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, code: 'Digit4', key: '$' }),
+    ).toBe('sessions');
     expect(
       resolveAltShiftRowJump({ altKey: true, shiftKey: true, ctrlKey: false, metaKey: false, code: 'Digit5', key: '%' }),
     ).toBe('host');

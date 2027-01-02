@@ -2,6 +2,7 @@ import { notifyDropdownPrefs } from './theme';
 import {
   ApiError,
   AuthRequiredError,
+  abortGatewayCall,
   abortSession,
   approveBoardPlan,
   captureScreen,
@@ -17,14 +18,17 @@ import {
   fetchOverview,
   fetchPim,
   fetchSession,
+  fetchSessionLiveGateway,
   fetchTelemetryRoi,
   fetchTelemetrySummary,
+  fetchUiPreferences,
   fetchValidityCalibration,
   hostMediaControl,
   logBioFeedback,
   mergeBoardCard,
   parkBoardCard,
   patchBoardCard,
+  patchUiPreferences,
   postLogout,
   postUiAction,
   promoteBoardCard,
@@ -109,8 +113,10 @@ import type {
   ChatTurn,
   DeviceActionRequest,
   DiscussItemContext,
+  GatewayLiveRosterResponse,
   HostMediaAction,
   HostPanelTab,
+  LiveCallSnapshot,
   OverviewResponse,
   PimSubTab,
   PimUiSnapshotResponse,
@@ -124,9 +130,12 @@ import type {
   TelemetrySummaryRange,
   TelemetrySummaryResponse,
   ToastItem,
+  UiPreferencesPatch,
+  UiPreferencesPayload,
   UiSessionResponse,
   ValidityCalibrationResponse,
 } from './types';
+import { themeStore } from './theme.svelte';
 
 class AppStore {
   // Auth bootstrap state
@@ -216,6 +225,18 @@ class AppStore {
   // Live RPC trace snapshots pushed via `session_live` SSE
   sessionLiveMap = $state<Record<string, SessionLiveRpcResponse>>({});
 
+  // Unified Gateway live call roster (`mypai-gateway` in #/sessions)
+  gatewayLive = $state<GatewayLiveRosterResponse | null>(null);
+  gatewayLiveLoading = $state<boolean>(false);
+
+  // Unified UI preferences facade (`GET/PATCH /ui/preferences`)
+  uiPreferences = $state<UiPreferencesPayload | null>(null);
+  uiPreferencesLoaded = $state<boolean>(false);
+  uiPreferencesBusy = $state<boolean>(false);
+  uiPreferencesPartial = $state<boolean>(false);
+  uiPreferencesHostOnline = $state<boolean>(true);
+  uiPreferencesHostError = $state<string | null>(null);
+
   // SSE status
   sseStatus = $state<SseStatus>('connecting');
   lastEventTs = $state<string | null>(null);
@@ -304,6 +325,9 @@ class AppStore {
   private completedPrincipalTurnIds = new Set<number>();
   private chatSendInFlight = 0;
   private toastSeq = 0;
+  private boardDetailSeq = 0;
+  private boardDetailAbort: AbortController | null = null;
+  private deletedCardIds = new Set<string>();
   private hashListener: (() => void) | null = null;
   private dropdownFocusListener: ((ev: Event) => void) | null = null;
   private geometryModeListener: ((ev: Event) => void) | null = null;
@@ -431,11 +455,12 @@ class AppStore {
     } else if (view === 'sessions') {
       await Promise.all([
         this.refreshOverview(true),
+        this.refreshGatewayLive(),
         this.refreshTelemetrySummary(),
         this.refreshTelemetryRoi(),
       ]);
     } else if (view === 'host') {
-      await this.refreshOverview(true);
+      await Promise.all([this.refreshOverview(true), this.loadUiPreferences()]);
     }
   }
 
@@ -491,17 +516,23 @@ class AppStore {
         document.addEventListener('visibilitychange', this.visibilityListener);
       }
 
-      await Promise.all([this.refreshOverview(true), this.refreshAttention()]);
+      await Promise.all([
+        this.refreshOverview(true),
+        this.refreshAttention(),
+        this.loadUiPreferences(),
+      ]);
       if (this.activeView === 'pim') {
         void Promise.all([this.refreshPim(), this.refreshBioFeedback()]);
       } else if (this.activeView === 'sessions') {
-        void this.refreshTelemetrySummary();
+        void Promise.all([this.refreshGatewayLive(), this.refreshTelemetrySummary()]);
       } else if (this.activeView === 'board') {
         void this.refreshCalibration();
       } else if (this.activeView === 'chat') {
         void this.loadChatTurns();
         void this.loadChatCommands();
         void this.loadChatSettings();
+      } else if (this.activeView === 'host') {
+        void this.loadUiPreferences();
       }
 
       this.startSse();
@@ -566,6 +597,14 @@ class AppStore {
         }
         if (topic === 'session_live') {
           this.applySessionLiveEvent(payload);
+          return;
+        }
+        if (topic === 'live_calls') {
+          this.applyLiveCallSseEvent(payload);
+          return;
+        }
+        if (topic === 'preferences') {
+          this.applyPreferencesPatchLocal(payload as UiPreferencesPatch);
           return;
         }
         this.scheduleReconcile(topic);
@@ -828,6 +867,177 @@ class AppStore {
     const merged = applySessionLiveSseEvent(this.sessionLiveMap[name], payload);
     if (merged) {
       this.sessionLiveMap = { ...this.sessionLiveMap, [name]: merged };
+    }
+  }
+
+  async refreshGatewayLive(): Promise<void> {
+    this.gatewayLiveLoading = true;
+    try {
+      this.gatewayLive = await fetchSessionLiveGateway({ redirectOn401: false });
+    } catch {
+      // Fail-soft if Gateway live endpoint is unavailable in older snapshots
+    } finally {
+      this.gatewayLiveLoading = false;
+    }
+  }
+
+  applyLiveCallSseEvent(payload: Record<string, unknown>): void {
+    const callId = typeof payload.call_id === 'string' ? payload.call_id.trim() : '';
+    if (!callId) return;
+    const rootClass = String(payload.root_session_class ?? '').toLowerCase();
+    if (rootClass !== 'gateway') return;
+
+    const snap = payload as unknown as LiveCallSnapshot;
+    const prev = this.gatewayLive;
+    const active = (prev?.active_calls ?? []).filter((c) => c.call_id !== callId);
+    const recent = (prev?.recent_calls ?? []).filter((c) => c.call_id !== callId);
+    if (String(snap.status ?? '').toLowerCase() === 'running') {
+      active.unshift(snap);
+    } else {
+      recent.unshift(snap);
+    }
+    const trimmedRecent = recent.slice(0, 20);
+    const activeModels = [
+      ...new Set(
+        active
+          .map((c) => c.resolved_model || c.model || '')
+          .filter((m): m is string => Boolean(m)),
+      ),
+    ];
+    const activeTokens = active.reduce(
+      (acc, c) => ({
+        input: acc.input + (c.tokens?.input ?? 0),
+        cached_input: acc.cached_input + (c.tokens?.cached_input ?? 0),
+        output: acc.output + (c.tokens?.output ?? 0),
+        total: acc.total + (c.tokens?.total ?? 0),
+      }),
+      { input: 0, cached_input: 0, output: 0, total: 0 },
+    );
+    const busy = active.length > 0;
+    this.gatewayLive = {
+      id: 'mypai-gateway',
+      entity: 'mypai-gateway',
+      name: 'mypai-gateway',
+      kind: 'gateway',
+      root_session_class: 'gateway',
+      state: busy ? 'running' : 'idle',
+      status: busy ? 'running' : 'idle',
+      busy,
+      in_flight_count: active.length,
+      active_model:
+        activeModels[0] ??
+        trimmedRecent[0]?.resolved_model ??
+        trimmedRecent[0]?.model ??
+        prev?.active_model ??
+        null,
+      active_models: activeModels,
+      active_tokens: activeTokens,
+      active_calls: active,
+      recent_calls: trimmedRecent,
+      live_endpoint: '/ui/sessions/live/gateway',
+      abort_endpoint_template: '/ui/sessions/gateway/abort/{call_id}',
+      read_only: true,
+    };
+  }
+
+  async abortGatewayLiveCall(callId: string): Promise<boolean> {
+    try {
+      const res = await abortGatewayCall(callId);
+      if (!res.ok) {
+        this.pushToast(res.error || `Failed to abort ${callId}`, 'bad');
+        return false;
+      }
+      this.pushToast(`Aborted ${callId}`, 'ok');
+      void this.refreshGatewayLive();
+      return true;
+    } catch (err) {
+      this.pushToast(this.formatError(err, `Failed to abort ${callId}`), 'bad');
+      return false;
+    }
+  }
+
+  applyPreferencesPatchLocal(patch: UiPreferencesPatch): void {
+    const merged: UiPreferencesPayload = {
+      theme: 'system',
+      font_scale: 100,
+      focus_halo: true,
+      default_console_mode: this.consoleMode,
+      friction_capture_enabled: this.frictionCaptureEnabled,
+      bauchbinde_enabled: true,
+      bauchbinde_source: '',
+      bauchbinde_interval_seconds: 30,
+      bauchbinde_duration_ms: 6000,
+      default_audio_player: '',
+      half_console_position: 'right',
+      show_myinfo: true,
+      show_net_disk: true,
+      hide_activities_button: true,
+      myinfo_position: 'left',
+      mypai_position: 'right',
+      myinfo_refresh_seconds: 2,
+      ...(this.uiPreferences ?? {}),
+      ...patch,
+    };
+    const nextTheme = patch.theme ?? patch.color_scheme;
+    if (nextTheme === 'system' || nextTheme === 'light' || nextTheme === 'dark') {
+      merged.theme = nextTheme;
+      merged.color_scheme = nextTheme;
+      themeStore.setPreference(nextTheme);
+    }
+    if (typeof patch.font_scale === 'number') {
+      themeStore.setFontScale(patch.font_scale);
+    }
+    if (typeof patch.focus_halo === 'boolean') {
+      this.focusHaloEnabled = patch.focus_halo;
+      writeFocusHaloPref(patch.focus_halo);
+    }
+    if (typeof patch.friction_capture_enabled === 'boolean') {
+      this.frictionCaptureEnabled = patch.friction_capture_enabled;
+    }
+    this.uiPreferences = merged;
+  }
+
+  async loadUiPreferences(): Promise<void> {
+    try {
+      const res = await fetchUiPreferences({ redirectOn401: false });
+      if (res && res.ok && res.preferences) {
+        this.uiPreferencesLoaded = true;
+        this.uiPreferencesPartial = Boolean(res.partial);
+        this.uiPreferencesHostOnline = res.host_bridge_online !== false;
+        this.uiPreferencesHostError = res.host_error ?? null;
+        this.applyPreferencesPatchLocal(res.preferences);
+      }
+    } catch {
+      // Fail-soft when /ui/preferences is unavailable in older backend snapshots
+    }
+  }
+
+  async updateUiPreferences(patch: UiPreferencesPatch): Promise<boolean> {
+    if (this.uiPreferencesBusy) return false;
+    this.uiPreferencesBusy = true;
+    const prev = this.uiPreferences ? { ...this.uiPreferences } : null;
+    this.applyPreferencesPatchLocal(patch);
+    try {
+      const res = await patchUiPreferences(patch);
+      this.uiPreferencesLoaded = true;
+      this.uiPreferencesPartial = Boolean(res.partial);
+      this.uiPreferencesHostOnline = res.host_bridge_online !== false;
+      this.uiPreferencesHostError = res.host_error ?? null;
+      if (res.preferences) {
+        this.applyPreferencesPatchLocal(res.preferences);
+      }
+      if (res.partial && res.host_error) {
+        this.pushToast(`Saved locally (host bridge offline: ${res.host_error})`, 'warn');
+      }
+      return true;
+    } catch (err) {
+      if (prev) {
+        this.applyPreferencesPatchLocal(prev);
+      }
+      this.pushToast(this.formatError(err, 'Failed to save preferences'), 'bad');
+      return false;
+    } finally {
+      this.uiPreferencesBusy = false;
     }
   }
 
@@ -1428,23 +1638,52 @@ class AppStore {
 
   // Board actions
   async openBoardCard(cardId: string): Promise<void> {
+    if (!cardId || this.deletedCardIds.has(cardId)) return;
     this.selectedBoardCardId = cardId;
     await this.refreshBoardCardDetail(cardId);
   }
 
   closeBoardCard(): void {
+    this.boardDetailSeq += 1;
+    this.boardDetailAbort?.abort();
+    this.boardDetailAbort = null;
     this.selectedBoardCardId = null;
     this.boardCardDetail = null;
+    this.boardCardDetailLoading = false;
   }
 
   async refreshBoardCardDetail(cardId: string): Promise<void> {
+    if (!cardId || this.deletedCardIds.has(cardId)) return;
+    this.boardDetailAbort?.abort();
+    const controller = new AbortController();
+    this.boardDetailAbort = controller;
+    this.boardDetailSeq += 1;
+    const reqSeq = this.boardDetailSeq;
     this.boardCardDetailLoading = true;
     try {
-      this.boardCardDetail = await fetchBoardCardDetail(cardId);
+      const detail = await fetchBoardCardDetail(cardId, { signal: controller.signal });
+      if (
+        reqSeq !== this.boardDetailSeq ||
+        this.deletedCardIds.has(cardId) ||
+        this.selectedBoardCardId !== cardId
+      ) {
+        return;
+      }
+      this.boardCardDetail = detail;
     } catch (err) {
+      // Suppress aborted requests, stale responses, and 404 races on just-deleted cards
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof Error && err.name === 'AbortError') return;
+      if (reqSeq !== this.boardDetailSeq) return;
+      if (this.deletedCardIds.has(cardId)) return;
+      if (err instanceof ApiError && err.status === 404 && this.selectedBoardCardId !== cardId) {
+        return;
+      }
       this.pushToast(this.formatError(err, 'Failed to load card details'), 'bad');
     } finally {
-      this.boardCardDetailLoading = false;
+      if (reqSeq === this.boardDetailSeq) {
+        this.boardCardDetailLoading = false;
+      }
     }
   }
 
@@ -1491,16 +1730,66 @@ class AppStore {
     }
   }
 
-  async deleteCard(cardId: string): Promise<boolean> {
+  async deleteCard(cardId: string, nextSelectedId?: string | null): Promise<boolean> {
+    // Cancel any in-flight inspector fetch immediately to prevent the 3-toast race
+    this.boardDetailSeq += 1;
+    this.boardDetailAbort?.abort();
+    this.boardDetailAbort = null;
+    this.deletedCardIds.add(cardId);
+
+    // Clear any pending debounced board-detail refresh targeting the deleted card
+    const pendingDetailTimer = this.refreshTimers.get('board-detail');
+    if (pendingDetailTimer) {
+      clearTimeout(pendingDetailTimer);
+      this.refreshTimers.delete('board-detail');
+    }
+
     try {
       await deleteBoardCard(cardId);
-      if (this.selectedBoardCardId === cardId) {
-        this.closeBoardCard();
+
+      // Compute neighbor card if caller did not explicitly pass one
+      let neighborId = nextSelectedId ?? null;
+      if (nextSelectedId === undefined && this.overview?.board?.cards) {
+        const list = this.overview.board.cards;
+        const idx = list.findIndex((c) => c.id === cardId);
+        if (idx >= 0) {
+          neighborId = list[idx - 1]?.id ?? list[idx + 1]?.id ?? null;
+        }
       }
+
+      // Optimistically remove deleted card so effects never re-select it before refreshOverview returns
+      if (this.overview?.board?.cards) {
+        const remaining = this.overview.board.cards.filter((c) => c.id !== cardId);
+        this.overview = {
+          ...this.overview,
+          board: {
+            ...this.overview.board,
+            cards: remaining,
+          },
+        };
+      }
+
+      if (this.selectedBoardCardId === cardId) {
+        if (neighborId && neighborId !== cardId && !this.deletedCardIds.has(neighborId)) {
+          this.selectedBoardCardId = neighborId;
+          this.boardCardDetail = null;
+        } else {
+          this.closeBoardCard();
+        }
+      }
+
       this.pushToast('Card deleted', 'info');
       await Promise.all([this.refreshOverview(false), this.refreshAttention()]);
+      if (
+        this.selectedBoardCardId &&
+        this.selectedBoardCardId !== cardId &&
+        !this.deletedCardIds.has(this.selectedBoardCardId)
+      ) {
+        void this.refreshBoardCardDetail(this.selectedBoardCardId);
+      }
       return true;
     } catch (err) {
+      this.deletedCardIds.delete(cardId);
       this.pushToast(this.formatError(err, 'Failed to delete card'), 'bad');
       return false;
     }
