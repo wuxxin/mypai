@@ -1,4 +1,4 @@
-"""Channel adapters for mypai-gateway (Signal and Syncthing)."""
+"""Channel adapters for mypai-gateway (Signal)."""
 
 from __future__ import annotations
 

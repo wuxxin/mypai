@@ -1,4 +1,4 @@
-description: "Nightly LifeOS memory consolidation (SessionHarvester + LearningPatternSynthesis + MemoryVerify)"
+description: "Nightly LifeOS memory consolidation (SessionHarvester + SignalHarvest + Unified Learning Consolidation + MemoryVerify)"
 schedule: "0 3 * * *"
 catchup_window: "3h"
 overlap_policy: "latest"
@@ -34,9 +34,18 @@ steps:
       set -euo pipefail
       bun run "${LIFEOS_DIR}/TOOLS/LearningPatternSynthesis.ts" --week
 
-  - name: memory_verify
+  - name: consolidate_unified_learning
     depends:
       - synthesize_learning_patterns
+    description: "Route non-PII fixes (work_redact scrubbed) -> Work Board ideas & personal preferences -> 0600 LOCAL_ADDITIONS.local.md"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      mypai ingest consolidate-learning --json
+
+  - name: memory_verify
+    depends:
+      - consolidate_unified_learning
     description: "Verify LifeOS memory integrity after nightly consolidation"
     timeout_sec: 300
     run: |

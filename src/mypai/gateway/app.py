@@ -21,7 +21,6 @@ from mypai.gateway.board_dispatcher import BoardDispatcher
 from mypai.gateway.call_hold import PulseCallHoldWriter
 from mypai.gateway.channels.base import InboundEvent
 from mypai.gateway.channels.signal import SignalChannel
-from mypai.gateway.channels.syncthing import SyncthingInboxWatcher
 from mypai.gateway.config import (
     GatewayConfig,
     NamedSessionConfig,
@@ -53,6 +52,7 @@ from mypai.gateway.telemetry import (
 from mypai.gateway.voice_notes import VoiceNoteRouter
 from mypai.gateway.watchdog import SessionStallWatchdog, WatchdogConfig
 from mypai.gateway.workflow import DaguWorkflowTrigger
+from mypai.ingest.watcher import InstantDropWatcher
 
 log = logging.getLogger(__name__)
 
@@ -260,11 +260,33 @@ def build_app(
         except Exception:
             log.debug("Could not log syncthing_storm event", exc_info=True)
 
-    syncthing_watcher = SyncthingInboxWatcher(
+    voice_notes = VoiceNoteRouter(
+        cfg,
+        board=board,
+        informs=informs,
+        sessions=session_mgr,
+        chat=chat,
+        attachments=attachments,
+        db=db,
+        event_bus=event_bus,
+    )
+
+    async def _handle_instant_drop_digest(digest: str) -> None:
+        await informs.create_inform(
+            title="Instant drop batch",
+            body=digest,
+            tier="info",
+            urgency="low",
+            source="ingest",
+        )
+
+    instant_drop_watcher = InstantDropWatcher(
         cfg,
         db,
         _dispatch_event,
+        voice_notes=voice_notes,
         on_storm=_handle_syncthing_storm,
+        on_batch_digest=_handle_instant_drop_digest,
     )
 
     def _on_gateway_bus_event(ev: object) -> None:
@@ -283,17 +305,6 @@ def build_app(
             )
 
     event_bus.add_listener(_on_gateway_bus_event)
-
-    voice_notes = VoiceNoteRouter(
-        cfg,
-        board=board,
-        informs=informs,
-        sessions=session_mgr,
-        chat=chat,
-        attachments=attachments,
-        db=db,
-        event_bus=event_bus,
-    )
 
     router = InboundRouter(
         cfg,
@@ -382,7 +393,7 @@ def build_app(
             log.debug("Initial weekly telemetry rollup refresh skipped", exc_info=True)
         await mesh_hub.start()
         await channel.start()
-        await syncthing_watcher.start()
+        await instant_drop_watcher.start()
         await lifecycle.start()
         await session_mgr.start()
         await board_dispatcher.start()
@@ -397,7 +408,7 @@ def build_app(
                 ("hitl_bridge", hitl_bridge.stop),
                 ("board_dispatcher", board_dispatcher.stop),
                 ("board", board.stop),
-                ("syncthing", syncthing_watcher.stop),
+                ("instant_drop", instant_drop_watcher.stop),
                 ("voice_notes", voice_notes.stop),
                 ("router", router.stop),
                 ("lifecycle", lifecycle.stop),

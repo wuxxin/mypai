@@ -383,7 +383,7 @@ async def test_app_lifespan_startup_calls_stale_telemetry_reaper(
     monkeypatch.setattr("mypai.gateway.app.BoardDispatcher", _FakeBoardDispatcher)
     monkeypatch.setattr("mypai.gateway.app.PrincipalRoutingEngine", _FakeRouting)
     monkeypatch.setattr("mypai.gateway.app.LifecycleEngine", _FakeLifecycle)
-    monkeypatch.setattr("mypai.gateway.app.SyncthingInboxWatcher", _NoopComponent)
+    monkeypatch.setattr("mypai.gateway.app.InstantDropWatcher", _NoopComponent)
     monkeypatch.setattr("mypai.gateway.app.InboundRouter", _NoopComponent)
 
     app = build_app(GatewayConfig(), sessions=[])

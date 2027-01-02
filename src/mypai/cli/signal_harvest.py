@@ -33,6 +33,11 @@ import httpx
 from mypai.defaults import default_lifeos_cwd, resolve_gateway_url
 from mypai.gateway.board_schemas import BoardCardCreateRequest
 from mypai.ids import short_handle
+from mypai.ingest.learning import (
+    LearningConsolidationError,
+    consolidate_learning,
+    default_local_additions_path,
+)
 from mypai.prompts import load_prompt_asset
 
 MAX_HARVEST_IDEAS = 3
@@ -749,6 +754,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hours", type=int, default=24)
     parser.add_argument("--max-ideas", type=int, default=MAX_HARVEST_IDEAS)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--consolidate-learning",
+        action="store_true",
+        help="Also run unified learning consolidation (non-PII fixes -> Work Board ideas, personal preferences -> 0600 LOCAL_ADDITIONS.local.md).",
+    )
+    parser.add_argument(
+        "--local-additions",
+        default=None,
+        help="Override host-local LOCAL_ADDITIONS.local.md path when --consolidate-learning is set.",
+    )
     parser.add_argument("--json", action="store_true")
     return parser
 
@@ -788,7 +803,23 @@ def main(
             env=effective_env,
             client=client,
         )
-    except (SignalHarvestError, ValueError) as exc:
+        if args.consolidate_learning:
+            local_additions_path = (
+                Path(args.local_additions).expanduser()
+                if args.local_additions
+                else default_local_additions_path(env=effective_env)
+            )
+            result["learning_consolidation"] = consolidate_learning(
+                lifeos_cwd=lifeos_cwd,
+                date_str=date_str,
+                local_additions_path=local_additions_path,
+                gateway_url=gateway_url,
+                token=token,
+                dry_run=args.dry_run,
+                env=effective_env,
+                client=client,
+            )
+    except (SignalHarvestError, LearningConsolidationError, ValueError) as exc:
         print(f"lifeos-signal-harvest error: {exc}", file=sys.stderr)
         return 1
 
