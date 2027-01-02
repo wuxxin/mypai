@@ -105,3 +105,23 @@ Authoritative grounding manifest for Milestone 23 Step 4 Deep Documentation Sync
 - **New HTTP / D-Bus / GSettings surfaces:** Gateway `POST /v1/media/desktop-banner`; host bridge `GET/PATCH /v1/preferences`, `POST /v1/banner`, `GET /v1/media/players`; D-Bus `org.mypai.Shell.{ShowBanner,HideBanner}` and `org.mypai.DesktopBridge.{ShowBanner,BannerTriggered}`; GSettings `bauchbinde-{enabled,source-file,interval-sec,duration-ms}`.
 - **Workflows & privacy:** Canonical Dagu DAGs `25` → `27` (`personal-signal-ingest.yaml`, `personal-checklist-hitl.yaml`); `routes/workflows.py` blocks `personal-*` DAGs for cloud callers.
 - **Retirements & Packaging (`PKGBUILD`):** Deleted `bin/{mypai-hotkey-setup,mypai-ui-open}`, `src/mypai/desktop/{shortcuts,hotkey_setup,dialog}.py`, `src/mypai/gateway/channels/syncthing.py`, and `mypai-control-plane.desktop`; added `yt-dlp` to `optdepends` in `submodules/aur-packages/mypai-git/PKGBUILD`.
+
+---
+
+## Wave 3 — Tier 2 Parallel Security & Arch-Dedup Remediation
+
+### Architectural Changes & Invariants
+
+- **Complete 8-token cloud isolation across all Gateway endpoints:** Derived `GatewayConfig` token loading directly from `role_auth.ROLE_TOKEN_ENV_VARS` SSOT; added central `deny_cloud_restricted=True` rules on `/v1/chat/{turns,stream,starters}`, `/v1/voice-notes`, presence mutations, and private session management; blocked cloud access to private session turns, bulk peer inbox history, private attachments (`GET /v1/attachments/{id}`), private media input roots (`inbox_dir`/`syncthing.inbox_dir`/`attachments_dir`), private approval plans, private attention/overview/validity-calibration records, private Dagu DAG metadata, and `hotrun-omp-real-home`.
+- **Host hardening & RAM-only telemetry:** Restricted `mpris_ctl.py` player launch strictly to explicit allowlisted `.desktop` IDs; scrubbed PIM backend/route errors; made `_strip_ephemeral_trace_metadata()` recursive; restricted `bauchbinde_source` to regular files under `$HOME` with a `256 KiB` cap in GNOME `runtime.js`; removed dead `include_pim=True` escape hatch.
+- **Cross-track seam & SSOT unification:** Wired `storage.yml` audionote roots into `VoiceNoteRouter._effective_audio_roots()`; collapsed triplicated `/v1/audio/dictations` clients onto `LocalMediaClient.dictate_audio()`; made host bridge authoritative on read for host-owned `/ui/preferences` keys, unified `MAX_FONT_SCALE = 140`, retired `/ui/chat/settings` & `color_scheme` alias; threaded singleton `gateway_llm` into `ChatService`/`chat_memory`; consolidated `/ui/telemetry/*` into `routes/telemetry.py`; wired `load_local_additions_text()` into interactive local `omp_call.py`; routed `BioFeedback.ts:commitCheckinAnswers()` through `POST /v1/biofeedback/log`.
+
+### User-Facing & Operational Changes
+
+- Updated `omp/agent/skills/local-pim/SKILL.md` and active `omp/agent/prompts/*` (`lifeos-ops`, `morning-brief`, `evening-review`, `board-verifier`, `board-dedup`, `orchestrator`, `BioFeedback`) from retired `local-pim`/`board-stage`/`principal-ask` to `mypai pim`/`mypai board`/`mypai ask`.
+- Added `"pim"` Console deep-link (`FOCUS_TARGET_TO_NEXT`), renamed `keybinding-inbox-dropdown` → `keybinding-inbox-console`, cleaned leftover `Dropdown*` symbols, and read Gateway `body_part_labels` SSOT in WebUI.
+
+### Contracts & Surface Deltas
+
+- **Retired route:** `GET/POST /ui/chat/settings` retired into `GET/PATCH /ui/preferences` (`friction_capture_enabled`).
+- **Packaging (`PKGBUILD`):** Added `pipewire` and `playerctl` to `optdepends` in `submodules/aur-packages/mypai-git/PKGBUILD`.
