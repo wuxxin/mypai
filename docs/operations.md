@@ -1,10 +1,10 @@
 # Operations, Live E2E Battery & Troubleshooting
 
-Operational runbook and cumulative live E2E regression gate (**Milestones 0 → 22**) proving MyPAI end-to-end from the Principal's perspective across the **2D Spatial Console & Half/Full Svelte 5 WebUI (`:22085/ui`)**, the **unified `mypai@mypai` GNOME Shell 51 extension & Console (`Super+Shift+<`)**, the **Zero-Wait Signal Companion**, **`omp` `v19.9.1` / `lifeos`**, and **Antigravity (`agy` / `mypai-agy-ops`)**. Includes the **PIM Activation & `local-pim doctor` Guide** and common troubleshooting recipes.
+Operational runbook and cumulative live E2E regression gate (**Milestones 0 → 23**) proving MyPAI end-to-end from the Principal's perspective across the **OKLCH 2D Spatial Console (`:22085/ui`)**, the **unified `mypai@mypai` GNOME Shell 51 extension & Console (`Super+Shift+<`, `Bauchbinde`, MPRIS+)**, the **Zero-Wait Signal Companion**, **6-channel local audio**, **`omp` `v19.9.1` / `lifeos`**, and **Antigravity (`agy` / `mypai-agy-ops`)**. Includes the **Gateway Sole PIM Vault Guide** and common troubleshooting recipes.
 
-Offline gates run first (`make all && make docs`); this page covers live verification and day-to-day operations.
+Offline gates run first (`make all && make docs && make e2e`); this page covers live verification and day-to-day operations.
 
-> **Cumulative regression gate:** Always run the full battery (Parts 0 → 22), not just the area you changed. Ask the Principal to keep a `lifeos` terminal open (Part 3) and be available on Desktop + Signal for Parts 4–22.
+> **Cumulative regression gate:** Always run the full battery (Parts 0 → 23), not just the area you changed. Ask the Principal to keep a `lifeos` terminal open (Part 3) and be available on Desktop + Signal for Parts 4–23.
 
 ---
 
@@ -25,7 +25,7 @@ sequenceDiagram
     AG->>GW: Part 4 - Inform/Ask/Approval + token:desktop-bridge 403
     GW-->>P: Console LED, Desktop banner, Signal receipts & reactions
     P->>GW: Parts 5-21 - 50/50 UI, 19 / commands, Watchdog, Weekly Rollups
-    GW->>DA: 7 queues, 25 DAGs (incl. board-dedup-triage, hillclimb-local)
+    GW->>DA: 7 queues, 27 DAGs (incl. personal-signal-ingest, personal-checklist-hitl)
     DA-->>GW: DecisionEngine, HitlBridge, telemetry + 2y weekly rollups
 ```
 
@@ -45,10 +45,11 @@ sequenceDiagram
 | Check | Command | Expect |
 | :--- | :--- | :--- |
 | Full CI suite | `make all` | green (`format`, `lint`, `typecheck`, `ts-typecheck`, `web-check`, `web-test`, `test` via `pytest -n auto` ~10s, `bridge-test`) |
-| Isolated Postgres tests | `make test-pg` (`tests/test-pg.sh`) | green against `mypai_gateway_test` (`001`–`018`) |
-| Docs + Mermaid gate | `make docs` | `mkdocs build --strict` 0 warnings + `tests/test_docs_mermaid.py` green (`<5s`, all active Mermaid blocks `<= 9`) |
+| Isolated Postgres tests | `make test-pg` (`tests/test-pg.sh`) | green against `mypai_gateway_test` (`001`–`019`) |
+| 4-Layer GUI E2E | `make e2e` (`make web-e2e`, `make console-e2e`, `make gnome-e2e`) | green (Layers 1–3 mirrored in GitHub Actions CI; `0` `axe-core` critical violations) |
+| Docs + Mermaid gate | `make docs` | `mkdocs build --strict` 0 warnings + `tests/contracts/test_docs_mermaid.py` green (`<5s`, all active Mermaid blocks `<= 9`) |
 | Sandbox & confinement | `pytest tests/unit/test_sandbox_ctl.py tests/unit/test_sandbox_confinement.py tests/unit/test_sandbox_manifests.py tests/unit/test_local_router.py` | green |
-| Dagu DAGs | `dagu validate config/workflows/dags/*.yaml` | all **25** valid |
+| Dagu DAGs | `dagu validate config/workflows/dags/*.yaml` | all **27** valid |
 | LifeOS overlay | `bun src/omp-lifeos-overlay/tools/lifeos-diff.ts --check` and `lifeos-overlay.ts --privacy-scan` | `issues=0`, `0 hits` |
 | Shell | `shellcheck bin/*` | clean |
 
@@ -60,7 +61,7 @@ sequenceDiagram
 
 1. `mypai:list_media_models` returns active logical/physical router models; `mypai:extract_document` extracts clean text/metadata from a local sample under `~/agent-shared/` with zero cloud calls.
 2. `mypai:principal_gateway_health` returns `ok: true`, `db: true`, `sse_connected: true`.
-3. `mypai:dagu_read {"target": "dags"}` lists all **25 canonical DAGs** (17 scheduled/on-demand/optimization/HITL incl. `board-dedup-triage`, `hillclimb-local`, `morning-brief`, `evening-review`, `pricing-check`, `pim-sync-local`, `hitl-smoke`, plus 8 Work Board stage DAGs). Confirm `dagu_read(target="runs")` rejects `name`/`perPage` cleanly.
+3. `mypai:dagu_read {"target": "dags"}` lists all **27 canonical DAGs** (19 scheduled/on-demand/optimization/ingest/HITL incl. `personal-signal-ingest`, `personal-checklist-hitl`, `board-dedup-triage`, `hillclimb-local`, `morning-brief`, `evening-review`, `pricing-check`, `pim-sync-local`, `hitl-smoke`, plus 8 Work Board stage DAGs). Confirm `dagu_read(target="runs")` rejects `name`/`perPage` cleanly.
 4. `mypai:peers_policy` reports `role="admin"` (`35` tools via `GET /v1/mcp/capabilities`).
 
 ### Part 2: Gateway-Owned Mesh Visibility, Aligned CLIs & Mount Isolation
@@ -142,7 +143,7 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 5. **Whole-WebUI 50/50 Consolidation, Formal Watchdog & 2-Year Weekly Rollups:**
 
     - Open `:22085/ui`: confirm default route is `#/chat` (`#/attention` and `#/activity` redirect to `#/chat`), zero top header chrome (`BottomDock` only), and zero retired components (`HeaderBar`, `AttentionView`, `HostDrawer`, `SessionLiveModal`, `BoardCardDetailModal`).
-    - In `#/chat`: verify `/` autocomplete `Tab`/`Enter` selection (`FB-01a2aad5`), `0`-LLM `action_resolution`/`inform_ack` timeline fold-ins, auto-collapsing `Tools (4) | Thinking`, `Plan`/`Diff & Proofs`/`Form` overlays, and Friction toggle (`GET/POST /ui/chat/settings`).
+    - In `#/chat`: verify `/` autocomplete `Tab`/`Enter` selection, `0`-LLM `action_resolution`/`inform_ack` timeline fold-ins, auto-collapsing `Tools (4) | Thinking`, `Plan`/`Diff & Proofs`/`Form` overlays, and Friction toggle (`GET/PATCH /ui/preferences`, replacing retired `GET/POST /ui/chat/settings`).
     - In `#/board`: verify 50/50 Pipeline Queue + 5-tab Inspector (`Alt+1..5`) + `⤢ Fullscreen` (`Alt+F`).
     - In `#/pim` & `#/bio`: verify side-by-side 50/50 layout, zero-value/zero-filename hygiene, and `POST /{v1,ui}/biofeedback/checkin`.
     - In `#/sessions`: verify formal lifecycle badges + Two-Stage Stall Watchdog, docked `SessionLivePane` with server-gated inline Steer & `POST /ui/sessions/abort`, and **`Weekly (2y)`** (`GET /ui/telemetry/weekly?weeks=104`, ISO `Mo–So`, Gateway + `local-router` side-by-side in `Alt+F`).
@@ -202,41 +203,68 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 
 ---
 
-## PIM Activation & `local-pim doctor` Guide
+### Part 23: Milestone 23 Permanent Acceptance Checks
 
-`$LIFEOS_CWD/PIM/` is strictly local-only (`0700` dir, `0600` files, kernel-unmounted in cloud sandboxes).
+1. **Reconsolidated Layout, Single `bin/mypai` CLI & Engine-Agnostic Inference:**
 
-1. **Generate read-only starter templates** (inside `local-lifeos` or host):
+    - Verify legacy directories (`web/`, `workflows/`, `desktop/`, `tools/`, `types/`, `.zshrc`) and all 12 retired binaries (`principal-{inform,ask,approval}`, `board-stage`, `lifeos-{signal-harvest,state-prune}`, `local-pim`, `sherpa-stt-ctl`, `kokoro-ctl`, `mypai-feedback`, `mypai-hotkey-setup`, `mypai-ui-open`) are absent.
+    - Verify `bin/mypai` (`26` total binaries in `bin/`), `local-stt`, `local-tts`, and `local-media models --quiet` work cleanly; verify zero raw HTTP (`urllib`/`fetch`/`curl`) remains across all **27 DAGs**.
+
+2. **8-Token Cryptographic Local-vs-Cloud Split & Sole Gateway PIM Vault:**
+
+    - Verify `GET /v1/mcp/capabilities` returns exact counts: `admin` `47`, `coordinator` `45`, `peer` `38`, `admin-cloud` `36`, `dagu-internal` `31`, `peer-cloud` `27`, `desktop-bridge` `9`, `limited`/ephemeral `9`.
+    - Verify `token:admin-cloud` and `token:peer-cloud` receive HTTP **`403`** on `/v1/pim/*`, `/v1/chat/{turns,stream,starters}`, `/v1/voice-notes`, `/v1/biofeedback/{checkin,log}`, presence mutations, private sessions/attachments/plans/cards, `personal-*` DAGs, and `hotrun-omp-real-home`; verify `token:limited` receives `403` on `/v1/overview` and `/v1/workflows/*`.
+    - Verify `PIM_{IMAP,CALDAV,CARDDAV}_PASSWORD` are absent from `mypai-dagu-local`, `mypai-dagu-cron`, `local-lifeos`, and `pim-sync-local.yaml`, and confirm `mypai pim status` reads cleanly from Gateway's sole vault (`ImapBackend`/`CalDavBackend`/`CardDavBackend`, zero SMTP send/delete).
+
+3. **4-Layer GUI E2E Pyramid & OKLCH Console/WebUI Overhaul:**
+
+    - Run `make e2e` (Playwright WebKit + `axe-core`, GTK4+WebKitGTK 6.0 headless `weston`, headless GNOME Shell 51); verify `0` `axe-core` critical violations and fresh OKLCH screenshots in `docs/images/*.png`.
+    - Verify `<logo> Chat · Board · PIM · Sessions · Host`, `F1–F5` everywhere, `Alt+1..5` in `mypai-console`, focused composer `PgUp`/`PgDn`, collapsed `Shipped` separate from `Parked`, race-free card delete, pinned Lifecycle Header + 4 remembered Card Detail sub-tabs, and `Host | Presence & Config` backed by `GET/PATCH /ui/preferences` (confirm retired `/ui/chat/settings` returns `404`).
+
+4. **Unified Live Visibility (`mypai-gateway` Roster & Dagu Parity):**
+
+    - Verify `mypai-gateway` appears as a live Roster entity in `#/sessions` with active count, RAM-only trace inspection (`GET /ui/sessions/live/gateway`), and abort (`POST /ui/sessions/gateway/abort/{call_id}`).
+    - Trigger a Dagu run and verify `GET /ui/sessions/live/dagu/{dag_name}/{run_id}` renders structured `active_calls[]`, linked `CL-*` Call-Tree, and `local-router` requests alongside step stdout/stderr logs.
+
+5. **Host Control Plane (`Bauchbinde`, MPRIS+, Desktop Dedup):**
+
+    - Test `mypai:desktop_banner` / `POST /v1/media/desktop-banner`: confirm smooth click-through lower-third banner auto-pauses in DND/calls/lock/fullscreen and rejects files outside `$HOME` or `>256 KiB`.
+    - Verify `desktop_mpris` multi-player selection & allowlisted default player auto-launch; verify `mypai-console --open-browser` opens the default browser cleanly with a single-use launch ticket.
+
+6. **Settle/Batch Personal Signal Ingestion, 6-Channel Audio & `local-fim` Pause:**
+
+    - Run `mypai ingest status` and `mypai ingest scan --dry-run`; confirm `syncthing.py` is deleted, `InstantDropWatcher` monitors only `~/device/*/audionotes` + `~/device/inbox`, and running Syncthing (`:8384`) has no overlapping parent `~/device` whole-dir share.
+    - Verify Ch. 4 (`device_audionotes`) emits zero per-item `Bauchbinde`/Signal spam, Ch. 2 (`Super+Shift+E`) handles multi-intent utterances, and `LOCAL_ADDITIONS.local.md` stays `0600` local-only.
+    - Verify `local-fim` is disabled (`enabled: false`), `local-tiny` `16k` overflow escalates to `chat` (`X-MyPAI-Fallback-From: tiny`), benign `499` aborts are excluded from error totals, and `python3 benchmarks/bench_audio_igpu.py --mock` exits cleanly.
+
+---
+
+## PIM Activation & `mypai pim` Vault Guide
+
+`mypai-gateway` is the **sole PIM runtime and secret vault** (`ImapBackend`/`CalDavBackend`/`CardDavBackend` owning `~/agent-private/pim/state/latest.json` and `pim_audit_log`/`pim_cache_state`). `PIM_{IMAP,CALDAV,CARDDAV}_PASSWORD` are mounted **exclusively** into `mypai-gateway` (zero `PIM_*` secrets in Dagu or agent sandboxes).
+
+1. **Create KeePassXC secrets & grant first-access Remember:**
+
+    Always pair `sandbox-ctl secret add` with an interactive `sandbox-ctl secret get ... >/dev/null` so KeePassXC prompts once and you can tick **Remember** before systemd `*-secrets.service` units resolve them non-interactively:
 
     ```bash
-    local-pim init-templates
+    sandbox-ctl secret add "kpxc://mypai/mypai@gateway-pim-imap.localhost" --generate 32
+    sandbox-ctl secret get "kpxc://mypai/mypai@gateway-pim-imap.localhost" >/dev/null
     ```
 
-    Writes commented starter files under `$LIFEOS_CWD/PIM/config/` (`himalaya.toml` using Himalaya v2.2.1 `[accounts.primary.imap]` + `password = { cmd = "printenv PIM_IMAP_PASSWORD" }`, `pimsync.conf` enforcing `read_only`, `khal.conf`, `khard.conf`). Never overwrites existing files unless `--force` is passed.
+    Repeat for any new `kpxc://` token/secret entry (for example `MYPAI_TOKEN_ADMIN_CLOUD`, `MYPAI_TOKEN_PEER_CLOUD`, or `PIM_{IMAP,CALDAV,CARDDAV}_PASSWORD`).
 
-2. **Populate provider settings & KeePassXC secrets:**
-
-    - Edit the 4 files in `$LIFEOS_CWD/PIM/config/` with your IMAP/CalDAV/CardDAV endpoints.
-    - Store credentials in KeePassXC matching `mypai.yml` (`PIM_IMAP_PASSWORD`, `PIM_CALDAV_PASSWORD`, `PIM_CARDDAV_PASSWORD`). In Dagu, PIM credentials stay scoped **only** inside `config/workflows/dags/pim-sync-local.yaml` (`secrets:`), never in `base.yaml`.
-
-3. **Run `local-pim doctor` (zero secret echo):**
+2. **Check Gateway PIM vault status & sync:**
 
     ```bash
-    local-pim doctor
-    local-pim doctor --json
+    mypai pim status --json
+    mypai pim sync --json
+    mypai pim mail list --limit 10
+    mypai pim cal list
+    mypai pim contacts list
     ```
 
-    Checks host binaries (`himalaya`, `pimsync`, `khal`, `khard`), config presence and read-only policy compliance, KeePassXC env-var boolean availability (never prints values), last snapshot age/degraded warnings, and Gateway `/v1/pim/summary` reachability.
-
-4. **Run live sync & inspect:**
-
-    ```bash
-    local-pim sync --skip-missing-secrets --json
-    local-pim snapshot --json
-    local-pim recap --style detailed --no-refresh --mail-limit 10
-    ```
-
-    Then open `http://127.0.0.1:22085/ui#/pim` to confirm real Agenda, Mail, Contacts, and (if degraded) clear per-source error banners.
+    Then open `http://127.0.0.1:22085/ui#/pim` (`F3`) to confirm Agenda, Mail (read/draft/move/flag — zero SMTP send, zero delete), Contacts, and explicit `Degraded` banners if any source fails.
 
 ---
 
@@ -248,12 +276,12 @@ Verify sync (`send_peer` with default `mode="prompt"`), async (`read_inbox`), an
 | **`session:agy-ops` unreachable** | `mypai-agy-ops.service` inactive or socket permissions mismatched. | Run `systemctl --user status mypai-agy-ops.service` and verify `$XDG_RUNTIME_DIR/mypai/agy-ops/agy-ops.sock` is `0600`. |
 | **`/pulse/*` or `/dagu/*` returns `401`** | Bearer token sent instead of Principal UI session cookie. | Open `:22085/ui` in browser (or Console) and sign in via UI cookie; agents reach Dagu strictly through `bin/mypai-mcp` → `/v1/workflows/*`. |
 | **`mypai` MCP missing expected tools** | Sandbox carries a lower-role `MYPAI_GATEWAY_TOKEN` or `AGY_EPHEMERAL=1` is set. | Inspect `GET /v1/mcp/capabilities` with the active token; verify role token assignment in `mypai.yml`. |
-| **`#/pim` shows `Degraded` or `Calendar Error` / `Mail Error`** | Partial sync failure, expired KeePassXC secret, or invalid Himalaya/pimsync config. | Run `local-pim doctor --json` inside `local-lifeos` (or via `session:lifeos-ops`); check `pim-sync-local` logs in Dagu (`/dagu/`). |
+| **`#/pim` shows `Degraded` or `Calendar Error` / `Mail Error`** | Partial sync failure, expired KeePassXC secret, or unreachable IMAP/CalDAV/CardDAV server. | Run `mypai pim status --json` and inspect `mypai-gateway` journal logs (backend errors are scrubbed; zero secrets printed). |
 | **`PromptProcessing.hook.ts` slow (`>10 s`)** | Hook hitting dGPU `chat` (`concurrency=1`) instead of iGPU `tiny`. | Confirm `OmpHooksBridge.ts` sets `LIFEOS_HOOK_MODEL="tiny"` / `LIFEOS_TOOLS_MODEL_EFFORT="off"` and `local-tiny.service` (`:20081`) is active. |
-| **Zed FIM returns `429` or `504`** | `local-fim` queue saturated or Zed set to `"eager"`. | Confirm `config/zed/settings.example.json` uses `"mode": "subtle"` and `local-fim.service` (`:20083`, `f16` KV) is active; inspect `:21080/v1/usage/audit?service=fim`. |
+| **Zed FIM returns `429`/`504` or unavailable** | `local-fim` is paused (`enabled: false`) in M23 to free iGPU headroom for audio benchmarks. | Keep `"mode": "manual"` in `config/zed/settings.example.json` if re-enabled later, and verify `:21080/v1/usage/audit?service=fim`. |
 | **`lifeos-security-hygiene` fails in `secret_canary`** | Single-slot Strata unreachable or tail-case timeout. | Verify `:21080/v1/models` health; confirm `EVAL_CONCURRENCY=1`, `SECRET_CANARY_CASE_TIMEOUT_MS=180000`, `timeout_sec: 1800`. |
 | **`POST /ui/sessions/steer` or `/abort` returns `401` or `403`** | Bearer token sent instead of UI cookie (`401`), or missing `X-CSRF-Token` / cross-origin (`403`). | Call from authenticated same-origin WebUI/Console session with CSRF token (or use `/steer` on Signal / `#/chat`). |
-| **`local-router` or `#/sessions` shows stale/unmapped pricing warning** | `config/pricing.yml` `updated_at` older than `90d`, or new cloud model missing a rule. | Run `python3 -m mypai.pricing check --fetch --json`, review proposed diff, update `config/pricing.yml`, and upgrade via Gateway. |
+| **`local-router` or `#/sessions` shows stale/unmapped pricing warning** | `config/pricing.yml` `updated_at` older than `90d`, or new cloud model missing a rule. | Run `mypai pricing check --fetch --json`, review proposed diff, update `config/pricing.yml`, and upgrade via Gateway. |
 | **`*-secrets.service` fails after reboot** | KeePassXC locked past `secrets_wait_unlock` (`120s`). | Unlock KeePassXC, then run `sandbox-ctl secret-export mypai --all --refresh` (or restart failed unit). |
 | **Signal silent or disconnected** | `mypai-signal-cli` SSE drop or expired account link. | Run `signal-ctl status`, `signal-ctl test`, and `journalctl --user -u mypai-signal-cli -n 50`. |
 | **Pulse `:31337/healthz` returns `503`** | Observability static export missing after LifeOS upgrade. | Run `cd ~/.claude/LIFEOS/PULSE/Observability && bun install && bun run export`, then restart `mypai-pulse.service`. |
