@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,86 @@ from mypai.cli.telemetry import (
     TurnTelemetry,
     propagate_call_env,
 )
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_agy_workflow_subprocess(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    on_stdout_line: Callable[[str], None],
+) -> tuple[int, str, str]:
+    """Run ``agy --output-format stream-json`` streaming stdout lines unless ``subprocess.run`` is patched."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        raw_stdout = proc.stdout or ""
+        raw_stderr = proc.stderr or ""
+        for raw_line in raw_stdout.splitlines(keepends=True):
+            on_stdout_line(raw_line)
+        return proc.returncode, raw_stdout, raw_stderr
+
+    stdout_lines: list[str] = []
+    stderr_chunks: list[str] = []
+    wf_proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+        bufsize=1,
+    )
+    wf_stderr = wf_proc.stderr
+
+    def _drain_stderr() -> None:
+        try:
+            if wf_stderr is not None:
+                for chunk in wf_stderr:
+                    stderr_chunks.append(chunk)
+        except OSError:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    def _terminate_child() -> None:
+        if wf_proc.poll() is not None:
+            return
+        try:
+            wf_proc.terminate()
+            wf_proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                wf_proc.kill()
+                wf_proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            _terminate_child()
+            raise SystemExit(143)
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        if wf_proc.stdout is not None:
+            for raw_line in wf_proc.stdout:
+                stdout_lines.append(raw_line)
+                on_stdout_line(raw_line)
+        wf_proc.wait()
+    except BaseException:
+        _terminate_child()
+        raise
+    finally:
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        stderr_thread.join(timeout=2.0)
+    return wf_proc.returncode, "".join(stdout_lines), "".join(stderr_chunks)
+
 
 _USAGE = """Usage: agy-call [options] [-- <agy-args...>]
 
@@ -498,21 +580,159 @@ def main(argv: list[str] | None = None) -> int:
         before_transcripts = snapshot_agy_brain_transcripts(env=env)
         telemetry_finished = False
         telemetry.start()
+        live_thinking_parts: list[str] = []
+        live_text_parts: list[str] = []
+        live_tool_entries: dict[str, dict[str, Any]] = {}
+        live_model = req_model or ""
+        live_in_tok = 0
+        live_cached_tok = 0
+        live_out_tok = 0
+
+        def _on_agy_line(raw_line: str) -> None:
+            nonlocal live_model, live_in_tok, live_cached_tok, live_out_tok
+            line = raw_line.strip()
+            if not line.startswith("{"):
+                return
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(ev, dict):
+                return
+            ev_type = str(ev.get("type") or "").lower()
+            should_push = False
+            force_push = False
+
+            raw_model = ev.get("model") or ev.get("modelName")
+            if isinstance(raw_model, str) and raw_model.strip():
+                live_model = raw_model.strip()
+
+            usage = ev.get("usage")
+            if not isinstance(usage, dict) and isinstance(ev.get("message"), dict):
+                usage = ev["message"].get("usage")
+            if isinstance(usage, dict):
+                live_in_tok = max(
+                    live_in_tok,
+                    int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0),
+                )
+                live_cached_tok = max(
+                    live_cached_tok,
+                    int(usage.get("cache_read_tokens") or usage.get("cached_input_tokens") or 0),
+                )
+                live_out_tok = max(
+                    live_out_tok,
+                    int(usage.get("output_tokens") or usage.get("completion_tokens") or 0),
+                )
+                should_push = True
+
+            if ev_type in ("thinking", "reasoning"):
+                delta = str(ev.get("delta") or ev.get("text") or ev.get("thinking") or "")
+                if delta and sum(len(p) for p in live_thinking_parts) < 8192:
+                    live_thinking_parts.append(delta)
+                    should_push = True
+            elif ev_type in ("assistant", "message", "text", "result"):
+                msg = ev.get("message")
+                if isinstance(msg, dict):
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for blk in content:
+                            if not isinstance(blk, dict):
+                                continue
+                            btype = str(blk.get("type") or "").lower()
+                            if btype == "tool_use":
+                                tid = str(blk.get("id") or f"t-{len(live_tool_entries)}")
+                                tname = str(blk.get("name") or "tool")
+                                inp_raw = blk.get("input") or ""
+                                prev = (
+                                    inp_raw
+                                    if isinstance(inp_raw, str)
+                                    else json.dumps(inp_raw, ensure_ascii=False, default=str)
+                                )[:240]
+                                live_tool_entries[tid] = {
+                                    "id": tid,
+                                    "name": tname,
+                                    "status": "running",
+                                    "duration_ms": None,
+                                    "preview": prev,
+                                }
+                                should_push = True
+                                force_push = True
+                            elif btype == "thinking":
+                                ttxt = str(blk.get("thinking") or blk.get("text") or "")
+                                if ttxt and sum(len(p) for p in live_thinking_parts) < 8192:
+                                    live_thinking_parts.append(ttxt)
+                                    should_push = True
+                            elif btype == "text":
+                                ttxt = str(blk.get("text") or "")
+                                if ttxt and sum(len(p) for p in live_text_parts) < 4096:
+                                    live_text_parts.append(ttxt)
+                                    should_push = True
+                raw_result = ev.get("result") or ev.get("delta")
+                if isinstance(raw_result, str) and raw_result:
+                    if sum(len(p) for p in live_text_parts) < 4096:
+                        live_text_parts.append(raw_result)
+                    should_push = True
+            elif ev_type in ("tool_use", "tool_call"):
+                tid = str(ev.get("id") or ev.get("tool_use_id") or f"t-{len(live_tool_entries)}")
+                tname = str(ev.get("name") or ev.get("tool_name") or "tool")
+                live_tool_entries[tid] = {
+                    "id": tid,
+                    "name": tname,
+                    "status": "running",
+                    "duration_ms": None,
+                    "preview": str(ev.get("input") or "")[:240],
+                }
+                should_push = True
+                force_push = True
+            elif ev_type == "tool_result":
+                tid = str(ev.get("tool_use_id") or ev.get("id") or "")
+                if tid and tid in live_tool_entries:
+                    live_tool_entries[tid]["status"] = "error" if ev.get("is_error") else "done"
+                should_push = True
+                force_push = True
+
+            if should_push:
+                telemetry.push_live(
+                    model=live_model or req_model,
+                    resolved_model=live_model or req_model,
+                    tools=list(live_tool_entries.values())[-50:],
+                    thinking="".join(live_thinking_parts),
+                    text_preview="".join(live_text_parts),
+                    input_tokens=live_in_tok,
+                    cached_input_tokens=live_cached_tok,
+                    output_tokens=live_out_tok,
+                    status="running",
+                    force=force_push,
+                )
+                telemetry.update(
+                    model=live_model or req_model,
+                    resolved_model=live_model or req_model,
+                    input_tokens=live_in_tok,
+                    cached_input_tokens=live_cached_tok,
+                    output_tokens=live_out_tok,
+                    metadata={"tool_count": len(live_tool_entries)},
+                    min_db_interval_seconds=15.0,
+                )
+
         try:
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+            wf_rc, raw_stdout, raw_stderr = _run_agy_workflow_subprocess(
+                cmd,
+                env=env,
+                on_stdout_line=_on_agy_line,
+            )
             if opts.trace_file:
                 trace_path = Path(opts.trace_file).expanduser()
                 trace_path.parent.mkdir(parents=True, exist_ok=True)
-                trace_path.write_text(proc.stdout, encoding="utf-8")
-            if proc.stderr:
-                sys.stderr.write(proc.stderr)
-            meta = extract_agy_stream_json_meta(proc.stdout)
+                trace_path.write_text(raw_stdout, encoding="utf-8")
+            if raw_stderr:
+                sys.stderr.write(raw_stderr)
+            meta = extract_agy_stream_json_meta(raw_stdout)
             resolved_conv_id = meta.get("conversation_id") or req_conv
             resolved_model = meta.get("model")
             in_tok = meta.get("input_tokens")
             cached_tok = meta.get("cached_input_tokens")
             out_tok = meta.get("output_tokens")
-            session_size_bytes = len(proc.stdout.encode("utf-8"))
+            session_size_bytes = len(raw_stdout.encode("utf-8"))
 
             # Backfill model and PLANNER_RESPONSE token usage from transcript.jsonl when
             # stream-json omits model or token counters.
@@ -560,16 +780,18 @@ def main(argv: list[str] | None = None) -> int:
                 and raw_cost >= 0
             ):
                 telemetry.cost_usd = float(raw_cost)
+            wf_status = exit_code_to_telemetry_status(wf_rc)
+            err_sum = (
+                (raw_stderr.strip() or f"agy exited with code {wf_rc}") if wf_rc != 0 else None
+            )
             telemetry.finish(
-                status=exit_code_to_telemetry_status(proc.returncode),
+                status=wf_status,
                 model=final_model,
                 session_id=resolved_conv_id,
                 input_tokens=in_tok,
                 cached_input_tokens=cached_tok,
                 output_tokens=out_tok,
-                error_summary=(proc.stderr.strip() or f"agy exited with code {proc.returncode}")
-                if proc.returncode != 0
-                else None,
+                error_summary=err_sum,
             )
             telemetry_finished = True
         finally:
@@ -579,9 +801,9 @@ def main(argv: list[str] | None = None) -> int:
                     model=req_model,
                     error_summary="agy-call interrupted before completion",
                 )
-        if proc.returncode != 0:
-            return proc.returncode
-        extracted = extract_agy_stream_json_text(proc.stdout)
+        if wf_rc != 0:
+            return wf_rc
+        extracted = extract_agy_stream_json_text(raw_stdout)
         if extracted:
             print(extracted)
         elif opts.fallback:

@@ -24,6 +24,7 @@ from mypai.rpc.process import iso_utc
 if TYPE_CHECKING:
     from mypai.gateway.board import BoardService
     from mypai.gateway.events import UiEventBus
+    from mypai.gateway.gateway_llm import GatewayLlmRunner
     from mypai.gateway.informs import InformService
 
 log = logging.getLogger(__name__)
@@ -290,28 +291,29 @@ def _extract_last_turn_pair(recent_turns: list[dict[str, Any]]) -> list[dict[str
 
 async def embed_text(
     config: GatewayConfig,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
     text: str,
+    *,
+    gateway_llm: GatewayLlmRunner | None = None,
+    db: GatewayDatabase | None = None,
 ) -> list[float] | None:
-    """Embed clean turn/summary text via local inference router (never embeds <gateway-context>)."""
+    """Embed clean turn/summary text via ``GatewayLlmRunner`` (never embeds ``<gateway-context>``)."""
     clean = strip_ephemeral_context(text)
     if not clean:
         return None
-    url = f"{config.router_base_url.rstrip('/')}/embeddings"
+    from mypai.gateway.gateway_llm import GatewayLlmRunner
+
+    runner = gateway_llm or GatewayLlmRunner(config, db=db)
     try:
-        resp = await client.post(
-            url,
-            json={"model": config.chat_embedding_model, "input": clean[:8000]},
-            headers={"X-Client-Id": "mypai"},
+        res = await runner.embeddings(
+            text=clean[:8000],
+            model=config.chat_embedding_model,
+            actor="chat_memory:embed",
+            client_id="mypai",
             timeout=10.0,
+            http_client=client,
         )
-        resp.raise_for_status()
-        payload = resp.json()
-        data = payload.get("data")
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            vec = data[0].get("embedding")
-            if isinstance(vec, list) and vec:
-                return [float(x) for x in vec]
+        return res.embedding
     except Exception as exc:
         log.debug("Embedding call unavailable (%s); falling back to pgroonga-only", exc)
     return None
@@ -320,14 +322,16 @@ async def embed_text(
 async def embed_turn(
     config: GatewayConfig,
     db: GatewayDatabase | None,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
     turn_id: int,
     text: str,
+    *,
+    gateway_llm: GatewayLlmRunner | None = None,
 ) -> None:
     """Compute and persist embedding for a stored turn (defensively strips ephemeral context)."""
     if db is None:
         return
-    vec = await embed_text(config, client, text)
+    vec = await embed_text(config, client, text, gateway_llm=gateway_llm, db=db)
     if vec is not None:
         try:
             await db.update_chat_turn_embedding(turn_id, vec)
@@ -512,11 +516,13 @@ def parse_friction_json(raw: str) -> list[dict[str, str]]:
 
 async def distill_session_friction_and_issues(
     config: GatewayConfig,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
     transcript: str,
     *,
     board: BoardService | Any | None,
     session_id: str,
+    gateway_llm: GatewayLlmRunner | None = None,
+    db: GatewayDatabase | None = None,
 ) -> list[dict[str, Any]]:
     """Run structured Friction & Issue distillation when enabled and file deduplicated Work Board ideas.
 
@@ -530,12 +536,13 @@ async def distill_session_friction_and_issues(
     if not clean_transcript:
         return []
 
-    url = f"{config.router_base_url.rstrip('/')}/chat/completions"
+    from mypai.gateway.gateway_llm import GatewayLlmRunner
+
+    runner = gateway_llm or GatewayLlmRunner(config, db=db)
     model = resolve_summary_model(config)
     try:
-        resp = await client.post(
-            url,
-            json={
+        res = await runner.chat_completions(
+            {
                 "model": model,
                 "max_tokens": DEFAULT_FRICTION_DISTILL_MAX_TOKENS,
                 "temperature": 0.1,
@@ -547,17 +554,14 @@ async def distill_session_friction_and_issues(
                     {"role": "user", "content": clean_transcript[:12000]},
                 ],
             },
-            headers={"X-Client-Id": "mypai"},
+            actor="chat_memory:friction",
+            client_id="mypai",
+            title=f"friction-distill · {session_id[:16]}",
             timeout=DEFAULT_SESSION_SUMMARY_TIMEOUT_SECONDS,
+            http_client=client,
+            metadata={"session_id": session_id},
         )
-        resp.raise_for_status()
-        payload = resp.json()
-        choices = payload.get("choices")
-        raw_content = ""
-        if isinstance(choices, list) and choices:
-            msg = choices[0].get("message")
-            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                raw_content = msg["content"].strip()
+        raw_content = res.text.strip()
     except Exception as exc:
         log.debug("Friction distillation router call skipped (%s)", exc)
         return []
@@ -629,19 +633,23 @@ def resolve_summary_model(config: GatewayConfig) -> str:
 
 async def summarize_transcript_via_router(
     config: GatewayConfig,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
     transcript: str,
+    *,
+    gateway_llm: GatewayLlmRunner | None = None,
+    db: GatewayDatabase | None = None,
 ) -> str | None:
-    """Summarize a clean conversation transcript via local router using _summary_prompt()."""
+    """Summarize a clean conversation transcript via ``GatewayLlmRunner`` using ``_summary_prompt()``."""
     clean_transcript = strip_ephemeral_context(transcript)
     if not clean_transcript:
         return None
-    url = f"{config.router_base_url.rstrip('/')}/chat/completions"
+    from mypai.gateway.gateway_llm import GatewayLlmRunner
+
+    runner = gateway_llm or GatewayLlmRunner(config, db=db)
     model = resolve_summary_model(config)
     try:
-        resp = await client.post(
-            url,
-            json={
+        res = await runner.chat_completions(
+            {
                 "model": model,
                 "max_tokens": DEFAULT_SESSION_SUMMARY_MAX_TOKENS,
                 "temperature": 0.2,
@@ -656,16 +664,13 @@ async def summarize_transcript_via_router(
                     {"role": "user", "content": clean_transcript[:12000]},
                 ],
             },
-            headers={"X-Client-Id": "mypai"},
+            actor="chat_memory:summary",
+            client_id="mypai",
+            title="chat-session-summary",
             timeout=DEFAULT_SESSION_SUMMARY_TIMEOUT_SECONDS,
+            http_client=client,
         )
-        resp.raise_for_status()
-        payload = resp.json()
-        choices = payload.get("choices")
-        if isinstance(choices, list) and choices:
-            msg = choices[0].get("message")
-            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                return msg["content"].strip()
+        return res.text.strip() or None
     except Exception as exc:
         log.debug("Router summary call failed (will retry later): %s", exc)
     return None
@@ -674,13 +679,14 @@ async def summarize_transcript_via_router(
 async def summarize_session_from_db(
     config: GatewayConfig,
     db: GatewayDatabase | None,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
     *,
     session_id: str,
     turn_count: int,
     started_at: datetime,
     ended_at: datetime,
     board: BoardService | Any | None = None,
+    gateway_llm: GatewayLlmRunner | None = None,
 ) -> bool:
     """Summarize a session from clean persisted principal_chat_turns only (zero <gateway-context>)."""
     if db is None:
@@ -691,11 +697,13 @@ async def summarize_session_from_db(
     transcript = build_summary_transcript(turns)
     if not transcript:
         return False
-    summary_raw = await summarize_transcript_via_router(config, client, transcript)
+    summary_raw = await summarize_transcript_via_router(
+        config, client, transcript, gateway_llm=gateway_llm, db=db
+    )
     if not summary_raw:
         return False
     summary_text, topics = parse_summary_json(summary_raw)
-    vec = await embed_text(config, client, summary_text)
+    vec = await embed_text(config, client, summary_text, gateway_llm=gateway_llm, db=db)
     await db.upsert_chat_summary(
         session_id=session_id,
         summary_text=summary_text,
@@ -713,6 +721,8 @@ async def summarize_session_from_db(
                 transcript,
                 board=board,
                 session_id=session_id,
+                gateway_llm=gateway_llm,
+                db=db,
             )
         except Exception as exc:
             log.warning("Friction distillation failed for %s: %s", session_id, exc)
@@ -722,9 +732,10 @@ async def summarize_session_from_db(
 async def reconcile_orphaned_sessions(
     config: GatewayConfig,
     db: GatewayDatabase | None,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
     *,
     active_session_id: str | None = None,
+    gateway_llm: GatewayLlmRunner | None = None,
 ) -> int:
     """Startup crash-recovery: summarize any unsummarized past sessions from clean stored turns."""
     if db is None:
@@ -747,12 +758,14 @@ async def reconcile_orphaned_sessions(
             transcript = build_summary_transcript(turns)
             if not transcript:
                 continue
-            summary_raw = await summarize_transcript_via_router(config, client, transcript)
+            summary_raw = await summarize_transcript_via_router(
+                config, client, transcript, gateway_llm=gateway_llm, db=db
+            )
             if not summary_raw:
                 # Local router offline at boot — leave intact so a future pass can retry
                 continue
             summary_text, topics = parse_summary_json(summary_raw)
-            vec = await embed_text(config, client, summary_text)
+            vec = await embed_text(config, client, summary_text, gateway_llm=gateway_llm, db=db)
             await db.upsert_chat_summary(
                 session_id=sid,
                 summary_text=summary_text,

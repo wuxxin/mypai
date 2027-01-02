@@ -32,11 +32,13 @@ from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.decisions import DecisionEngine
 from mypai.gateway.desktop_client import DesktopBridgeClient
 from mypai.gateway.events import UiEventBus
+from mypai.gateway.gateway_llm import GatewayLlmRunner
 from mypai.gateway.hitl_bridge import HitlBridge
 from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
+from mypai.gateway.live_calls import LiveCallRegistry
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.mesh_client import GatewayMeshHub, OmpMeshPusher
 from mypai.gateway.pim import PimSnapshotReader
@@ -72,6 +74,8 @@ def build_app(
 
     db = GatewayDatabase(cfg.postgres_dsn)
     event_bus = UiEventBus()
+    live_calls = LiveCallRegistry(event_bus=event_bus)
+    gateway_llm = GatewayLlmRunner(cfg, db=db, live_calls=live_calls, event_bus=event_bus)
     inference_bridge = InferenceEventBridge(
         router_base_url=cfg.router_base_url,
         event_bus=event_bus,
@@ -163,7 +167,7 @@ def build_app(
         asks=asks,
         event_bus=event_bus,
     )
-    decision_engine = DecisionEngine(cfg, db=db)
+    decision_engine = DecisionEngine(cfg, db=db, gateway_llm=gateway_llm)
     board = BoardService(
         cfg,
         db,
@@ -438,6 +442,8 @@ def build_app(
         mesh_hub=mesh_hub,
         desktop_bridge=desktop_bridge,
         watchdog=watchdog,
+        live_calls=live_calls,
+        gateway_llm=gateway_llm,
         lifespan=lifespan,
     )
     app.state.biofeedback = biofeedback

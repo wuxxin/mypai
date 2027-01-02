@@ -2330,22 +2330,27 @@ def _summarize_http_error_buckets(errors: Mapping[str, Any] | None) -> dict[str,
             if cnt <= 0:
                 continue
             key_str = str(raw_k).strip()
-            counts[key_str] = counts.get(key_str, 0) + cnt
-            total_errors += cnt
             try:
                 code = int(key_str)
             except ValueError:
+                counts[key_str] = counts.get(key_str, 0) + cnt
+                total_errors += cnt
                 continue
+            if code == 499:
+                # Benign client disconnect / cancel — tracked separately from router/backend errors.
+                status_499 += cnt
+                continue
+            counts[key_str] = counts.get(key_str, 0) + cnt
+            total_errors += cnt
             if 500 <= code <= 599:
                 status_5xx += cnt
                 if code == 504:
                     status_504 += cnt
             elif 400 <= code <= 499:
                 status_4xx += cnt
-                if code == 499:
-                    status_499 += cnt
     return {
         "total_errors": total_errors,
+        "client_cancels": status_499,
         "status_5xx": status_5xx,
         "status_504": status_504,
         "status_499": status_499,
@@ -3180,30 +3185,12 @@ def get_cumulative_metrics(
         }
 
     totals_acc = _new_acc_dict()
-
-    today = datetime.date.today()
     days_to_process = []
 
     with usage_lock:
-        if day_filter:
-            days_to_process = [day_filter]
-        elif range_filter:
-            if range_filter == "today" or range_filter == "1d":
-                days_to_process = [today.isoformat()]
-            elif range_filter == "7d":
-                days_to_process = [
-                    (today - datetime.timedelta(days=i)).isoformat() for i in range(7)
-                ]
-            elif range_filter == "30d":
-                days_to_process = [
-                    (today - datetime.timedelta(days=i)).isoformat() for i in range(30)
-                ]
-            elif range_filter == "90d":
-                days_to_process = [
-                    (today - datetime.timedelta(days=i)).isoformat() for i in range(90)
-                ]
-            else:
-                days_to_process = list(usage_data_memory.keys())
+        resolved_days = _resolve_range_dates(day_filter, range_filter)
+        if resolved_days is not None:
+            days_to_process = resolved_days
         else:
             days_to_process = list(usage_data_memory.keys())
 
@@ -3460,8 +3447,11 @@ def get_cumulative_metrics(
         cached_val = int(item.get("cached_input", 0))
         out_val = int(item.get("output", 0))
         dur_val = float(item.get("total_duration", 0.0))
-        err_val = int(sum(item.get("errors_streaming", {}).values())) + int(
-            sum(item.get("errors_post", {}).values())
+        err_val = int(
+            sum(v for k, v in item.get("errors_streaming", {}).items() if str(k) != "499")
+        ) + int(sum(v for k, v in item.get("errors_post", {}).items() if str(k) != "499"))
+        cancel_val = int(item.get("errors_streaming", {}).get("499", 0)) + int(
+            item.get("errors_post", {}).get("499", 0)
         )
 
         grp: dict[str, Any] | None = model_groups.get(md_name)
@@ -3478,6 +3468,7 @@ def get_cumulative_metrics(
                 "output_tokens": 0,
                 "total_duration": 0.0,
                 "error_calls": 0,
+                "client_cancels": 0,
                 "agents": agents_map,
             }
             model_groups[md_name] = grp
@@ -3491,6 +3482,7 @@ def get_cumulative_metrics(
         grp["output_tokens"] = int(grp["output_tokens"]) + out_val
         grp["total_duration"] = float(grp["total_duration"]) + dur_val
         grp["error_calls"] = int(grp["error_calls"]) + err_val
+        grp["client_cancels"] = int(grp["client_cancels"]) + cancel_val
 
         grp_agents: dict[str, dict[str, Any]] = grp["agents"]
         ag_acc: dict[str, Any] | None = grp_agents.get(ag_name)
@@ -3504,6 +3496,7 @@ def get_cumulative_metrics(
                 "output_tokens": 0,
                 "total_duration": 0.0,
                 "error_calls": 0,
+                "client_cancels": 0,
             }
             grp_agents[ag_name] = ag_acc
 
@@ -3514,6 +3507,7 @@ def get_cumulative_metrics(
         ag_acc["output_tokens"] = int(ag_acc["output_tokens"]) + out_val
         ag_acc["total_duration"] = float(ag_acc["total_duration"]) + dur_val
         ag_acc["error_calls"] = int(ag_acc["error_calls"]) + err_val
+        ag_acc["client_cancels"] = int(ag_acc["client_cancels"]) + cancel_val
 
     def _finalize_hierarchy_stats(bucket: dict[str, Any]) -> dict[str, Any]:
         c = int(bucket["calls"])
@@ -3530,6 +3524,7 @@ def get_cumulative_metrics(
             "avg_tok_per_sec": avg_tps,
             "avg_duration_ms": avg_dur_ms,
             "error_calls": int(bucket["error_calls"]),
+            "client_cancels": int(bucket.get("client_cancels", 0)),
         }
 
     models_hierarchy: list[dict[str, Any]] = []
@@ -3553,6 +3548,12 @@ def get_cumulative_metrics(
         )
 
     unknown_client_calls = int(agents_acc.get("unknown", {}).get("calls", 0))
+    totals_acc["client_cancels"] = int(totals_acc.get("errors_streaming", {}).get("499", 0)) + int(
+        totals_acc.get("errors_post", {}).get("499", 0)
+    )
+    totals_acc["total_errors"] = int(
+        sum(v for k, v in totals_acc.get("errors_streaming", {}).items() if str(k) != "499")
+    ) + int(sum(v for k, v in totals_acc.get("errors_post", {}).items() if str(k) != "499"))
 
     return {
         "models": models_acc,
@@ -3774,20 +3775,26 @@ def get_usage_audit(
             "GROUP BY COALESCE(model, 'unknown') ORDER BY COUNT(*) DESC;",
             (*base_params, "", "unknown"),
         ).fetchall()
+        client_cancels = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM request_events {_and_where('status_code = 499')};",
+                base_params,
+            ).fetchone()[0]
+        )
         err_status_rows = conn.execute(
-            f"SELECT status_code, COUNT(*) FROM request_events {_and_where('status_code >= 400')} "
+            f"SELECT status_code, COUNT(*) FROM request_events {_and_where('status_code >= 400 AND status_code != 499')} "
             "GROUP BY status_code ORDER BY COUNT(*) DESC;",
             base_params,
         ).fetchall()
         err_model_rows = conn.execute(
             f"SELECT COALESCE(model, 'unknown'), COUNT(*) FROM request_events "
-            f"{_and_where('status_code >= 400')} "
+            f"{_and_where('status_code >= 400 AND status_code != 499')} "
             "GROUP BY COALESCE(model, 'unknown') ORDER BY COUNT(*) DESC;",
             base_params,
         ).fetchall()
         err_agent_rows = conn.execute(
             f"SELECT COALESCE(agent, 'unknown'), COUNT(*) FROM request_events "
-            f"{_and_where('status_code >= 400')} "
+            f"{_and_where('status_code >= 400 AND status_code != 499')} "
             "GROUP BY COALESCE(agent, 'unknown') ORDER BY COUNT(*) DESC;",
             base_params,
         ).fetchall()
@@ -3798,7 +3805,7 @@ def get_usage_audit(
                    is_streaming, status_code, duration,
                    call_id, parent_call_id, resolved_model, endpoint, error
             FROM request_events
-            {_and_where("status_code >= 400")}
+            {_and_where("status_code >= 400 AND status_code != 499")}
             ORDER BY timestamp DESC, id DESC
             LIMIT ?;
             """,
@@ -3816,6 +3823,7 @@ def get_usage_audit(
         "unknown_client_calls": unknown_client_calls,
         "unknown_by_model": unknown_by_model,
         "total_errors": total_errors,
+        "client_cancels": client_cancels,
         "errors_by_status": errors_by_status,
         "errors_by_model": errors_by_model,
         "errors_by_agent": errors_by_agent,
@@ -3911,8 +3919,8 @@ def format_usage_table(data: dict[str, Any]) -> str:
     lines.append("-" * width)
 
     def get_errors_str(stats: dict[str, Any]) -> str:
-        str_errs = sum(stats.get("errors_streaming", {}).values())
-        post_errs = sum(stats.get("errors_post", {}).values())
+        str_errs = sum(v for k, v in stats.get("errors_streaming", {}).items() if str(k) != "499")
+        post_errs = sum(v for k, v in stats.get("errors_post", {}).items() if str(k) != "499")
         return f"{str_errs} / {post_errs}"
 
     for model_key, stats in sorted(models.items()):
@@ -3958,8 +3966,12 @@ def format_usage_table(data: dict[str, Any]) -> str:
         + list(sorted((f"Agent {k.upper()}", v) for k, v in agents.items()))
         + list(sorted(models.items()))
     ):
-        str_err_codes = {k: v for k, v in stats.get("errors_streaming", {}).items() if v > 0}
-        post_err_codes = {k: v for k, v in stats.get("errors_post", {}).items() if v > 0}
+        str_err_codes = {
+            k: v for k, v in stats.get("errors_streaming", {}).items() if v > 0 and str(k) != "499"
+        }
+        post_err_codes = {
+            k: v for k, v in stats.get("errors_post", {}).items() if v > 0 and str(k) != "499"
+        }
         if str_err_codes or post_err_codes:
             if not has_errors:
                 lines.append("\nHTTP Errors Breakdown:")
@@ -4633,6 +4645,8 @@ async def proxy_request(
     agent: str | None = None,
     track_usage: bool = True,
     resolved_model: str | None = None,
+    extra_response_headers: Mapping[str, str] | None = None,
+    fallback_on_tiny_ctx_overflow: tuple[str, bytes, str] | None = None,
 ) -> Response:
     """Asynchronously streams request to target and forwards the response back."""
     start_time = time.perf_counter()
@@ -4893,6 +4907,8 @@ async def proxy_request(
                 mock_headers = dict(mock_resp.headers)
                 if header_model:
                     mock_headers[RESOLVED_MODEL_HEADER] = header_model
+                if extra_response_headers:
+                    mock_headers.update(extra_response_headers)
                 return StreamingResponse(
                     mock_generator(),
                     status_code=mock_resp.status_code,
@@ -4901,6 +4917,9 @@ async def proxy_request(
                 )
             if header_model:
                 mock_resp.headers[RESOLVED_MODEL_HEADER] = header_model
+            if extra_response_headers:
+                for hk, hv in extra_response_headers.items():
+                    mock_resp.headers[hk] = hv
             return mock_resp
 
         headers = {
@@ -4928,6 +4947,78 @@ async def proxy_request(
             )
 
             response = await _send_with_disconnect_watch(req, request)
+
+            # Reactive context-overflow fallback for local-tiny (nanbeige4.3-3b 16k ctx):
+            # When tiny returns HTTP 400 exceed_context_size_error before any chunk is yielded,
+            # transparently escalate once to chat (240k context) instead of failing the caller.
+            if (
+                service == "tiny"
+                and response.status_code == 400
+                and fallback_on_tiny_ctx_overflow is not None
+            ):
+                err_bytes = await response.aread()
+                await response.aclose()
+                err_low = err_bytes.decode("utf-8", errors="ignore").lower()
+                if (
+                    "exceed_context_size" in err_low
+                    or "exceeds the available context size" in err_low
+                    or "n_ctx" in err_low
+                ):
+                    fb_url, fb_body, fb_model = fallback_on_tiny_ctx_overflow
+                    log.info(
+                        "Escalating tiny HTTP 400 exceed_context_size_error for agent=%s to chat (%s)",
+                        agent_id,
+                        fb_model,
+                    )
+                    if track_usage and not active_decremented:
+                        _decrement_active_call(agent_id, service_id, model_id, is_streaming)
+                        active_decremented = True
+                    return await proxy_request(
+                        fb_url,
+                        request,
+                        content=fb_body,
+                        service="chat",
+                        model=fb_model,
+                        agent=agent_id,
+                        track_usage=track_usage,
+                        resolved_model=fb_model,
+                        extra_response_headers={
+                            **(dict(extra_response_headers) if extra_response_headers else {}),
+                            "X-MyPAI-Fallback-From": "tiny",
+                        },
+                        fallback_on_tiny_ctx_overflow=None,
+                    )
+                # Not a context overflow — record & return the exact 400 body faithfully.
+                if track_usage:
+                    elapsed = time.perf_counter() - start_time
+                    await process_response_usage(
+                        agent or "unknown",
+                        service or "",
+                        model or "",
+                        False,
+                        err_bytes,
+                        body,
+                        is_streaming,
+                        status_code=400,
+                        duration=elapsed,
+                        call_id=req_call_id,
+                        parent_call_id=req_parent_call_id,
+                        resolved_model=header_model or model_id,
+                        endpoint=req_endpoint,
+                    )
+                err_headers = {
+                    k: v
+                    for k, v in response.headers.items()
+                    if k.lower() not in ("transfer-encoding", "content-length")
+                }
+                if header_model:
+                    err_headers[RESOLVED_MODEL_HEADER] = header_model
+                return Response(
+                    content=err_bytes,
+                    status_code=400,
+                    headers=err_headers,
+                    media_type=response.headers.get("content-type"),
+                )
 
             is_sse = response.headers.get("content-type", "").startswith("text/event-stream")
 
@@ -5012,6 +5103,8 @@ async def proxy_request(
             }
             if header_model:
                 resp_headers[RESOLVED_MODEL_HEADER] = header_model
+            if extra_response_headers:
+                resp_headers.update(extra_response_headers)
 
             stream_response_returned = True
             return StreamingResponse(
@@ -5470,6 +5563,56 @@ def extract_request_agent(request: Request, body_data: Mapping[str, Any] | None 
 
 
 TINY_MAX_REASONING_BUDGET = 2048
+TINY_MAX_CONTEXT_TOKENS = 16384
+TINY_PREFLIGHT_SAFE_TOKENS = 12288
+
+
+def _estimate_chat_request_tokens(data: Mapping[str, Any]) -> int:
+    """Conservatively estimate prompt + tool-schema tokens for pre-flight tiny ctx guard."""
+    total_chars = 0
+    for key in ("messages", "tools", "response_format", "functions"):
+        val = data.get(key)
+        if val is None:
+            continue
+        try:
+            total_chars += len(json.dumps(val, ensure_ascii=False, separators=(",", ":")))
+        except Exception:
+            total_chars += len(str(val))
+    # Conservative 3 chars/token covers JSON schemas, code, and German text safely.
+    est_prompt_tokens = total_chars // 3
+    raw_max = data.get("max_tokens") or data.get("max_completion_tokens") or 0
+    out_budget = (
+        min(max(0, int(raw_max)), 4096)
+        if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool)
+        else 0
+    )
+    return est_prompt_tokens + out_budget
+
+
+def _can_escalate_tiny_to_chat() -> bool:
+    if not get_enabled_services().get("chat", True):
+        return False
+    return bool(LROUT_MOCK_BACKENDS or "chat" in available_services)
+
+
+def _prepare_tiny_chat_fallback_body(data: Mapping[str, Any], orig_model: str) -> tuple[bytes, str]:
+    """Build a chat-backend request body preserving the caller's tiny non-thinking preference."""
+    chat_data = dict(data)
+    chat_physical = resolve_service_physical_model("chat")
+    chat_data["model"] = chat_physical
+    chat_data.pop("reasoning_budget", None)
+    # Preserve non-thinking unless caller explicitly opted into thinking on tiny.
+    ctk = (
+        dict(chat_data.get("chat_template_kwargs") or {})
+        if isinstance(chat_data.get("chat_template_kwargs"), Mapping)
+        else {}
+    )
+    if ctk.get("enable_thinking") is not True and not (
+        isinstance(orig_model, str) and orig_model.endswith("-thinking")
+    ):
+        ctk["enable_thinking"] = False
+    chat_data["chat_template_kwargs"] = ctk
+    return json.dumps(chat_data).encode("utf-8"), chat_physical
 
 
 def _parse_tiny_reasoning_budget(
@@ -5573,6 +5716,8 @@ async def route_chat(request: Request):
     chat_alias = resolve_service_alias("chat") or "chat"
     model = chat_alias
     target_svc = "chat"
+    extra_resp_headers: dict[str, str] | None = None
+    fallback_on_tiny_ctx_overflow: tuple[str, bytes, str] | None = None
     try:
         parsed = json.loads(body)
         if isinstance(parsed, dict):
@@ -5596,8 +5741,29 @@ async def route_chat(request: Request):
                     headers={"Retry-After": "5"},
                 )
 
-            _apply_chat_thinking_defaults(data, target_svc=target_svc, model=model)
-            body = json.dumps(data).encode("utf-8")
+            # Pre-flight context-window guard for local-tiny (nanbeige4.3-3b, 16k ctx):
+            # Dagu/omp streaming calls with full tool definitions can exceed 16k tokens and
+            # trigger HTTP 400 exceed_context_size_error on tiny. Escalate cleanly to chat.
+            if (
+                target_svc == "tiny"
+                and _estimate_chat_request_tokens(data) > TINY_PREFLIGHT_SAFE_TOKENS
+                and _can_escalate_tiny_to_chat()
+            ):
+                _apply_chat_thinking_defaults(data, target_svc="tiny", model=model)
+                fb_body, _fb_model = _prepare_tiny_chat_fallback_body(data, model)
+                target_svc = "chat"
+                body = fb_body
+                extra_resp_headers = {"X-MyPAI-Fallback-From": "tiny"}
+            else:
+                _apply_chat_thinking_defaults(data, target_svc=target_svc, model=model)
+                body = json.dumps(data).encode("utf-8")
+                if target_svc == "tiny" and _can_escalate_tiny_to_chat():
+                    fb_body, fb_model = _prepare_tiny_chat_fallback_body(data, model)
+                    fallback_on_tiny_ctx_overflow = (
+                        f"{config['chat']}/v1/chat/completions",
+                        fb_body,
+                        fb_model,
+                    )
     except Exception:
         pass
     resolved_physical = resolve_service_physical_model(target_svc)
@@ -5610,6 +5776,8 @@ async def route_chat(request: Request):
         model=resolved_physical,
         agent=agent,
         resolved_model=resolved_physical,
+        extra_response_headers=extra_resp_headers,
+        fallback_on_tiny_ctx_overflow=fallback_on_tiny_ctx_overflow,
     )
 
 

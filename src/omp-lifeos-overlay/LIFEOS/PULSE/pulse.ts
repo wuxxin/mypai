@@ -961,35 +961,41 @@ async function main() {
   const config = await loadPulseConfig()
   let state = await readState(STATE_PATH)
   state.startedAt = Date.now()
-  // One memory line an hour in the daemon log: the growth curve the leak
-  // investigation never had (ISC-23, Pulse ISA).
-  setInterval(() => log("info", "memory", memorySnapshot() as unknown as Record<string, unknown>), 60 * 60 * 1000).unref()
+  // One memory line an hour in the daemon log is retired by default on MyPAI Linux
+  // (zero-polling invariant: `/healthz` already exposes `memory: memorySnapshot()` on demand).
+  // Opt in explicitly via `PULSE_MEMORY_LOG_INTERVAL_MS` (>= 60000) when diagnosing leaks.
+  const memLogMs = parseInt(process.env.PULSE_MEMORY_LOG_INTERVAL_MS ?? "0", 10)
+  if (Number.isFinite(memLogMs) && memLogMs >= 60_000) {
+    setInterval(() => log("info", "memory", memorySnapshot() as unknown as Record<string, unknown>), memLogMs).unref()
+  }
 
-  // Pulse drives the pager independently of launchd intervals so it can detect a scheduler freeze.
-  // SchedulerWatch restarts pending jobs and texts once per freeze. CloudPager texts on cloud health transitions.
-  // Each is a standalone CLI so it can be exercised independently.
-  const reportPagerFailure = pagerFailureTracker()
-  const runPager = () => {
-    // SchedulerWatch watches launchd, so off macOS it is not spawned at all (public issue #2541, @jdrolls).
-    const pagerTools = ([["SchedulerWatch.ts", ["heal"]], ["CloudPager.ts", ["once"]]] as const).filter(([tool]) => tool !== "SchedulerWatch.ts" || process.platform === "darwin");
-    for (const [tool, args] of pagerTools) {
-      try {
-        const p = Bun.spawn(["bun", join(LIFEOS_DIR, "TOOLS", tool), ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, LIFEOS_NOTIFICATION_CHANNEL: "headless" } })
-        Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]).then(([code, stdout, stderr]) => {
-          const out = stdout.trim()
-          if (reportPagerFailure(tool, code, out, stderr.trim()) || (code === 0 && /"(kicked|wentRed)":\[[^\]]/.test(out))) {
-            log(code === 0 ? "warn" : "error", `pager ${tool}`, { subsystem: "pager", code, out: out.slice(0, 600) })
+  // Pulse's 5m CloudPager / SchedulerWatch polling loop is retired by default on Linux
+  // (MyPAI health & alerts are event-driven via mypai-gateway + Dagu). Opt in strictly on
+  // macOS or when `PULSE_ENABLE_CLOUD_PAGER=1` is explicitly exported.
+  if (process.platform === "darwin" || process.env.PULSE_ENABLE_CLOUD_PAGER === "1") {
+    const reportPagerFailure = pagerFailureTracker()
+    const runPager = () => {
+      // SchedulerWatch watches launchd, so off macOS it is not spawned at all (public issue #2541, @jdrolls).
+      const pagerTools = ([["SchedulerWatch.ts", ["heal"]], ["CloudPager.ts", ["once"]]] as const).filter(([tool]) => tool !== "SchedulerWatch.ts" || process.platform === "darwin");
+      for (const [tool, args] of pagerTools) {
+        try {
+          const p = Bun.spawn(["bun", join(LIFEOS_DIR, "TOOLS", tool), ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, LIFEOS_NOTIFICATION_CHANNEL: "headless" } })
+          Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]).then(([code, stdout, stderr]) => {
+            const out = stdout.trim()
+            if (reportPagerFailure(tool, code, out, stderr.trim()) || (code === 0 && /"(kicked|wentRed)":\[[^\]]/.test(out))) {
+              log(code === 0 ? "warn" : "error", `pager ${tool}`, { subsystem: "pager", code, out: out.slice(0, 600) })
+            }
+          }).catch(() => {})
+        } catch (err) {
+          if (reportPagerFailure(tool, null, "", String(err))) {
+            log("error", `pager ${tool} failed to spawn`, { subsystem: "pager", error: String(err) })
           }
-        }).catch(() => {})
-      } catch (err) {
-        if (reportPagerFailure(tool, null, "", String(err))) {
-          log("error", `pager ${tool} failed to spawn`, { subsystem: "pager", error: String(err) })
         }
       }
     }
+    setTimeout(runPager, 60 * 1000).unref()
+    setInterval(runPager, 5 * 60 * 1000).unref()
   }
-  setTimeout(runPager, 60 * 1000).unref()
-  setInterval(runPager, 5 * 60 * 1000).unref()
 
   // Drop state for jobs the config no longer declares. A renamed or deleted
   // job otherwise leaves its JobState behind forever — it accumulates in

@@ -41,8 +41,6 @@ from mypai.gateway.config import (
     GatewayConfig,
 )
 from mypai.http_clients import (
-    RouterClient,
-    extract_openai_choice_text,
     strip_code_fence,
 )
 from mypai.ids import generate_uuidv7, short_handle
@@ -50,6 +48,7 @@ from mypai.prompts import load_prompt_asset, resolve_prompt_path
 
 if TYPE_CHECKING:
     from mypai.gateway.db import GatewayDatabase
+    from mypai.gateway.gateway_llm import GatewayLlmRunner
 
 log = logging.getLogger(__name__)
 
@@ -852,6 +851,7 @@ class DecisionEngine:
         tool_runner: ToolAgentRunner | None = None,
         lifeos_cwd: Path | None = None,
         prompts_dir: Path | None = None,
+        gateway_llm: GatewayLlmRunner | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
@@ -859,6 +859,15 @@ class DecisionEngine:
         self._tool_runner = tool_runner
         self._lifeos_cwd = lifeos_cwd or default_lifeos_cwd()
         self._prompts_dir = prompts_dir
+        self._gateway_llm = gateway_llm
+
+    def _get_gateway_llm(self) -> GatewayLlmRunner:
+        if self._gateway_llm is not None:
+            return self._gateway_llm
+        from mypai.gateway.gateway_llm import GatewayLlmRunner
+
+        self._gateway_llm = GatewayLlmRunner(self._cfg, db=self._db)
+        return self._gateway_llm
 
     def match_policy(
         self,
@@ -1027,8 +1036,13 @@ class DecisionEngine:
         if judge_cfg.reasoning_effort is not None:
             body["reasoning_effort"] = judge_cfg.reasoning_effort
 
+        runner = self._get_gateway_llm()
+        step_label = (req.step_name or req.kind or "decision").strip()
+        call_actor = f"decision:{judge_name}"
+        call_client_id = f"gateway-decision-{judge_name}"
+        call_title = f"{judge_name} · {step_label}"
+
         async def _call_relaxed(
-            router: RouterClient,
             *,
             trigger_reason: str,
             bump_budget: bool,
@@ -1059,22 +1073,21 @@ class DecisionEngine:
                 trigger_reason,
                 relaxed_body["max_tokens"],
             )
-            payload_retry, resolved_retry_header = await asyncio.wait_for(
-                router.chat_completions(relaxed_body, timeout=remaining),
+            retry_res = await runner.chat_completions(
+                relaxed_body,
+                actor=call_actor,
+                client_id=call_client_id,
+                title=call_title,
                 timeout=remaining,
-            )
-            retry_text = extract_openai_choice_text(payload_retry)
-            retry_model = (
-                resolved_retry_header
-                or str(payload_retry.get("model") or model_name).strip()
-                or model_name
+                http_client=self._http_client,
+                metadata={"judge": judge_name, "retry": trigger_reason},
             )
             ms_retry = int(round((time.monotonic() - t0) * 1000.0))
             verdict = parse_decision_verdict(
-                retry_text,
+                retry_res.text,
                 is_ask=(req.kind == "ask"),
                 require_cited_rule_for_ask=require_cited_rule_for_ask,
-                model=retry_model,
+                model=retry_res.resolved_model,
                 duration_ms=ms_retry,
             )
             retry_tag = (
@@ -1087,46 +1100,40 @@ class DecisionEngine:
             return verdict
 
         try:
-            async with RouterClient(
-                base_url=self._cfg.router_base_url,
-                client_id=f"gateway-decision-{judge_name}",
-                timeout=timeout_s,
-                client=self._http_client,
-            ) as router:
-                try:
-                    payload, resolved_header = await asyncio.wait_for(
-                        router.chat_completions(body, timeout=timeout_s),
-                        timeout=timeout_s,
-                    )
-                except httpx.HTTPStatusError as exc:
-                    if _is_schema_relax_retryable_http_error(exc):
-                        return await _call_relaxed(
-                            router,
-                            trigger_reason=f"http_{exc.response.status_code}",
-                            bump_budget=False,
-                        )
-                    raise
-
-                raw_text = extract_openai_choice_text(payload)
-                finish_reason = _extract_finish_reason(payload)
-                if not raw_text.strip() and finish_reason == "length":
+            try:
+                res = await runner.chat_completions(
+                    body,
+                    actor=call_actor,
+                    client_id=call_client_id,
+                    title=call_title,
+                    timeout=timeout_s,
+                    http_client=self._http_client,
+                    metadata={"judge": judge_name, "kind": req.kind},
+                )
+            except httpx.HTTPStatusError as exc:
+                if _is_schema_relax_retryable_http_error(exc):
                     return await _call_relaxed(
-                        router,
-                        trigger_reason="empty_finish_reason_length",
-                        bump_budget=True,
+                        trigger_reason=f"http_{exc.response.status_code}",
+                        bump_budget=False,
                     )
+                raise
 
-                resolved_model = (
-                    resolved_header or str(payload.get("model") or model_name).strip() or model_name
+            raw_text = res.text
+            finish_reason = _extract_finish_reason(res.payload)
+            if not raw_text.strip() and finish_reason == "length":
+                return await _call_relaxed(
+                    trigger_reason="empty_finish_reason_length",
+                    bump_budget=True,
                 )
-                ms = int(round((time.monotonic() - t0) * 1000.0))
-                return parse_decision_verdict(
-                    raw_text,
-                    is_ask=(req.kind == "ask"),
-                    require_cited_rule_for_ask=require_cited_rule_for_ask,
-                    model=resolved_model,
-                    duration_ms=ms,
-                )
+
+            ms = int(round((time.monotonic() - t0) * 1000.0))
+            return parse_decision_verdict(
+                raw_text,
+                is_ask=(req.kind == "ask"),
+                require_cited_rule_for_ask=require_cited_rule_for_ask,
+                model=res.resolved_model,
+                duration_ms=ms,
+            )
         except (TimeoutError, httpx.TimeoutException):
             ms = int(round((time.monotonic() - t0) * 1000.0))
             log.warning(
@@ -1192,6 +1199,20 @@ class DecisionEngine:
         cwd_str = str(cwd) if (cwd is not None and cwd.is_dir()) else None
         started_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         t0 = time.monotonic()
+        live_calls = self._gateway_llm.live_calls if self._gateway_llm is not None else None
+        if live_calls is not None:
+            live_calls.upsert(
+                call_id=call_id,
+                root_session_class="gateway",
+                actor=source,
+                source=source,
+                title=title,
+                model=judge_name,
+                lane="local",
+                runner="omp-call",
+                status="running",
+                started_at=started_iso,
+            )
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=cwd_str,
@@ -1200,10 +1221,8 @@ class DecisionEngine:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
-        except TimeoutError:
-            # Signal entire process group so child `omp` process cannot remain orphaned on Strata GPU
+
+        def _abort_proc() -> None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
@@ -1213,6 +1232,14 @@ class DecisionEngine:
                     proc.terminate()
                 except Exception:
                     pass
+
+        if live_calls is not None:
+            live_calls.register_abort(call_id, _abort_proc)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=sla)
+        except TimeoutError:
+            # Signal entire process group so child `omp` process cannot remain orphaned on Strata GPU
+            _abort_proc()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=1.5)
             except Exception:
@@ -1229,6 +1256,15 @@ class DecisionEngine:
                     await proc.wait()
                 except Exception:
                     pass
+            dur_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
+            if live_calls is not None:
+                live_calls.unregister_abort(call_id)
+                live_calls.upsert(
+                    call_id=call_id,
+                    status="error",
+                    duration_ms=dur_ms,
+                    error_summary=f"{judge_name} timed out after {sla:.1f}s",
+                )
             # Ensure timed-out/killed tool_agent never leaves a zombie `running` turn in Postgres
             if self._db is not None and hasattr(self._db, "upsert_turn_telemetry"):
                 try:
@@ -1238,10 +1274,10 @@ class DecisionEngine:
                     )
 
                     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-                    dur_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
                     await TurnTelemetryService(self._db).upsert_turn(
                         TurnTelemetryUpsertRequest(
                             call_id=call_id,
+                            root_session_class="gateway",
                             source=source,
                             caller_type="workflow",
                             client_id="mypai",
@@ -1258,10 +1294,29 @@ class DecisionEngine:
                 except Exception:
                     log.debug("Failed to mark timed-out judge turn %s", call_id, exc_info=True)
             raise
+        finally:
+            if live_calls is not None:
+                live_calls.unregister_abort(call_id)
+        dur_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
         if proc.returncode != 0:
             err_tail = stderr.decode("utf-8", errors="replace").strip()[-300:]
+            if live_calls is not None:
+                live_calls.upsert(
+                    call_id=call_id,
+                    status="error",
+                    duration_ms=dur_ms,
+                    error_summary=f"{judge_name} exited with code {proc.returncode}: {err_tail}",
+                )
             raise RuntimeError(f"{judge_name} exited with code {proc.returncode}: {err_tail}")
-        return stdout.decode("utf-8", errors="replace")
+        out_text = stdout.decode("utf-8", errors="replace")
+        if live_calls is not None:
+            live_calls.upsert(
+                call_id=call_id,
+                status="done",
+                duration_ms=dur_ms,
+                text_preview=out_text[:2000],
+            )
+        return out_text
 
     async def _run_tool_agent(
         self,
@@ -1671,36 +1726,41 @@ class DecisionEngine:
                         strict=use_strict,
                     ),
                 }
-                async with RouterClient(
-                    base_url=self._cfg.router_base_url,
-                    client_id="gateway-decision-board-applicability",
-                    timeout=timeout_s,
-                    client=self._http_client,
-                ) as router:
-                    try:
-                        payload, resolved_header = await asyncio.wait_for(
-                            router.chat_completions(body, timeout=timeout_s),
-                            timeout=timeout_s,
+                runner = self._get_gateway_llm()
+                card_short = short_handle(card_id) if card_id else "board"
+                try:
+                    res = await runner.chat_completions(
+                        body,
+                        actor="board:verify-applicable",
+                        client_id="gateway-decision-board-applicability",
+                        title=f"{card_short} · verify-applicable",
+                        timeout=timeout_s,
+                        http_client=self._http_client,
+                        metadata={"card_id": card_id, "step": "verify_applicable"},
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if _is_schema_relax_retryable_http_error(exc):
+                        relaxed = {k: v for k, v in body.items() if k != "response_format"}
+                        remaining = max(0.5, timeout_s - (time.monotonic() - t0))
+                        res = await runner.chat_completions(
+                            relaxed,
+                            actor="board:verify-applicable",
+                            client_id="gateway-decision-board-applicability",
+                            title=f"{card_short} · verify-applicable",
+                            timeout=remaining,
+                            http_client=self._http_client,
+                            metadata={
+                                "card_id": card_id,
+                                "retry": f"http_{exc.response.status_code}",
+                            },
                         )
-                    except httpx.HTTPStatusError as exc:
-                        if _is_schema_relax_retryable_http_error(exc):
-                            relaxed = {k: v for k, v in body.items() if k != "response_format"}
-                            remaining = max(0.5, timeout_s - (time.monotonic() - t0))
-                            payload, resolved_header = await asyncio.wait_for(
-                                router.chat_completions(relaxed, timeout=remaining),
-                                timeout=remaining,
-                            )
-                        else:
-                            raise
-                raw_text = extract_openai_choice_text(payload)
-                resolved_model = (
-                    resolved_header or str(payload.get("model") or model_name).strip() or model_name
-                )
+                    else:
+                        raise
                 ms = int(round((time.monotonic() - t0) * 1000.0))
                 verdict = parse_applicability_verdict(
-                    raw_text,
+                    res.text,
                     strict_schema=False,
-                    model=resolved_model,
+                    model=res.resolved_model,
                     duration_ms=ms,
                 )
             except (TimeoutError, httpx.TimeoutException):

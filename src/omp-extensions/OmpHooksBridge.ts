@@ -82,8 +82,16 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeF
 import { homedir } from "os";
 import { join } from "path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import {
+  type OmpApprovalMode,
+  resolveApprovalMode,
+  toClaudePermissionMode,
+  VALID_APPROVAL_MODES,
+} from "./lib/approval-mode.ts";
 import { isInteractiveSession, isPrincipalRoutingEnabled, requestPrincipalApproval } from "./lib/principal-client.ts";
 import { extractToolPaths, redactSecretText } from "./PrincipalIoExtension.ts";
+
+export { type OmpApprovalMode, resolveApprovalMode, toClaudePermissionMode, VALID_APPROVAL_MODES };
 
 const HOME = homedir();
 // The payload dir (LIFEOS/) and the harness settings root are two different places.
@@ -191,46 +199,6 @@ const POLICY_REFUSAL_PATTERNS: readonly RegExp[] = [
   /^denied by user\b/i,
   /^ask denied\b/i,
 ];
-
-export type OmpApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo";
-
-const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set([
-  "always-ask",
-  "always-ask-cached",
-  "write",
-  "yolo",
-]);
-
-/** Safely read the effective `omp v19.8.15+` approval mode from `ctx.getApprovalMode()` or event payload. */
-export function resolveApprovalMode(ctx: unknown, event?: unknown): OmpApprovalMode | undefined {
-  if (ctx && typeof ctx === "object") {
-    const getter = (ctx as { getApprovalMode?: unknown }).getApprovalMode;
-    if (typeof getter === "function") {
-      try {
-        const mode = (getter as () => unknown).call(ctx);
-        if (typeof mode === "string" && VALID_APPROVAL_MODES.has(mode)) {
-          return mode as OmpApprovalMode;
-        }
-      } catch {
-        /* fail open when runtime lacks an active session */
-      }
-    }
-  }
-  if (event && typeof event === "object") {
-    const raw = (event as { approvalMode?: unknown }).approvalMode;
-    if (typeof raw === "string" && VALID_APPROVAL_MODES.has(raw)) {
-      return raw as OmpApprovalMode;
-    }
-  }
-  return undefined;
-}
-
-/** Map `omp` ApprovalMode onto Claude Code's `permission_mode` hook field. */
-export function toClaudePermissionMode(mode: OmpApprovalMode | undefined): string {
-  if (mode === "yolo") return "bypassPermissions";
-  if (mode === "write") return "acceptEdits";
-  return "default";
-}
 
 function isHookSkipped(reg: HookReg): boolean {
   const raw = process.env.OMP_BRIDGE_SKIP_HOOKS?.trim();
@@ -482,6 +450,7 @@ interface HookOutput {
   stopDecision?: "block";
   stopReason?: string;
   cont?: boolean;
+  catches?: number;
 }
 
 /** omp tool name → Claude Code tool name (known map; unknown pass through). */
@@ -694,10 +663,17 @@ async function runHook(reg: HookReg, payload: Record<string, unknown>): Promise<
 
 function extractHookOutput(parsed: unknown): HookOutput | null {
   if (!parsed || typeof parsed !== "object") return null;
+  const top = parsed as Record<string, unknown>;
   const maybe = "hookSpecificOutput" in parsed ? parsed.hookSpecificOutput : parsed;
   if (!maybe || typeof maybe !== "object") return null;
   const out = maybe as Record<string, unknown>;
   const context = "additionalContext" in out && typeof out.additionalContext === "string" ? out.additionalContext : undefined;
+  const rawCatches =
+    typeof out.catches === "number" && Number.isFinite(out.catches) && out.catches >= 0
+      ? Math.floor(out.catches)
+      : typeof top.catches === "number" && Number.isFinite(top.catches) && top.catches >= 0
+        ? Math.floor(top.catches)
+        : undefined;
   return {
     decision: "permissionDecision" in out && typeof out.permissionDecision === "string" ? out.permissionDecision : undefined,
     reason: "permissionDecisionReason" in out && typeof out.permissionDecisionReason === "string" ? out.permissionDecisionReason : undefined,
@@ -706,7 +682,62 @@ function extractHookOutput(parsed: unknown): HookOutput | null {
     stopDecision: "decision" in out && out.decision === "block" ? "block" : undefined,
     stopReason: "reason" in out && typeof out.reason === "string" ? out.reason : undefined,
     cont: "continue" in out && out.continue === true,
+    ...(rawCatches !== undefined ? { catches: rawCatches } : {}),
   };
+}
+
+/**
+ * Derive a structured non-negative catch counter for hook ROI telemetry.
+ *
+ * Honors explicit `catches` JSON output first, then counts policy denials/blocks,
+ * MemoryReviewFire applied/promoted memory writes, and PromptProcessing
+ * title/correction/context injections so ROI distinguishes productive hooks from no-ops.
+ */
+export function extractHookCatchCount(hookLabel: string, parsed: HookOutput, rawStdout: string): number {
+  if (typeof parsed.catches === "number" && Number.isFinite(parsed.catches) && parsed.catches >= 0) {
+    return Math.floor(parsed.catches);
+  }
+  if (parsed.decision === "deny" || parsed.stopDecision === "block" || parsed.block) {
+    return 1;
+  }
+  const norm = normalizeHookLabel(hookLabel);
+  if (norm === "MemoryReviewFire" || norm === "MemoryReviewer") {
+    for (const line of rawStdout.split("\n").reverse()) {
+      const t = line.trim();
+      if (!t.startsWith("{")) continue;
+      try {
+        const obj = JSON.parse(t) as Record<string, unknown>;
+        if (typeof obj.catches === "number" && obj.catches >= 0) return Math.floor(obj.catches);
+        const applied = obj.applied as Record<string, unknown> | undefined;
+        if (applied && typeof applied === "object") {
+          const sum = ["added", "updated", "promoted", "removed", "consolidated"]
+            .map((k) => (typeof applied[k] === "number" && applied[k] > 0 ? Math.floor(applied[k] as number) : 0))
+            .reduce((a, b) => a + b, 0);
+          if (sum > 0) return sum;
+        }
+        if (typeof obj.fired === "boolean" && obj.fired) return 1;
+      } catch {
+        /* ignore non-JSON lines */
+      }
+    }
+    return 0;
+  }
+  if (norm === "PromptProcessing") {
+    if (parsed.context && parsed.context.trim().length > 0) return 1;
+    for (const line of rawStdout.split("\n").reverse()) {
+      const t = line.trim();
+      if (!t.startsWith("{")) continue;
+      try {
+        const obj = JSON.parse(t) as Record<string, unknown>;
+        if (typeof obj.catches === "number" && obj.catches >= 0) return Math.floor(obj.catches);
+        if (obj.named === true || obj.corrected === true || obj.title_updated === true) return 1;
+      } catch {
+        /* ignore non-JSON lines */
+      }
+    }
+    return 0;
+  }
+  return 0;
 }
 
 /** Parse CC hook output (command stdout or HTTP 2xx JSON body) → { permissionDecision, reason, additionalContext, block }. */
@@ -1043,7 +1074,8 @@ async function dispatch(cc: string, regs: HookReg[], payload: Record<string, unk
     void runHook(reg, payload)
       .then((res) => {
         const parsed = parseOutput(res.out);
-        log({ hook: hookName(reg), transport: reg.type, async: true, cc, ...extra, ok: res.ok, ms: res.ms, err: res.err || null, decision: parsed.decision ?? null, context: !!parsed.context });
+        const catches = extractHookCatchCount(hookName(reg), parsed, res.out);
+        log({ hook: hookName(reg), transport: reg.type, async: true, cc, ...extra, ok: res.ok, ms: res.ms, err: res.err || null, decision: parsed.decision ?? null, catches, context: !!parsed.context });
         if (parsed.context) pendingContext.push(parsed.context);
       })
       .catch((err) => {
@@ -1054,7 +1086,8 @@ async function dispatch(cc: string, regs: HookReg[], payload: Record<string, unk
   const out = await Promise.all(syncRegs.map(async (reg): Promise<Dispatched> => {
     const res = await runHook(reg, payload);
     const parsed = parseOutput(res.out);
-    log({ hook: hookName(reg), transport: reg.type, cc, ...extra, ok: res.ok, ms: res.ms, err: res.err || null, decision: parsed.decision ?? null, context: !!parsed.context });
+    const catches = extractHookCatchCount(hookName(reg), parsed, res.out);
+    log({ hook: hookName(reg), transport: reg.type, cc, ...extra, ok: res.ok, ms: res.ms, err: res.err || null, decision: parsed.decision ?? null, catches, context: !!parsed.context });
     return { reg, res, parsed };
   }));
   for (const d of out) if (d.parsed.context) pendingContext.push(d.parsed.context);

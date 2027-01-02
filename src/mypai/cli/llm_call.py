@@ -737,6 +737,18 @@ def main(
     duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
     telemetry.resolved_model = resolved_model
     telemetry.session_size_bytes = len(text.encode("utf-8"))
+    if text:
+        telemetry.push_live(
+            model=resolved_model,
+            resolved_model=resolved_model,
+            text_preview=text[:4096],
+            input_tokens=usage["input_tokens"],
+            cached_input_tokens=usage["cached_input_tokens"],
+            output_tokens=usage["output_tokens"],
+            status="running",
+            duration_ms=duration_ms,
+            force=True,
+        )
     telemetry.finish(
         status="done",
         model=resolved_model,

@@ -41,6 +41,8 @@ _VALID_CALLER_TYPES: frozenset[str] = frozenset(
 DEFAULT_TELEMETRY_TIMEOUT_SECONDS = 0.8
 MAX_TELEMETRY_TIMEOUT_SECONDS = 1.0
 DEFAULT_FINISH_JOIN_SECONDS = 0.25
+DEFAULT_LIVE_THROTTLE_SECONDS = 0.5
+DEFAULT_DB_HEARTBEAT_SECONDS = 15.0
 
 TelemetryStatus = Literal["running", "done", "error", "cancelled"]
 TelemetryLane = Literal["local", "cloud"]
@@ -253,12 +255,13 @@ class TurnTelemetry:
         self.lane: TelemetryLane = lane
         self.runner: str = runner
         self.model: str | None = (model or "").strip() or None
+        raw_dag = (env.get("DAG_NAME") or "").strip()
+        raw_run = (env.get("DAG_RUN_ID") or "").strip()
+        self.dag_name: str | None = raw_dag or None
+        self.run_id: str | None = raw_run or None
         raw_sid = (session_id or env.get("MYPAI_SESSION_ID") or "").strip()
-        if not raw_sid:
-            dag_name = (env.get("DAG_NAME") or "").strip()
-            dag_run_id = (env.get("DAG_RUN_ID") or "").strip()
-            if dag_name and dag_run_id:
-                raw_sid = f"dagu:{dag_name}:{dag_run_id}"
+        if not raw_sid and raw_dag and raw_run:
+            raw_sid = f"dagu:{raw_dag}:{raw_run}"
         self.session_id: str | None = raw_sid or None
         self.title: str | None = (title or env.get("MYPAI_SESSION_TITLE") or "").strip() or None
         self.harness_call: str | None = harness_call
@@ -269,6 +272,7 @@ class TurnTelemetry:
 
         raw_url = resolve_gateway_url(gateway_url, env=env)
         self._endpoint: str = f"{raw_url}/v1/telemetry/turns"
+        self._live_endpoint: str = f"{raw_url}/v1/telemetry/turns/{self.call_id}/live"
         if gateway_token is not None:
             self._token: str = gateway_token.strip()
         else:
@@ -279,6 +283,8 @@ class TurnTelemetry:
 
         self.started_at: str = _iso_utc_now()
         self._started_monotonic: float = time.monotonic()
+        self._last_live_push_mono: float = 0.0
+        self._last_db_push_mono: float = 0.0
         self._threads: list[threading.Thread] = []
 
     def child_env(
@@ -347,13 +353,19 @@ class TurnTelemetry:
             payload["resolved_model"] = self.resolved_model
         return payload
 
-    def _dispatch(self, payload: dict[str, Any]) -> threading.Thread | None:
+    def _dispatch(
+        self,
+        payload: dict[str, Any],
+        *,
+        endpoint: str | None = None,
+    ) -> threading.Thread | None:
         if self._disabled or not self._token:
             return None
+        target_endpoint = endpoint or self._endpoint
 
         def _send() -> None:
             try:
-                self._post_fn(self._endpoint, payload, self._token, self._timeout)
+                self._post_fn(target_endpoint, payload, self._token, self._timeout)
             except Exception:
                 pass
 
@@ -370,10 +382,90 @@ class TurnTelemetry:
         """Emit an asynchronous ``status="running"`` telemetry row (never blocks or raises)."""
         self.started_at = _iso_utc_now()
         self._started_monotonic = time.monotonic()
+        self._last_db_push_mono = self._started_monotonic
         payload = self._build_payload(status="running")
         if self._disabled:
             return payload
         self._dispatch(payload)
+        return payload
+
+    def push_live(
+        self,
+        *,
+        model: str | None = None,
+        resolved_model: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        thinking: str | None = None,
+        text_preview: str | None = None,
+        input_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        status: TelemetryStatus = "running",
+        error_summary: str | None = None,
+        duration_ms: int | None = None,
+        force: bool = False,
+        min_interval_seconds: float = DEFAULT_LIVE_THROTTLE_SECONDS,
+    ) -> dict[str, Any] | None:
+        """Push a throttled RAM-only live trace snapshot to ``POST /v1/telemetry/turns/{call_id}/live``."""
+        now_mono = time.monotonic()
+        if (
+            not force
+            and self._last_live_push_mono > 0.0
+            and (now_mono - self._last_live_push_mono) < max(0.0, float(min_interval_seconds))
+        ):
+            return None
+        self._last_live_push_mono = now_mono
+
+        if model and model.strip():
+            self.model = model.strip()
+        if resolved_model and resolved_model.strip():
+            self.resolved_model = resolved_model.strip()
+
+        elapsed_ms = (
+            max(0, int(duration_ms))
+            if duration_ms is not None
+            else max(0, int(round((now_mono - self._started_monotonic) * 1000.0)))
+        )
+        payload: dict[str, Any] = {
+            "call_id": self.call_id,
+            "parent_call_id": self.parent_call_id,
+            "source": self.source,
+            "actor": self.source,
+            "caller_type": self.caller_type,
+            "lane": self.lane,
+            "runner": self.runner,
+            "model": self.model,
+            "resolved_model": self.resolved_model or self.model,
+            "session_id": self.session_id,
+            "dag_name": self.dag_name,
+            "run_id": self.run_id,
+            "title": self.title,
+            "harness_call": self.harness_call,
+            "status": status,
+            "duration_ms": elapsed_ms,
+            "started_at": self.started_at,
+        }
+        if tools is not None:
+            payload["tools"] = tools[-50:]
+        if thinking is not None:
+            payload["thinking"] = thinking[-8192:]
+        if text_preview is not None:
+            payload["text_preview"] = text_preview[-4096:]
+        if input_tokens is not None or cached_input_tokens is not None or output_tokens is not None:
+            inp = max(0, int(input_tokens or 0))
+            cached = max(0, int(cached_input_tokens or 0))
+            out = max(0, int(output_tokens or 0))
+            payload["tokens"] = {
+                "input": inp,
+                "cached_input": cached,
+                "output": out,
+                "total": inp + out,
+            }
+        if error_summary and error_summary.strip():
+            payload["error_summary"] = error_summary.strip()[:500]
+        if self._disabled:
+            return payload
+        self._dispatch(payload, endpoint=self._live_endpoint)
         return payload
 
     def update(
@@ -387,8 +479,10 @@ class TurnTelemetry:
         output_tokens: int | None = None,
         duration_ms: int | None = None,
         metadata: dict[str, Any] | None = None,
+        min_db_interval_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Emit an asynchronous in-flight ``status="running"`` progress upsert (never blocks or raises)."""
+        now_mono = time.monotonic()
         if model and model.strip():
             self.model = model.strip()
         if resolved_model and resolved_model.strip():
@@ -397,10 +491,11 @@ class TurnTelemetry:
             self.session_id = session_id.strip()
         if metadata:
             self.metadata.update(metadata)
+        self.metadata["last_heartbeat_at"] = _iso_utc_now()
         elapsed_ms = (
             max(0, int(duration_ms))
             if duration_ms is not None
-            else max(0, int(round((time.monotonic() - self._started_monotonic) * 1000.0)))
+            else max(0, int(round((now_mono - self._started_monotonic) * 1000.0)))
         )
         payload = self._build_payload(
             status="running",
@@ -411,6 +506,13 @@ class TurnTelemetry:
         )
         if self._disabled:
             return payload
+        if (
+            min_db_interval_seconds is not None
+            and self._last_db_push_mono > 0.0
+            and (now_mono - self._last_db_push_mono) < max(0.0, float(min_db_interval_seconds))
+        ):
+            return payload
+        self._last_db_push_mono = now_mono
         self._dispatch(payload)
         return payload
 
@@ -466,3 +568,6 @@ class TurnTelemetry:
             if remaining <= 0:
                 break
             thread.join(timeout=remaining)
+
+
+TelemetryReporter = TurnTelemetry

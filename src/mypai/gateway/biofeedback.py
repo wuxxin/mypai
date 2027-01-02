@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+from pydantic import Field
 
 from mypai.defaults import default_lifeos_cwd
 from mypai.gateway.config import BioFeedbackConfig
@@ -100,6 +101,100 @@ WELLTRACK_BODY_PARTS: dict[str, str] = {
     "back_left_calf": "Left Calf",
     "back_right_calf": "Right Calf",
 }
+
+_WELLTRACK_GROUP_MAP: dict[str, str] = {
+    "front_head": "head_neck",
+    "front_face": "head_neck",
+    "front_neck": "head_neck",
+    "back_head": "head_neck",
+    "back_neck": "back_spine",
+    "back_upper_back_left": "back_spine",
+    "back_upper_back_middle": "back_spine",
+    "back_upper_back_right": "back_spine",
+    "back_lower_back_left": "back_spine",
+    "back_lower_back_middle": "back_spine",
+    "back_lower_back_right": "back_spine",
+    "front_chest": "torso",
+    "front_upper_abdomen": "torso",
+    "front_lower_abdomen": "torso",
+    "front_pelvis": "torso",
+    "front_left_shoulder": "shoulders_arms",
+    "front_right_shoulder": "shoulders_arms",
+    "front_left_upper_arm": "shoulders_arms",
+    "front_right_upper_arm": "shoulders_arms",
+    "front_left_forearm": "shoulders_arms",
+    "front_right_forearm": "shoulders_arms",
+    "front_left_hand": "shoulders_arms",
+    "front_right_hand": "shoulders_arms",
+    "back_left_shoulder": "shoulders_arms",
+    "back_right_shoulder": "shoulders_arms",
+    "back_left_upper_arm": "shoulders_arms",
+    "back_right_upper_arm": "shoulders_arms",
+    "back_left_forearm": "shoulders_arms",
+    "back_right_forearm": "shoulders_arms",
+    "front_left_thigh": "legs_feet",
+    "front_right_thigh": "legs_feet",
+    "front_left_knee": "legs_feet",
+    "front_right_knee": "legs_feet",
+    "front_left_shin": "legs_feet",
+    "front_right_shin": "legs_feet",
+    "front_left_foot": "legs_feet",
+    "front_right_foot": "legs_feet",
+    "back_left_glute": "legs_feet",
+    "back_right_glute": "legs_feet",
+    "back_left_thigh": "legs_feet",
+    "back_right_thigh": "legs_feet",
+    "back_left_calf": "legs_feet",
+    "back_right_calf": "legs_feet",
+}
+
+
+def build_body_parts_catalog() -> list[dict[str, str]]:
+    """Return the canonical 43 WellTrack body-part catalog entries in deterministic order."""
+    return [
+        {
+            "id": part_id,
+            "side": "front" if part_id.startswith("front_") else "back",
+            "group": _WELLTRACK_GROUP_MAP.get(part_id, "torso"),
+            "label": label,
+        }
+        for part_id, label in WELLTRACK_BODY_PARTS.items()
+    ]
+
+
+def biofeedback_schema_payload() -> dict[str, Any]:
+    """Return the canonical non-PII BioFeedback schema SSOT for WebUI and thin writers."""
+    return {
+        "schema_version": "welltrack/1.0",
+        "body_part_labels": dict(WELLTRACK_BODY_PARTS),
+        "body_parts_catalog": build_body_parts_catalog(),
+        "pain_level_labels": {str(k): v for k, v in PAIN_LEVEL_LABELS.items()},
+        "mind_dimensions": {
+            code: {"label": spec[0], "stale_after_hours": spec[1]}
+            for code, spec in MIND_DIMENSION_SPECS.items()
+        },
+        "region_aliases": dict(REGION_SHORT_ALIASES),
+    }
+
+
+class BioFeedbackSummaryWithSchema(BioFeedbackSummaryResponse):
+    """Bearer-safe non-PII summary enriched with canonical 43 WellTrack body-part labels."""
+
+    body_part_labels: dict[str, str] = Field(default_factory=lambda: dict(WELLTRACK_BODY_PARTS))
+    pain_level_labels: dict[str, str] = Field(
+        default_factory=lambda: {str(k): v for k, v in PAIN_LEVEL_LABELS.items()}
+    )
+
+
+class BioFeedbackUiSnapshotWithSchema(BioFeedbackUiSnapshotResponse):
+    """Cookie-only UI snapshot enriched with canonical 43 WellTrack body-part labels & catalog."""
+
+    body_part_labels: dict[str, str] = Field(default_factory=lambda: dict(WELLTRACK_BODY_PARTS))
+    body_parts_catalog: list[dict[str, str]] = Field(default_factory=build_body_parts_catalog)
+    pain_level_labels: dict[str, str] = Field(
+        default_factory=lambda: {str(k): v for k, v in PAIN_LEVEL_LABELS.items()}
+    )
+
 
 # Pure English display titles and default staleness windows (hours) for State.ts Mind dimensions.
 # Mirrors State.ts builtInDimensions while guaranteeing pure English UI labels.
@@ -918,7 +1013,7 @@ class BioFeedbackSnapshotReader:
         cutoff_date = date.fromisoformat(current_day) - timedelta(days=_HISTORY_WINDOW_DAYS - 1)
 
         if not self._cfg.enabled:
-            return BioFeedbackUiSnapshotResponse(
+            return BioFeedbackUiSnapshotWithSchema(
                 configured=False,
                 available=False,
                 day_start=day_start,
@@ -928,7 +1023,7 @@ class BioFeedbackSnapshotReader:
         dir_exists = not self._state_dir.is_symlink() and self._state_dir.is_dir()
         if not dir_exists:
             self._file_cache.clear()
-            return BioFeedbackUiSnapshotResponse(
+            return BioFeedbackUiSnapshotWithSchema(
                 configured=True,
                 available=False,
                 day_start=day_start,
@@ -943,7 +1038,7 @@ class BioFeedbackSnapshotReader:
 
         any_file = has_mind_current or has_mind_log or has_body_current or has_body_log
         if not any_file:
-            return BioFeedbackUiSnapshotResponse(
+            return BioFeedbackUiSnapshotWithSchema(
                 configured=True,
                 available=False,
                 day_start=day_start,
@@ -1397,7 +1492,7 @@ class BioFeedbackSnapshotReader:
                 generated_at = cand.strip()
                 break
 
-        return BioFeedbackUiSnapshotResponse(
+        return BioFeedbackUiSnapshotWithSchema(
             configured=True,
             available=True,
             day_start=day_start,
@@ -1417,6 +1512,10 @@ class BioFeedbackSnapshotReader:
             latest_scale=latest_scale,
             errors=errors,
         )
+
+    def schema(self) -> dict[str, Any]:
+        """Return canonical BioFeedback schema SSOT (43 WellTrack body parts, pain & mind scales)."""
+        return biofeedback_schema_payload()
 
     def log_entry(
         self,
@@ -1663,9 +1762,13 @@ __all__ = [
     "SIGNAL_BIO_MIND_POLL_VALUES",
     "WELLTRACK_BODY_PARTS",
     "BioFeedbackSnapshotReader",
+    "BioFeedbackSummaryWithSchema",
+    "BioFeedbackUiSnapshotWithSchema",
     "append_body_log_entry",
+    "biofeedback_schema_payload",
     "body_part_label",
     "build_biofeedback_checkin_surface",
+    "build_body_parts_catalog",
     "compute_welltrack_day",
     "format_bio_log_confirmation",
     "format_pain_level",
