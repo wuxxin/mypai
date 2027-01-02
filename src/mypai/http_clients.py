@@ -264,6 +264,12 @@ class RouterClient(_AsyncHttpBase):
         self.call_id = call_id
         self.parent_call_id = parent_call_id
 
+    def _resolve_url(self, path: str) -> str:
+        clean = path.lstrip("/")
+        if not str(self._client.base_url):
+            return f"{self.base_url}/{clean}"
+        return clean
+
     async def request(
         self,
         method: str,
@@ -287,7 +293,7 @@ class RouterClient(_AsyncHttpBase):
             req_kwargs["timeout"] = timeout
         resp = await self._client.request(
             method,
-            path.lstrip("/"),
+            self._resolve_url(path),
             headers=merged_headers,
             **req_kwargs,
         )
@@ -312,11 +318,18 @@ class RouterClient(_AsyncHttpBase):
     async def list_models(self, **kwargs: Any) -> dict[str, Any]:
         return await self.get_json("models", **kwargs)
 
+    @property
+    def root_url(self) -> str:
+        """Return router root URL without trailing ``/v1``."""
+        return self.base_url.rstrip("/").removesuffix("/v1")
+
     async def chat_completions(
         self,
         body: Mapping[str, Any],
         *,
         headers: Mapping[str, str] | None = None,
+        call_id: str | None = None,
+        parent_call_id: str | None = None,
         timeout: float | None = None,
     ) -> tuple[dict[str, Any], str | None]:
         """POST ``/v1/chat/completions`` and return ``(payload, X-MyPAI-Resolved-Model)``."""
@@ -325,6 +338,8 @@ class RouterClient(_AsyncHttpBase):
             "chat/completions",
             json=dict(body),
             headers=headers,
+            call_id=call_id,
+            parent_call_id=parent_call_id,
             timeout=timeout,
         )
         payload = resp.json() if resp.content else {}
@@ -332,6 +347,118 @@ class RouterClient(_AsyncHttpBase):
             raise ValueError("local-router returned non-object JSON payload")
         resolved_header = resp.headers.get(RESOLVED_MODEL_HEADER, "").strip() or None
         return payload, resolved_header
+
+    async def embeddings(
+        self,
+        body: Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+        call_id: str | None = None,
+        parent_call_id: str | None = None,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        """POST ``/v1/embeddings`` and return ``(payload, X-MyPAI-Resolved-Model)``."""
+        resp = await self.request(
+            "POST",
+            "embeddings",
+            json=dict(body),
+            headers=headers,
+            call_id=call_id,
+            parent_call_id=parent_call_id,
+            timeout=timeout,
+        )
+        payload = resp.json() if resp.content else {}
+        if not isinstance(payload, dict):
+            raise ValueError("local-router returned non-object embeddings payload")
+        resolved_header = resp.headers.get(RESOLVED_MODEL_HEADER, "").strip() or None
+        return payload, resolved_header
+
+    async def health(self, *, timeout: float = 3.0) -> dict[str, Any]:
+        """GET ``/health`` on the local-router root."""
+        resp = await self._client.request(
+            "GET",
+            f"{self.root_url}/health",
+            headers=build_router_headers(client_id=self.client_id, env=self._env),
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json() if resp.content else {}
+        return payload if isinstance(payload, dict) else {}
+
+    async def status(self, *, timeout: float = 3.0) -> dict[str, Any]:
+        """GET ``/v1/status`` on local-router."""
+        return await self.get_json("status", timeout=timeout)
+
+    async def usage(
+        self,
+        *,
+        range_filter: str | None = None,
+        day: str | None = None,
+        timeout: float = 3.0,
+    ) -> dict[str, Any]:
+        """GET ``/v1/usage`` with optional ``range`` or ``day`` filter."""
+        params: dict[str, Any] = {}
+        if range_filter and range_filter.strip():
+            params["range"] = range_filter.strip()
+        if day and day.strip():
+            params["day"] = day.strip()
+        return await self.get_json("usage", params=params or None, timeout=timeout)
+
+    async def usage_weekly(
+        self,
+        *,
+        weeks: int = 12,
+        timeout: float = 3.0,
+    ) -> dict[str, Any]:
+        """GET ``/v1/usage/weekly`` for 2-year ISO-week router rollups."""
+        return await self.get_json("usage/weekly", params={"weeks": int(weeks)}, timeout=timeout)
+
+    async def usage_requests(
+        self,
+        *,
+        call_id: str | None = None,
+        parent_call_id: str | None = None,
+        include_children: bool = False,
+        service: str | None = None,
+        exclude_service: str | None = None,
+        limit: int = 50,
+        timeout: float = 3.0,
+    ) -> dict[str, Any]:
+        """GET ``/v1/usage/requests`` for per-call router request correlation."""
+        params: dict[str, Any] = {"limit": max(1, int(limit))}
+        if call_id and call_id.strip():
+            params["call_id"] = call_id.strip()
+        if parent_call_id and parent_call_id.strip():
+            params["parent_call_id"] = parent_call_id.strip()
+        if include_children:
+            params["include_children"] = "true"
+        if service and service.strip():
+            params["service"] = service.strip()
+        if exclude_service and exclude_service.strip():
+            params["exclude_service"] = exclude_service.strip()
+        return await self.get_json("usage/requests", params=params, timeout=timeout)
+
+    async def usage_audit(
+        self,
+        *,
+        range_filter: str | None = None,
+        day: str | None = None,
+        service: str | None = None,
+        exclude_service: str | None = None,
+        limit: int = 50,
+        timeout: float = 3.0,
+    ) -> dict[str, Any]:
+        """GET ``/v1/usage/audit`` for router error and client-attribution audit."""
+        params: dict[str, Any] = {"limit": max(1, int(limit))}
+        if range_filter and range_filter.strip():
+            params["range"] = range_filter.strip()
+        if day and day.strip():
+            params["day"] = day.strip()
+        if service and service.strip():
+            params["service"] = service.strip()
+        if exclude_service and exclude_service.strip():
+            params["exclude_service"] = exclude_service.strip()
+        return await self.get_json("usage/audit", params=params, timeout=timeout)
 
 
 class GatewayClient(_AsyncHttpBase):
@@ -384,7 +511,12 @@ class GatewayClient(_AsyncHttpBase):
             req_kwargs["params"] = dict(params)
         if timeout is not None:
             req_kwargs["timeout"] = timeout
-        resp = await self._client.request(method, path.lstrip("/"), **req_kwargs)
+        req_url = (
+            path.lstrip("/")
+            if str(self._client.base_url)
+            else f"{self.base_url}/{path.lstrip('/')}"
+        )
+        resp = await self._client.request(method, req_url, **req_kwargs)
         resp.raise_for_status()
         if not resp.content:
             return {"ok": True}
@@ -415,6 +547,97 @@ class GatewayClient(_AsyncHttpBase):
 
     async def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
         return await self.get_json("health", timeout=timeout)
+
+    async def overview(self, *, timeout: float = 10.0) -> dict[str, Any]:
+        return await self.get_json("v1/overview", timeout=timeout)
+
+    async def presence(self, *, timeout: float = 5.0) -> dict[str, Any]:
+        return await self.get_json("v1/presence", timeout=timeout)
+
+    async def upsert_turn_telemetry(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self.post_json("v1/telemetry/turns", payload, timeout=timeout)
+
+    async def push_live_trace(
+        self,
+        call_id: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        clean_id = sanitize_call_id(call_id)
+        if not clean_id:
+            raise ValueError(f"Invalid call_id: {call_id!r}")
+        return await self.post_json(
+            f"v1/telemetry/turns/{quote(clean_id, safe='')}/live",
+            payload,
+            timeout=timeout,
+        )
+
+    async def list_turns(
+        self,
+        *,
+        limit: int = 50,
+        source: str | None = None,
+        parent_call_id: str | None = None,
+        root_session_class: str | None = None,
+        since: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": max(1, min(int(limit), 500))}
+        if source:
+            params["source"] = source
+        if parent_call_id:
+            params["parent_call_id"] = parent_call_id
+        if root_session_class:
+            params["root_session_class"] = root_session_class
+        if since:
+            params["since"] = since
+        return await self.get_json("v1/telemetry/turns", params=params, timeout=timeout)
+
+    async def get_call_tree(
+        self,
+        call_id: str,
+        *,
+        max_depth: int = 16,
+        requests_limit: int = 50,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        clean_id = sanitize_call_id(call_id)
+        if not clean_id:
+            raise ValueError(f"Invalid call_id: {call_id!r}")
+        return await self.get_json(
+            f"v1/telemetry/tree/{quote(clean_id, safe='')}",
+            params={"max_depth": int(max_depth), "requests_limit": int(requests_limit)},
+            timeout=timeout,
+        )
+
+    async def get_telemetry_roi(
+        self,
+        *,
+        range_key: str = "7d",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self.get_json(
+            "v1/telemetry/roi",
+            params={"range": range_key},
+            timeout=timeout,
+        )
+
+    async def biofeedback_summary(self, *, timeout: float | None = None) -> dict[str, Any]:
+        return await self.get_json("v1/biofeedback/summary", timeout=timeout)
+
+    async def biofeedback_log(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return await self.post_json("v1/biofeedback/log", payload, timeout=timeout)
 
 
 class DaguClient(_AsyncHttpBase):

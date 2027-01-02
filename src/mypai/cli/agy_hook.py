@@ -44,6 +44,7 @@ from mypai.defaults import DEFAULT_GATEWAY_URL
 
 DEFAULT_TIMEOUT_SECONDS = 2.0
 DEFAULT_LONG_TURN_SECONDS = 0.0
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 60.0
 AGY_ROOT_SESSION_CLASS = "interactive-terminal"
 
 HookEvent = Literal["SessionStart", "PreInvocation", "Stop"]
@@ -519,6 +520,7 @@ def _begin_turn_state(
     state: dict[str, Any] = {
         "turn_index": turn_index,
         "turn_started_at": now_epoch,
+        "last_heartbeat_at": now_epoch,
         "active": True,
         "baseline_planner_turns": _non_neg_int(
             base.get("planner_turns", prev.get("last_planner_turns", 0))
@@ -938,10 +940,69 @@ def run_hook(
 
     if event == "PreInvocation":
         inv_num: int | None = ctx["invocation_num"]
-        # PreInvocation fires before every model call in a turn; only refresh at turn start (0).
+        prev_state = _read_turn_state(conversation_id, env)
+        # PreInvocation fires before every model call in a turn; emit a coarse heartbeat
+        # when >= 60s have elapsed inside a long multi-tool turn so the stale-running
+        # reaper never kills active turns, while skipping redundant immediate POSTs.
         if inv_num is not None and inv_num > 0:
+            prev_hb = _non_neg_float(prev_state.get("last_heartbeat_at")) or _non_neg_float(
+                prev_state.get("turn_started_at")
+            )
+            active_idx = _non_neg_int(prev_state.get("turn_index"))
+            if (
+                bool(prev_state.get("active"))
+                and prev_hb is not None
+                and (cur_epoch - prev_hb) >= DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+            ):
+                prev_state["last_heartbeat_at"] = cur_epoch
+                _write_turn_state(conversation_id, env, prev_state)
+                hb_root = build_running_payload(
+                    event="PreInvocation",
+                    conversation_id=conversation_id,
+                    model=ctx["model"],
+                    title=ctx["title"],
+                    invocation_num=inv_num,
+                    now_utc=cur_utc,
+                )
+                try:
+                    sender(telemetry_endpoint, hb_root, token, timeout)
+                    if active_idx > 0:
+                        hb_child = build_running_payload(
+                            event="PreInvocation",
+                            conversation_id=conversation_id,
+                            model=ctx["model"],
+                            title=ctx["title"],
+                            invocation_num=inv_num,
+                            turn_index=active_idx,
+                            now_utc=cur_utc,
+                        )
+                        sender(telemetry_endpoint, hb_child, token, timeout)
+                except Exception:
+                    pass
             return 0
+
         baseline_summary = aggregate_planner_responses(ctx["transcript_path"])
+        # If the previous turn was still marked active (e.g. a Stop hook was skipped),
+        # close its orphaned child span cleanly before opening the next turn index.
+        if bool(prev_state.get("active")) and _non_neg_int(prev_state.get("turn_index")) > 0:
+            prev_idx, prev_elapsed_ms, _prev_start, prev_delta = _finish_turn_state(
+                conversation_id, env, cur_epoch, baseline_summary
+            )
+            rollover_child = build_stop_payload(
+                conversation_id=conversation_id,
+                summary=prev_delta,
+                fallback_model=ctx["model"],
+                title=ctx["title"],
+                termination_reason=None,
+                turn_duration_ms=prev_elapsed_ms,
+                turn_index=prev_idx,
+                now_utc=cur_utc,
+            )
+            try:
+                sender(telemetry_endpoint, rollover_child, token, timeout)
+            except Exception:
+                pass
+
         turn_index = _begin_turn_state(conversation_id, env, cur_epoch, baseline_summary)
         root_payload = build_running_payload(
             event="PreInvocation",
@@ -970,7 +1031,8 @@ def run_hook(
     # Stop event
     summary = aggregate_planner_responses(ctx["transcript_path"])
     stop_status = _resolve_stop_status(ctx["termination_reason"])
-    if summary is None and stop_status == "done":
+    prev_stop_state = _read_turn_state(conversation_id, env)
+    if summary is None and stop_status == "done" and not bool(prev_stop_state.get("active")):
         return 0
 
     turn_index, turn_elapsed_ms, _turn_started_epoch, delta_summary = _finish_turn_state(

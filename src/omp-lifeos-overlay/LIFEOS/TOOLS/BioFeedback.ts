@@ -81,35 +81,35 @@ export const CANONICAL_BODY_PARTS = [
   { id: "front_right_upper_arm", side: "front", group: "shoulders_arms", label: "Right Upper Arm (Front)" },
   { id: "front_left_forearm", side: "front", group: "shoulders_arms", label: "Left Forearm (Front)" },
   { id: "front_right_forearm", side: "front", group: "shoulders_arms", label: "Right Forearm (Front)" },
-  { id: "front_left_hand", side: "front", group: "shoulders_arms", label: "Left Hand" },
-  { id: "front_right_hand", side: "front", group: "shoulders_arms", label: "Right Hand" },
+  { id: "front_left_hand", side: "front", group: "shoulders_arms", label: "Left Hand (Front)" },
+  { id: "front_right_hand", side: "front", group: "shoulders_arms", label: "Right Hand (Front)" },
   { id: "front_left_thigh", side: "front", group: "legs_feet", label: "Left Thigh (Front)" },
   { id: "front_right_thigh", side: "front", group: "legs_feet", label: "Right Thigh (Front)" },
   { id: "front_left_knee", side: "front", group: "legs_feet", label: "Left Knee" },
   { id: "front_right_knee", side: "front", group: "legs_feet", label: "Right Knee" },
   { id: "front_left_shin", side: "front", group: "legs_feet", label: "Left Shin" },
   { id: "front_right_shin", side: "front", group: "legs_feet", label: "Right Shin" },
-  { id: "front_left_foot", side: "front", group: "legs_feet", label: "Left Foot" },
-  { id: "front_right_foot", side: "front", group: "legs_feet", label: "Right Foot" },
+  { id: "front_left_foot", side: "front", group: "legs_feet", label: "Left Foot (Front)" },
+  { id: "front_right_foot", side: "front", group: "legs_feet", label: "Right Foot (Front)" },
   // Back (20)
-  { id: "back_head", side: "back", group: "head_neck", label: "Back of Head" },
-  { id: "back_neck", side: "back", group: "back_spine", label: "Neck / Cervical Spine" },
+  { id: "back_head", side: "back", group: "head_neck", label: "Head (Back)" },
+  { id: "back_neck", side: "back", group: "back_spine", label: "Neck (Back / Cervical Spine)" },
   { id: "back_left_shoulder", side: "back", group: "shoulders_arms", label: "Left Shoulder (Back)" },
   { id: "back_right_shoulder", side: "back", group: "shoulders_arms", label: "Right Shoulder (Back)" },
-  { id: "back_upper_back_left", side: "back", group: "back_spine", label: "Upper Back Left" },
-  { id: "back_upper_back_middle", side: "back", group: "back_spine", label: "Upper Back Middle (Thoracic)" },
-  { id: "back_upper_back_right", side: "back", group: "back_spine", label: "Upper Back Right" },
-  { id: "back_lower_back_left", side: "back", group: "back_spine", label: "Lower Back Left" },
-  { id: "back_lower_back_middle", side: "back", group: "back_spine", label: "Lower Back Middle (Lumbar)" },
-  { id: "back_lower_back_right", side: "back", group: "back_spine", label: "Lower Back Right" },
+  { id: "back_upper_back_left", side: "back", group: "back_spine", label: "Upper Back (Left)" },
+  { id: "back_upper_back_middle", side: "back", group: "back_spine", label: "Upper Back (Middle / Thoracic Spine)" },
+  { id: "back_upper_back_right", side: "back", group: "back_spine", label: "Upper Back (Right)" },
+  { id: "back_lower_back_left", side: "back", group: "back_spine", label: "Lower Back (Left)" },
+  { id: "back_lower_back_middle", side: "back", group: "back_spine", label: "Lower Back (Middle / Lumbar Spine)" },
+  { id: "back_lower_back_right", side: "back", group: "back_spine", label: "Lower Back (Right)" },
   { id: "back_left_glute", side: "back", group: "legs_feet", label: "Left Glute / Hip" },
   { id: "back_right_glute", side: "back", group: "legs_feet", label: "Right Glute / Hip" },
   { id: "back_left_upper_arm", side: "back", group: "shoulders_arms", label: "Left Upper Arm (Back)" },
   { id: "back_right_upper_arm", side: "back", group: "shoulders_arms", label: "Right Upper Arm (Back)" },
   { id: "back_left_forearm", side: "back", group: "shoulders_arms", label: "Left Forearm (Back)" },
   { id: "back_right_forearm", side: "back", group: "shoulders_arms", label: "Right Forearm (Back)" },
-  { id: "back_left_thigh", side: "back", group: "legs_feet", label: "Left Thigh (Back)" },
-  { id: "back_right_thigh", side: "back", group: "legs_feet", label: "Right Thigh (Back)" },
+  { id: "back_left_thigh", side: "back", group: "legs_feet", label: "Left Thigh (Back / Hamstring)" },
+  { id: "back_right_thigh", side: "back", group: "legs_feet", label: "Right Thigh (Back / Hamstring)" },
   { id: "back_left_calf", side: "back", group: "legs_feet", label: "Left Calf" },
   { id: "back_right_calf", side: "back", group: "legs_feet", label: "Right Calf" },
 ] as const;
@@ -390,6 +390,60 @@ export interface LogBodyInput {
   day?: string;
   ts?: string;
   dayStart?: string;
+}
+
+export interface GatewayBioLogOptions {
+  gatewayUrl?: string;
+  gatewayToken?: string;
+  fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_GATEWAY_URL = "http://127.0.0.1:22085";
+
+/**
+ * Thin Gateway writer delegating canonical `body.jsonl` writes to `POST /v1/biofeedback/log`
+ * (making Gateway `biofeedback.py` the sole schema & writer SSOT when a Gateway token is present).
+ */
+export async function postBioLogToGateway(
+  input: LogBodyInput,
+  opts: GatewayBioLogOptions = {},
+): Promise<{ ok: boolean; record?: Record<string, unknown>; error?: string }> {
+  const token = (opts.gatewayToken ?? process.env.MYPAI_GATEWAY_TOKEN ?? "").trim();
+  if (!token) {
+    return { ok: false, error: "MYPAI_GATEWAY_TOKEN not configured" };
+  }
+  const baseUrl = (opts.gatewayUrl ?? process.env.PRINCIPAL_GATEWAY_URL ?? DEFAULT_GATEWAY_URL)
+    .trim()
+    .replace(/\/+$/, "");
+  const entries = input.entries ?? [];
+  const maxLevel = input.painFree
+    ? 0
+    : entries.reduce((acc, e) => Math.max(acc, Number(e.level) || 0), 0);
+  const regions = input.painFree ? [] : entries.map((e) => String(e.body_part).trim()).filter(Boolean);
+  const bodyPayload = {
+    body: maxLevel,
+    regions,
+    note: (input.note || "").trim(),
+    source: (input.source || "biofeedback").trim() || "biofeedback",
+  };
+  const fetchFn = opts.fetchImpl ?? fetch;
+  try {
+    const resp = await fetchFn(`${baseUrl}/v1/biofeedback/log`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(bodyPayload),
+    });
+    if (!resp.ok) {
+      return { ok: false, error: `Gateway returned HTTP ${resp.status}` };
+    }
+    const parsed = (await resp.json()) as Record<string, unknown>;
+    return { ok: true, record: (parsed.entry as Record<string, unknown>) ?? parsed };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export function logBody(input: LogBodyInput): { record: BodyLogRecord; current: BodyCurrentSnapshot } {
@@ -1021,6 +1075,26 @@ if (import.meta.main) {
       }
       case "log-body": {
         const parsed = parseLogBodyCliArgs(rest);
+        const lifeosCwd = (process.env.LIFEOS_CWD || "").trim();
+        const isHermeticTmp = lifeosCwd.startsWith("/tmp/") || lifeosCwd.startsWith("/var/tmp/");
+        const useGateway =
+          process.env.BIOFEEDBACK_LOCAL_ONLY !== "1" &&
+          Boolean((process.env.MYPAI_GATEWAY_TOKEN || "").trim()) &&
+          !process.env.LIFEOS_STATE_DIR &&
+          !isHermeticTmp &&
+          !parsed.day &&
+          !parsed.ts;
+        if (useGateway) {
+          const gwRes = await postBioLogToGateway(parsed);
+          if (gwRes.ok) {
+            if (rest.includes("--json")) {
+              console.log(JSON.stringify({ ok: true, via: "gateway", record: gwRes.record }, null, 2));
+            } else {
+              console.log(`Logged via Principal Gateway (${parsed.source || "manual"})`);
+            }
+            break;
+          }
+        }
         const { record, current } = logBody(parsed);
         if (rest.includes("--json")) {
           console.log(JSON.stringify({ ok: true, record, current }, null, 2));

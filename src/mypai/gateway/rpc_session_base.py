@@ -1829,6 +1829,17 @@ class BaseRpcSession:
         call_id = self._durable_call_id
         if call_id is None:
             return None
+        # Capture fresh omp v19.9.1 context breakdown fail-soft on completed local RPC turns
+        # so /v1/telemetry/roi reports context_breakdown.samples > 0.
+        if status == "completed" and not self._is_agy_backend and self.is_active:
+            try:
+                fetched_bd = await self.fetch_context_breakdown(timeout_s=0.2)
+                if fetched_bd is not None:
+                    self._durable_metadata["context_breakdown"] = fetched_bd
+            except Exception:
+                log.debug(
+                    "Post-turn context_breakdown fetch skipped for %s", self.name, exc_info=True
+                )
         now = datetime.now(timezone.utc)
         start_mono = self._durable_start_mono
         duration_ms = (

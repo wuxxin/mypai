@@ -478,7 +478,8 @@ try {
         let parsed: unknown; try { parsed = m ? JSON.parse(m[0]) : undefined; } catch { parsed = undefined; }
         const { finish: promptFinish } = await import("../../hooks/PromptProcessing.hook");
         await promptFinish(j.continuation as PPContinuation, { success: !!parsed, parsed, error: j.error ?? (parsed ? undefined : "no JSON in model reply") });
-        out({ ok: true, finished: "prompt-processing", named: !!parsed, ...ran });
+        const catches = parsed ? 1 : 0;
+        out({ ok: true, finished: "prompt-processing", named: !!parsed, catches, ...ran });
       }
       out({ error: `unknown model-result kind: ${String(j.kind)}` }, 1);
     }

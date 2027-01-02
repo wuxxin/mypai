@@ -1320,6 +1320,8 @@ export interface ReviewResult {
   prompt_chars?: { system: number; user: number };
   /** The reviewer's set for a full file still missed the consolidation target after the corrective retry (public issue #2072). */
   consolidation_miss?: string;
+  /** Structured ROI catch counter: curated memory items persisted + proposals auto-applied. */
+  catches?: number;
   dispatch_summary?: DispatchSummary;
   error?: string;
 }
@@ -1573,6 +1575,7 @@ export async function review(opts: ReviewOptions = {}): Promise<ReviewResult> {
     );
   }
   if (summary.proposals_auto_apply_failed > 0) writeErrors.push(`auto-apply failed for ${summary.proposals_auto_apply_failed} proposal(s)`);
+  const catches = Math.max(0, (summary.succeeded ?? 0) + (summary.proposals_auto_applied ?? 0));
   const result: ReviewResult = {
     ok: writeErrors.length === 0,
     runId,
@@ -1581,6 +1584,7 @@ export async function review(opts: ReviewOptions = {}): Promise<ReviewResult> {
     inference_duration_ms: inferenceDuration,
     parse_ok: true,
     attempts,
+    catches,
     dispatch_summary: summary,
     ...(consolidationMiss ? { consolidation_miss: consolidationMiss } : {}),
     ...(writeErrors.length === 0 ? {} : { error: writeErrors.join("; ") }),

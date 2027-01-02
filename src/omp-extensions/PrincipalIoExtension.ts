@@ -14,6 +14,7 @@
  *   Urgency x Channel attention policy and unified DecisionEngine review).
  */
 
+import { type OmpApprovalMode, resolveApprovalMode } from "./lib/approval-mode.ts";
 import {
   isInteractiveSession,
   isPrincipalRoutingEnabled,
@@ -24,6 +25,8 @@ import {
   terminalIdleEscalateSeconds,
 } from "./lib/principal-client.ts";
 
+export { type OmpApprovalMode, resolveApprovalMode };
+
 interface ExtensionAPI {
   on(event: string, handler: (event: unknown, ctx?: unknown) => unknown): void;
   getSessionName?: () => string | undefined;
@@ -33,15 +36,7 @@ interface ExtensionAPI {
   ) => void;
 }
 
-export type OmpApprovalMode = "always-ask" | "always-ask-cached" | "write" | "yolo";
 export type OmpApprovalTrigger = "mode" | "tool" | "user" | "restriction";
-
-const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set([
-  "always-ask",
-  "always-ask-cached",
-  "write",
-  "yolo",
-]);
 
 const VALID_APPROVAL_TRIGGERS: ReadonlySet<string> = new Set([
   "mode",
@@ -136,30 +131,6 @@ function buildApprovalResolveReason(
     return "Principal Gateway unavailable (fail-closed deny)";
   }
   return `Denied by Principal Gateway${ref}${via} (status: ${finalRes.status ?? "denied"})`;
-}
-
-/** Safely read effective `omp v19.8.15+` approval mode from `ctx.getApprovalMode()` or event payload. */
-export function resolveApprovalMode(ctx: unknown, event?: unknown): OmpApprovalMode | undefined {
-  if (ctx && typeof ctx === "object") {
-    const getter = (ctx as { getApprovalMode?: unknown }).getApprovalMode;
-    if (typeof getter === "function") {
-      try {
-        const mode = (getter as () => unknown).call(ctx);
-        if (typeof mode === "string" && VALID_APPROVAL_MODES.has(mode)) {
-          return mode as OmpApprovalMode;
-        }
-      } catch {
-        /* fail open when runtime lacks an active session */
-      }
-    }
-  }
-  if (event && typeof event === "object") {
-    const raw = (event as { approvalMode?: unknown }).approvalMode;
-    if (typeof raw === "string" && VALID_APPROVAL_MODES.has(raw)) {
-      return raw as OmpApprovalMode;
-    }
-  }
-  return undefined;
 }
 
 interface PendingApprovalEntry {

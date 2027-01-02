@@ -32,7 +32,7 @@ from mypai.gateway.watchdog import (
     compute_steerability,
     derive_lifecycle_state,
 )
-from mypai.http_clients import DaguClient
+from mypai.http_clients import DaguClient, RouterClient
 
 log = logging.getLogger(__name__)
 
@@ -62,18 +62,13 @@ async def _fetch_router_turn_requests(
     limit: int = 50,
 ) -> dict[str, Any]:
     """Proxy ``local-router`` ``GET /v1/usage/requests`` fail-soft for UI turn drill-down."""
-    router_root = router_base_url.rstrip("/").removesuffix("/v1")
-    url = f"{router_root}/v1/usage/requests"
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.0)) as client:
-            resp = await client.get(url, params={"call_id": call_id, "limit": limit})
-        if resp.status_code >= 400:
-            return {
-                "call_id": call_id,
-                "requests": [],
-                "error": f"local-router returned HTTP {resp.status_code}",
-            }
-        data = resp.json() if resp.content else {}
+        async with RouterClient(
+            base_url=router_base_url,
+            client_id="mypai",
+            timeout=3.0,
+        ) as router:
+            data = await router.usage_requests(call_id=call_id, limit=limit, timeout=3.0)
         raw_reqs = data.get("requests") if isinstance(data, dict) else None
         requests = (
             [item for item in raw_reqs if isinstance(item, dict)]
@@ -81,6 +76,12 @@ async def _fetch_router_turn_requests(
             else []
         )
         return {"call_id": call_id, "requests": requests}
+    except httpx.HTTPStatusError as exc:
+        return {
+            "call_id": call_id,
+            "requests": [],
+            "error": f"local-router returned HTTP {exc.response.status_code}",
+        }
     except Exception as exc:
         return {
             "call_id": call_id,
@@ -287,6 +288,87 @@ def build_ui_sessions_routes(ctx: GatewayContext) -> list[Route]:
             busy=status_label == "running",
             session_class=SessionKindClass.RPC_WORKFLOW,
         )
+
+        # Enrich Dagu live view with RAM LiveCallRegistry active_calls[] + linked CL-* Call-Trees
+        # and fail-soft local-router requests alongside scrubbed step stdout/stderr logs.
+        live_calls = ctx.get_live_calls()
+        active_calls = live_calls.list_for_dagu(dag_name, run_id, limit=50)
+        dagu_session_id = f"dagu:{dag_name}:{run_id}"
+        linked_turns: list[dict[str, Any]] = []
+        call_trees: list[dict[str, Any]] = []
+        router_requests: list[dict[str, Any]] = []
+        router_available = True
+        router_error: str | None = None
+
+        telemetry_svc = TurnTelemetryService(
+            ctx.db,
+            event_bus=ctx.event_bus,
+            retention_days=ctx.config.telemetry.retention_days,
+        )
+        try:
+            recent_turns = await telemetry_svc.list_turns(limit=200)
+            linked_turns = [
+                t
+                for t in recent_turns
+                if str(t.get("session_id") or "") == dagu_session_id
+                or any(
+                    str(c.get("call_id") or "") == str(t.get("call_id") or "") for c in active_calls
+                )
+            ]
+        except Exception:
+            linked_turns = []
+
+        linked_ids = {str(t.get("call_id") or "") for t in linked_turns if t.get("call_id")} | {
+            str(c.get("call_id") or "") for c in active_calls if c.get("call_id")
+        }
+
+        # Identify root call_ids for this run (those without a parent in this run)
+        root_call_ids: list[str] = []
+        for t in linked_turns:
+            cid = str(t.get("call_id") or "")
+            pid = str(t.get("parent_call_id") or "")
+            if cid and (not pid or pid not in linked_ids) and cid not in root_call_ids:
+                root_call_ids.append(cid)
+        for c in active_calls:
+            cid = str(c.get("call_id") or "")
+            pid = str(c.get("parent_call_id") or "")
+            if cid and (not pid or pid not in linked_ids) and cid not in root_call_ids:
+                root_call_ids.append(cid)
+
+        # Fetch local-router requests for all linked call_ids fail-soft
+        if linked_ids:
+            req_by_id: dict[str, list[dict[str, Any]]] = {}
+            for cid in sorted(linked_ids)[:20]:
+                res = await _fetch_router_turn_requests(
+                    ctx.config.router_base_url,
+                    call_id=cid,
+                    limit=25,
+                )
+                if res.get("error"):
+                    router_available = False
+                    if router_error is None:
+                        router_error = str(res["error"])
+                raw_reqs = res.get("requests")
+                reqs: list[dict[str, Any]] = (
+                    [item for item in raw_reqs if isinstance(item, dict)]
+                    if isinstance(raw_reqs, list)
+                    else []
+                )
+                req_by_id[cid] = reqs
+                router_requests.extend(reqs)
+            for root_cid in root_call_ids[:10]:
+                try:
+                    tree = await telemetry_svc.get_call_tree(
+                        root_cid,
+                        router_requests_by_call_id=req_by_id,
+                        router_available=router_available,
+                        router_error=router_error,
+                    )
+                    if tree is not None:
+                        call_trees.append(tree)
+                except Exception:
+                    pass
+
         return JSONResponse(
             {
                 "dag_name": dag_name,
@@ -299,10 +381,133 @@ def build_ui_sessions_routes(ctx: GatewayContext) -> list[Route]:
                 "started_at": run_info.get("startedAt") or run_info.get("started_at"),
                 "finished_at": run_info.get("finishedAt") or run_info.get("finished_at"),
                 "steps": steps,
+                "active_calls": active_calls,
+                "linked_turns": linked_turns,
+                "call_trees": call_trees,
+                "router_requests": router_requests,
+                "router_available": router_available,
+                "router_error": router_error,
                 "read_only": True,
             },
             headers=NO_STORE_HEADERS,
         )
+
+    async def ui_session_live_gateway(request: Request) -> Response:
+        """Strictly cookie-only live view & Roster snapshot for ``mypai-gateway``."""
+        err = await require_ui_cookie_same_origin(ctx, request)
+        if err is not None:
+            return err
+        live_calls = ctx.get_live_calls()
+        snap = live_calls.gateway_roster_snapshot()
+        return JSONResponse(snap, headers=NO_STORE_HEADERS)
+
+    async def ui_session_live_call(request: Request) -> Response:
+        """Strictly cookie-only live view for any canonical ``CL-*`` call (RAM trace + DB Call-Tree + router)."""
+        err = await require_ui_cookie_same_origin(ctx, request)
+        if err is not None:
+            return err
+        raw_call_id = str(request.path_params.get("call_id") or "")
+        call_id = sanitize_call_id(raw_call_id)
+        if call_id is None:
+            return JSONResponse(
+                {"error": "Invalid call_id (must match ^[A-Za-z0-9._:-]{1,128}$)"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+
+        live_calls = ctx.get_live_calls()
+        live_snap = live_calls.get(call_id)
+        telemetry_svc = TurnTelemetryService(
+            ctx.db,
+            event_bus=ctx.event_bus,
+            retention_days=ctx.config.telemetry.retention_days,
+        )
+        router_doc = await _fetch_router_turn_requests(
+            ctx.config.router_base_url,
+            call_id=call_id,
+            limit=50,
+        )
+        raw_router_reqs = router_doc.get("requests")
+        router_reqs: list[dict[str, Any]] = (
+            [item for item in raw_router_reqs if isinstance(item, dict)]
+            if isinstance(raw_router_reqs, list)
+            else []
+        )
+        router_err = router_doc.get("error")
+        tree: dict[str, Any] | None = None
+        try:
+            tree = await telemetry_svc.get_call_tree(
+                call_id,
+                router_requests_by_call_id={call_id: router_reqs},
+                router_available=router_err is None,
+                router_error=str(router_err) if router_err else None,
+            )
+        except Exception:
+            tree = None
+
+        if live_snap is None and tree is None:
+            return JSONResponse(
+                {"error": f"Unknown call_id {call_id!r}"},
+                status_code=404,
+                headers=NO_STORE_HEADERS,
+            )
+
+        return JSONResponse(
+            {
+                "call_id": call_id,
+                "live": live_snap,
+                "call_tree": tree,
+                "router_requests": router_reqs,
+                "router_available": router_err is None,
+                "router_error": router_err,
+                "read_only": True,
+            },
+            headers=NO_STORE_HEADERS,
+        )
+
+    async def ui_session_gateway_abort(request: Request) -> Response:
+        """Strictly cookie + X-CSRF-Token + Same-Origin gated abort for an in-flight Gateway call."""
+        _session, err = await ctx.require_ui_mutation(request)
+        if err is not None:
+            return err
+        raw_call_id = str(request.path_params.get("call_id") or "")
+        call_id = sanitize_call_id(raw_call_id)
+        if call_id is None:
+            return JSONResponse(
+                {"ok": False, "error": "Invalid call_id"},
+                status_code=422,
+                headers=NO_STORE_HEADERS,
+            )
+
+        live_calls = ctx.get_live_calls()
+        existing = live_calls.get(call_id)
+        if existing is None:
+            return JSONResponse(
+                {"ok": False, "call_id": call_id, "error": f"Unknown live call {call_id!r}"},
+                status_code=404,
+                headers=NO_STORE_HEADERS,
+            )
+        if existing.get("status") != "running":
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "call_id": call_id,
+                    "status": existing.get("status"),
+                    "error": f"Live call {call_id!r} is already {existing.get('status')}",
+                },
+                status_code=409,
+                headers=NO_STORE_HEADERS,
+            )
+
+        outcome = await live_calls.abort(call_id)
+        await ctx.log_ui_mutation(
+            "gateway_call_abort",
+            f"aborted {call_id}",
+            {"call_id": call_id, "aborted": outcome.get("aborted", False)},
+        )
+        if ctx.presence is not None:
+            ctx.presence.record_interaction("webui")
+        return JSONResponse(outcome, headers=NO_STORE_HEADERS)
 
     async def ui_session_live_rpc(request: Request) -> Response:
         err = await require_ui_cookie_same_origin(ctx, request)
@@ -621,6 +826,21 @@ def build_ui_sessions_routes(ctx: GatewayContext) -> list[Route]:
             "/ui/telemetry/turns/{call_id}/requests",
             ui_telemetry_turn_requests,
             methods=["GET"],
+        ),
+        Route(
+            "/ui/sessions/live/gateway",
+            ui_session_live_gateway,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui/sessions/live/call/{call_id}",
+            ui_session_live_call,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui/sessions/gateway/abort/{call_id}",
+            ui_session_gateway_abort,
+            methods=["POST"],
         ),
         Route(
             "/ui/sessions/live/dagu/{dag_name}/{run_id}",

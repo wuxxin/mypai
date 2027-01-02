@@ -34,7 +34,9 @@ if TYPE_CHECKING:
     from mypai.gateway.board import BoardService
     from mypai.gateway.board_dispatcher import BoardDispatcher
     from mypai.gateway.decisions import DecisionEngine
+    from mypai.gateway.gateway_llm import GatewayLlmRunner
     from mypai.gateway.inference_bridge import InferenceEventBridge
+    from mypai.gateway.live_calls import LiveCallRegistry
     from mypai.gateway.mesh_client import GatewayMeshHub
     from mypai.gateway.pulse_proxy import PulseReverseProxy
     from mypai.gateway.role_auth import RoleTokenRegistry
@@ -105,8 +107,31 @@ class GatewayContext:
     mesh_hub: GatewayMeshHub | None = None
     desktop_bridge: Any | None = None
     watchdog: SessionStallWatchdog | None = None
+    live_calls: LiveCallRegistry | None = None
+    gateway_llm: GatewayLlmRunner | None = None
     probe_external_overview: bool = True
     ui_sec_headers: dict[str, str] = field(default_factory=lambda: dict(UI_SECURITY_HEADERS))
+
+    def get_live_calls(self) -> LiveCallRegistry:
+        """Return configured LiveCallRegistry, instantiating lazily from event_bus if unset."""
+        if self.live_calls is None:
+            from mypai.gateway.live_calls import LiveCallRegistry
+
+            self.live_calls = LiveCallRegistry(event_bus=self.event_bus)
+        return self.live_calls
+
+    def get_gateway_llm(self) -> GatewayLlmRunner:
+        """Return configured GatewayLlmRunner, instantiating lazily from context if unset."""
+        if self.gateway_llm is None:
+            from mypai.gateway.gateway_llm import GatewayLlmRunner
+
+            self.gateway_llm = GatewayLlmRunner(
+                self.config,
+                db=self.db,
+                live_calls=self.get_live_calls(),
+                event_bus=self.event_bus,
+            )
+        return self.gateway_llm
 
     def get_biofeedback_reader(self) -> Any:
         """Return configured BioFeedbackSnapshotReader, instantiating lazily from config if unset."""

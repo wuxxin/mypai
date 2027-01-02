@@ -1006,6 +1006,9 @@ def main(argv: list[str] | None = None) -> int:
                 live_output = 0
                 live_tools = 0
                 live_model = req_model or ""
+                live_thinking_parts: list[str] = []
+                live_text_parts: list[str] = []
+                live_tool_entries: dict[str, dict[str, Any]] = {}
                 last_push_mono = time.monotonic()
 
                 def _on_stdout_line(raw_line: str) -> None:
@@ -1021,8 +1024,68 @@ def main(argv: list[str] | None = None) -> int:
                     if not isinstance(ev, dict):
                         return
                     ev_type = ev.get("type")
-                    should_push = False
-                    if ev_type == "message_end":
+                    should_push_db = False
+                    should_push_live = False
+                    force_live = False
+                    if ev_type == "message_update":
+                        ame = ev.get("assistantMessageEvent")
+                        if isinstance(ame, dict):
+                            ame_type = ame.get("type")
+                            delta = ame.get("delta")
+                            if isinstance(delta, str) and delta:
+                                if ame_type in ("thinking_delta", "reasoning_delta"):
+                                    if sum(len(p) for p in live_thinking_parts) < 8192:
+                                        live_thinking_parts.append(delta)
+                                    should_push_live = True
+                                elif ame_type == "text_delta":
+                                    if sum(len(p) for p in live_text_parts) < 4096:
+                                        live_text_parts.append(delta)
+                                    should_push_live = True
+                    elif ev_type == "tool_execution_start":
+                        tid = str(ev.get("toolCallId") or ev.get("id") or f"t-{live_tools}")
+                        tname = str(ev.get("toolName") or ev.get("name") or "tool")
+                        args_raw = ev.get("args") or ev.get("input") or ""
+                        args_preview = (
+                            args_raw
+                            if isinstance(args_raw, str)
+                            else json.dumps(args_raw, ensure_ascii=False, default=str)
+                        )[:240]
+                        live_tool_entries[tid] = {
+                            "id": tid,
+                            "name": tname,
+                            "status": "running",
+                            "duration_ms": None,
+                            "preview": args_preview,
+                        }
+                        should_push_live = True
+                        force_live = True
+                    elif ev_type == "tool_execution_update":
+                        tid = str(ev.get("toolCallId") or ev.get("id") or "")
+                        if tid and tid in live_tool_entries:
+                            partial = str(ev.get("partialResult") or ev.get("output") or "")[:240]
+                            if partial:
+                                live_tool_entries[tid]["preview"] = partial
+                            should_push_live = True
+                    elif ev_type == "tool_execution_end":
+                        live_tools += 1
+                        tid = str(ev.get("toolCallId") or ev.get("id") or f"t-{live_tools}")
+                        tname = str(ev.get("toolName") or ev.get("name") or "tool")
+                        is_err = bool(ev.get("isError"))
+                        dur_raw = ev.get("durationMs") or ev.get("duration_ms")
+                        entry = live_tool_entries.get(tid) or {
+                            "id": tid,
+                            "name": tname,
+                            "preview": "",
+                        }
+                        entry["status"] = "error" if is_err else "done"
+                        if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool):
+                            entry["duration_ms"] = max(0, int(dur_raw))
+                        live_tool_entries[tid] = entry
+                        should_push_live = True
+                        force_live = True
+                        if time.monotonic() - last_push_mono >= 15.0:
+                            should_push_db = True
+                    elif ev_type == "message_end":
                         msg = ev.get("message")
                         if isinstance(msg, dict) and msg.get("role") == "assistant":
                             usage = msg.get("usage")
@@ -1057,12 +1120,23 @@ def main(argv: list[str] | None = None) -> int:
                                 live_model = f"{prov}/{mod}"
                             elif isinstance(mod, str) and mod:
                                 live_model = mod
-                            should_push = True
-                    elif ev_type == "tool_execution_end":
-                        live_tools += 1
-                        if time.monotonic() - last_push_mono >= 2.0:
-                            should_push = True
-                    if should_push:
+                            should_push_db = True
+                            should_push_live = True
+                            force_live = True
+                    if should_push_live:
+                        telemetry.push_live(
+                            model=live_model or req_model,
+                            resolved_model=live_model or req_model,
+                            tools=list(live_tool_entries.values())[-50:],
+                            thinking="".join(live_thinking_parts),
+                            text_preview="".join(live_text_parts),
+                            input_tokens=live_input,
+                            cached_input_tokens=live_cached,
+                            output_tokens=live_output,
+                            status="running",
+                            force=force_live,
+                        )
+                    if should_push_db:
                         last_push_mono = time.monotonic()
                         telemetry.update(
                             model=live_model or req_model,

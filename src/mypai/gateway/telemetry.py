@@ -158,6 +158,13 @@ def infer_root_session_class(
         return "realtime-audio"
 
     if (
+        src_low.startswith(("gateway:", "decision:", "chat_memory:", "voice_notes:"))
+        or src_low in ("mypai-gateway", "gateway")
+        or bool(meta_map.get("gateway_internal"))
+    ):
+        return "gateway"
+
+    if (
         ctype_low == "workflow"
         or src_low.startswith(("workflow:", "dagu:", "board:"))
         or "--workflow" in harness_low
@@ -2376,6 +2383,18 @@ def build_call_tree_payload(
     }
 
 
+_EPHEMERAL_LIVE_TRACE_KEYS: frozenset[str] = frozenset(
+    {"thinking", "text_preview", "tools", "live_trace", "prompt", "assistant_text"}
+)
+
+
+def _strip_ephemeral_trace_metadata(meta: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Ensure Postgres ``principal_turn_telemetry.metadata`` never stores text/thinking/tool traces."""
+    if not isinstance(meta, Mapping):
+        return {}
+    return {str(k): v for k, v in meta.items() if str(k) not in _EPHEMERAL_LIVE_TRACE_KEYS}
+
+
 class TurnTelemetryService:
     """Service wrapper over ``principal_turn_telemetry`` DB queries and SSE publishing."""
 
@@ -2402,12 +2421,15 @@ class TurnTelemetryService:
 
         call_id = req.call_id or new_call_id()
         eff_ttl_days = req.ttl_days if req.ttl_days is not None else self._retention_days
+        clean_meta = _strip_ephemeral_trace_metadata(req.metadata)
+        if req.status == "running" and req.call_id is not None and req.started_at is None:
+            clean_meta["last_heartbeat_at"] = iso_utc(datetime.now(timezone.utc))
         eff_root_class = infer_root_session_class(
             root_session_class=req.root_session_class,
             caller_type=req.caller_type,
             source=req.source,
             harness_call=req.harness_call,
-            metadata=req.metadata,
+            metadata=clean_meta,
         )
         row = await self._db.upsert_turn_telemetry(
             call_id=call_id,
@@ -2431,7 +2453,7 @@ class TurnTelemetryService:
             cost_usd=req.cost_usd,
             duration_ms=req.duration_ms,
             error_summary=req.error_summary,
-            metadata=req.metadata,
+            metadata=clean_meta,
             started_at=req.started_at,
             finished_at=req.finished_at,
             ttl_days=eff_ttl_days,

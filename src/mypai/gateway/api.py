@@ -22,9 +22,11 @@ from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.db import GatewayDatabase
 from mypai.gateway.decisions import DecisionEngine
 from mypai.gateway.events import UiEvent, UiEventBus
+from mypai.gateway.gateway_llm import GatewayLlmRunner
 from mypai.gateway.inference_bridge import InferenceEventBridge
 from mypai.gateway.informs import InformService
 from mypai.gateway.lifecycle import LifecycleEngine
+from mypai.gateway.live_calls import LiveCallRegistry
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.mesh_client import GatewayMeshHub
 from mypai.gateway.presence import PrincipalPresenceState
@@ -206,6 +208,8 @@ def create_http_app(
     media_client: Any = None,
     desktop_bridge: Any = None,
     watchdog: SessionStallWatchdog | None = None,
+    live_calls: LiveCallRegistry | None = None,
+    gateway_llm: GatewayLlmRunner | None = None,
     probe_external_overview: bool = True,
     lifespan: Any = None,
 ) -> Starlette:
@@ -235,6 +239,13 @@ def create_http_app(
     )
     eff_watchdog = watchdog or (
         getattr(sessions, "watchdog", None) if sessions is not None else None
+    )
+    eff_live_calls = live_calls or LiveCallRegistry(event_bus=bus)
+    eff_gateway_llm = gateway_llm or GatewayLlmRunner(
+        config,
+        db=db,
+        live_calls=eff_live_calls,
+        event_bus=bus,
     )
     if db is not None and hasattr(db, "set_on_gateway_event"):
         db.set_on_gateway_event(lambda topic, data: bus.publish(topic, data))
@@ -291,6 +302,8 @@ def create_http_app(
         mesh_hub=mesh_hub,
         desktop_bridge=eff_desktop_bridge,
         watchdog=eff_watchdog,
+        live_calls=eff_live_calls,
+        gateway_llm=eff_gateway_llm,
         probe_external_overview=probe_external_overview,
     )
     routes = [
@@ -410,4 +423,6 @@ def create_http_app(
     app.state.inference_bridge = inference_bridge
     app.state.decision_engine = eff_decision_engine
     app.state.hitl_bridge = hitl_bridge
+    app.state.live_calls = eff_live_calls
+    app.state.gateway_llm = eff_gateway_llm
     return app
