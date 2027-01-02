@@ -1,9 +1,11 @@
-"""mypai-desktop-bridge: host GNOME event-driven presence sensor, D-Bus notifier & opt-in GTK4 dialogs.
+"""mypai-desktop-bridge: host GNOME event-driven presence sensor, D-Bus notifier, MPRIS+, Preferences & Bauchbinde proxy.
 
 Runs on the host (zero GNOME Keyring / org.freedesktop.secrets access), exposing a
-0600 Unix domain socket at `$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock` mounted into
-`mypai-gateway`. Delegates persistent D-Bus presence signals & notifications to
-``DesktopDbusBackend`` (zero polling loops, zero ``gsettings`` subprocesses).
+0600 Unix domain socket at ``$XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock`` mounted into
+``mypai-gateway``. Delegates persistent D-Bus presence signals, notifications, and Bauchbinde
+banner dispatch to ``DesktopDbusBackend`` (zero polling loops, zero ``gsettings`` subprocesses).
+Global hotkeys (7 locked German QWERTZ bindings) and ``phone_call_active`` are owned exclusively
+by the GNOME Shell 51 ``mypai@mypai`` extension.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import importlib
 import json
 import logging
 import mimetypes
@@ -19,7 +22,6 @@ import re
 import shutil
 import socket
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -37,6 +39,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mypai.defaults import (
+    ALLOWED_BANNER_LEVELS,
     DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS,
     DEFAULT_DESKTOP_IDLE_AFK_SECONDS,
     DEFAULT_GATEWAY_URL,
@@ -46,14 +49,18 @@ from mypai.defaults import (
 )
 from mypai.desktop.console import (
     DROPDOWN_DBUS_NAME,
+    ConsolePrefs,
+    default_console_prefs_path,
+    load_console_prefs,
+    normalize_color_scheme,
+    normalize_font_scale,
     normalize_geometry_mode,
+    save_console_prefs,
     send_dbus_command,
 )
 from mypai.desktop.dbus_backend import DesktopDbusBackend, DesktopPresenceSnapshot
 from mypai.desktop.dictation import (
-    DBUS_BUS_NAME,
     DBUS_INTERFACE,
-    DBUS_OBJECT_PATH,
     MPRIS_BUS_PREFIX,
     MPRIS_OBJECT_PATH,
     MPRIS_PLAYER_INTERFACE,
@@ -81,15 +88,15 @@ from mypai.desktop.inspector import (
     collect_mypai_procs,
     collect_mypai_units,
 )
-from mypai.desktop.shortcuts import (
-    SHORTCUT_ID_CAPTURE,
-    SHORTCUT_ID_CONSOLE_MODE,
-    SHORTCUT_ID_CONSOLE_TOGGLE,
-    SHORTCUT_ID_DICTATION,
-    SHORTCUT_ID_INBOX_DROPDOWN,
-    SHORTCUT_ID_VOICE_LIVE,
-    SHORTCUT_ID_VOICE_NOTE,
-    GlobalShortcutsManager,
+from mypai.desktop.mpris_ctl import (
+    MPRIS_MATCH_RULES,
+    VALID_MEDIA_ACTIONS,
+    MprisController,
+    MusicPlaybackStatus,
+    empty_media_status,
+    normalize_music_status,
+    pick_best_media_player,
+    validate_default_audio_player,
 )
 from mypai.desktop.system_ops import SystemOpsManager
 from mypai.desktop.voice_note import DesktopVoiceNoteController, VoiceNoteCaptureResult
@@ -119,9 +126,7 @@ class IndicatorState:
 
 
 VALID_NOTIFICATION_KINDS: frozenset[str] = frozenset({"inform", "ask", "approval"})
-VALID_MEDIA_ACTIONS: frozenset[str] = frozenset(
-    {"play_pause", "play", "pause", "next", "previous", "status", "rescan"}
-)
+VALID_BANNER_LEVELS: frozenset[str] = frozenset(ALLOWED_BANNER_LEVELS)
 _MIC_MODE_LOOKUP: dict[str, MicRecordingMode] = {
     "idle": "idle",
     "dictation": "dictation",
@@ -131,7 +136,49 @@ _MIC_MODE_LOOKUP: dict[str, MicRecordingMode] = {
 }
 VALID_MIC_RECORDING_MODES: frozenset[str] = frozenset(_MIC_MODE_LOOKUP.keys())
 MicRecordingMode = Literal["idle", "dictation", "voice_note", "live_voice", "passive_coach"]
-MusicPlaybackStatus = Literal["playing", "paused", "stopped"]
+
+MYPAI_EXTENSION_SCHEMA_ID = "org.gnome.shell.extensions.mypai"
+_VALID_POSITIONS: frozenset[str] = frozenset({"left", "center", "right"})
+_VALID_CONSOLE_MODES: frozenset[str] = frozenset({"half", "full"})
+_VALID_THEMES: frozenset[str] = frozenset({"system", "light", "dark"})
+
+# Canonical GSettings key specifications: snake_name -> (gsettings_key, kind, default)
+_HOST_GSETTINGS_SPECS: dict[str, tuple[str, str, Any]] = {
+    "half_console_position": ("half-console-position", "position", "right"),
+    "default_console_mode": ("default-console-mode", "console_mode", "half"),
+    "show_myinfo": ("show-myinfo", "bool", True),
+    "show_net_disk": ("show-net-disk", "bool", True),
+    "hide_activities_button": ("hide-activities-button", "bool", True),
+    "myinfo_position": ("myinfo-position", "position", "left"),
+    "mypai_position": ("mypai-position", "position", "right"),
+    "myinfo_refresh_seconds": ("myinfo-refresh-seconds", "int_1_30", 2),
+    "bauchbinde_enabled": ("bauchbinde-enabled", "bool", True),
+    "bauchbinde_source": ("bauchbinde-source-file", "str_path", ""),
+    "bauchbinde_interval_seconds": ("bauchbinde-interval-sec", "int_5_3600", 30),
+    "bauchbinde_duration_ms": ("bauchbinde-duration-ms", "int_1000_60000", 6000),
+}
+_PREF_KEY_ALIASES: dict[str, str] = {
+    "half-console-position": "half_console_position",
+    "default-console-mode": "default_console_mode",
+    "console_mode": "default_console_mode",
+    "show-myinfo": "show_myinfo",
+    "show-net-disk": "show_net_disk",
+    "hide-activities-button": "hide_activities_button",
+    "myinfo-position": "myinfo_position",
+    "mypai-position": "mypai_position",
+    "myinfo-refresh-seconds": "myinfo_refresh_seconds",
+    "bauchbinde-enabled": "bauchbinde_enabled",
+    "bauchbinde-source-file": "bauchbinde_source",
+    "bauchbinde_source_file": "bauchbinde_source",
+    "bauchbinde-interval-sec": "bauchbinde_interval_seconds",
+    "bauchbinde_interval_sec": "bauchbinde_interval_seconds",
+    "bauchbinde-duration-ms": "bauchbinde_duration_ms",
+    "color_scheme": "theme",
+}
+_CONSOLE_PREF_KEYS: frozenset[str] = frozenset(
+    {"default_console_mode", "theme", "font_scale", "focus_halo", "default_audio_player"}
+)
+_ALL_HOST_PREF_KEYS: frozenset[str] = frozenset(_HOST_GSETTINGS_SPECS.keys()) | _CONSOLE_PREF_KEYS
 
 ALLOWED_DESKTOP_SOUNDS: dict[str, tuple[str, ...]] = {
     "bell": ("bell.oga", "bell.ogg", "bell.wav"),
@@ -153,42 +200,6 @@ ALLOWED_DESKTOP_SOUNDS: dict[str, tuple[str, ...]] = {
 ALLOWED_SOUND_EXTENSIONS: frozenset[str] = frozenset(
     {".wav", ".oga", ".ogg", ".flac", ".mp3", ".opus", ".m4a"}
 )
-_MPRIS_ACTION_TO_DBUS_METHOD: dict[str, str] = {
-    "play_pause": "PlayPause",
-    "play": "Play",
-    "pause": "Pause",
-    "next": "Next",
-    "previous": "Previous",
-}
-_MPRIS_ACTION_TO_PLAYERCTL: dict[str, str] = {
-    "play_pause": "play-pause",
-    "play": "play",
-    "pause": "pause",
-    "next": "next",
-    "previous": "previous",
-}
-_MPRIS_BROWSER_PLAYERS: frozenset[str] = frozenset(
-    {
-        "firefox",
-        "librewolf",
-        "chromium",
-        "chrome",
-        "google-chrome",
-        "brave",
-        "vivaldi",
-        "opera",
-        "edge",
-        "waterfox",
-        "floorp",
-        "zen",
-        "plasma-browser-integration",
-    }
-)
-_MPRIS_MATCH_RULES: tuple[str, ...] = (
-    f"type='signal',interface='{DBUS_INTERFACE}',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
-    f"type='signal',interface='{PROPERTIES_INTERFACE}',member='PropertiesChanged',path='{MPRIS_OBJECT_PATH}',arg0='{MPRIS_PLAYER_INTERFACE}'",
-)
-_SAFE_PLAYER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES = 50 * 1024 * 1024
 _SAFE_ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _SAFE_ATTACHMENT_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -235,9 +246,14 @@ __all__ = [
     "DesktopBridgeService",
     "DesktopDbusBackend",
     "DesktopPresenceSnapshot",
+    "HostGSettingsBackend",
     "IndicatorState",
+    "MYPAI_EXTENSION_SCHEMA_ID",
+    "MprisController",
+    "MusicPlaybackStatus",
     "RoutingMode",
     "TrackedNotification",
+    "VALID_BANNER_LEVELS",
     "VALID_MEDIA_ACTIONS",
     "VALID_MIC_RECORDING_MODES",
     "VALID_NOTIFICATION_KINDS",
@@ -288,32 +304,166 @@ def resolve_desktop_bridge_token(*, env: Mapping[str, str] | None = None) -> str
     return ""
 
 
-def _unwrap_dbus_variant(value: Any) -> Any:
-    while hasattr(value, "signature") and hasattr(value, "value"):
-        value = value.value
-    return value
+def _open_mypai_gsettings() -> Any | None:
+    """Open ``Gio.Settings`` for ``org.gnome.shell.extensions.mypai`` (user or system schema)."""
+    try:
+        gi: Any = importlib.import_module("gi")
+        gi.require_version("Gio", "2.0")
+        Gio: Any = importlib.import_module("gi.repository.Gio")
+    except Exception:
+        return None
+
+    default_source = Gio.SettingsSchemaSource.get_default()
+    if default_source is not None:
+        schema = default_source.lookup(MYPAI_EXTENSION_SCHEMA_ID, True)
+        if schema is not None:
+            return Gio.Settings.new_full(schema, None, None)
+
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    candidate_dirs = [
+        xdg_data / "gnome-shell" / "extensions" / "mypai@mypai" / "schemas",
+        Path("/usr/share/gnome-shell/extensions/mypai@mypai/schemas"),
+        Path("/usr/share/mypai/gnome-extension/schemas"),
+    ]
+    for schema_dir in candidate_dirs:
+        if not (schema_dir / "gschemas.compiled").is_file():
+            continue
+        try:
+            src = Gio.SettingsSchemaSource.new_from_directory(
+                str(schema_dir), default_source, False
+            )
+            schema = src.lookup(MYPAI_EXTENSION_SCHEMA_ID, False)
+            if schema is not None:
+                return Gio.Settings.new_full(schema, None, None)
+        except Exception:
+            continue
+    return None
 
 
-def _normalize_music_status(raw: str | None) -> MusicPlaybackStatus:
-    clean = str(raw or "").strip().lower()
-    if clean == "playing":
-        return "playing"
-    if clean == "paused":
-        return "paused"
-    return "stopped"
+class HostGSettingsBackend:
+    """In-process ``Gio.Settings`` reader/writer for ``org.gnome.shell.extensions.mypai``."""
+
+    def __init__(self, *, settings_factory: Callable[[], Any | None] | None = None) -> None:
+        self._factory = settings_factory or _open_mypai_gsettings
+
+    def _get_settings(self) -> Any | None:
+        try:
+            return self._factory()
+        except Exception:
+            log.debug(
+                "Could not open Gio.Settings for %s", MYPAI_EXTENSION_SCHEMA_ID, exc_info=True
+            )
+            return None
+
+    def read_all(self) -> tuple[bool, dict[str, Any]]:
+        settings = self._get_settings()
+        if settings is None:
+            return False, {snake: spec[2] for snake, spec in _HOST_GSETTINGS_SPECS.items()}
+        out: dict[str, Any] = {}
+        for snake, (gkey, kind, default) in _HOST_GSETTINGS_SPECS.items():
+            try:
+                if kind == "bool":
+                    out[snake] = bool(settings.get_boolean(gkey))
+                elif kind.startswith("int_"):
+                    out[snake] = int(settings.get_int(gkey))
+                else:
+                    out[snake] = str(settings.get_string(gkey))
+            except Exception:
+                out[snake] = default
+        return True, out
+
+    def write(self, updates: Mapping[str, Any]) -> bool:
+        settings = self._get_settings()
+        if settings is None:
+            return False
+        for snake, value in updates.items():
+            spec = _HOST_GSETTINGS_SPECS.get(snake)
+            if spec is None:
+                continue
+            gkey, kind, _default = spec
+            if kind == "bool":
+                settings.set_boolean(gkey, bool(value))
+            elif kind.startswith("int_"):
+                settings.set_int(gkey, int(value))
+            else:
+                settings.set_string(gkey, str(value))
+        if hasattr(settings, "sync"):
+            with contextlib.suppress(Exception):
+                settings.sync()
+        return True
 
 
-def _clean_mpris_player_name(bus_or_name: str) -> str:
-    name = str(bus_or_name or "").strip()
-    if name.startswith(MPRIS_BUS_PREFIX):
-        name = name[len(MPRIS_BUS_PREFIX) :]
-    if ".instance" in name:
-        name = name.split(".instance", 1)[0]
-    return name.strip()
+def _validate_host_pref_value(snake_key: str, raw_value: Any) -> Any:
+    """Validate and normalize a single preference value for ``PATCH /v1/preferences``."""
+    if snake_key in _HOST_GSETTINGS_SPECS:
+        _gkey, kind, _default = _HOST_GSETTINGS_SPECS[snake_key]
+        if kind == "bool":
+            if not isinstance(raw_value, bool):
+                raise ValueError(f"Preference '{snake_key}' must be a boolean")
+            return raw_value
+        if kind == "position":
+            val = str(raw_value or "").strip().lower()
+            if val not in _VALID_POSITIONS:
+                raise ValueError(f"Preference '{snake_key}' must be one of: left, center, right")
+            return val
+        if kind == "console_mode":
+            val = str(raw_value or "").strip().lower()
+            if val not in _VALID_CONSOLE_MODES:
+                raise ValueError(f"Preference '{snake_key}' must be 'half' or 'full'")
+            return val
+        if kind == "int_1_30":
+            if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+                raise ValueError(f"Preference '{snake_key}' must be an integer between 1 and 30")
+            if not (1 <= raw_value <= 30):
+                raise ValueError(f"Preference '{snake_key}' must be between 1 and 30")
+            return raw_value
+        if kind == "int_5_3600":
+            if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+                raise ValueError(f"Preference '{snake_key}' must be an integer between 5 and 3600")
+            if not (5 <= raw_value <= 3600):
+                raise ValueError(f"Preference '{snake_key}' must be between 5 and 3600")
+            return raw_value
+        if kind == "int_1000_60000":
+            if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+                raise ValueError(
+                    f"Preference '{snake_key}' must be an integer between 1000 and 60000"
+                )
+            if not (1000 <= raw_value <= 60000):
+                raise ValueError(f"Preference '{snake_key}' must be between 1000 and 60000")
+            return raw_value
+        if kind == "str_path":
+            if not isinstance(raw_value, str):
+                raise ValueError(f"Preference '{snake_key}' must be a string")
+            cleaned = raw_value.strip()
+            if "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned or len(cleaned) > 256:
+                raise ValueError(f"Invalid path string for '{snake_key}'")
+            return cleaned
+
+    if snake_key == "theme":
+        val = str(raw_value or "").strip().lower()
+        if val not in _VALID_THEMES:
+            raise ValueError("Preference 'theme' must be one of: system, light, dark")
+        return val
+    if snake_key == "font_scale":
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+            raise ValueError("Preference 'font_scale' must be a number between 80 and 150")
+        if not (80 <= float(raw_value) <= 150):
+            raise ValueError("Preference 'font_scale' must be between 80 and 150")
+        return normalize_font_scale(raw_value)
+    if snake_key == "focus_halo":
+        if not isinstance(raw_value, bool):
+            raise ValueError("Preference 'focus_halo' must be a boolean")
+        return raw_value
+    if snake_key == "default_audio_player":
+        if not isinstance(raw_value, str):
+            raise ValueError("Preference 'default_audio_player' must be a string")
+        return validate_default_audio_player(raw_value)
+
+    raise ValueError(f"Unknown host preference key: {snake_key!r}")
 
 
 def _empty_media_status() -> dict[str, Any]:
-    return {"status": "stopped", "player": "", "title": "", "artist": ""}
+    return empty_media_status()
 
 
 def default_allowed_sound_roots(*, extra_roots: Sequence[Path] = ()) -> list[Path]:
@@ -363,7 +513,7 @@ def compute_top_bar_led_state(
     mic_mode = raw_mic_mode if raw_mic_mode in VALID_MIC_RECORDING_MODES else "idle"
     if not mic_active:
         mic_mode = "idle"
-    music_status = _normalize_music_status(str((desktop_music or {}).get("status") or "stopped"))
+    music_status = normalize_music_status(str((desktop_music or {}).get("status") or "stopped"))
     dnd = bool(desktop_dnd or routing_mode == "dnd")
     ap = max(0, int(ap_count))
     ak = max(0, int(ak_count))
@@ -707,10 +857,54 @@ class DesktopBridgeDbusExporter:
                 exporter._spawn(svc.refresh_indicator_from_gateway())
                 return True
 
+            @method()
+            @_dbus_bridge_sig("b", text="s", title="s", level="s", duration_ms="u", source="s")
+            def ShowBanner(
+                self,
+                text: str,
+                title: str,
+                level: str,
+                duration_ms: int,
+                source: str,
+            ) -> bool:
+                clean_text = str(text or "").strip()
+                if not clean_text:
+                    return False
+                exporter._spawn(
+                    svc.show_banner(
+                        clean_text,
+                        title=str(title or ""),
+                        level=str(level or "info"),
+                        duration_ms=int(duration_ms or 4500),
+                        source=str(source or "dbus"),
+                    )
+                )
+                return True
+
             @signal()
             @_dbus_bridge_sig("a{sv}", state="a{sv}")
             def IndicatorStateChanged(self, state: dict[str, Any]) -> dict[str, Any]:
                 return state
+
+            @signal()
+            @_dbus_bridge_sig(
+                "(sssus)", text="s", title="s", level="s", duration_ms="u", source="s"
+            )
+            def BannerTriggered(
+                self,
+                text: str,
+                title: str,
+                level: str,
+                duration_ms: int,
+                source: str,
+            ) -> list[Any]:
+                return [
+                    str(text),
+                    str(title),
+                    str(level),
+                    max(1000, min(60000, int(duration_ms))),
+                    str(source),
+                ]
 
         return _BridgeDbusInterface()
 
@@ -740,6 +934,28 @@ class DesktopBridgeDbusExporter:
         self._last_state = current
         with contextlib.suppress(Exception):
             self._iface.IndicatorStateChanged(_indicator_state_to_dbus_variants(current))
+            return True
+        return False
+
+    def emit_banner(
+        self,
+        *,
+        text: str,
+        title: str = "",
+        level: str = "info",
+        duration_ms: int = 4500,
+        source: str = "gateway",
+    ) -> bool:
+        if not self._exported or self._iface is None:
+            return False
+        with contextlib.suppress(Exception):
+            self._iface.BannerTriggered(
+                str(text),
+                str(title),
+                str(level),
+                max(1000, min(60000, int(duration_ms))),
+                str(source),
+            )
             return True
         return False
 
@@ -840,7 +1056,9 @@ def default_desktop_attachments_dir(socket_path: Path | None = None) -> Path:
 
 
 class DesktopBridgeService:
-    """Core bridge state machine: event-driven presence, notifications, attachments, dialogs."""
+    """Core bridge state machine: event-driven presence, notifications, attachments, MPRIS+, preferences & banners."""
+
+    _pick_best_media_player = staticmethod(pick_best_media_player)
 
     def __init__(
         self,
@@ -851,7 +1069,6 @@ class DesktopBridgeService:
         afk_threshold_ms: int = DEFAULT_DESKTOP_IDLE_AFK_SECONDS * 1000,
         dbus_backend: DesktopDbusBackend | None = None,
         gsconnect_monitor: GSConnectMonitor | None = None,
-        dialog_launcher: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
         attention_launcher: Callable[[], Any] | None = None,
         dropdown_caller: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
         capture_runner: Callable[[], Awaitable[tuple[int, dict[str, Any]]]] | None = None,
@@ -861,6 +1078,7 @@ class DesktopBridgeService:
         device_action_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         media_command_runner: Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
         | None = None,
+        player_launcher: Callable[[list[str]], Awaitable[bool] | bool] | None = None,
         sound_command_runner: Callable[[list[str], float], Awaitable[tuple[int, str, str]]]
         | None = None,
         which: Callable[[str], str | None] = shutil.which,
@@ -872,10 +1090,12 @@ class DesktopBridgeService:
         max_attachment_bytes: int = DEFAULT_MAX_DESKTOP_ATTACHMENT_BYTES,
         attachment_ttl_seconds: float = float(DEFAULT_ATTACHMENT_UPLOAD_TTL_SECONDS),
         router_base_url: str | None = None,
-        shortcuts: GlobalShortcutsManager | None = None,
         dictation: DictationController | None = None,
         voice_note: DesktopVoiceNoteController | None = None,
-        enable_shortcuts: bool = True,
+        mpris_controller: MprisController | None = None,
+        gsettings_backend: HostGSettingsBackend | None = None,
+        console_prefs_path: Path | None = None,
+        default_audio_player: str = "",
         enable_dbus_indicator: bool = True,
     ) -> None:
         self._gateway_url = gateway_url.rstrip("/")
@@ -909,12 +1129,25 @@ class DesktopBridgeService:
             on_changed=self._on_mobile_presence_changed,
         )
         self._gsconnect.set_callback(self._on_mobile_presence_changed)
-        self._enable_shortcuts = bool(enable_shortcuts)
         self._enable_dbus_indicator = bool(enable_dbus_indicator)
         self._indicator_state = IndicatorState()
         self._dbus_exporter = DesktopBridgeDbusExporter(self)
-        self._shortcuts = shortcuts or GlobalShortcutsManager()
-        self._shortcuts.set_callback(self.handle_shortcut_activated)
+        self._gsettings = gsettings_backend or HostGSettingsBackend()
+        self._console_prefs_path = (
+            console_prefs_path if console_prefs_path is not None else default_console_prefs_path()
+        )
+        saved_console_prefs = load_console_prefs(self._console_prefs_path)
+        eff_default_player = (
+            default_audio_player.strip()
+            if default_audio_player.strip()
+            else saved_console_prefs.default_audio_player
+        )
+        self._mpris = mpris_controller or MprisController(
+            command_runner=self._media_cmd_runner,
+            player_launcher=player_launcher,
+            which=self._which,
+            default_audio_player=eff_default_player,
+        )
         if dictation is not None:
             self._dictation = dictation
         else:
@@ -950,7 +1183,6 @@ class DesktopBridgeService:
                 on_state_changed=self._on_voice_note_recording_changed,
                 on_notify=self._send_local_dictation_notice,
             )
-        self._dialog_launcher = dialog_launcher
         self._attention_launcher = attention_launcher
         self._dropdown_caller = dropdown_caller
         self._capture_runner = capture_runner
@@ -977,8 +1209,6 @@ class DesktopBridgeService:
         self._last_pushed_mobile: dict[str, Any] | None = None
         self._notifications: dict[int, TrackedNotification] = {}
         self._req_to_nid: dict[str, int] = {}
-        self._open_dialog_procs: dict[str, asyncio.subprocess.Process] = {}
-        self._open_dialog_tasks: dict[str, asyncio.Task[None]] = {}
         self._startup_sync_task: asyncio.Task[None] | None = None
         self._presence_refresh_task: asyncio.Task[None] | None = None
         self._mpris_refresh_task: asyncio.Task[None] | None = None
@@ -1008,8 +1238,8 @@ class DesktopBridgeService:
         return self._indicator_state
 
     @property
-    def shortcuts(self) -> GlobalShortcutsManager:
-        return self._shortcuts
+    def mpris(self) -> MprisController:
+        return self._mpris
 
     @property
     def dictation(self) -> DictationController:
@@ -1288,30 +1518,138 @@ class DesktopBridgeService:
             desktop_dnd=self._presence.dnd,
         )
 
-    async def handle_shortcut_activated(self, shortcut_id: str) -> None:
-        """Dispatch a Wayland XDG GlobalShortcuts activation to its 7 locked M22 surfaces."""
-        if shortcut_id == SHORTCUT_ID_CONSOLE_TOGGLE:
-            await self.toggle_dropdown()
-            return
-        if shortcut_id == SHORTCUT_ID_INBOX_DROPDOWN:
-            await self.show_dropdown("inbox")
-            return
-        if shortcut_id == SHORTCUT_ID_CONSOLE_MODE:
-            await self.toggle_dropdown_half_full()
-            return
-        if shortcut_id == SHORTCUT_ID_CAPTURE:
-            await self.capture_screen()
-            return
-        if shortcut_id == SHORTCUT_ID_DICTATION:
-            await self.toggle_dictation()
-            return
-        if shortcut_id == SHORTCUT_ID_VOICE_NOTE:
-            await self.toggle_voice_note()
-            return
-        if shortcut_id == SHORTCUT_ID_VOICE_LIVE:
-            await self.show_voice_live()
-            return
-        log.debug("Ignoring unknown GlobalShortcuts action_id: %r", shortcut_id)
+    async def show_banner(
+        self,
+        text: str,
+        *,
+        title: str = "",
+        level: str = "info",
+        duration_ms: int = 4500,
+        source: str = "gateway",
+    ) -> dict[str, Any]:
+        """Validate and dispatch a Bauchbinde lower-third banner to GNOME ``mypai@mypai``."""
+        clean_text = " ".join(str(text or "").split()).strip()
+        if not clean_text:
+            raise ValueError("Banner text must not be empty")
+        clean_text = clean_text[:280]
+        clean_title = " ".join(str(title or "").split()).strip()[:80]
+        norm_level = str(level or "info").strip().lower()
+        if norm_level not in VALID_BANNER_LEVELS:
+            raise ValueError(
+                f"Unsupported banner level {level!r}; allowed: {', '.join(sorted(VALID_BANNER_LEVELS))}"
+            )
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
+            raise ValueError("duration_ms must be an integer between 1000 and 60000")
+        eff_duration = max(1000, min(60000, int(duration_ms)))
+        clean_source = " ".join(str(source or "gateway").split()).strip()[:64] or "gateway"
+
+        res: dict[str, Any] = {
+            "ok": True,
+            "displayed": False,
+            "reason": "gnome_extension_unavailable",
+        }
+        dbus_show = getattr(self._dbus, "show_banner", None)
+        if callable(dbus_show):
+            raw = await dbus_show(
+                clean_text,
+                title=clean_title,
+                level=norm_level,
+                duration_ms=eff_duration,
+                source=clean_source,
+            )
+            if isinstance(raw, dict):
+                res = dict(raw)
+
+        if not res.get("displayed") and self._dbus_exporter.exported:
+            if self._dbus_exporter.emit_banner(
+                text=clean_text,
+                title=clean_title,
+                level=norm_level,
+                duration_ms=eff_duration,
+                source=clean_source,
+            ):
+                res["signal_emitted"] = True
+
+        return {
+            "ok": bool(res.get("ok", True)),
+            "displayed": bool(res.get("displayed", False)),
+            "reason": str(res.get("reason") or "gnome_extension_unavailable"),
+            "text": clean_text,
+            "title": clean_title,
+            "level": norm_level,
+            "duration_ms": eff_duration,
+            "source": clean_source,
+        }
+
+    def get_preferences(self) -> dict[str, Any]:
+        """Read merged host GSettings (``mypai@mypai``) and ``console-prefs.json`` preferences."""
+        gsettings_ok, gs_vals = self._gsettings.read_all()
+        console_prefs = load_console_prefs(self._console_prefs_path)
+        prefs: dict[str, Any] = {
+            **gs_vals,
+            "default_console_mode": (
+                gs_vals["default_console_mode"] if gsettings_ok else console_prefs.console_mode
+            ),
+            "theme": console_prefs.color_scheme,
+            "color_scheme": console_prefs.color_scheme,
+            "font_scale": console_prefs.font_scale,
+            "focus_halo": console_prefs.focus_halo,
+            "default_audio_player": (
+                self._mpris.default_audio_player or console_prefs.default_audio_player
+            ),
+        }
+        return {
+            "ok": True,
+            "gsettings_available": gsettings_ok,
+            "preferences": prefs,
+        }
+
+    async def patch_preferences(self, raw_updates: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and apply updates to host GSettings and ``console-prefs.json``."""
+        if not raw_updates:
+            raise ValueError("Provide at least one preference field to update")
+
+        normalized: dict[str, Any] = {}
+        for raw_key, raw_val in raw_updates.items():
+            key = _PREF_KEY_ALIASES.get(str(raw_key).strip(), str(raw_key).strip())
+            if key not in _ALL_HOST_PREF_KEYS:
+                raise ValueError(f"Unknown host preference key: {raw_key!r}")
+            normalized[key] = _validate_host_pref_value(key, raw_val)
+
+        gsettings_updates = {k: v for k, v in normalized.items() if k in _HOST_GSETTINGS_SPECS}
+        gsettings_written = False
+        if gsettings_updates:
+            gsettings_written = self._gsettings.write(gsettings_updates)
+
+        console_changed = any(k in _CONSOLE_PREF_KEYS for k in normalized)
+        if console_changed:
+            cur = load_console_prefs(self._console_prefs_path)
+            next_prefs = ConsolePrefs(
+                console_mode=normalize_geometry_mode(
+                    normalized.get("default_console_mode", cur.console_mode),
+                    default=cur.console_mode,
+                ),
+                color_scheme=normalize_color_scheme(
+                    normalized.get("theme", cur.color_scheme),
+                    default=cur.color_scheme,
+                ),
+                font_scale=int(normalized.get("font_scale", cur.font_scale)),
+                focus_halo=bool(normalized.get("focus_halo", cur.focus_halo)),
+                default_audio_player=str(
+                    normalized.get("default_audio_player", cur.default_audio_player)
+                ),
+            )
+            save_console_prefs(next_prefs, self._console_prefs_path)
+            if "default_audio_player" in normalized:
+                self._mpris.set_default_audio_player(next_prefs.default_audio_player)
+            if "default_console_mode" in normalized and getattr(self._dbus, "bus", None):
+                with contextlib.suppress(Exception):
+                    await self.set_dropdown_geometry_mode(next_prefs.console_mode)
+
+        current = self.get_preferences()
+        current["updated_keys"] = sorted(normalized.keys())
+        current["gsettings_written"] = gsettings_written
+        return current
 
     async def start(self) -> None:
         if self._http_client is None:
@@ -1342,13 +1680,6 @@ class DesktopBridgeService:
             with contextlib.suppress(Exception):
                 await self.refresh_indicator_from_gateway()
         self._dbus_exporter.emit_if_changed(force=True)
-        if dbus_bus is not None and self._enable_shortcuts:
-            with contextlib.suppress(Exception):
-                await self._shortcuts.start(
-                    bus=dbus_bus,
-                    match_adder=match_adder,
-                    match_remover=match_remover,
-                )
         if dbus_bus is not None:
             with contextlib.suppress(Exception):
                 await self._start_mpris_monitor(
@@ -1383,7 +1714,7 @@ class DesktopBridgeService:
         if not hasattr(bus, "add_message_handler") or match_adder is None:
             return False
         added_all = True
-        for rule in _MPRIS_MATCH_RULES:
+        for rule in MPRIS_MATCH_RULES:
             ok = await match_adder(rule)
             if ok:
                 self._mpris_matches.append(rule)
@@ -1518,8 +1849,6 @@ class DesktopBridgeService:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._bg_presence_tasks.clear()
-        for req_id in list(self._open_dialog_procs):
-            await self.close_dialog(req_id)
 
         for nid in list(self._notifications):
             tracked = self._notifications.pop(nid, None)
@@ -1527,8 +1856,6 @@ class DesktopBridgeService:
                 self._prune_tracked_attachments(tracked, force_opened=True)
         self._req_to_nid.clear()
 
-        with contextlib.suppress(Exception):
-            await self._shortcuts.stop()
         with contextlib.suppress(Exception):
             await self._dbus_exporter.stop()
         with contextlib.suppress(Exception):
@@ -1632,300 +1959,34 @@ class DesktopBridgeService:
             if res is not None:
                 self._last_pushed = snap
 
-    async def _list_mpris_players_dbus(self, bus: Any) -> list[tuple[str, dict[str, Any]]]:
-        """Inspect active D-Bus MPRIS players and return ``[(bus_name, status_dict), ...]``."""
-        from dbus_fast import Message, MessageFlag, MessageType
-
-        list_msg = Message(
-            destination=DBUS_BUS_NAME,
-            path=DBUS_OBJECT_PATH,
-            interface=DBUS_INTERFACE,
-            member="ListNames",
-            flags=MessageFlag.NO_AUTOSTART,
-        )
-        reply = await asyncio.wait_for(bus.call(list_msg), timeout=2.0)
-        if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
-            return []
-        body = getattr(reply, "body", None) or []
-        names = body[0] if body and isinstance(body[0], (list, tuple)) else []
-        mpris_names = [
-            str(n) for n in names if isinstance(n, str) and n.startswith(MPRIS_BUS_PREFIX)
-        ]
-
-        results: list[tuple[str, dict[str, Any]]] = []
-        for player_bus in mpris_names:
-            try:
-                status_msg = Message(
-                    destination=player_bus,
-                    path=MPRIS_OBJECT_PATH,
-                    interface=PROPERTIES_INTERFACE,
-                    member="Get",
-                    signature="ss",
-                    body=[MPRIS_PLAYER_INTERFACE, "PlaybackStatus"],
-                    flags=MessageFlag.NO_AUTOSTART,
-                )
-                s_reply = await asyncio.wait_for(bus.call(status_msg), timeout=2.0)
-                if getattr(s_reply, "message_type", None) != MessageType.METHOD_RETURN:
-                    continue
-                s_body = getattr(s_reply, "body", None) or []
-                norm_status = _normalize_music_status(
-                    str(_unwrap_dbus_variant(s_body[0]) if s_body else "stopped")
-                )
-
-                title = ""
-                artist = ""
-                meta_msg = Message(
-                    destination=player_bus,
-                    path=MPRIS_OBJECT_PATH,
-                    interface=PROPERTIES_INTERFACE,
-                    member="Get",
-                    signature="ss",
-                    body=[MPRIS_PLAYER_INTERFACE, "Metadata"],
-                    flags=MessageFlag.NO_AUTOSTART,
-                )
-                with contextlib.suppress(Exception):
-                    m_reply = await asyncio.wait_for(bus.call(meta_msg), timeout=2.0)
-                    if getattr(m_reply, "message_type", None) == MessageType.METHOD_RETURN:
-                        m_body = getattr(m_reply, "body", None) or []
-                        meta = _unwrap_dbus_variant(m_body[0]) if m_body else {}
-                        if isinstance(meta, dict):
-                            raw_title = _unwrap_dbus_variant(meta.get("xesam:title"))
-                            if isinstance(raw_title, str):
-                                title = raw_title.strip()
-                            raw_artist = _unwrap_dbus_variant(meta.get("xesam:artist"))
-                            if isinstance(raw_artist, (list, tuple)):
-                                artist = ", ".join(
-                                    str(_unwrap_dbus_variant(a)).strip()
-                                    for a in raw_artist
-                                    if str(_unwrap_dbus_variant(a)).strip()
-                                )
-                            elif isinstance(raw_artist, str):
-                                artist = raw_artist.strip()
-
-                results.append(
-                    (
-                        player_bus,
-                        {
-                            "status": norm_status,
-                            "player": _clean_mpris_player_name(player_bus),
-                            "title": title,
-                            "artist": artist,
-                        },
-                    )
-                )
-            except Exception:
-                continue
-        return results
-
-    @staticmethod
-    def _pick_best_media_player(
-        entries: Sequence[tuple[str, dict[str, Any]]],
-        *,
-        preferred_player: str | None = None,
-    ) -> tuple[str, dict[str, Any]] | None:
-        if not entries:
-            return None
-        if preferred_player:
-            target = preferred_player.strip().lower()
-            for bus_name, info in entries:
-                short = str(info.get("player") or "").lower()
-                if target in (bus_name.lower(), short):
-                    return bus_name, info
-            # If the previously-shown player closed (e.g. a closed browser tab), fall through
-            # to pick the best active media player instead of failing with no_player.
-        priority = {"playing": 0, "paused": 1, "stopped": 2}
-
-        def _rank(item: tuple[str, dict[str, Any]]) -> tuple[int, int, int, str]:
-            info = item[1]
-            status_rank = priority.get(str(info.get("status") or "stopped"), 2)
-            short = str(info.get("player") or "").strip().lower()
-            is_browser = 1 if short in _MPRIS_BROWSER_PLAYERS else 0
-            has_no_title = 0 if str(info.get("title") or "").strip() else 1
-            return (status_rank, is_browser, has_no_title, short)
-
-        return min(entries, key=_rank)
+    async def get_media_players(self) -> dict[str, Any]:
+        """Enumerate all active MPRIS players along with selected & default audio player."""
+        bus = getattr(self._dbus, "bus", None)
+        players = await self._mpris.list_players(bus=bus)
+        status = await self.get_media_status()
+        return {
+            "ok": True,
+            "players": players,
+            "selected_player": self._mpris.selected_player,
+            "default_audio_player": self._mpris.default_audio_player,
+            **status,
+        }
 
     async def get_media_status(self, *, player: str | None = None) -> dict[str, Any]:
         """Return ``{status, player, title, artist}`` cleanly even when no MPRIS player runs."""
-        if (
-            player is not None
-            and player.strip()
-            and not _SAFE_PLAYER_NAME_RE.fullmatch(player.strip())
-        ):
-            raise ValueError(f"Invalid MPRIS player name: {player!r}")
-        clean_player = player.strip() if isinstance(player, str) and player.strip() else None
-
         bus = getattr(self._dbus, "bus", None)
-        if bus is not None and hasattr(bus, "call"):
-            try:
-                entries = await self._list_mpris_players_dbus(bus)
-                picked = self._pick_best_media_player(entries, preferred_player=clean_player)
-                snap = dict(picked[1]) if picked is not None else _empty_media_status()
-                if clean_player is None:
-                    self._desktop_music = snap
-                return snap
-            except Exception as exc:
-                log.debug("D-Bus MPRIS status query failed: %s", exc)
-
-        playerctl = self._which("playerctl")
-        if playerctl:
-            cmd = [playerctl]
-            if clean_player:
-                cmd.extend(["-p", clean_player])
-            else:
-                cmd.append("--all-players")
-            cmd.extend(
-                ["metadata", "--format", "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}"]
-            )
-            try:
-                rc, stdout, _stderr = await self._media_cmd_runner(cmd, 3.0)
-                if rc == 0 and stdout.strip():
-                    parsed: list[tuple[str, dict[str, Any]]] = []
-                    for line in stdout.splitlines():
-                        if not line.strip():
-                            continue
-                        parts = line.split("\t")
-                        while len(parts) < 4:
-                            parts.append("")
-                        st = _normalize_music_status(parts[0])
-                        pl = _clean_mpris_player_name(parts[1])
-                        parsed.append(
-                            (
-                                pl,
-                                {
-                                    "status": st,
-                                    "player": pl,
-                                    "title": parts[2].strip(),
-                                    "artist": parts[3].strip(),
-                                },
-                            )
-                        )
-                    picked = self._pick_best_media_player(parsed, preferred_player=clean_player)
-                    snap = dict(picked[1]) if picked is not None else _empty_media_status()
-                    if clean_player is None:
-                        self._desktop_music = snap
-                    return snap
-            except Exception as exc:
-                log.debug("playerctl status query failed: %s", exc)
-
-        snap = _empty_media_status()
-        if clean_player is None:
-            self._desktop_music = snap
+        snap = await self._mpris.get_status(bus=bus, player=player)
+        if player is None or not str(player).strip():
+            self._desktop_music = dict(snap)
         return snap
 
     async def media_control(self, action: str, *, player: str | None = None) -> dict[str, Any]:
-        """Execute an allowlisted MPRIS action without crashing when no player is running."""
-        norm_action = str(action or "").strip().lower().replace("-", "_")
-        if norm_action not in VALID_MEDIA_ACTIONS:
-            raise ValueError(
-                f"Unsupported media action {action!r}; allowed: {', '.join(sorted(VALID_MEDIA_ACTIONS))}"
-            )
-        clean_player = player.strip() if isinstance(player, str) and player.strip() else None
-        if clean_player is not None and not _SAFE_PLAYER_NAME_RE.fullmatch(clean_player):
-            raise ValueError(f"Invalid MPRIS player name: {player!r}")
-
-        if norm_action == "status":
-            status = await self.get_media_status(player=clean_player)
-            await self._push_presence()
-            return {"ok": True, "action": "status", **status}
-
-        if norm_action == "rescan":
-            mpc = self._which("mpc")
-            mpc_updated = False
-            if mpc:
-                with contextlib.suppress(Exception):
-                    rc_mpc, _o, _e = await self._media_cmd_runner([mpc, "update"], 5.0)
-                    mpc_updated = rc_mpc == 0
-            status = await self.get_media_status(player=clean_player)
-            await self._push_presence()
-            return {
-                "ok": True,
-                "action": "rescan",
-                "rescanned": True,
-                "mpc_updated": mpc_updated,
-                **status,
-            }
-
+        """Execute an allowlisted MPRIS+ action without crashing when no player is running."""
         bus = getattr(self._dbus, "bus", None)
-        if bus is not None and hasattr(bus, "call"):
-            try:
-                from dbus_fast import Message, MessageFlag, MessageType
-
-                entries = await self._list_mpris_players_dbus(bus)
-                picked = self._pick_best_media_player(entries, preferred_player=clean_player)
-                if picked is None:
-                    self._desktop_music = _empty_media_status()
-                    await self._push_presence()
-                    return {
-                        "ok": False,
-                        "no_player": True,
-                        "action": norm_action,
-                        "error": "No active MPRIS media player found",
-                        **_empty_media_status(),
-                    }
-                target_bus = picked[0]
-                method = _MPRIS_ACTION_TO_DBUS_METHOD[norm_action]
-                msg = Message(
-                    destination=target_bus,
-                    path=MPRIS_OBJECT_PATH,
-                    interface=MPRIS_PLAYER_INTERFACE,
-                    member=method,
-                    flags=MessageFlag.NO_AUTOSTART,
-                )
-                reply = await asyncio.wait_for(bus.call(msg), timeout=2.0)
-                if getattr(reply, "message_type", None) != MessageType.METHOD_RETURN:
-                    err_name = str(getattr(reply, "error_name", "") or "MPRIS call failed")
-                    return {
-                        "ok": False,
-                        "action": norm_action,
-                        "error": err_name,
-                        **picked[1],
-                    }
-                status = await self.get_media_status(player=clean_player)
-                await self._push_presence()
-                return {"ok": True, "action": norm_action, **status}
-            except Exception as exc:
-                log.debug("D-Bus MPRIS action %s failed: %s", norm_action, exc)
-
-        playerctl = self._which("playerctl")
-        if playerctl:
-            verb = _MPRIS_ACTION_TO_PLAYERCTL[norm_action]
-            cmd = [playerctl]
-            if clean_player:
-                cmd.extend(["-p", clean_player])
-            cmd.append(verb)
-            rc, _out, err = await self._media_cmd_runner(cmd, 4.0)
-            if rc != 0:
-                err_low = err.lower()
-                if "no player" in err_low or "could not" in err_low or not err.strip():
-                    self._desktop_music = _empty_media_status()
-                    await self._push_presence()
-                    return {
-                        "ok": False,
-                        "no_player": True,
-                        "action": norm_action,
-                        "error": err.strip() or "No active MPRIS media player found",
-                        **_empty_media_status(),
-                    }
-                return {
-                    "ok": False,
-                    "action": norm_action,
-                    "error": err.strip() or f"playerctl exited rc={rc}",
-                    **self._desktop_music,
-                }
-            status = await self.get_media_status(player=clean_player)
-            await self._push_presence()
-            return {"ok": True, "action": norm_action, **status}
-
-        self._desktop_music = _empty_media_status()
+        res = await self._mpris.control(action, bus=bus, player=player)
+        self._desktop_music = self._mpris.last_status
         await self._push_presence()
-        return {
-            "ok": False,
-            "no_player": True,
-            "action": norm_action,
-            "error": "No active MPRIS media player found (D-Bus/playerctl unavailable)",
-            **_empty_media_status(),
-        }
+        return res
 
     def _resolve_sound_target(
         self,
@@ -2311,15 +2372,13 @@ class DesktopBridgeService:
         if tracked is not None:
             if tracked.request_id and self._req_to_nid.get(tracked.request_id) == notification_id:
                 self._req_to_nid.pop(tracked.request_id, None)
-            if tracked.request_id:
-                await self.close_dialog(tracked.request_id)
             self._prune_tracked_attachments(tracked, force_opened=force_opened)
         await self._dbus.close_notification(notification_id)
         return tracked is not None
 
     async def close_request(self, request_id: str) -> bool:
-        """Close both the GNOME notification and any open GTK4 dialog for request_id."""
-        closed = await self.close_dialog(request_id)
+        """Close the GNOME notification associated with request_id."""
+        closed = False
         nid = self._req_to_nid.pop(request_id, None)
         if nid is not None:
             tracked = self._notifications.pop(nid, None)
@@ -2327,19 +2386,6 @@ class DesktopBridgeService:
                 self._prune_tracked_attachments(tracked, force_opened=True)
             await self._dbus.close_notification(nid)
             closed = True
-        return closed
-
-    async def close_dialog(self, request_id: str) -> bool:
-        """Terminate any open GTK4/Libadwaita dialog subprocess for request_id."""
-        proc = self._open_dialog_procs.pop(request_id, None)
-        task = self._open_dialog_tasks.pop(request_id, None)
-        closed = False
-        if proc is not None and proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            closed = True
-        if task is not None and not task.done():
-            task.cancel()
         return closed
 
     async def _open_local_file(self, path: Path) -> bool:
@@ -2502,18 +2548,12 @@ class DesktopBridgeService:
             return
 
         if action_key.startswith(("details:", "answer:")):
-            req_id = action_key.split(":", 1)[1]
-            spec = dict(tracked.dialog) if (tracked and tracked.dialog) else {}
-            if not spec:
-                spec = {
-                    "kind": "approval" if action_key.startswith("details:") else "ask",
-                    "request_id": req_id,
-                    "title": tracked.title if tracked else req_id,
-                    "summary": tracked.body if tracked else "",
-                    "options": tracked.options if tracked else [],
-                }
-            spec.setdefault("request_id", req_id)
-            self._spawn_dialog_task(req_id, spec)
+            req_id = action_key.split(":", 1)[1].strip()
+            if action_key.startswith("details:"):
+                focus_target = f"approval:{req_id}" if req_id else "inbox"
+            else:
+                focus_target = f"ask:{req_id}" if req_id else "questions"
+            await self.show_dropdown(focus_target)
 
     async def _call_dropdown(
         self,
@@ -2552,6 +2592,18 @@ class DesktopBridgeService:
         route = "/ui#/chat"
         if method == "Show" and focus_target == "inbox":
             route = "/ui#/chat?focus=inbox"
+        elif method == "Show" and focus_target == "questions":
+            route = "/ui#/chat?focus=questions"
+        elif method == "Show" and focus_target.startswith("approval:"):
+            item_id = focus_target.split(":", 1)[1].strip()
+            route = f"/ui#/chat?focus=inbox&item={item_id}" if item_id else "/ui#/chat?focus=inbox"
+        elif method == "Show" and focus_target.startswith("ask:"):
+            item_id = focus_target.split(":", 1)[1].strip()
+            route = (
+                f"/ui#/chat?focus=questions&item={item_id}"
+                if item_id
+                else "/ui#/chat?focus=questions"
+            )
         elif method == "Show" and focus_target in ("host", "board", "sessions", "bio"):
             route = f"/ui#/{focus_target}"
         elif method == "ShowWishModal":
@@ -2938,94 +2990,6 @@ class DesktopBridgeService:
                 },
             )
 
-    def _spawn_dialog_task(self, request_id: str, spec: dict[str, Any]) -> None:
-        if request_id in self._open_dialog_tasks and not self._open_dialog_tasks[request_id].done():
-            return
-
-        async def _runner() -> None:
-            try:
-                if self._dialog_launcher is not None:
-                    result = await self._dialog_launcher(spec)
-                else:
-                    result = await self._run_dialog_subprocess(request_id, spec)
-                if not result or not result.get("submitted"):
-                    return
-                if result.get("kind") == "approval":
-                    delivered = await self._gateway_post(
-                        f"/v1/approvals/{request_id}/resolve",
-                        {
-                            "decision": result.get("decision", "denied"),
-                            "resolved_by": "desktop",
-                            "note": result.get("note"),
-                        },
-                    )
-                else:
-                    raw_form = result.get("form_answers")
-                    if not isinstance(raw_form, dict):
-                        raw_form = result.get("answers")
-                    form_answers = raw_form if isinstance(raw_form, dict) else {}
-                    delivered = await self._gateway_post(
-                        f"/v1/asks/{request_id}/answer",
-                        {
-                            "selected_options": result.get("selected_options") or [],
-                            "answer": result.get("answer") or "",
-                            "form_answers": form_answers,
-                            "resolved_by": "desktop",
-                        },
-                    )
-                if delivered is not None:
-                    await self.close_request(request_id)
-                else:
-                    log.warning(
-                        "Failed to deliver desktop dialog response for %s; leaving notification open",
-                        request_id,
-                    )
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                log.warning("Desktop dialog task failed for %s", request_id, exc_info=True)
-            finally:
-                self._open_dialog_tasks.pop(request_id, None)
-
-        self._open_dialog_tasks[request_id] = asyncio.create_task(
-            _runner(), name=f"desktop-dialog-{request_id}"
-        )
-
-    async def _run_dialog_subprocess(
-        self, request_id: str, spec: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        from mypai.gateway.role_auth import sanitize_child_gateway_env
-
-        env = sanitize_child_gateway_env(os.environ, role=None)
-        env.pop("PRINCIPAL_GATEWAY_TOKEN", None)
-        src_dir = str(Path(__file__).resolve().parent.parent.parent)
-        existing_py = env.get("PYTHONPATH", "")
-        if src_dir not in existing_py.split(":"):
-            env["PYTHONPATH"] = f"{src_dir}:{existing_py}" if existing_py else src_dir
-
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "mypai.desktop.dialog",
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        self._open_dialog_procs[request_id] = proc
-        try:
-            stdout, stderr = await proc.communicate(json.dumps(spec).encode("utf-8"))
-            if proc.returncode != 0:
-                if stderr:
-                    log.debug(
-                        "Dialog %s exited rc=%s: %s", request_id, proc.returncode, stderr[:200]
-                    )
-                return None
-            text = stdout.decode("utf-8", errors="ignore").strip()
-            return json.loads(text) if text else None
-        finally:
-            self._open_dialog_procs.pop(request_id, None)
-
 
 def create_bridge_app(service: DesktopBridgeService) -> Starlette:
     """Create Starlette HTTP app served over $XDG_RUNTIME_DIR/mypai/desktop-bridge/desktop-bridge.sock."""
@@ -3066,6 +3030,47 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
             return JSONResponse(res)
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def get_media_players_route(_request: Request) -> JSONResponse:
+        res = await service.get_media_players()
+        return JSONResponse(res)
+
+    async def get_preferences_route(_request: Request) -> JSONResponse:
+        return JSONResponse(service.get_preferences())
+
+    async def patch_preferences_route(request: Request) -> JSONResponse:
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
+        try:
+            res = await service.patch_preferences(body)
+            return JSONResponse(res)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def post_banner_route(request: Request) -> JSONResponse:
+        body, err_resp = await _json_object(request)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse(
+                {"ok": False, "error": "Invalid JSON body"}, status_code=400
+            )
+        try:
+            res = await service.show_banner(
+                str(body.get("text") or ""),
+                title=str(body.get("title") or ""),
+                level=str(body.get("level") or "info"),
+                duration_ms=body.get("duration_ms", 4500),
+                source=str(body.get("source") or "gateway"),
+            )
+            return JSONResponse(res)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
     async def get_mobile_presence(_request: Request) -> JSONResponse:
         return JSONResponse(service.mobile_presence.to_dict())
@@ -3455,8 +3460,12 @@ def create_bridge_app(service: DesktopBridgeService) -> Starlette:
         Route("/v1/indicator", post_indicator, methods=["POST"]),
         Route("/v1/host-metrics", get_host_metrics, methods=["GET"]),
         Route("/v1/media/status", get_media_status_route, methods=["GET"]),
+        Route("/v1/media/players", get_media_players_route, methods=["GET"]),
         Route("/v1/media/control", post_media_control, methods=["POST"]),
         Route("/v1/media/sound", post_play_sound, methods=["POST"]),
+        Route("/v1/preferences", get_preferences_route, methods=["GET"]),
+        Route("/v1/preferences", patch_preferences_route, methods=["PATCH"]),
+        Route("/v1/banner", post_banner_route, methods=["POST"]),
         Route("/v1/privileged/run", post_privileged_run, methods=["POST"]),
         Route("/v1/mypai", get_mypai, methods=["GET"]),
         Route("/v1/proc", get_proc, methods=["GET"]),

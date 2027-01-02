@@ -1,6 +1,6 @@
 ---
 name: mypai
-description: Authoritative MCP-first operational guide to manage and use MyPAI across local omp, LifeOS, and cloud Antigravity harnesses — unified role-gated mypai MCP server (bin/mypai-mcp, 46 tools), 8 role-bound Gateway tokens (MYPAI_GATEWAY_TOKEN), tool-first recipes, architecture and ports, 2D Spatial Console & Half/Full WebUI, zero-wait Signal choreography, mypai-console + unified mypai@mypai GNOME 51 extension, 20 slash commands, 25 Dagu DAGs (board-stage wake), 2-year weekly rollups, 4-mode routing, 7 locked German QWERTZ shortcuts (Super+Shift+<), isolated mypai-agy-ops, 0-LLM BioFeedback (body.jsonl), daily CLIs, cost/ROI profiler, privacy boundaries, and SSOT deployment. Use when administering MyPAI services, invoking MyPAI MCP tools or CLIs, or verifying privacy and deployment rules.
+description: Authoritative MCP-first operational guide to manage and use MyPAI across local omp, LifeOS, and cloud Antigravity harnesses — unified role-gated mypai MCP server (bin/mypai-mcp, 47 tools), 8 role-bound Gateway tokens (MYPAI_GATEWAY_TOKEN), tool-first recipes, architecture and ports, 2D Spatial Console & Half/Full WebUI, zero-wait Signal choreography, mypai-console + unified mypai@mypai GNOME 51 extension (incl. Bauchbinde lower-third banner), 20 slash commands, 25 Dagu DAGs (board-stage wake), 2-year weekly rollups, 4-mode routing, 7 locked German QWERTZ shortcuts (Super+Shift+<), isolated mypai-agy-ops, 0-LLM BioFeedback (body.jsonl), daily CLIs, cost/ROI profiler, privacy boundaries, and SSOT deployment. Use when administering MyPAI services, invoking MyPAI MCP tools or CLIs, or verifying privacy and deployment rules.
 ---
 
 # MyPAI Operational Guide (`mypai` — Milestone 22)
@@ -16,9 +16,9 @@ RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` 
 - **Privacy isolation:** NEVER leak `~/agent-private/lifeos`, `USER/`, `MEMORY/`, `PIM/` data, `MoodProtocol.md` text, or KeePassXC secrets into cloud harnesses, prompts, or tracked repo files.
 </critical>
 
-## 1. Unified Role-Gated MCP Server (`mypai` / `bin/mypai-mcp` — 46 Tools)
+## 1. Unified Role-Gated MCP Server (`mypai` / `bin/mypai-mcp` — 47 Tools)
 
-MyPAI exposes **one unified stdio MCP server** (`mypai`, binary `bin/mypai-mcp`), configured identically in `omp/agent/mcp.json` and `gemini/config/mcp_config.json`. On startup it queries `GET /v1/mcp/capabilities` with the caller's role-bound `MYPAI_GATEWAY_TOKEN` (zero client-supplied role headers trusted) and registers only the tool families authorized for that verified token (`token:admin`: **46**, `token:coordinator`: **44**, `token:peer`: **38**, `token:admin-cloud`: **35**, `token:dagu-internal`: **31**, `token:peer-cloud`: **27**, `token:limited` / `AGY_EPHEMERAL=1` / `token:desktop-bridge`: **9**). Prefer these tools for every operational action; fall back to raw HTTP only when no MCP tool covers the call (see [references/http-api.md](references/http-api.md)).
+MyPAI exposes **one unified stdio MCP server** (`mypai`, binary `bin/mypai-mcp`), configured identically in `omp/agent/mcp.json` and `gemini/config/mcp_config.json`. On startup it queries `GET /v1/mcp/capabilities` with the caller's role-bound `MYPAI_GATEWAY_TOKEN` (zero client-supplied role headers trusted) and registers only the tool families authorized for that verified token (`token:admin`: **47**, `token:coordinator`: **45**, `token:peer`: **38**, `token:admin-cloud`: **36**, `token:dagu-internal`: **31**, `token:peer-cloud`: **27**, `token:limited` / `AGY_EPHEMERAL=1` / `token:desktop-bridge`: **9**). Prefer these tools for every operational action; fall back to raw HTTP only when no MCP tool covers the call (see [references/http-api.md](references/http-api.md)).
 
 | Tool Family | Count | Tools | Key Rules & Role Gating |
 | :--- | :---: | :--- | :--- |
@@ -28,7 +28,7 @@ MyPAI exposes **one unified stdio MCP server** (`mypai`, binary `bin/mypai-mcp`)
 | Live Peers Mesh | 7 | `peers_policy`, `list_peers`, `send_peer`, `read_inbox`, `start_peer`, `abort_peer`, `stop_peer` | Live peers (`pid:*` + `session:{principal-chat,lifeos-ops,agy-ops}`) via Gateway-owned `daemon.sock` hub. Read/send (`peers_policy`, `list_peers`, `send_peer`, `read_inbox`) require `peer`+; lifecycle (`start_peer`, `abort_peer`, `stop_peer`) require `coordinator` / `admin`. Delegate private LifeOS/PIM work to `session:lifeos-ops`. |
 | Dagu Workflows | 4 | `dagu_read`, `dagu_watch`, `dagu_execute`, `dagu_change` | Gateway-fronted `/v1/workflows/*`. Read/watch/execute require `peer`+; `dagu_change` requires `coordinator` / `admin`. Fail-closed cloud privacy guard blocks `lifeos=true`, local workers/queues, and private paths from cloud callers. `dagu_read(target="runs")` forbids top-level `name` and rejects `perPage`. Stripped when `AGY_EPHEMERAL=1`. ALWAYS preview `dagu_change` first (`mode: "preview"`). |
 | Local Media & Documents | 6 | `list_media_models`, `transcribe_audio`, `speak_text`, `embed_text`, `generate_image`, `extract_document` | Available to all tokens (incl. `limited` / `--only-mcp=mypai` + `AGY_EPHEMERAL=1`). `:21080` logical aliases (`stt`, `tts`, `embedding`, `image`) + local `xberg` extraction (strictly allowlisted shared/cache paths). |
-| Desktop Audio & MPRIS | 2 | `desktop_play_sound`, `desktop_mpris` | Requires `coordinator` / `admin`. Bridged over `desktop-bridge.sock` (keeps `mypai-gateway` `audio: false` and `dbus: false`). `desktop_mpris` supports `play_pause | play | pause | next | previous | status | rescan`. |
+| Desktop Audio, MPRIS+ & Banner | 3 | `desktop_play_sound`, `desktop_mpris`, `desktop_banner` | Requires `coordinator` / `admin` / `admin-cloud`. Bridged over `desktop-bridge.sock` (keeps `mypai-gateway` `audio: false` and `dbus: false`). `desktop_mpris` supports `play_pause | play | pause | next | previous | status | rescan | players | select_player | launch_default`; `desktop_banner` triggers smooth click-through GNOME `mypai@mypai` `Bauchbinde` lower-third inserts. |
 | Privileged Profiles | 1 | `privileged_run` | Requires `peer`+ / `dagu-internal`. Pre-declared capability profiles (`git-push`, `gh-pr-merge`, `web-task`) only — rejects `kpxc://` args; triggers host preflight, canonical SHA-256 TOCTOU digest, `HIGH-RISK` `cc_both` approval, and transient `sandbox-ctl run --secret` worker. |
 | Host System Ops | 2 | `gateway_system_upgrade`, `gateway_system_restart` | Strictly `token:admin`. `Literal` target allowlists; triggers host preflight + SHA-256 `preflight_digest` + `HIGH-RISK` principal approval. |
 
@@ -50,9 +50,10 @@ MyPAI exposes **one unified stdio MCP server** (`mypai`, binary `bin/mypai-mcp`)
   - Restart an allowlisted unit: `gateway_system_restart(target="mypai-gateway.service")`.
 - **Privileged Ephemeral Runs (`privileged_run`):**
   - Run a pre-declared host-secret profile: `privileged_run(profile="git-push"|"gh-pr-merge"|"web-task", args=[...], reason="...", mode="async"|"wait")`. Never pass `kpxc://` URIs in `args`.
-- **Desktop Audio & MPRIS (`desktop_*`, `coordinator` / `admin`):**
+- **Desktop Audio, MPRIS+ & Banner (`desktop_*`, `coordinator` / `admin` / `admin-cloud`):**
   - Notification sound: `desktop_play_sound(sound="complete", volume=0.8)` (or allowlisted `file_path`).
-  - Media playback control: `desktop_mpris(action="play_pause"|"play"|"pause"|"next"|"previous"|"status"|"rescan", player=...)`.
+  - Media playback control: `desktop_mpris(action="play_pause"|"play"|"pause"|"next"|"previous"|"status"|"rescan"|"players"|"select_player"|"launch_default", player=...)`.
+  - Lower-third banner (`Bauchbinde`): `desktop_banner(text="...", title="...", level="info"|"success"|"warning"|"urgent", duration_ms=4500)`.
 - **Human I/O (`principal_*`):**
   - Health probe: `principal_gateway_health()`.
   - Inform / Ask / Approve: `principal_inform(...)`, `principal_ask_question(..., mode="async")`, `principal_request_approval(...)`, `principal_list_approvals(status="pending")`.
@@ -97,9 +98,9 @@ Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge`
 
 - **Public:** `GET /health`.
 - **8 Role-Bound Gateway Tokens (`Authorization: Bearer $MYPAI_GATEWAY_TOKEN`):** `mypai-gateway` verifies constant-time SHA-256 digests against `principal_role_tokens` seeded from 8 distinct KeePassXC tokens and enforces local-vs-cloud restrictions centrally via `ROUTE_POLICIES` in `RoleBearerAuthMiddleware`:
-  - `token:admin` (`MYPAI_TOKEN_ADMIN`) — local `local-lifeos` admin & host CLI (46 MCP tools, `/v1/system/*`, `/v1/pim/*`).
-  - `token:admin-cloud` (`MYPAI_TOKEN_ADMIN_CLOUD`, `cloud_restricted=True`) — `antigravity-gui` (35 MCP tools, `/v1/system/*`; `403` on `/v1/pim/*` and `private_required` Board cards; redacted `/v1/overview`).
-  - `token:coordinator` (`MYPAI_TOKEN_COORDINATOR`) — `session:principal-chat` (44 MCP tools, local-only, peer manage + workflow mutate + desktop audio/MPRIS + PIM).
+  - `token:admin` (`MYPAI_TOKEN_ADMIN`) — local `local-lifeos` admin & host CLI (47 MCP tools, `/v1/system/*`, `/v1/pim/*`).
+  - `token:admin-cloud` (`MYPAI_TOKEN_ADMIN_CLOUD`, `cloud_restricted=True`) — `antigravity-gui` (36 MCP tools, `/v1/system/*`; `403` on `/v1/pim/*` and `private_required` Board cards; redacted `/v1/overview`).
+  - `token:coordinator` (`MYPAI_TOKEN_COORDINATOR`) — `session:principal-chat` (45 MCP tools, local-only, peer manage + workflow mutate + desktop audio/MPRIS+/banner + PIM).
   - `token:peer` (`MYPAI_TOKEN_PEER`) — `session:lifeos-ops`, local workers (38 MCP tools, incl. PIM).
   - `token:peer-cloud` (`MYPAI_TOKEN_PEER_CLOUD`, `cloud_restricted=True`) — `session:agy-ops`, `headless-agy`, cloud workers (27 MCP tools; `403` on `/v1/pim/*` and `private_required` Board cards).
   - `token:limited` (`MYPAI_TOKEN_LIMITED`, `cloud_restricted=True`) — `AGY_EPHEMERAL=1`, `omp-call --ephemeral` (9 MCP tools: minimal inform/ask/health + media; `403` on `/v1/overview` and `/v1/pim/*`).
@@ -123,7 +124,7 @@ Host helpers (unsandboxed, scoped KeePassXC tokens only): `mypai-desktop-bridge`
 
   - 5 vertical rows (`Sessions ↑ Chat (home) ↓ Board ↓ PIM+Bio ↓ Host`), Half (`50%`) ↔ Full (`100%`) toggle (`Alt+Shift+F`/`f`), Focus Halo (`Alt+Shift+H`), searchable `HotkeysModal.svelte` (`?`/`/hotkeys`), zero-flat-input `BoardActionModal.svelte` (`Verify`, `Replan Fresh`/`Extend`, `Merge` Target↔Source swap, remembered sub-tab), `#/bio` 14-day SVG trend strip + Bodyscale (`body.jsonl`), and `#/sessions` Call-Tree (`/ui/telemetry/tree/{call_id}`), Hook/Guard ROI (`/ui/telemetry/roi`), `root_session_class` chips & weekly anomaly pills.
 - **4-Mode Routing (`auto | desktop | mobile | dnd`):** Persisted via `POST /v1/presence/routing` / `POST /ui/presence/routing` and synced live with the unified `mypai@mypai` GNOME Shell 51 top-bar cluster (`org.mypai.DesktopBridge`).
-- **7 Locked German ISO QWERTZ Global Shortcuts (`mypai@mypai` & `mypai-hotkey-setup`, retiring `Super+Shift+{W,D,X}`):**
+- **7 Locked German ISO QWERTZ Global Shortcuts (`mypai@mypai` sole SSOT, retiring `Super+Shift+{W,D,X}`):**
 
   - `Super+Shift+<` -> Central MyPAI Key: Toggle `<30 ms` Console (last state)
   - `Super+Shift+A` -> Open Console on Attention Inbox
@@ -142,7 +143,7 @@ For full `/v1/*` and `/ui/*` curl recipes, endpoint inventories, allowlisted res
 - **LLM & agent runners (aligned flags `--ephemeral`, `--workflow`, `--probe`/`--probe-timeout`, `-m`/`--model`, `--json-schema`, `--quiet`, `--max-tokens`):** `llm-call --local|--cloud [--role chat|tiny] [--json-schema ...]`, `omp-call --local|--cloud [--lifeos] [--ephemeral|--workflow|--rpc|--rpc-ui]` (`--cloud --lifeos` hard-rejected; `--ephemeral` passes `--only-mcp=mypai` + `AGY_EPHEMERAL=1`), `agy-call [--probe] [--ephemeral|--workflow]` (`stream-json` + `transcript.jsonl` backfill + unified `CL-` `MYPAI_CALL_ID`/`MYPAI_PARENT_CALL_ID`).
 - **Single Control-Plane CLI (`bin/mypai`):** `mypai {inform,ask,approval} [--from-dagu --step NAME]`, `mypai chat {starter,turns}`, `mypai board {summary,authorize,complete,intake,plan,build,verify-deterministic,verify-audit,ship,list-ideas,dedup-ideas,verify-all}`, `mypai workflow wake --target {hitl,board}`, `mypai pim {init-templates,doctor,status,sync,snapshot,recap,cal,mail,contacts}`, `mypai presence routing <auto|desktop|mobile|dnd>`, `mypai pricing check [--fetch] [--report-gateway]`, `mypai lifeos {harvest,prune}`, `mypai system {health,upgrade,restart}`.
 - **Media, models & benchmarking:** `local-media {transcribe,dictate,briefing,speak,embed,image,extract,models}`, `local-download active-models [--dry-run]`, `python3 benchmarks/bench_pipeline_cost.py [--dry-run|--mock-fixture] [--json-out ...] [--markdown-out ...]`.
-- **Daemons, MCP & host desktop:** `mypai-gateway`, `mypai-agy-ops`, `mypai-mcp`, `mypai-console [--toggle|--show|--hide|--toggle-mode|--mode {half,full}|--open-route <hash>]`, `mypai-capture`, `mypai-hotkey-setup`, `mypai-ui-open`, `signal-ctl {test,status,logs,accounts,link}`, `local-router`, `local-stt`, `local-tts`, `strata-launcher`, `strata-sleep-hook`.
+- **Daemons, MCP & host desktop:** `mypai-gateway`, `mypai-agy-ops`, `mypai-mcp`, `mypai-console [--toggle|--show|--hide|--toggle-mode|--mode {half,full}|--open-browser [NEXT]]`, `mypai-capture`, `signal-ctl {test,status,logs,accounts,link}`, `local-router`, `local-stt`, `local-tts`, `strata-launcher`, `strata-sleep-hook`.
 - **Interactive `agy` telemetry (`agy-hook`):** `SessionStart` / `PreInvocation` / `Stop` numeric-only `PLANNER_RESPONSE` token counters to `:22085/v1/telemetry/turns` (skips `AGY_EPHEMERAL=1`).
 
 ### Consolidated Documentation Map

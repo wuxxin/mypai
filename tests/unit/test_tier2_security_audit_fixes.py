@@ -912,40 +912,9 @@ async def test_p1_4_desktop_bridge_biofeedback_uses_gateway_and_dialog_strips_to
     finally:
         await http_client.aclose()
 
-    # 3. _run_dialog_subprocess strips ALL MYPAI_TOKEN_* / MYPAI_GATEWAY_TOKEN / secrets
-    captured_envs: list[dict[str, str]] = []
-
-    class _FakeProc:
-        returncode = 0
-
-        async def communicate(self, _stdin: bytes | None = None) -> tuple[bytes, bytes]:
-            return b'{"decision": "approved"}', b""
-
-    async def _capture_exec(*_args: Any, **kwargs: Any) -> _FakeProc:
-        captured_envs.append(dict(kwargs.get("env") or {}))
-        return _FakeProc()
-
-    monkeypatch.setenv("MYPAI_TOKEN_DESKTOP_BRIDGE", "bridge-secret-tok")
-    monkeypatch.setenv("MYPAI_TOKEN_ADMIN", "admin-secret-tok")
-    monkeypatch.setenv("MYPAI_GATEWAY_TOKEN", "gw-secret-tok")
-    monkeypatch.setenv("PRINCIPAL_GATEWAY_TOKEN", "legacy-secret-tok")
-    monkeypatch.setenv("PIM_IMAP_PASSWORD", "imap-secret-pw")
-    monkeypatch.setenv("SIGNAL_OWNER_UUID", "owner-uuid-secret")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _capture_exec)
-
-    dlg_res = await svc._run_dialog_subprocess("AP-test", {"kind": "approval"})
-    assert dlg_res == {"decision": "approved"}
-    assert len(captured_envs) == 1
-    child_env = captured_envs[0]
-    for forbidden in (
-        "MYPAI_TOKEN_DESKTOP_BRIDGE",
-        "MYPAI_TOKEN_ADMIN",
-        "MYPAI_GATEWAY_TOKEN",
-        "PRINCIPAL_GATEWAY_TOKEN",
-        "PIM_IMAP_PASSWORD",
-        "SIGNAL_OWNER_UUID",
-    ):
-        assert forbidden not in child_env, f"{forbidden} leaked to dialog.py subprocess"
+    # 3. M23 desktop deduplication: legacy dialog.py subprocess is completely retired
+    assert not (REPO_ROOT / "src" / "mypai" / "desktop" / "dialog.py").exists()
+    assert not hasattr(svc, "_run_dialog_subprocess")
 
 
 # ---------------------------------------------------------------------------

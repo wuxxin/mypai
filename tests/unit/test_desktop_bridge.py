@@ -31,7 +31,6 @@ from mypai.desktop.dbus_backend import (
     DesktopPresenceSnapshot,
     dconf_notify_affects_key,
 )
-from mypai.desktop.dialog import parse_dialog_spec
 from mypai.desktop.system_ops import (
     ALLOWED_RESTART_UNITS,
     UPGRADE_TARGET_PLAN,
@@ -300,54 +299,6 @@ def _mock_gateway_client(
     return httpx.AsyncClient(transport=httpx.MockTransport(_handler), base_url="http://gateway")
 
 
-def test_parse_dialog_spec_variants() -> None:
-    ap = parse_dialog_spec(
-        {
-            "kind": "approval",
-            "request_id": "AP-07",
-            "title": "Run deployment",
-            "summary": "kubectl apply -f prod.yaml",
-            "source": "dagu",
-            "risk": "high",
-        }
-    )
-    assert ap.kind == "approval"
-    assert ap.risk == "high"
-    assert ap.request_id == "AP-07"
-
-    ask_single = parse_dialog_spec(
-        {
-            "kind": "ask",
-            "request_id": "AK-01",
-            "question": "Pick DB",
-            "options": ["PostgreSQL", "SQLite"],
-            "default_option": "PostgreSQL",
-        }
-    )
-    assert len(ask_single.questions) == 1
-    assert ask_single.questions[0].options == ["PostgreSQL", "SQLite"]
-    assert ask_single.questions[0].allow_multiple is False
-
-    ask_multi = parse_dialog_spec(
-        {
-            "kind": "ask",
-            "request_id": "AK-02",
-            "questions": [
-                {
-                    "id": "langs",
-                    "question": "Languages",
-                    "options": ["Py", "Go"],
-                    "allow_multiple": True,
-                },
-                {"id": "notes", "question": "Extra notes", "free_text": True},
-            ],
-        }
-    )
-    assert len(ask_multi.questions) == 2
-    assert ask_multi.questions[0].allow_multiple is True
-    assert ask_multi.questions[1].free_text is True
-
-
 def test_dconf_notify_affects_key_variants() -> None:
     assert dconf_notify_affects_key("/org/gnome/desktop/notifications/show-banners", [""]) is True
     assert dconf_notify_affects_key("/org/gnome/desktop/notifications/show-banners", []) is True
@@ -577,33 +528,18 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_pat
     recorded: list[tuple[str, dict[str, Any], str]] = []
     client = _mock_gateway_client(recorded)
 
-    dialog_calls: list[dict[str, Any]] = []
+    console_calls: list[tuple[str, str]] = []
 
-    async def fake_dialog(spec: dict[str, Any]) -> dict[str, Any]:
-        dialog_calls.append(spec)
-        if spec["kind"] == "approval":
-            return {
-                "submitted": True,
-                "kind": "approval",
-                "request_id": spec["request_id"],
-                "decision": "approved",
-                "note": "verified diff",
-            }
-        return {
-            "submitted": True,
-            "kind": "ask",
-            "request_id": spec["request_id"],
-            "selected_options": ["Option B"],
-            "answer": "Option B",
-            "answers": {"q1": "Option B"},
-        }
+    async def fake_dropdown(method: str, target: str) -> dict[str, Any]:
+        console_calls.append((method, target))
+        return {"ok": True, "visible": True}
 
     svc = DesktopBridgeService(
         gateway_url="http://gateway",
         gateway_token="tok-123",
         afk_threshold_ms=300_000,
         dbus_backend=dbus,
-        dialog_launcher=fake_dialog,
+        dropdown_caller=fake_dropdown,
         http_client=client,
         attachments_dir=tmp_path / "attachments",
     )
@@ -654,7 +590,7 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_pat
         "Bearer tok-123",
     ) in recorded
 
-    # 4. Opt-in [Details…] approval & [Answer…] ask dialog (form_answers payload!)
+    # 4. [Details…] approval & [Answer…] ask actions open mypai-console directly on target item
     nid3 = await svc.send_notification(
         title="AP-02",
         body="big diff",
@@ -662,21 +598,10 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_pat
         actions=[("details:AP-02", "Details…")],
         request_id="AP-02",
         kind="approval",
-        dialog={
-            "kind": "approval",
-            "request_id": "AP-02",
-            "title": "Review",
-            "summary": "big diff",
-        },
     )
-    assert dialog_calls == []
+    assert console_calls == []
     await svc.handle_action_invoked(nid3, "details:AP-02")
-    await asyncio.sleep(0.05)
-    assert len(dialog_calls) == 1
-    assert any(
-        p == "/v1/approvals/AP-02/resolve" and body.get("note") == "verified diff"
-        for p, body, _ in recorded
-    )
+    assert console_calls[-1] == ("Show", "approval:AP-02")
 
     nid3b = await svc.send_notification(
         title="AK-02",
@@ -685,14 +610,9 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_pat
         actions=[("answer:AK-02", "Answer…")],
         request_id="AK-02",
         kind="ask",
-        dialog={"kind": "ask", "request_id": "AK-02", "title": "Form", "options": ["Option B"]},
     )
     await svc.handle_action_invoked(nid3b, "answer:AK-02")
-    await asyncio.sleep(0.05)
-    ask_posts = [body for p, body, _ in recorded if p == "/v1/asks/AK-02/answer"]
-    assert len(ask_posts) == 1
-    assert ask_posts[0]["form_answers"] == {"q1": "Option B"}
-    assert "answers" not in ask_posts[0]
+    assert console_calls[-1] == ("Show", "ask:AK-02")
 
     # 5. User dismiss (reason=2) without acting -> passes reason in /v1/desktop/dismissed
     nid4 = await svc.send_notification(
@@ -731,8 +651,6 @@ async def test_desktop_bridge_presence_actions_dismiss_and_opt_in_dialog(tmp_pat
 async def test_desktop_bridge_legacy_park_unpark_purge_and_attention_launch(
     tmp_path: Path,
 ) -> None:
-    from mypai.desktop import dialog as dialog_mod
-
     dbus = FakeDbusBackend()
     recorded: list[tuple[str, dict[str, Any], str]] = []
     client = _mock_gateway_client(recorded)
@@ -775,13 +693,12 @@ async def test_desktop_bridge_legacy_park_unpark_purge_and_attention_launch(
         with pytest.raises(ValueError, match="Unsupported notification kind"):
             await svc.send_notification(title="Old", body=retired_kind, kind=retired_kind)
 
-    # 4. Source-level check: zero /v1/park, /v1/unpark, or defer button remnants in bridge.py & dialog.py
-    for mod in (bridge_mod, dialog_mod):
-        src = inspect.getsource(mod)
-        assert "/v1/park" not in src
-        assert "/v1/unpark" not in src
-        assert "status_pad:unpark" not in src
-        assert "defer_btn" not in src
+    # 4. Source-level check: zero /v1/park, /v1/unpark, or defer button remnants in bridge.py
+    src = inspect.getsource(bridge_mod)
+    assert "/v1/park" not in src
+    assert "/v1/unpark" not in src
+    assert "status_pad:unpark" not in src
+    assert "defer_btn" not in src
 
     await client.aclose()
 
@@ -1776,8 +1693,8 @@ async def test_desktop_bridge_phase18_security_no_socket_dictation_and_local_wir
     assert ("/v1/presence/routing", {"mode": "mobile"}, "Bearer host-cb-tok") in recorded
     assert svc.indicator_state.routing_mode == "mobile"
 
-    # Local shortcut activation toggles dictation directly (never via HTTP socket)
-    await svc.handle_shortcut_activated("mypai-dictation")
+    # Local D-Bus trigger toggles dictation directly (never via HTTP socket)
+    await svc.toggle_dictation()
     assert toggle_calls == 1
 
     # Bridge stop guarantees dictation shutdown (media restore + temp WAV cleanup)
@@ -1911,7 +1828,6 @@ async def test_desktop_bridge_dbus_indicator_export_non_pii_and_zero_attention_r
         dropdown_caller=_fake_dd,
         http_client=gw_client,
         attachments_dir=tmp_path / "att",
-        enable_shortcuts=False,
         presence_refresh_interval_seconds=0.0,
     )
     await svc.start()

@@ -83,9 +83,9 @@ def test_token_and_ephemeral_resolution_ignores_legacy_shared_token() -> None:
 @pytest.mark.parametrize(
     ("role", "ephemeral", "expected_count"),
     [
-        ("admin", False, 46),
-        ("admin-cloud", False, 35),
-        ("coordinator", False, 44),
+        ("admin", False, 47),
+        ("admin-cloud", False, 36),
+        ("coordinator", False, 45),
         ("peer", False, 38),
         ("peer-cloud", False, 27),
         ("limited", False, 9),
@@ -231,6 +231,16 @@ async def test_unified_mcp_end_to_end_dispatch_all_tool_planes() -> None:
         if req.url.path == "/v1/media/desktop-sound":
             return httpx.Response(
                 200, json={"ok": True, "played": body.get("sound") if body else None}
+            )
+        if req.url.path == "/v1/media/desktop-banner":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "displayed": True,
+                    "text": body.get("text") if body else None,
+                    "level": body.get("level") if body else None,
+                },
             )
         if req.url.path == "/v1/media/mpris":
             return httpx.Response(
@@ -386,7 +396,7 @@ async def test_unified_mcp_end_to_end_dispatch_all_tool_planes() -> None:
         == "pdf body"
     )
 
-    # Desktop Sound & MPRIS
+    # Desktop Sound, MPRIS+ & Bauchbinde Banner
     assert (
         _tool_data(
             await server.call_tool("desktop_play_sound", {"sound": "complete", "volume": 0.8})
@@ -397,6 +407,19 @@ async def test_unified_mcp_end_to_end_dispatch_all_tool_planes() -> None:
         _tool_data(await server.call_tool("desktop_mpris", {"action": "play_pause"}))["action"]
         == "play_pause"
     )
+    assert (
+        _tool_data(await server.call_tool("desktop_mpris", {"action": "players"}))["action"]
+        == "players"
+    )
+    banner_res = _tool_data(
+        await server.call_tool(
+            "desktop_banner",
+            {"text": "Logged headache", "title": "BioFeedback", "level": "success"},
+        )
+    )
+    assert banner_res["ok"] is True
+    assert banner_res["text"] == "Logged headache"
+    assert banner_res["level"] == "success"
 
     # Privileged Run (+ client-side kpxc:// URI guard)
     priv = _tool_data(
@@ -462,7 +485,7 @@ async def test_unified_mcp_full_vertical_slice_against_mcp_bridge_asgi(tmp_path:
         await hub.start()
         transport = httpx.ASGITransport(app=app)
 
-        # Coordinator token gets 44 tools (incl. 11 local PIM tools, no gateway_system_*)
+        # Coordinator token gets 45 tools (incl. 11 local PIM + desktop_banner, no gateway_system_*)
         coord_client = UnifiedGatewayClient(
             base_url="http://gateway",
             bearer_token="tok-coordinator",
@@ -470,9 +493,10 @@ async def test_unified_mcp_full_vertical_slice_against_mcp_bridge_asgi(tmp_path:
         )
         coord_mcp = build_server(coord_client)
         coord_tools = {t.name for t in await coord_mcp.list_tools()}
-        assert len(coord_tools) == 44
+        assert len(coord_tools) == 45
         assert "gateway_system_upgrade" not in coord_tools
         assert "desktop_mpris" in coord_tools
+        assert "desktop_banner" in coord_tools
 
         peers = _tool_data(await coord_mcp.call_tool("list_peers", {}))
         assert peers["caller"]["role"] == "coordinator"

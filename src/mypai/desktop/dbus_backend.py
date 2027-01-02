@@ -606,3 +606,65 @@ class DesktopDbusBackend:
             return
         with contextlib.suppress(Exception):
             await self._notif_iface.call_close_notification(int(notification_id))
+
+    async def show_banner(
+        self,
+        text: str,
+        *,
+        title: str = "",
+        level: str = "info",
+        duration_ms: int = 4500,
+        source: str = "gateway",
+    ) -> dict[str, Any]:
+        """Forward a Bauchbinde lower-third banner trigger to GNOME ``mypai@mypai`` over D-Bus.
+
+        Gracefully returns ``displayed=False`` when GNOME Shell or ``mypai@mypai`` is unavailable
+        (e.g. headless environments or extension disabled).
+        """
+        if self._bus is None or not hasattr(self._bus, "call"):
+            return {
+                "ok": True,
+                "displayed": False,
+                "reason": "gnome_extension_unavailable",
+            }
+        try:
+            from dbus_fast import Message, MessageFlag, MessageType
+
+            msg = Message(
+                destination="org.gnome.Shell",
+                path="/org/mypai/Shell",
+                interface="org.mypai.Shell",
+                member="ShowBanner",
+                signature="sssus",
+                body=[
+                    str(text),
+                    str(title),
+                    str(level),
+                    max(1000, min(60000, int(duration_ms))),
+                    str(source),
+                ],
+                flags=MessageFlag.NO_AUTOSTART,
+            )
+            reply = await asyncio.wait_for(self._bus.call(msg), timeout=2.0)
+            if getattr(reply, "message_type", None) == MessageType.METHOD_RETURN:
+                body = getattr(reply, "body", None) or []
+                displayed = bool(body[0]) if body else True
+                return {
+                    "ok": True,
+                    "displayed": displayed,
+                    "reason": "shown" if displayed else "paused_or_disabled",
+                }
+            err_name = str(getattr(reply, "error_name", "") or "dbus_error")
+            return {
+                "ok": True,
+                "displayed": False,
+                "reason": "gnome_extension_unavailable",
+                "detail": err_name,
+            }
+        except Exception as exc:
+            log.debug("GNOME Shell ShowBanner D-Bus call unavailable: %s", exc)
+            return {
+                "ok": True,
+                "displayed": False,
+                "reason": "gnome_extension_unavailable",
+            }

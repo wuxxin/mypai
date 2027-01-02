@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -421,16 +420,22 @@ async def test_d2_2_d2_4_d2_7_d2_8_desktop_bridge_and_formatting() -> None:
     dbus._bus = SimpleNamespace(connected=False)
     assert dbus.connected is False
 
+    # M23 dedup: notification [Details...]/[Answer] routes directly to mypai-console (no legacy dialog.py)
+    dd_calls: list[tuple[str, str]] = []
+
+    async def fake_dd(method: str, arg: str) -> dict[str, Any]:
+        dd_calls.append((method, arg))
+        return {"ok": True}
+
     svc = DesktopBridgeService(
         gateway_token="gw",
         desktop_bridge_token="cb",
         dbus_backend=dbus,
-        dialog_launcher=fake_dialog,
+        dropdown_caller=fake_dd,
         http_client=client,
     )
-    svc._spawn_dialog_task("AK-99", {"kind": "ask", "request_id": "AK-99"})
-    await asyncio.sleep(0.05)
-    assert "/v1/asks/AK-99/answer" in posted
+    await svc.handle_action_invoked(1, "answer:AK-99")
+    assert dd_calls == [("Show", "ask:AK-99")]
     assert not any("/v1/polls/" in p for p in posted)
     await client.aclose()
 

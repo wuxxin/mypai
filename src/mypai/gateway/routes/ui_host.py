@@ -69,14 +69,33 @@ DEFAULT_HOST_UI_PREFERENCES: dict[str, Any] = {
 _GATEWAY_PREF_KEYS: frozenset[str] = frozenset(DEFAULT_GATEWAY_UI_PREFERENCES.keys())
 _HOST_PREF_KEYS: frozenset[str] = frozenset(DEFAULT_HOST_UI_PREFERENCES.keys())
 _HOST_MIRRORED_CONSOLE_KEYS: frozenset[str] = frozenset(
-    {"theme", "font_scale", "focus_halo", "default_console_mode"}
+    {
+        "theme",
+        "font_scale",
+        "focus_halo",
+        "default_console_mode",
+        "bauchbinde_enabled",
+        "bauchbinde_source",
+        "bauchbinde_interval_seconds",
+        "bauchbinde_duration_ms",
+        "default_audio_player",
+    }
 )
 
 
 class _UiHostMediaRequest(BaseModel):
-    """CSRF + Same-Origin + UI-cookie gated MPRIS control payload for ``POST /ui/host/media``."""
+    """CSRF + Same-Origin + UI-cookie gated MPRIS+ control payload for ``POST /ui/host/media``."""
 
-    action: Literal["play_pause", "next", "previous"]
+    action: Literal[
+        "play_pause",
+        "play",
+        "pause",
+        "next",
+        "previous",
+        "players",
+        "select_player",
+        "launch_default",
+    ]
     player: str | None = Field(default=None, max_length=128)
 
     @field_validator("player")

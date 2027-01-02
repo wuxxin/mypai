@@ -198,3 +198,62 @@
     background-color: rgba(245, 158, 11, 0.25);
     margin-left: 8px;
 }
+
+/* Smooth click-through Bauchbinde (lower-third insert) */
+.mypai-bauchbinde {
+    background-color: rgba(15, 23, 42, 0.90);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    border-radius: 12px;
+    padding: 10px 16px;
+    spacing: 10px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+    max-width: 720px;
+}
+
+.mypai-bauchbinde-accent {
+    width: 4px;
+    border-radius: 999px;
+    background-color: #38bdf8;
+}
+
+.mypai-bauchbinde-level-info .mypai-bauchbinde-accent {
+    background-color: #38bdf8;
+}
+
+.mypai-bauchbinde-level-success .mypai-bauchbinde-accent {
+    background-color: #10b981;
+}
+
+.mypai-bauchbinde-level-warning .mypai-bauchbinde-accent {
+    background-color: #f59e0b;
+}
+
+.mypai-bauchbinde-level-urgent .mypai-bauchbinde-accent {
+    background-color: #f43f5e;
+}
+
+.mypai-bauchbinde-content {
+    spacing: 2px;
+}
+
+.mypai-bauchbinde-header {
+    spacing: 8px;
+}
+
+.mypai-bauchbinde-title {
+    font-size: 0.86em;
+    font-weight: 700;
+    color: #f8fafc;
+}
+
+.mypai-bauchbinde-source {
+    font-size: 0.74em;
+    font-weight: 600;
+    color: rgba(148, 163, 184, 0.82);
+}
+
+.mypai-bauchbinde-text {
+    font-size: 0.94em;
+    font-weight: 500;
+    color: #e2e8f0;
+}

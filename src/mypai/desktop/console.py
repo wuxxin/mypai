@@ -42,7 +42,11 @@ from urllib.parse import urlparse
 
 import httpx
 
-from mypai.defaults import DEFAULT_GATEWAY_URL, DEFAULT_HTTP_TIMEOUT_SECONDS
+from mypai.defaults import (
+    DEFAULT_GATEWAY_URL,
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+    default_desktop_bridge_socket,
+)
 from mypai.gateway.ui_auth import sanitize_next_path
 
 log = logging.getLogger("mypai.desktop.console")
@@ -192,6 +196,7 @@ __all__ = [
     "main",
     "normalize_focus_target",
     "normalize_geometry_mode",
+    "open_browser_ui",
     "resolve_dropdown_token",
     "resolve_open_full_url",
     "run_dropdown_daemon",
@@ -326,8 +331,18 @@ def compute_dropdown_geometry(
 
 
 def normalize_focus_target(focus_target: str | None) -> str:
-    """Normalize a D-Bus focus target into a known canonical key."""
-    norm = str(focus_target or "").strip().lower().replace("-", "_")
+    """Normalize a D-Bus focus target into a known canonical key or targeted AP-/AK- item."""
+    raw = str(focus_target or "").strip()
+    if not raw:
+        return "chat"
+    if raw.startswith(("approval:", "ask:", "item:")):
+        prefix, item_id = raw.split(":", 1)
+        clean_id = item_id.strip()
+        if clean_id and all(ch.isalnum() or ch in "-_" for ch in clean_id):
+            return f"{prefix.lower()}:{clean_id}"
+    if raw.startswith(("AP-", "AK-")) and all(ch.isalnum() or ch in "-_" for ch in raw):
+        return f"approval:{raw}" if raw.startswith("AP-") else f"ask:{raw}"
+    norm = raw.lower().replace("-", "_")
     if norm in FOCUS_TARGET_TO_NEXT:
         return norm or "chat"
     return "chat"
@@ -336,6 +351,15 @@ def normalize_focus_target(focus_target: str | None) -> str:
 def build_dropdown_next_path(focus_target: str | None = None) -> str:
     """Return canonical ``/ui#/chat?surface=console...`` path for *focus_target*."""
     key = normalize_focus_target(focus_target)
+    if key.startswith("approval:"):
+        item_id = key.split(":", 1)[1]
+        return f"/ui#/chat?surface=console&focus=inbox&item={item_id}"
+    if key.startswith("ask:"):
+        item_id = key.split(":", 1)[1]
+        return f"/ui#/chat?surface=console&focus=questions&item={item_id}"
+    if key.startswith("item:"):
+        item_id = key.split(":", 1)[1]
+        return f"/ui#/chat?surface=console&focus=inbox&item={item_id}"
     return FOCUS_TARGET_TO_NEXT.get(key, DEFAULT_DROPDOWN_NEXT)
 
 
@@ -387,14 +411,18 @@ class ConsolePrefs:
     color_scheme: ColorSchemePref = "system"
     font_scale: int = DEFAULT_FONT_SCALE
     focus_halo: bool = True
+    default_audio_player: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "console_mode": self.console_mode,
             "color_scheme": self.color_scheme,
             "font_scale": self.font_scale,
             "focus_halo": self.focus_halo,
         }
+        if self.default_audio_player:
+            out["default_audio_player"] = self.default_audio_player
+        return out
 
 
 def default_console_prefs_path(*, env: Mapping[str, str] | None = None) -> Path:
@@ -420,11 +448,18 @@ def load_console_prefs(path: Path) -> ConsolePrefs:
         focus_halo = raw_halo.strip().lower() not in ("0", "false", "off", "no")
     else:
         focus_halo = bool(raw_halo)
+    raw_player = raw.get("default_audio_player", "")
+    default_player = (
+        raw_player.strip()
+        if isinstance(raw_player, str) and "\x00" not in raw_player and "\n" not in raw_player
+        else ""
+    )
     return ConsolePrefs(
         console_mode=normalize_geometry_mode(raw.get("console_mode")),
         color_scheme=normalize_color_scheme(raw.get("color_scheme")),
         font_scale=normalize_font_scale(raw.get("font_scale")),
         focus_halo=focus_halo,
+        default_audio_player=default_player,
     )
 
 
@@ -547,6 +582,44 @@ def should_grant_permission(
     return False
 
 
+def open_browser_ui(
+    next_path: str = "/ui",
+    *,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+    bridge_socket: Path | None = None,
+    external_opener: Callable[[str], Any] | None = None,
+    timeout: float = 5.0,
+) -> bool:
+    """Open the MyPAI Control Plane WebUI in the host browser (replaces retired ``mypai-ui-open``).
+
+    When host ``desktop-bridge.sock`` is present, posts ``{"next": safe_next}`` to
+    ``POST /v1/ui/open`` so the browser opens pre-authenticated via a 30s single-use ticket.
+    Falls back cleanly to opening ``{gateway_url}/ui/login`` via ``xdg-open``.
+    """
+    raw_next = str(next_path or "/ui").strip() or "/ui"
+    if raw_next.startswith("#"):
+        raw_next = f"/ui{raw_next}"
+    safe_next = sanitize_next_path(raw_next)
+    sock = bridge_socket if bridge_socket is not None else default_desktop_bridge_socket()
+    try:
+        if sock.exists():
+            transport = httpx.HTTPTransport(uds=str(sock))
+            with httpx.Client(
+                transport=transport,
+                base_url="http://localhost",
+                timeout=max(1.0, float(timeout)),
+            ) as client:
+                resp = client.post("/v1/ui/open", json={"next": safe_next})
+                if 200 <= resp.status_code < 300:
+                    return True
+    except Exception as exc:
+        log.debug("desktop-bridge /v1/ui/open unavailable (%s); falling back to browser login", exc)
+
+    opener = external_opener or open_external_url
+    fallback_url = f"{gateway_url.rstrip('/')}/ui/login"
+    return bool(opener(fallback_url))
+
+
 def open_external_url(url: str) -> bool:
     """Open an external ``http(s)://`` URL in the host browser via ``xdg-open``."""
     origin = _canonical_origin(url)
@@ -607,6 +680,7 @@ class DropdownController:
             color_scheme=loaded_prefs.color_scheme,
             font_scale=loaded_prefs.font_scale,
             focus_halo=loaded_prefs.focus_halo,
+            default_audio_player=loaded_prefs.default_audio_player,
         )
         self._timeout = max(1.0, float(timeout))
         self._owns_client = http_client is None
@@ -721,11 +795,20 @@ class DropdownController:
             else:
                 next_halo = bool(raw_halo)
 
+        next_player = self._prefs.default_audio_player
+        if "default_audio_player" in patch:
+            raw_player = patch.get("default_audio_player")
+            if isinstance(raw_player, str):
+                next_player = raw_player.strip()
+            elif raw_player is None:
+                next_player = ""
+
         updated = ConsolePrefs(
             console_mode=next_mode,
             color_scheme=next_scheme,
             font_scale=next_scale,
             focus_halo=next_halo,
+            default_audio_player=next_player,
         )
         mode_changed = next_mode != self._geometry_mode
         prefs_changed = updated != self._prefs
@@ -959,6 +1042,7 @@ class DropdownController:
                 color_scheme=self._prefs.color_scheme,
                 font_scale=self._prefs.font_scale,
                 focus_halo=self._prefs.focus_halo,
+                default_audio_player=self._prefs.default_audio_player,
             )
             self._persist_prefs()
         if changed and self._on_geometry_mode_changed is not None:
@@ -1612,6 +1696,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Send org.mypai.Console.ShowVoiceLive() over session D-Bus",
     )
+    cmd_group.add_argument(
+        "--open-browser",
+        nargs="?",
+        const="/ui",
+        default=None,
+        metavar="NEXT_PATH",
+        help="Open Control Plane WebUI in host browser via single-use ticket (default: /ui)",
+    )
     parser.add_argument("--log-level", default="INFO")
     return parser
 
@@ -1673,6 +1765,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {detail}", file=sys.stderr)
             return 1
         return 0
+    if args.open_browser is not None:
+        ok = open_browser_ui(
+            str(args.open_browser or "/ui"),
+            gateway_url=str(args.gateway_url),
+        )
+        return 0 if ok else 1
 
     token = resolve_dropdown_token(allow_kpxc_fallback=True)
     prefs_path = default_console_prefs_path()

@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 
 from mypai.cli.llm_call import DEFAULT_LOCAL_MAX_TOKENS_BY_ROLE, resolve_local_max_tokens
-from mypai.desktop.gsconnect import parse_telephony_state, summarize_mobile_presence
+from mypai.desktop.gsconnect import summarize_mobile_presence
 from mypai.gateway.config import DecisionJudgeConfig, GatewayConfig, PimConfig, load_gateway_file
 from mypai.gateway.decisions import (
     DECISION_VERDICT_JSON_SCHEMA,
@@ -149,17 +149,8 @@ def test_bug4_and_bug5_explicit_output_budgets_and_no_bare_v1_endpoints() -> Non
 
 
 def test_gsconnect_in_call_transitions_and_disconnect_clearing() -> None:
-    """Verify ringing/talking/cancel/missedCall transitions and disconnected phone clearing."""
-    assert parse_telephony_state({"event": "ringing", "call_id": "c-1"}) == ("ringing", "c-1")
-    assert parse_telephony_state({"event": "talking", "call_id": "c-1"}) == ("talking", "c-1")
-    assert parse_telephony_state({"event": "talking", "isCancel": True, "call_id": "c-1"}) == (
-        "idle",
-        None,
-    )
-    assert parse_telephony_state({"event": "missedCall"}) == ("idle", None)
-    assert parse_telephony_state({"event": "disconnected"}) == ("idle", None)
-
-    snap = summarize_mobile_presence(
+    """GSConnect is devices+battery only; phone_call_active comes solely from mypai@mypai shell_call_state."""
+    snap_idle = summarize_mobile_presence(
         {
             "available": True,
             "connected_count": 0,
@@ -171,14 +162,35 @@ def test_gsconnect_in_call_transitions_and_disconnect_clearing() -> None:
                     "connected": False,
                     "reachable": False,
                     "paired": True,
-                    "call_state": "talking",
                 }
             ],
         },
-        telephony_by_id={"p1": ("talking", "c-stale")},
+        shell_call_state="idle",
     )
-    assert snap.phone_call_active is False
-    assert snap.call_state == "idle"
+    assert snap_idle.phone_call_active is False
+    assert snap_idle.call_state == "idle"
+
+    snap_ring = summarize_mobile_presence(
+        {
+            "available": True,
+            "connected_count": 1,
+            "devices": [
+                {
+                    "id": "p1",
+                    "name": "Phone",
+                    "type": "phone",
+                    "connected": True,
+                    "reachable": True,
+                    "paired": True,
+                    "battery_level": 80,
+                }
+            ],
+        },
+        shell_call_state="ringing",
+    )
+    assert snap_ring.phone_call_active is True
+    assert snap_ring.call_state == "ringing"
+    assert snap_ring.call_id is None
 
 
 def test_unlock3_board_dedup_triage_dag_yaml_and_non_destructive_contract() -> None:

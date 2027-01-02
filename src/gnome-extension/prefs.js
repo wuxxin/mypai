@@ -159,6 +159,74 @@ export default class MyPaiPreferences extends ExtensionPreferences {
         }
 
         page.add(consoleGroup);
+
+        const bauchbindeGroup = new Adw.PreferencesGroup({
+            title: 'Bauchbinde (Lower-Third Insert)',
+            description: 'Smooth click-through lower-third overlay (auto-paused in DND, phone calls, and fullscreen windows).',
+        });
+
+        const bauchbindeEnabledRow = new Adw.SwitchRow({
+            title: 'Enable Bauchbinde Overlay',
+            subtitle: 'Allow programmatic lower-third inserts and optional local line rotation',
+        });
+        settings.bind(
+            'bauchbinde-enabled',
+            bauchbindeEnabledRow,
+            'active',
+            Gio.SettingsBindFlags.DEFAULT
+        );
+        bauchbindeGroup.add(bauchbindeEnabledRow);
+
+        const bauchbindeSourceRow = new Adw.EntryRow({
+            title: 'Local Line Source File (optional)',
+        });
+        settings.bind(
+            'bauchbinde-source-file',
+            bauchbindeSourceRow,
+            'text',
+            Gio.SettingsBindFlags.DEFAULT
+        );
+        bauchbindeGroup.add(bauchbindeSourceRow);
+
+        const bauchbindeIntervalRow = new Adw.SpinRow({
+            title: 'Rotation Interval (seconds)',
+            subtitle: 'Seconds between lines when a local source file is configured (5–3600)',
+            adjustment: new Gtk.Adjustment({
+                lower: 5,
+                upper: 3600,
+                step_increment: 5,
+                page_increment: 30,
+                value: settings.get_int('bauchbinde-interval-sec'),
+            }),
+        });
+        settings.bind(
+            'bauchbinde-interval-sec',
+            bauchbindeIntervalRow,
+            'value',
+            Gio.SettingsBindFlags.DEFAULT
+        );
+        bauchbindeGroup.add(bauchbindeIntervalRow);
+
+        const bauchbindeDurationRow = new Adw.SpinRow({
+            title: 'Default Display Duration (ms)',
+            subtitle: 'How long each lower-third insert stays visible before fading out (1000–60000)',
+            adjustment: new Gtk.Adjustment({
+                lower: 1000,
+                upper: 60000,
+                step_increment: 500,
+                page_increment: 2000,
+                value: settings.get_int('bauchbinde-duration-ms'),
+            }),
+        });
+        settings.bind(
+            'bauchbinde-duration-ms',
+            bauchbindeDurationRow,
+            'value',
+            Gio.SettingsBindFlags.DEFAULT
+        );
+        bauchbindeGroup.add(bauchbindeDurationRow);
+
+        page.add(bauchbindeGroup);
         window.add(page);
     }
 }

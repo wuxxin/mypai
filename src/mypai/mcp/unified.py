@@ -34,6 +34,7 @@ from mypai.defaults import (
     DEFAULT_GATEWAY_URL,
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     DEFAULT_TTS_VOICE,
+    BannerLevel,
     BoardStatus,
     MprisAction,
 )
@@ -1142,6 +1143,28 @@ class UnifiedGatewayClient:
             payload["player"] = player.strip()
         return await self.request("POST", "/v1/media/mpris", json_body=payload, timeout=15.0)
 
+    async def desktop_banner(
+        self,
+        *,
+        text: str,
+        title: str = "",
+        level: BannerLevel = "info",
+        duration_ms: int = 4500,
+        source: str = "mcp",
+    ) -> dict[str, Any]:
+        if not text.strip():
+            raise ToolError("desktop_banner requires non-empty 'text'")
+        payload: dict[str, Any] = {
+            "text": text.strip(),
+            "title": title.strip(),
+            "level": level,
+            "duration_ms": max(1000, min(60000, int(duration_ms))),
+            "source": source.strip() or "mcp",
+        }
+        return await self.request(
+            "POST", "/v1/media/desktop-banner", json_body=payload, timeout=10.0
+        )
+
     # Privileged Ephemeral Execution (/v1/privileged/run)
     async def privileged_run(
         self,
@@ -2170,7 +2193,7 @@ def build_server(
             output_path=output_path,
         )
 
-    # Desktop Audio & MPRIS (2 — via Gateway -> host mypai-desktop-bridge)
+    # Desktop Audio, MPRIS+ & Bauchbinde Banner (3 — via Gateway -> host mypai-desktop-bridge)
     @mcp.tool()
     async def desktop_play_sound(
         sound: str | None = None,
@@ -2191,11 +2214,38 @@ def build_server(
         action: MprisAction,
         player: str | None = None,
     ) -> dict[str, Any]:
-        """Control desktop MPRIS media playback (play_pause|play|pause|next|previous|status|rescan) via host desktop-bridge.
+        """Control host MPRIS+ media players (play_pause|play|pause|next|previous|status|rescan|players|select_player|launch_default).
 
-        Example: {"action": "play_pause"}
+        Example: {"action": "players"}
         """
         return await gw.desktop_mpris(action=action, player=player)
+
+    @mcp.tool()
+    async def desktop_banner(
+        text: str,
+        title: str = "",
+        level: BannerLevel = "info",
+        duration_ms: Annotated[
+            int,
+            Field(
+                ge=1000,
+                le=60000,
+                description="Display duration in milliseconds (1000 to 60000).",
+            ),
+        ] = 4500,
+        source: str = "mcp",
+    ) -> dict[str, Any]:
+        """Show a smooth click-through Bauchbinde lower-third banner overlay via GNOME mypai@mypai.
+
+        Example: {"text": "Headache logged to body.jsonl", "title": "BioFeedback", "level": "success", "duration_ms": 4500}
+        """
+        return await gw.desktop_banner(
+            text=text,
+            title=title,
+            level=level,
+            duration_ms=duration_ms,
+            source=source,
+        )
 
     # Privileged Ephemeral Execution (1 — via Gateway POST /v1/privileged/run)
     @mcp.tool()

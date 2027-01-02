@@ -512,10 +512,7 @@ def test_mypai_hooks_system_package_mode_and_dev_missing_bun_fail_fast(tmp_path:
     assert sorted(p.name for p in local_bin.iterdir()) == ["agy", "codex", "omp"]
 
     # 3. Bash launchers check ${XDG_DATA}/mypai/src before ${REPO_ROOT}/src (matching _bootstrap_src)
-    for launcher_name in (
-        "mypai-capture",
-        "mypai-hotkey-setup",
-    ):
+    for launcher_name in ("mypai-capture",):
         text = (REPO_ROOT / "bin" / launcher_name).read_text(encoding="utf-8")
         assert '"${XDG_DATA}/mypai/src" "${REPO_ROOT}/src"' in text, (
             f"bin/{launcher_name} must prioritize XDG_DATA/mypai/src before REPO_ROOT/src"
