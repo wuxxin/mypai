@@ -166,6 +166,22 @@ def _sanitize_cloud_workflow_data(data: Any) -> tuple[Any, bool]:
                         out.get(count_key), bool
                     ):
                         out[count_key] = len(filtered)
+        nested_data = out.get("data")
+        if isinstance(nested_data, (Mapping, list)):
+            clean_nested, blocked = _sanitize_cloud_workflow_data(nested_data)
+            if blocked:
+                return None, True
+            out["data"] = clean_nested
+            if isinstance(clean_nested, list) and not has_list_collection:
+                for count_key in ("count", "total", "totalCount"):
+                    if isinstance(out.get(count_key), int) and not isinstance(
+                        out.get(count_key), bool
+                    ):
+                        out[count_key] = len(clean_nested)
+            outer_without_data = {k: v for k, v in out.items() if k != "data"}
+            if is_private_dag_entry(outer_without_data):
+                return None, True
+            return out, False
         if has_list_collection:
             return out, False
         if is_private_dag_entry(out):

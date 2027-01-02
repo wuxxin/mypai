@@ -589,3 +589,381 @@ def test_gateway_fronted_workflows_routes_role_and_cloud_privacy_guards() -> Non
         assert client.get("/pulse/api/telos").status_code == 200
     finally:
         client.close()
+
+
+def test_sanitize_cloud_workflow_data_dagu_v2_32_nested_wrappers() -> None:
+    """Verify recursive sanitization of Dagu v2.32+ nested ``data`` mappings and lists."""
+    import json
+
+    from mypai.gateway.routes.workflows import (
+        _sanitize_cloud_workflow_data,
+        _sanitize_cloud_workflow_result,
+    )
+
+    # 1. structuredContent.data.items runs list filters private runs and updates total/count
+    runs_payload: dict[str, Any] = {
+        "target": "runs",
+        "data": {
+            "items": [
+                {"name": "lifeos-memory-consolidation", "dagRunId": "run-1"},
+                {"name": "pim-sync-local", "dagRunId": "run-2"},
+                {"name": "personal-signal-ingest", "dagRunId": "run-3"},
+                {"name": "morning-brief", "dagRunId": "run-4"},
+                {"name": "hitl-smoke", "dagRunId": "run-5"},
+                {"name": "board-build-cloud", "dagRunId": "run-6"},
+            ],
+            "total": 6,
+            "count": 6,
+        },
+    }
+    clean_runs, blocked = _sanitize_cloud_workflow_data(runs_payload)
+    assert blocked is False
+    assert clean_runs["target"] == "runs"
+    assert [it["name"] for it in clean_runs["data"]["items"]] == [
+        "hitl-smoke",
+        "board-build-cloud",
+    ]
+    assert clean_runs["data"]["total"] == 2
+    assert clean_runs["data"]["count"] == 2
+
+    # 2. structuredContent.data.items dags list filters private path patterns without blocking safe DAGs
+    dags_payload: dict[str, Any] = {
+        "target": "dags",
+        "data": {
+            "items": [
+                {
+                    "fileName": "custom-notes.yaml",
+                    "dag": {
+                        "name": "custom-notes",
+                        "description": "Reads ~/agent-private/lifeos/USER/profile.md",
+                    },
+                },
+                {
+                    "fileName": "memory-reader.yaml",
+                    "dag": {
+                        "name": "memory-reader",
+                        "spec": "steps:\n  - command: cat MEMORY/daily.md",
+                    },
+                },
+                {
+                    "fileName": "hitl-smoke.yaml",
+                    "dag": {
+                        "name": "hitl-smoke",
+                        "queue": "verify-cloud",
+                    },
+                },
+            ],
+            "total": 3,
+            "count": 3,
+        },
+    }
+    clean_dags, blocked = _sanitize_cloud_workflow_data(dags_payload)
+    assert blocked is False
+    assert [it["dag"]["name"] for it in clean_dags["data"]["items"]] == ["hitl-smoke"]
+    assert clean_dags["data"]["total"] == 1
+    assert clean_dags["data"]["count"] == 1
+
+    # 3. Single private DAG wrapped in structuredContent.data fails closed
+    clean_priv, blocked = _sanitize_cloud_workflow_data(
+        {"target": "dag", "data": {"name": "pim-sync-local"}}
+    )
+    assert clean_priv is None
+    assert blocked is True
+
+    # 4. Nested list directly under data filters private entries and updates outer total/count
+    clean_list_data, blocked = _sanitize_cloud_workflow_data(
+        {
+            "target": "runs",
+            "total": 3,
+            "count": 3,
+            "data": [
+                {"name": "lifeos-daily"},
+                {"name": "morning-brief"},
+                {"name": "hitl-smoke"},
+            ],
+        }
+    )
+    assert blocked is False
+    assert [it["name"] for it in clean_list_data["data"]] == ["hitl-smoke"]
+    assert clean_list_data["total"] == 1
+    assert clean_list_data["count"] == 1
+
+    # 5. Outer keys (excluding data) are still validated via is_private_dag_entry()
+    clean_outer_priv_name, blocked = _sanitize_cloud_workflow_data(
+        {
+            "target": "dag",
+            "name": "lifeos-daily",
+            "data": {"items": [{"name": "hitl-smoke"}], "total": 1},
+        }
+    )
+    assert clean_outer_priv_name is None
+    assert blocked is True
+
+    clean_outer_priv_path, blocked = _sanitize_cloud_workflow_data(
+        {
+            "target": "runs",
+            "note": "see ~/agent-private/notes.md",
+            "data": {"items": [{"name": "hitl-smoke"}], "total": 1},
+        }
+    )
+    assert clean_outer_priv_path is None
+    assert blocked is True
+
+    # 6. Full MCP envelope sanitizes both structuredContent and mirrored JSON content blocks
+    mcp_result = {
+        "structuredContent": runs_payload,
+        "content": [{"type": "text", "text": json.dumps(runs_payload)}],
+        "isError": False,
+    }
+    clean_res, blocked = _sanitize_cloud_workflow_result(mcp_result)
+    assert blocked is False
+    assert [it["name"] for it in clean_res["structuredContent"]["data"]["items"]] == [
+        "hitl-smoke",
+        "board-build-cloud",
+    ]
+    parsed_text = json.loads(clean_res["content"][0]["text"])
+    assert [it["name"] for it in parsed_text["data"]["items"]] == [
+        "hitl-smoke",
+        "board-build-cloud",
+    ]
+    assert parsed_text["data"]["total"] == 2
+    assert parsed_text["data"]["count"] == 2
+
+
+def test_workflows_read_route_sanitizes_dagu_v2_32_structured_content_for_cloud() -> None:
+    """Verify /v1/workflows/read route filtering & 403 fail-closed on Dagu v2.32+ payloads."""
+    import json
+    from datetime import datetime, timezone
+
+    from starlette.applications import Starlette
+    from starlette.middleware import Middleware
+
+    from mypai.gateway.context import GatewayContext
+    from mypai.gateway.events import UiEventBus
+    from mypai.gateway.role_auth import (
+        ROLE_TOKEN_ENV_VARS,
+        RoleBearerAuthMiddleware,
+        RoleTokenRegistry,
+    )
+    from mypai.gateway.routes.workflows import build_workflow_proxy_routes
+
+    mcp_calls: list[dict[str, Any]] = []
+
+    def dagu_mcp_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body.get("method")
+        if method == "initialize":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json", "Mcp-Session-Id": "dagu-v232-sess"},
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"ok": True}},
+            )
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        args = (body.get("params") or {}).get("arguments") or {}
+        mcp_calls.append(dict(args))
+        target = args.get("target")
+        if target == "runs":
+            sc: dict[str, Any] = {
+                "target": "runs",
+                "data": {
+                    "items": [
+                        {"name": "lifeos-signal-digest", "dagRunId": "r1"},
+                        {"name": "pim-sync-local", "dagRunId": "r2"},
+                        {"name": "personal-signal-ingest", "dagRunId": "r3"},
+                        {"name": "morning-brief", "dagRunId": "r4"},
+                        {"name": "hitl-smoke", "dagRunId": "r5"},
+                        {"name": "board-build-cloud", "dagRunId": "r6"},
+                    ],
+                    "total": 6,
+                    "count": 6,
+                },
+            }
+        elif target == "dags":
+            sc = {
+                "target": "dags",
+                "data": {
+                    "items": [
+                        {
+                            "fileName": "private-path-dag.yaml",
+                            "dag": {
+                                "name": "private-path-dag",
+                                "description": "Inspects ~/agent-private/lifeos/PIM/inbox.json",
+                            },
+                        },
+                        {
+                            "fileName": "memory-scan.yaml",
+                            "dag": {
+                                "name": "memory-scan",
+                                "spec": "steps:\n  - command: cat MEMORY/notes.md",
+                            },
+                        },
+                        {
+                            "fileName": "hitl-smoke.yaml",
+                            "dag": {
+                                "name": "hitl-smoke",
+                                "queue": "verify-cloud",
+                            },
+                        },
+                    ],
+                    "total": 3,
+                    "count": 3,
+                },
+            }
+        elif target == "dag" and args.get("id") == "opaque-private-dag":
+            sc = {
+                "target": "dag",
+                "data": {"name": "pim-sync-local"},
+            }
+        else:
+            sc = {
+                "target": "dag",
+                "data": {"name": "hitl-smoke", "queue": "verify-cloud"},
+            }
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "structuredContent": sc,
+                    "content": [{"type": "text", "text": json.dumps(sc)}],
+                    "isError": False,
+                },
+            },
+        )
+
+    tokens = {
+        "admin": "v232-admin-tok",
+        "admin-cloud": "v232-admin-cloud-tok",
+        "coordinator": "v232-coord-tok",
+        "peer": "v232-peer-tok",
+        "peer-cloud": "v232-peer-cloud-tok",
+        "limited": "v232-limited-tok",
+        "dagu-internal": "v232-dagu-tok",
+        "desktop-bridge": "v232-bridge-tok",
+    }
+    env = {
+        env_var: tokens[token_id.removeprefix("token:")]
+        for token_id, env_var in ROLE_TOKEN_ENV_VARS.items()
+    }
+    registry = RoleTokenRegistry.from_env(env=env)
+    cfg = GatewayConfig(
+        dagu_base_url="http://127.0.0.1:22080/dagu",
+        dagu_auth_user="mypai",
+        dagu_auth_password="v232-dagu-password",
+    )
+    ctx = GatewayContext(
+        config=cfg,
+        db=cast(Any, _StubDB()),
+        channel=cast(Any, _StubChannel()),
+        approvals=cast(Any, _StubApprovals()),
+        chat=None,
+        asks=None,
+        informs=None,
+        attachments=None,
+        lifecycle=None,
+        sessions=None,
+        presence=None,
+        routing=None,
+        workflows=None,
+        media=None,
+        event_bus=UiEventBus(),
+        ui_auth=None,
+        dagu_proxy=None,
+        started_at=datetime.now(timezone.utc),
+    )
+    app = Starlette(
+        routes=build_workflow_proxy_routes(
+            ctx,
+            dagu_mcp_transport=httpx.MockTransport(dagu_mcp_handler),
+        ),
+        middleware=[Middleware(RoleBearerAuthMiddleware, registry=registry)],
+    )
+    client = TestClient(app)
+    cloud_headers = {"Authorization": f"Bearer {tokens['peer-cloud']}"}
+    local_headers = {"Authorization": f"Bearer {tokens['admin']}"}
+
+    try:
+        # 1. Runs list filters private entries and updates total/count for cloud, preserves all for local
+        r_runs_cloud = client.post(
+            "/v1/workflows/read",
+            headers=cloud_headers,
+            json={"target": "runs"},
+        )
+        assert r_runs_cloud.status_code == 200
+        runs_sc = r_runs_cloud.json()["result"]["structuredContent"]
+        assert [it["name"] for it in runs_sc["data"]["items"]] == [
+            "hitl-smoke",
+            "board-build-cloud",
+        ]
+        assert runs_sc["data"]["total"] == 2
+        assert runs_sc["data"]["count"] == 2
+        runs_text = json.loads(r_runs_cloud.json()["result"]["content"][0]["text"])
+        assert [it["name"] for it in runs_text["data"]["items"]] == [
+            "hitl-smoke",
+            "board-build-cloud",
+        ]
+        assert runs_text["data"]["total"] == 2
+        assert runs_text["data"]["count"] == 2
+
+        r_runs_local = client.post(
+            "/v1/workflows/read",
+            headers=local_headers,
+            json={"target": "runs"},
+        )
+        assert r_runs_local.status_code == 200
+        assert r_runs_local.json()["result"]["structuredContent"]["data"]["total"] == 6
+
+        # 2. DAGs list filters private-path DAGs without returning HTTP 403 for safe DAGs
+        r_dags_cloud = client.post(
+            "/v1/workflows/read",
+            headers=cloud_headers,
+            json={"target": "dags"},
+        )
+        assert r_dags_cloud.status_code == 200
+        dags_sc = r_dags_cloud.json()["result"]["structuredContent"]
+        assert [it["dag"]["name"] for it in dags_sc["data"]["items"]] == ["hitl-smoke"]
+        assert dags_sc["data"]["total"] == 1
+        assert dags_sc["data"]["count"] == 1
+        dags_text = json.loads(r_dags_cloud.json()["result"]["content"][0]["text"])
+        assert [it["dag"]["name"] for it in dags_text["data"]["items"]] == ["hitl-smoke"]
+        assert dags_text["data"]["total"] == 1
+        assert dags_text["data"]["count"] == 1
+
+        # 3. Single private DAG wrapped in structuredContent.data fails closed with HTTP 403
+        calls_before = len(mcp_calls)
+        r_priv_dag_cloud = client.post(
+            "/v1/workflows/read",
+            headers=cloud_headers,
+            json={"target": "dag", "id": "opaque-private-dag"},
+        )
+        assert len(mcp_calls) == calls_before + 1
+        assert r_priv_dag_cloud.status_code == 403
+        assert "cloud privacy boundary" in r_priv_dag_cloud.json()["error"].lower()
+
+        # Local admin still sees the private DAG
+        r_priv_dag_local = client.post(
+            "/v1/workflows/read",
+            headers=local_headers,
+            json={"target": "dag", "id": "opaque-private-dag"},
+        )
+        assert r_priv_dag_local.status_code == 200
+        assert (
+            r_priv_dag_local.json()["result"]["structuredContent"]["data"]["name"]
+            == "pim-sync-local"
+        )
+
+        # Safe single DAG wrapped in structuredContent.data succeeds for cloud
+        r_safe_dag_cloud = client.post(
+            "/v1/workflows/read",
+            headers=cloud_headers,
+            json={"target": "dag", "id": "opaque-safe-dag"},
+        )
+        assert r_safe_dag_cloud.status_code == 200
+        assert (
+            r_safe_dag_cloud.json()["result"]["structuredContent"]["data"]["name"] == "hitl-smoke"
+        )
+    finally:
+        client.close()
