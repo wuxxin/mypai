@@ -57,7 +57,7 @@ echo "sandbox=${SANDBOX:-none} name=${SANDBOX_NAME:-} engine=${SANDBOX_ENGINE:-}
 - **Required URI:** `kpxc://[<group>/][<user>@]<target>[:<field>]` (default field `password`; optional `username`, `url`, `totp`, or `KPH: <attr>`).
 - **Optional URI (`?` prefix):** `?kpxc://...` (e.g. `PIM_*_PASSWORD` in `mypai.yml`) — silently omitted when absent in KeePassXC instead of failing unit startup.
 - **Native KeePassXC CLI (`sandbox-ctl secret`):**
-  - `sandbox-ctl secret add <URI> [--group <g>] [--user <u>] [--secret <val> | --generate [BYTES]]` (alias `set`; `--generate` defaults to 32 random bytes = 64 hex chars; stores directly into KeePassXC).
+  - `sandbox-ctl secret add <URI> [--group <g>] [--user <u>] [--secret <val> | --generate [BYTES]]` (alias `set`; `--generate` defaults to 32 random bytes = 64 hex chars; stores directly into KeePassXC). **Always follow immediately with `sandbox-ctl secret get <URI> >/dev/null`** so KeePassXC's first-access prompt appears interactively and you can set **Remember** before systemd `*-secrets.service` units resolve it headlessly.
   - `sandbox-ctl secret get <URI>` (resolves a single URI to stdout on host).
   - `sandbox-ctl secret groups|ls [--raw]`, `sandbox-ctl secret export KEY=URI [...]`, `sandbox-ctl secret run --secret KEY=URI [...] -- <cmd...>`.
 - **Runtime delivery:** Persistent units depend on `<unit>-secrets.service` (`Type=oneshot`, `RemainAfterExit=yes`, `secrets_wait_unlock: 120`) writing RAM-only `0600` `%t/sandbox-ctl/<unit>.env`.
