@@ -117,7 +117,12 @@ Open a **fresh Coordinator session** and fan out independent tracks across `work
 Close the milestone with full live verification and SSOT cleanup before starting the next milestone.
 
 1. Run `make all && make docs && make e2e` across the fully merged tree (`make e2e` runs Layers 1–4 locally, with Layers 1–3 mirrored in GitHub Actions CI).
-2. **Major architectural milestones — Deep Security, Architecture & Legacy-Sweep Gate:** Before live cutover on designated milestones (see [Section 4](#4-two-tier-security-architecture-legacy-sweep-cadence)), spawn a dedicated read-only `security-arch-auditor` worker over the merged tree and resolve any blocking findings before proceeding.
+2. **Major architectural milestones — Deep Security, Architecture Simplification & Legacy-Sweep Gate:** Before live cutover on designated milestones (see [Section 4](#4-two-tier-security-architecture-legacy-sweep-cadence)), spawn two parallel read-only audit workers over the merged tree:
+
+    - **`security-arch-auditor`:** Trust boundaries, privilege separation, auth/CSP/XSS/iframe/WS surfaces, clean file placement, and legacy/dead-code residue.
+    - **`arch-dedup-auditor`:** Naming clarity, single architectural entry points, feature/code/route/constant duplication, accidental recreations or near-parallel implementations, and architectural friction points — targeting maximal minimization and clarity.
+
+    Resolve blocking security findings, **present the architectural simplification & friction findings and converse with the Principal**, and reintegrate approved consolidations before proceeding to live cutover.
 3. Deploy config/manifest/script changes through Principal Gateway `POST /v1/system/upgrade` (and execute any Principal-approved host steps such as local `lifeos` peer cutovers via unified `mypai` MCP or live hardware recalibrations).
 4. Run live checks for every new Milestone `N` capability, plus any required A/B quality or latency gates requiring Principal sign-off.
 5. Execute the **cumulative `Milestones 0 → N` regression gate** ([Operations & E2E Testing](operations.md)) and add permanent Milestone `N` live checks to `docs/operations.md` where applicable.
@@ -185,6 +190,7 @@ Embedded directly into every milestone's normal workflow with minimal overhead:
 Scheduled exclusively at major architectural inflection points — **after Step 3 merge and *before* Step 4 live cutover** — so newly introduced trust boundaries and surfaces are audited before the next layer cements on top.
 
 - **Dedicated `security-arch-auditor` worker:** Inspects the merged tree read-only across trust boundaries, privilege separation, auth/CSP/XSS/iframe/WS surfaces, architectural uniformity, clean naming, **clean file placement** (finding files in strange, stray, or unclear locations across the repo, overlays, docs, and `scratch/` and recommending moves to better canonical homes — enforced with the same strictness as clean naming), and full legacy/dead-code residue.
+- **Parallel `arch-dedup-auditor` worker (Simplification, Single Entry Points & Friction Review):** Runs alongside `security-arch-auditor` read-only across the merged tree specifically hunting for naming drift, competing or fragmented entry points, duplicated or near-parallel features/code/routes/constants/helpers, and architectural friction points — with the explicit target to minimize and clarify the system. Present its prioritized findings to the Principal, align interactively on what to collapse or refactor now versus defer, and reintegrate the approved simplifications before live cutover.
 
 ---
 
@@ -205,7 +211,7 @@ Scheduled exclusively at major architectural inflection points — **after Step 
 - [ ] `submodules/aur-packages/mypai-git/PKGBUILD` and `.SRCINFO` updated (via `skill://archlinux-pkgbuild`) for any added, changed, or retired system/Python `depends`, `optdepends`, `checkdepends`, binaries, or shipped paths so `mypai-git` remains cleanly buildable as a standard AUR package.
 - [ ] Step 3 → 4 merge gate verified: zero orphaned shims, dead flags/routes, unreviewed boundary deltas, or stale doc references.
 - [ ] `make all && make docs && make e2e` passes with zero errors or MkDocs warnings.
-- [ ] *(Major milestones)* Deep `security-arch-auditor` Tier 2 gate passed prior to live cutover (including stray/misplaced file sweep and relocations to canonical homes).
+- [ ] *(Major milestones)* Parallel Tier 2 read-only `security-arch-auditor` + `arch-dedup-auditor` (naming, single entry points, feature/code/route/constant duplication or near-parallel implementations, and architectural friction) completed prior to live cutover, findings discussed with the Principal, and approved security fixes, stray-file relocations, and simplifications reintegrated cleanly.
 - [ ] Live cutover applied via Principal Gateway `POST /v1/system/upgrade` (and any Principal-approved host/LifeOS steps completed).
 - [ ] Cumulative `Milestones 0 → N` live regression gate passed ([Operations & E2E Testing](operations.md)).
 - [ ] Live Work Board consolidated (`Verify All` + `Dedup/Merge`) and one real high-value card run end-to-end until shipped.
