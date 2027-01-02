@@ -13,11 +13,14 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Literal
+
+PrivilegedExecutionMode = Literal["ephemeral_run", "hotrun_detached"]
 
 
 @dataclass(frozen=True, slots=True)
 class PrivilegedProfileSpec:
-    """Pre-declared host-brokered privileged capability profile (Phase 21 §3.2).
+    """Pre-declared host-brokered privileged capability profile (Phase 21 §3.2 / M23).
 
     Maps an allowlisted profile name to its fixed binary template, allowed host mount
     roots, and immutable KeePassXC secret URIs so callers can NEVER inject arbitrary
@@ -35,6 +38,7 @@ class PrivilegedProfileSpec:
     default_timeout_seconds: float = 120.0
     max_timeout_seconds: float = 600.0
     allow_network: bool = True
+    execution_mode: PrivilegedExecutionMode = "ephemeral_run"
 
     @property
     def secret_keys(self) -> tuple[str, ...]:
@@ -89,6 +93,23 @@ PRIVILEGED_PROFILES: Mapping[str, PrivilegedProfileSpec] = MappingProxyType(
             default_timeout_seconds=180.0,
             max_timeout_seconds=600.0,
             allow_network=True,
+        ),
+        "hotrun-omp-real-home": PrivilegedProfileSpec(
+            name="hotrun-omp-real-home",
+            description=(
+                "Spawn a one-time 100% local Strata omp session with real-$HOME access "
+                "(sandbox-ctl hotrun --all-access) registered on daemon.sock / #/sessions."
+            ),
+            binary="omp",
+            fixed_prefix_args=("--mode=rpc", "--model", "llama.cpp/chat:medium"),
+            secret_uris=MappingProxyType({}),
+            allowed_mount_roots=("~/agent-shared",),
+            max_args=8,
+            ssh_auth=False,
+            default_timeout_seconds=1800.0,
+            max_timeout_seconds=7200.0,
+            allow_network=True,
+            execution_mode="hotrun_detached",
         ),
     }
 )
@@ -146,6 +167,7 @@ def verify_privileged_digest(
 
 __all__ = [
     "PRIVILEGED_PROFILES",
+    "PrivilegedExecutionMode",
     "PrivilegedProfileSpec",
     "compute_privileged_digest",
     "get_privileged_profile",

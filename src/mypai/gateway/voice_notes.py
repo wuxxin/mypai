@@ -7,7 +7,8 @@ and classifies cleaned transcripts via ``tiny`` strict JSON using the canonical
 Target routes:
 - ``board``: Work Board ``ideas`` card (``privacy_scope = config.voice_notes.default_board_privacy``)
   + quiet ``low``-urgency inform receipt.
-- ``wish``: Shared UI Feedback / Wish Queue (``FB-<uuidv7>``, ``source="voice"``), strictly
+- ``wish``: Work Board ``ideas`` card (``WK-<uuidv7>``, ``privacy_scope="non_private"``,
+  ``metadata.source="voice"`` / ``origin="ui_wish"`` + optional screenshot attachments), strictly
   refusing private LifeOS path cues (logging an audit event and falling back safely to ``chat``)
   + quiet ``low``-urgency inform receipt.
 - ``note``: Local async dispatch to ``session:lifeos-ops`` + quiet ``low``-urgency inform receipt.
@@ -28,7 +29,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from mypai.feedback_queue import FeedbackQueue, FeedbackSurface, contains_private_path_cue
 from mypai.gateway.backends import ChatController, ChatTurnInput
 from mypai.gateway.board_schemas import BoardCardCreateRequest
 from mypai.gateway.config import DecisionConfidence, GatewayConfig
@@ -44,6 +44,7 @@ from mypai.http_clients import (
     strip_code_fence,
 )
 from mypai.ids import short_handle
+from mypai.privacy import contains_private_path_cue
 from mypai.prompts import load_prompt_asset
 
 if TYPE_CHECKING:
@@ -182,7 +183,6 @@ class VoiceNoteRouter:
         attachments: AttachmentStore | None = None,
         db: GatewayDatabase | None = None,
         event_bus: UiEventBus | None = None,
-        feedback_queue: FeedbackQueue | None = None,
         http_client: httpx.AsyncClient | None = None,
         prompts_dir: Path | None = None,
         allowed_audio_roots: list[Path] | None = None,
@@ -195,7 +195,6 @@ class VoiceNoteRouter:
         self._attachments = attachments
         self._db = db
         self._event_bus = event_bus
-        self._feedback_queue = feedback_queue or FeedbackQueue()
         self._http_client = http_client
         self._prompts_dir = prompts_dir
         self._allowed_audio_roots = allowed_audio_roots
@@ -621,41 +620,88 @@ class VoiceNoteRouter:
                     detail="Refused wish queue write containing private LifeOS path cue; routed to principal-chat.",
                 )
 
+            if self._board is None:
+                if forward_chat:
+                    await self._forward_to_chat(classification.cleaned_body, source=source)
+                return VoiceNoteIngestResponse(
+                    ok=True,
+                    route="chat",
+                    confidence=classification.confidence,
+                    auto_filed=False,
+                    title=classification.title,
+                    cleaned_body=classification.cleaned_body,
+                    project_hint=classification.project_hint,
+                    detail="Work Board service unavailable; fell back to principal-chat.",
+                )
+
             raw_surface = str(meta.get("surface") or "webui").strip().lower()
-            eff_surface: FeedbackSurface = (
-                cast(FeedbackSurface, raw_surface)
-                if raw_surface in _VALID_FEEDBACK_SURFACES
-                else "other"
-            )
-            item = self._feedback_queue.add_item(
+            eff_surface = raw_surface if raw_surface in _VALID_FEEDBACK_SURFACES else "other"
+            wish_meta: dict[str, Any] = {
+                "origin": "ui_wish",
+                "source": "voice",
+                "wish_source": "voice",
+                "voice_note_source": source,
+                "surface": eff_surface,
+                **meta,
+            }
+            if raw_route:
+                wish_meta["route"] = raw_route
+            if classification.project_hint:
+                wish_meta["project_hint"] = classification.project_hint
+            att_ids: list[str] = []
+            for key in ("attachment_ids", "screenshot_attachment_ids"):
+                raw_list = meta.get(key)
+                if isinstance(raw_list, list):
+                    att_ids.extend(str(item).strip() for item in raw_list if str(item).strip())
+            for key in ("attachment_id", "screenshot_attachment_id"):
+                raw_single = meta.get(key)
+                if isinstance(raw_single, str) and raw_single.strip():
+                    att_ids.append(raw_single.strip())
+            if att_ids:
+                wish_meta["attachment_ids"] = list(dict.fromkeys(att_ids))
+
+            wish_card_req = BoardCardCreateRequest(
                 title=classification.title,
-                note=classification.cleaned_body,
-                source="voice",
-                surface=eff_surface,
-                route=raw_route,
+                description=classification.cleaned_body,
+                source="principal",
+                privacy_scope="non_private",
+                status="ideas",
+                metadata=wish_meta,
             )
-            item_short = short_handle(item.id)
+            card = await self._board.create_card(wish_card_req, actor="voice-note")
+            card_id = str(card.get("id") or "")
+            card_short = short_handle(card_id) if card_id else "WK"
             inform_id = await self._send_quiet_inform(
-                title=f"Voice note → UI Wish Queue ({item_short})",
-                body=f"🎙️ Voice note → UI Wish Queue ({item_short}): {item.title}",
-                metadata={"route": "wish", "feedback_id": item.id, "voice_note_source": source},
+                title=f"Voice note → UI Wish ({card_short})",
+                body=f"🎙️ Voice note → Work Board UI Wish ({card_short}): {classification.title}",
+                metadata={
+                    "route": "wish",
+                    "board_card_id": card_id,
+                    "wish_source": "voice",
+                    "voice_note_source": source,
+                },
             )
             await self._log_audit_event(
                 "voice_note_routed",
-                f"Voice note ({source}) filed to UI Wish Queue {item_short}: {item.title}",
-                {"route": "wish", "target_entity_id": item.id, "source": source},
+                f"Voice note ({source}) filed UI wish to Work Board {card_short}: {classification.title}",
+                {
+                    "route": "wish",
+                    "target_entity_id": card_id,
+                    "wish_source": "voice",
+                    "source": source,
+                },
             )
             return VoiceNoteIngestResponse(
                 ok=True,
                 route="wish",
                 confidence=classification.confidence,
                 auto_filed=True,
-                title=item.title,
+                title=classification.title,
                 cleaned_body=classification.cleaned_body,
                 project_hint=classification.project_hint,
-                target_entity_id=item.id,
+                target_entity_id=card_id or None,
                 inform_id=inform_id,
-                detail=f"Queued UI wish {item_short}.",
+                detail=f"Filed UI wish {card_short} to Work Board ideas.",
             )
 
         # route == "note": local async dispatch to session:lifeos-ops

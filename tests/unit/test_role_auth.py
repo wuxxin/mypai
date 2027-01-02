@@ -24,14 +24,17 @@ from mypai.gateway.role_auth import (
     RoleTokenRegistry,
     compute_mcp_tool_surface,
     hash_role_token,
+    is_cloud_restricted,
 )
 from mypai.gateway.routes.auth import build_auth_routes
 from mypai.gateway.ui_auth import UiAuthManager
 
 TOKENS: dict[str, str] = {
     "admin": "tok-admin-secret-111",
+    "admin-cloud": "tok-admin-cloud-secret-112",
     "coordinator": "tok-coord-secret-222",
     "peer": "tok-peer-secret-333",
+    "peer-cloud": "tok-peer-cloud-secret-334",
     "limited": "tok-limited-secret-444",
     "dagu-internal": "tok-dagu-secret-555",
     "desktop-bridge": "tok-bridge-secret-666",
@@ -52,6 +55,7 @@ class _InMemoryRoleTokenDB:
         role: str,
         token_sha256: str,
         principal_verified: bool,
+        cloud_restricted: bool = False,
         capabilities: list[str] | None = None,
         assigned_to: str = "",
     ) -> dict[str, Any]:
@@ -60,6 +64,7 @@ class _InMemoryRoleTokenDB:
             "role": role,
             "token_sha256": token_sha256,
             "principal_verified": principal_verified,
+            "cloud_restricted": cloud_restricted,
             "capabilities": list(capabilities or []),
             "assigned_to": assigned_to,
             "revoked_at": None,
@@ -95,9 +100,9 @@ def _seeded_registry(*, db: Any = None) -> RoleTokenRegistry:
     return RoleTokenRegistry.from_env(env=env, db=db)
 
 
-def test_registry_seeds_six_tokens_and_enforces_invariants() -> None:
+def test_registry_seeds_eight_tokens_and_enforces_invariants() -> None:
     reg = _seeded_registry()
-    assert len(reg.configured_token_ids) == 6
+    assert len(reg.configured_token_ids) == 8
 
     for role, raw in TOKENS.items():
         ident = reg.verify_token(raw)
@@ -105,6 +110,7 @@ def test_registry_seeds_six_tokens_and_enforces_invariants() -> None:
         assert ident.role == role
         assert ident.token_id == f"token:{role}"
         assert ident.principal_verified is (role == "desktop-bridge")
+        assert ident.cloud_restricted is (role in ("admin-cloud", "peer-cloud", "limited"))
         entry = reg.get_entry(role)
         assert entry is not None
         assert entry.token_sha256 == hash_role_token(raw)
@@ -125,6 +131,20 @@ def test_registry_seeds_six_tokens_and_enforces_invariants() -> None:
         CallerIdentity(
             token_id="token:desktop-bridge", role="desktop-bridge", principal_verified=False
         )
+    with pytest.raises(ValueError, match="cloud_restricted"):
+        CallerIdentity(
+            token_id="token:admin-cloud",
+            role="admin-cloud",
+            principal_verified=False,
+            cloud_restricted=False,
+        )
+    with pytest.raises(ValueError, match="cloud_restricted"):
+        CallerIdentity(
+            token_id="token:admin",
+            role="admin",
+            principal_verified=False,
+            cloud_restricted=True,
+        )
 
 
 @pytest.mark.asyncio
@@ -132,14 +152,15 @@ async def test_registry_db_sync_lookup_revocation_and_tamper_rejection() -> None
     db = _InMemoryRoleTokenDB()
     reg = _seeded_registry(db=db)
     count = await reg.sync_to_db()
-    assert count == 6
-    assert len(db.rows) == 6
+    assert count == 8
+    assert len(db.rows) == 8
 
     # Valid lookup via synced DB records usage
     bridge_id = await reg.verify_token_async(TOKENS["desktop-bridge"])
     assert bridge_id is not None
     assert bridge_id.token_id == "token:desktop-bridge"
     assert bridge_id.principal_verified is True
+    assert bridge_id.cloud_restricted is False
     assert "token:desktop-bridge" in db.touched
 
     # DB revocation takes effect immediately
@@ -149,6 +170,10 @@ async def test_registry_db_sync_lookup_revocation_and_tamper_rejection() -> None
     # Tampered DB row (non-bridge claiming principal_verified=True) fails closed
     db.rows["token:admin"]["principal_verified"] = True
     assert await reg.verify_token_async(TOKENS["admin"]) is None
+
+    # Tampered DB row (cloud token claiming cloud_restricted=False) fails closed
+    db.rows["token:admin-cloud"]["cloud_restricted"] = False
+    assert await reg.verify_token_async(TOKENS["admin-cloud"]) is None
 
 
 def _build_middleware_test_app(registry: RoleTokenRegistry) -> TestClient:
@@ -160,6 +185,7 @@ def _build_middleware_test_app(registry: RoleTokenRegistry) -> TestClient:
                 "caller_role": request.state.caller_role,
                 "token_id": request.state.token_id,
                 "principal_verified": request.state.principal_verified,
+                "cloud_restricted": is_cloud_restricted(request),
                 "capabilities": list(request.state.caller_capabilities),
             }
         )
@@ -171,6 +197,10 @@ def _build_middleware_test_app(registry: RoleTokenRegistry) -> TestClient:
         Route("/dagu/api/v1/dags", echo_state, methods=["GET"]),
         Route("/pulse/api/telos", echo_state, methods=["GET"]),
         Route("/v1/overview", echo_state, methods=["GET"]),
+        Route("/v1/pim/summary", echo_state, methods=["GET"]),
+        Route("/v1/pim/sync", echo_state, methods=["POST"]),
+        Route("/v1/pim/mail", echo_state, methods=["GET"]),
+        Route("/v1/biofeedback/log", echo_state, methods=["POST"]),
         Route("/v1/informs", echo_state, methods=["POST"]),
         Route("/v1/asks", echo_state, methods=["POST"]),
         Route("/v1/media/models", echo_state, methods=["GET"]),
@@ -229,19 +259,44 @@ def test_middleware_route_access_matrix_and_zero_header_trust() -> None:
     assert r_spoof.json()["token_id"] == "token:peer"
     assert r_spoof.json()["principal_verified"] is False
 
-    # /v1/system/* strictly admin only
+    # /v1/system/* strictly admin or admin-cloud
     assert client.post("/v1/system/upgrade", headers=hdr("admin")).status_code == 200
-    for denied_role in ("coordinator", "peer", "limited", "dagu-internal", "desktop-bridge"):
+    assert client.post("/v1/system/upgrade", headers=hdr("admin-cloud")).status_code == 200
+    for denied_role in (
+        "coordinator",
+        "peer",
+        "peer-cloud",
+        "limited",
+        "dagu-internal",
+        "desktop-bridge",
+    ):
         r = client.post(
             "/v1/system/upgrade",
             headers=hdr(denied_role, {"X-MyPAI-Peers-Role": "admin"}),
         )
         assert r.status_code == 403, f"Expected 403 for {denied_role} on /v1/system/upgrade"
 
+    # /v1/pim/* denied centrally at middleware for ALL cloud_restricted tokens
+    for cloud_role in ("admin-cloud", "peer-cloud", "limited"):
+        assert client.get("/v1/pim/summary", headers=hdr(cloud_role)).status_code == 403
+        assert client.get("/v1/pim/mail", headers=hdr(cloud_role)).status_code == 403
+        assert client.post("/v1/pim/sync", headers=hdr(cloud_role)).status_code == 403
+        assert client.post("/v1/biofeedback/log", headers=hdr(cloud_role)).status_code == 403
+    for local_role in ("admin", "coordinator", "peer", "dagu-internal", "desktop-bridge"):
+        r_pim = client.get("/v1/pim/summary", headers=hdr(local_role))
+        assert r_pim.status_code == 200
+        assert r_pim.json()["cloud_restricted"] is False
+
+    # GET /v1/overview denied for token:limited; allowed for admin-cloud / peer-cloud with cloud_restricted=True
+    assert client.get("/v1/overview", headers=hdr("limited")).status_code == 403
+    r_ov_cloud = client.get("/v1/overview", headers=hdr("admin-cloud"))
+    assert r_ov_cloud.status_code == 200
+    assert r_ov_cloud.json()["cloud_restricted"] is True
+
     # /internal/* strictly dagu-internal or desktop-bridge
     assert client.post("/internal/privileged/run", headers=hdr("dagu-internal")).status_code == 200
     assert client.post("/internal/privileged/run", headers=hdr("desktop-bridge")).status_code == 200
-    for denied_role in ("admin", "coordinator", "peer", "limited"):
+    for denied_role in ("admin", "admin-cloud", "coordinator", "peer", "peer-cloud", "limited"):
         assert client.post("/internal/privileged/run", headers=hdr(denied_role)).status_code == 403
 
     # Bridge-only routes strictly desktop-bridge (sole principal_verified=True token)
@@ -258,7 +313,15 @@ def test_middleware_route_access_matrix_and_zero_header_trust() -> None:
         assert ok_resp.status_code == 200
         assert ok_resp.json()["principal_verified"] is True
         assert ok_resp.json()["caller_role"] == "desktop-bridge"
-        for denied_role in ("admin", "coordinator", "peer", "limited", "dagu-internal"):
+        for denied_role in (
+            "admin",
+            "admin-cloud",
+            "coordinator",
+            "peer",
+            "peer-cloud",
+            "limited",
+            "dagu-internal",
+        ):
             assert client.post(path, headers=hdr(denied_role)).status_code == 403
 
     # token:limited allowed minimal inform/ask/media/capabilities, denied workflows/board/priv-run
@@ -322,7 +385,15 @@ def test_auth_ticket_route_with_role_auth_for_dropdown() -> None:
     )
 
     # Non-bridge tokens cannot mint tickets
-    for role in ("admin", "coordinator", "peer", "limited", "dagu-internal"):
+    for role in (
+        "admin",
+        "admin-cloud",
+        "coordinator",
+        "peer",
+        "peer-cloud",
+        "limited",
+        "dagu-internal",
+    ):
         assert (
             client.post(
                 "/v1/ui/tickets",
@@ -335,6 +406,8 @@ def test_auth_ticket_route_with_role_auth_for_dropdown() -> None:
 
 def test_compute_mcp_tool_surface_role_gating_and_ephemeral() -> None:
     admin = compute_mcp_tool_surface("admin")
+    assert admin["cloud_restricted"] is False
+    assert admin["can_pim"] is True
     assert admin["can_system_ops"] is True
     assert admin["can_manage_peers"] is True
     assert admin["can_mutate_workflows"] is True
@@ -343,9 +416,25 @@ def test_compute_mcp_tool_surface_role_gating_and_ephemeral() -> None:
     assert "gateway_system_restart" in admin["tools"]
     assert "desktop_mpris" in admin["tools"]
     assert "privileged_run" in admin["tools"]
+    assert "pim_summary" in admin["tools"]
+    assert "pim_mail_draft" in admin["tools"]
+    assert len(admin["groups"]["pim"]) == 11
     assert admin["denied_tools"] == []
 
+    # admin-cloud has full admin tools EXCEPT zero pim_* tools
+    admin_cloud = compute_mcp_tool_surface("admin-cloud")
+    assert admin_cloud["cloud_restricted"] is True
+    assert admin_cloud["can_pim"] is False
+    assert admin_cloud["can_system_ops"] is True
+    assert admin_cloud["can_manage_peers"] is True
+    assert "gateway_system_upgrade" in admin_cloud["tools"]
+    assert admin_cloud["groups"]["pim"] == []
+    assert not any(t.startswith("pim_") for t in admin_cloud["tools"])
+    assert len(admin_cloud["denied_tools"]) == 11
+
     coord = compute_mcp_tool_surface("coordinator")
+    assert coord["cloud_restricted"] is False
+    assert coord["can_pim"] is True
     assert coord["can_system_ops"] is False
     assert coord["can_manage_peers"] is True
     assert coord["can_mutate_workflows"] is True
@@ -355,8 +444,11 @@ def test_compute_mcp_tool_surface_role_gating_and_ephemeral() -> None:
     assert "dagu_change" in coord["tools"]
     assert "desktop_mpris" in coord["tools"]
     assert "privileged_run" in coord["tools"]
+    assert "pim_sync" in coord["tools"]
 
     peer = compute_mcp_tool_surface("peer")
+    assert peer["cloud_restricted"] is False
+    assert peer["can_pim"] is True
     assert peer["can_system_ops"] is False
     assert peer["can_manage_peers"] is False
     assert peer["can_mutate_workflows"] is False
@@ -364,12 +456,24 @@ def test_compute_mcp_tool_surface_role_gating_and_ephemeral() -> None:
     assert "list_peers" in peer["tools"]
     assert "board_list" in peer["tools"]
     assert "privileged_run" in peer["tools"]
+    assert "pim_mail_list" in peer["tools"]
     assert "start_peer" not in peer["tools"]
     assert "stop_peer" not in peer["tools"]
     assert "dagu_change" not in peer["tools"]
     assert "gateway_system_upgrade" not in peer["tools"]
 
+    # peer-cloud has peer tools EXCEPT zero pim_* tools
+    peer_cloud = compute_mcp_tool_surface("peer-cloud")
+    assert peer_cloud["cloud_restricted"] is True
+    assert peer_cloud["can_pim"] is False
+    assert "list_peers" in peer_cloud["tools"]
+    assert "board_list" in peer_cloud["tools"]
+    assert peer_cloud["groups"]["pim"] == []
+    assert not any(t.startswith("pim_") for t in peer_cloud["tools"])
+
     limited = compute_mcp_tool_surface("limited")
+    assert limited["cloud_restricted"] is True
+    assert limited["can_pim"] is False
     assert limited["can_system_ops"] is False
     assert limited["can_manage_peers"] is False
     assert limited["can_mutate_workflows"] is False
@@ -387,6 +491,8 @@ def test_compute_mcp_tool_surface_role_gating_and_ephemeral() -> None:
         "board_create",
         "privileged_run",
         "gateway_system_upgrade",
+        "pim_summary",
+        "pim_mail_list",
     ):
         assert forbidden not in limited["tools"]
 
@@ -394,4 +500,6 @@ def test_compute_mcp_tool_surface_role_gating_and_ephemeral() -> None:
     eph_admin = compute_mcp_tool_surface("admin", ephemeral=True)
     assert eph_admin["effective_role"] == "limited"
     assert eph_admin["ephemeral"] is True
+    assert eph_admin["cloud_restricted"] is True
+    assert eph_admin["can_pim"] is False
     assert eph_admin["tools"] == limited["tools"]

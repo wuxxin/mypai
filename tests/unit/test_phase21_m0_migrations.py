@@ -82,12 +82,14 @@ def test_chat_surface_channel_normalization_and_schema_validation() -> None:
     assert ChatTurnCreateRequest(text="hi", source_channel="console").source_channel == "console"
 
 
-def test_role_token_schema_enforces_six_identities_and_verified_bridge_only() -> None:
-    """Verify Pillar 3 role-bound token schema invariants offline."""
+def test_role_token_schema_enforces_eight_identities_and_verified_bridge_only() -> None:
+    """Verify role-bound token schema invariants (8 tokens + bridge-only + cloud_restricted)."""
     assert ROLE_TOKEN_IDS == (
         "token:admin",
+        "token:admin-cloud",
         "token:coordinator",
         "token:peer",
+        "token:peer-cloud",
         "token:limited",
         "token:dagu-internal",
         "token:desktop-bridge",
@@ -101,6 +103,7 @@ def test_role_token_schema_enforces_six_identities_and_verified_bridge_only() ->
         principal_verified=True,
     )
     assert bridge.principal_verified is True
+    assert bridge.cloud_restricted is False
 
     admin = RoleTokenRecord(
         token_id="token:admin",
@@ -109,6 +112,15 @@ def test_role_token_schema_enforces_six_identities_and_verified_bridge_only() ->
         principal_verified=False,
     )
     assert admin.principal_verified is False
+    assert admin.cloud_restricted is False
+
+    admin_cloud = RoleTokenRecord(
+        token_id="token:admin-cloud",
+        role="admin-cloud",
+        token_sha256=digest,
+        principal_verified=False,
+    )
+    assert admin_cloud.cloud_restricted is True
 
     # Non-bridge tokens can never be principal_verified=True
     with pytest.raises(ValidationError):
@@ -117,6 +129,16 @@ def test_role_token_schema_enforces_six_identities_and_verified_bridge_only() ->
             role="admin",
             token_sha256=digest,
             principal_verified=True,
+        )
+
+    # Cloud-scoped tokens can never downgrade cloud_restricted=False
+    with pytest.raises(ValidationError):
+        RoleTokenRecord(
+            token_id="token:peer-cloud",
+            role="peer-cloud",
+            token_sha256=digest,
+            principal_verified=False,
+            cloud_restricted=False,
         )
 
     # Bridge token must always be principal_verified=True
@@ -189,7 +211,14 @@ def test_migration_017_sql_contains_all_m0_contracts() -> None:
     ):
         assert kind in sql
     assert "ref_entity_id" in sql
-    for tok in ROLE_TOKEN_IDS:
+    for tok in (
+        "token:admin",
+        "token:coordinator",
+        "token:peer",
+        "token:limited",
+        "token:dagu-internal",
+        "token:desktop-bridge",
+    ):
         assert f"'{tok}'" in sql
     assert "principal_role_tokens_verified_bridge_only" in sql
     assert "principal_weekly_telemetry_rollups" in sql

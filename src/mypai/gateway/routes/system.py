@@ -12,7 +12,8 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mypai.gateway.context import GatewayContext
-from mypai.gateway.overview import get_cached_headless_agy_probe
+from mypai.gateway.overview import build_overview, get_cached_headless_agy_probe
+from mypai.gateway.role_auth import is_cloud_restricted
 from mypai.gateway.routes.common import NO_STORE_HEADERS, read_json_dict
 from mypai.gateway.schemas import (
     CallerType,
@@ -52,8 +53,30 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
             status_code=200 if db_ok else 503,
         )
 
-    async def api_overview(_request: Request) -> JSONResponse:
-        return await ctx.overview_response(include_host=True)
+    async def api_overview(request: Request) -> JSONResponse:
+        cloud_restricted = is_cloud_restricted(request)
+        if not cloud_restricted:
+            return await ctx.overview_response(include_host=True)
+        payload = await build_overview(
+            config=ctx.config,
+            db=ctx.db,
+            channel=ctx.channel,
+            approvals=ctx.approvals,
+            asks=ctx.asks,
+            informs=ctx.informs,
+            chat=ctx.chat,
+            sessions=ctx.sessions,
+            presence=ctx.presence,
+            routing=ctx.routing,
+            workflows=ctx.workflows,
+            started_at=ctx.started_at,
+            pim=ctx.pim,
+            probe_external=ctx.probe_external_overview,
+            include_host=True,
+            cloud_restricted=True,
+            last_event_ts=ctx.event_bus.last_event_ts,
+        )
+        return JSONResponse(payload, headers=NO_STORE_HEADERS)
 
     async def api_mypai_units(request: Request) -> JSONResponse:
         if ctx.routing is None:
@@ -126,7 +149,7 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
 
     async def api_device_action(request: Request) -> JSONResponse:
         eff_role = _caller_role(request)
-        if eff_role not in ("admin", "coordinator", "desktop-bridge"):
+        if eff_role not in ("admin", "admin-cloud", "coordinator", "desktop-bridge"):
             return JSONResponse(
                 {
                     "ok": False,
@@ -198,11 +221,11 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                 headers=NO_STORE_HEADERS,
             )
         eff_role = _caller_role(request)
-        if eff_role != "admin":
+        if eff_role not in ("admin", "admin-cloud"):
             return JSONResponse(
                 {
                     "ok": False,
-                    "error": "Only token:admin callers may request /v1/system operations",
+                    "error": "Only token:admin or token:admin-cloud callers may request /v1/system operations",
                 },
                 status_code=403,
                 headers=NO_STORE_HEADERS,
@@ -285,13 +308,20 @@ def build_system_routes(ctx: GatewayContext) -> list[Route]:
                     headers=NO_STORE_HEADERS,
                 )
         else:
-            if eff_role not in ("admin", "coordinator", "peer", "dagu-internal"):
+            if eff_role not in (
+                "admin",
+                "admin-cloud",
+                "coordinator",
+                "peer",
+                "peer-cloud",
+                "dagu-internal",
+            ):
                 return JSONResponse(
                     {
                         "ok": False,
                         "error": (
-                            "POST /v1/privileged/run requires admin, coordinator, peer, "
-                            "or dagu-internal role token"
+                            "POST /v1/privileged/run requires admin, admin-cloud, coordinator, "
+                            "peer, peer-cloud, or dagu-internal role token"
                         ),
                     },
                     status_code=403,

@@ -16,6 +16,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from mypai.gateway.schemas import (
+    CLOUD_RESTRICTED_ROLES,
+    CLOUD_RESTRICTED_TOKEN_IDS,
     ROLE_TOKEN_IDS,
     GatewayRoleTokenId,
     GatewayTokenRole,
@@ -27,8 +29,10 @@ log = logging.getLogger(__name__)
 # Canonical Gateway token seeding environment variables (caller sandboxes receive MYPAI_GATEWAY_TOKEN).
 ROLE_TOKEN_ENV_VARS: dict[GatewayRoleTokenId, str] = {
     "token:admin": "MYPAI_TOKEN_ADMIN",
+    "token:admin-cloud": "MYPAI_TOKEN_ADMIN_CLOUD",
     "token:coordinator": "MYPAI_TOKEN_COORDINATOR",
     "token:peer": "MYPAI_TOKEN_PEER",
+    "token:peer-cloud": "MYPAI_TOKEN_PEER_CLOUD",
     "token:limited": "MYPAI_TOKEN_LIMITED",
     "token:dagu-internal": "MYPAI_TOKEN_DAGU_INTERNAL",
     "token:desktop-bridge": "MYPAI_TOKEN_DESKTOP_BRIDGE",
@@ -36,8 +40,10 @@ ROLE_TOKEN_ENV_VARS: dict[GatewayRoleTokenId, str] = {
 
 ROLE_TO_TOKEN_ID: dict[GatewayTokenRole, GatewayRoleTokenId] = {
     "admin": "token:admin",
+    "admin-cloud": "token:admin-cloud",
     "coordinator": "token:coordinator",
     "peer": "token:peer",
+    "peer-cloud": "token:peer-cloud",
     "limited": "token:limited",
     "dagu-internal": "token:dagu-internal",
     "desktop-bridge": "token:desktop-bridge",
@@ -48,9 +54,11 @@ TOKEN_ID_TO_ROLE: dict[GatewayRoleTokenId, GatewayTokenRole] = {
 }
 
 DEFAULT_TOKEN_ASSIGNMENTS: dict[GatewayRoleTokenId, str] = {
-    "token:admin": "antigravity-gui, admin local-lifeos",
+    "token:admin": "admin local-lifeos, host CLI",
+    "token:admin-cloud": "antigravity-gui (cloud-restricted admin)",
     "token:coordinator": "session:principal-chat",
-    "token:peer": "session:lifeos-ops, session:agy-ops, standard workers",
+    "token:peer": "session:lifeos-ops, local workers",
+    "token:peer-cloud": "session:agy-ops, cloud Dagu workers",
     "token:limited": "AGY_EPHEMERAL=1, omp-call --ephemeral",
     "token:dagu-internal": "mypai-dagu, mypai-dagu-local, mypai-dagu-cron",
     "token:desktop-bridge": "host mypai-desktop-bridge",
@@ -58,6 +66,23 @@ DEFAULT_TOKEN_ASSIGNMENTS: dict[GatewayRoleTokenId, str] = {
 
 DEFAULT_ROLE_CAPABILITIES: dict[GatewayTokenRole, tuple[str, ...]] = {
     "admin": (
+        "principal_io",
+        "board",
+        "pim",
+        "peers_read",
+        "peers_manage",
+        "peers_signal",
+        "workflows_read",
+        "workflows_execute",
+        "workflows_change",
+        "workflows_admin",
+        "media",
+        "mpris",
+        "devices",
+        "privileged_run",
+        "system_ops",
+    ),
+    "admin-cloud": (
         "principal_io",
         "board",
         "peers_read",
@@ -76,6 +101,7 @@ DEFAULT_ROLE_CAPABILITIES: dict[GatewayTokenRole, tuple[str, ...]] = {
     "coordinator": (
         "principal_io",
         "board",
+        "pim",
         "peers_read",
         "peers_manage",
         "workflows_read",
@@ -87,6 +113,16 @@ DEFAULT_ROLE_CAPABILITIES: dict[GatewayTokenRole, tuple[str, ...]] = {
         "privileged_run",
     ),
     "peer": (
+        "principal_io",
+        "board",
+        "pim",
+        "peers_read",
+        "workflows_read",
+        "workflows_execute",
+        "media",
+        "privileged_run",
+    ),
+    "peer-cloud": (
         "principal_io",
         "board",
         "peers_read",
@@ -105,6 +141,7 @@ DEFAULT_ROLE_CAPABILITIES: dict[GatewayTokenRole, tuple[str, ...]] = {
         "privileged_run_internal",
         "principal_io",
         "board",
+        "pim",
         "media",
     ),
     "desktop-bridge": (
@@ -120,49 +157,183 @@ DEFAULT_ROLE_CAPABILITIES: dict[GatewayTokenRole, tuple[str, ...]] = {
     ),
 }
 
-# Route access-control patterns enforced by RoleBearerAuthMiddleware.
-_BRIDGE_ONLY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("POST", re.compile(r"^/v1/approvals/[^/]+/resolve$")),
-    ("POST", re.compile(r"^/v1/asks/[^/]+/answer$")),
-    ("POST", re.compile(r"^/v1/presence/desktop$")),
-    ("POST", re.compile(r"^/v1/presence/mobile$")),
-    ("POST", re.compile(r"^/v1/desktop/dismissed$")),
-    ("POST", re.compile(r"^/v1/ui/tickets$")),
-)
-
-_DEVICE_ACTION_RULE = ("POST", re.compile(r"^/v1/devices/[^/]+/action$"))
-_SESSION_MANAGE_RULE = ("POST", re.compile(r"^/v1/sessions/[^/]+/(?:start|stop|abort)$"))
-_PRESENCE_MUTATE_RULE = ("POST", re.compile(r"^/v1/presence/(?:dnd|routing)$"))
-_BIOFEEDBACK_CHECKIN_RULE = ("POST", re.compile(r"^/v1/biofeedback/(?:checkin|log)$"))
-
-# Fail-closed server-side cloud classification: tokens shared with cloud sandboxes
-# (antigravity-gui, headless-agy, ephemeral cloud) default to cloud_caller=True and
-# can NEVER be downgraded to local by client headers.
-CLOUD_CAPABLE_TOKEN_IDS: frozenset[GatewayRoleTokenId] = frozenset(
-    {
-        "token:admin",
-        "token:peer",
-        "token:limited",
-    }
-)
+# Cryptographic local-vs-cloud token classification (fail-closed: cannot be downgraded by headers).
+CLOUD_CAPABLE_TOKEN_IDS: frozenset[GatewayRoleTokenId] = CLOUD_RESTRICTED_TOKEN_IDS
 LOCAL_ONLY_TOKEN_IDS: frozenset[GatewayRoleTokenId] = frozenset(
     {
+        "token:admin",
         "token:coordinator",
+        "token:peer",
         "token:dagu-internal",
         "token:desktop-bridge",
     }
 )
 LOCAL_ONLY_ROLES: frozenset[GatewayTokenRole] = frozenset(
     {
+        "admin",
         "coordinator",
+        "peer",
         "dagu-internal",
         "desktop-bridge",
     }
 )
 
+
+@dataclass(frozen=True, slots=True)
+class RoutePolicyRule:
+    """Declarative middleware route access-control rule evaluated fail-closed before handlers."""
+
+    name: str
+    pattern: re.Pattern[str]
+    methods: frozenset[str] | None = None
+    allowed_roles: frozenset[GatewayTokenRole] | None = None
+    denied_roles: frozenset[GatewayTokenRole] = frozenset()
+    require_principal_verified: bool = False
+    deny_cloud_restricted: bool = False
+    error: str = "Forbidden for caller role token"
+
+    def matches(self, *, method: str, path: str) -> bool:
+        if self.methods is not None and method not in self.methods:
+            return False
+        return bool(self.pattern.match(path))
+
+    def authorize(self, identity: CallerIdentity) -> tuple[bool, str]:
+        if self.deny_cloud_restricted and identity.cloud_restricted:
+            return False, self.error
+        if identity.role in self.denied_roles:
+            return False, self.error
+        if self.allowed_roles is not None and identity.role not in self.allowed_roles:
+            return False, self.error
+        if self.require_principal_verified and not identity.principal_verified:
+            return False, self.error
+        return True, ""
+
+
+# Central declarative Route Policy Table enforced by RoleBearerAuthMiddleware (fail-closed).
+ROUTE_POLICIES: tuple[RoutePolicyRule, ...] = (
+    RoutePolicyRule(
+        name="bridge_approval_resolve",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/approvals/[^/]+/resolve$"),
+        allowed_roles=frozenset({"desktop-bridge"}),
+        require_principal_verified=True,
+        error="Bridge callback route requires verified token:desktop-bridge",
+    ),
+    RoutePolicyRule(
+        name="bridge_ask_answer",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/asks/[^/]+/answer$"),
+        allowed_roles=frozenset({"desktop-bridge"}),
+        require_principal_verified=True,
+        error="Bridge callback route requires verified token:desktop-bridge",
+    ),
+    RoutePolicyRule(
+        name="bridge_presence_desktop",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/presence/desktop$"),
+        allowed_roles=frozenset({"desktop-bridge"}),
+        require_principal_verified=True,
+        error="Bridge callback route requires verified token:desktop-bridge",
+    ),
+    RoutePolicyRule(
+        name="bridge_presence_mobile",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/presence/mobile$"),
+        allowed_roles=frozenset({"desktop-bridge"}),
+        require_principal_verified=True,
+        error="Bridge callback route requires verified token:desktop-bridge",
+    ),
+    RoutePolicyRule(
+        name="bridge_desktop_dismissed",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/desktop/dismissed$"),
+        allowed_roles=frozenset({"desktop-bridge"}),
+        require_principal_verified=True,
+        error="Bridge callback route requires verified token:desktop-bridge",
+    ),
+    RoutePolicyRule(
+        name="bridge_ui_tickets",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/ui/tickets$"),
+        allowed_roles=frozenset({"desktop-bridge"}),
+        require_principal_verified=True,
+        error="Bridge callback route requires verified token:desktop-bridge",
+    ),
+    RoutePolicyRule(
+        name="pim_local_only",
+        pattern=re.compile(r"^/v1/pim(?:/.*)?$"),
+        allowed_roles=frozenset(
+            {"admin", "coordinator", "peer", "dagu-internal", "desktop-bridge"}
+        ),
+        deny_cloud_restricted=True,
+        error="Route /v1/pim/* is strictly local-only and denied for cloud-restricted tokens",
+    ),
+    RoutePolicyRule(
+        name="overview_deny_limited",
+        methods=frozenset({"GET"}),
+        pattern=re.compile(r"^/v1/overview$"),
+        denied_roles=frozenset({"limited"}),
+        error="Route GET /v1/overview is denied for token:limited",
+    ),
+    RoutePolicyRule(
+        name="system_admin_only",
+        pattern=re.compile(r"^/v1/system(?:/.*)?$"),
+        allowed_roles=frozenset({"admin", "admin-cloud"}),
+        error="Route /v1/system/* requires token:admin or token:admin-cloud",
+    ),
+    RoutePolicyRule(
+        name="internal_dagu_or_bridge",
+        pattern=re.compile(r"^/internal(?:/.*)?$"),
+        allowed_roles=frozenset({"dagu-internal", "desktop-bridge"}),
+        error="Route /internal/* requires token:dagu-internal or token:desktop-bridge",
+    ),
+    RoutePolicyRule(
+        name="device_action",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/devices/[^/]+/action$"),
+        allowed_roles=frozenset({"admin", "admin-cloud", "coordinator", "desktop-bridge"}),
+        error="Device action route requires admin or coordinator role token",
+    ),
+    RoutePolicyRule(
+        name="session_manage",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/sessions/[^/]+/(?:start|stop|abort)$"),
+        allowed_roles=frozenset({"admin", "admin-cloud", "coordinator"}),
+        error="Session lifecycle route requires admin or coordinator role token",
+    ),
+    RoutePolicyRule(
+        name="presence_mutate",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/presence/(?:dnd|routing)$"),
+        allowed_roles=frozenset({"admin", "admin-cloud", "coordinator", "desktop-bridge"}),
+        error="Presence control route requires admin, coordinator, or desktop-bridge role token",
+    ),
+    RoutePolicyRule(
+        name="biofeedback_local_only",
+        methods=frozenset({"POST"}),
+        pattern=re.compile(r"^/v1/biofeedback/(?:checkin|log)$"),
+        allowed_roles=frozenset({"admin", "coordinator", "desktop-bridge"}),
+        deny_cloud_restricted=True,
+        error="Bio-Feedback mutation requires local admin, coordinator, or desktop-bridge role token",
+    ),
+    RoutePolicyRule(
+        name="workflows_deny_limited",
+        pattern=re.compile(r"^/v1/workflows(?:/.*)?$"),
+        denied_roles=frozenset({"limited"}),
+        error="Workflow routes are denied for token:limited",
+    ),
+    RoutePolicyRule(
+        name="privileged_run",
+        pattern=re.compile(r"^/v1/privileged/run$"),
+        allowed_roles=frozenset(
+            {"admin", "admin-cloud", "coordinator", "peer", "peer-cloud", "dagu-internal"}
+        ),
+        error="Privileged run route is denied for this role token",
+    ),
+)
+
 _LIMITED_ALLOWED_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"^/v1/mcp/capabilities$")),
-    ("GET", re.compile(r"^/v1/overview$")),
     ("POST", re.compile(r"^/v1/informs$")),
     ("GET", re.compile(r"^/v1/informs(?:/[^/]+)?$")),
     ("POST", re.compile(r"^/v1/asks$")),
@@ -223,6 +394,19 @@ _MCP_MPRIS_AUDIO_TOOLS: tuple[str, ...] = (
     "desktop_play_sound",
     "desktop_mpris",
 )
+_MCP_PIM_TOOLS: tuple[str, ...] = (
+    "pim_summary",
+    "pim_sync",
+    "pim_mail_list",
+    "pim_mail_read",
+    "pim_mail_draft",
+    "pim_mail_move",
+    "pim_mail_flag",
+    "pim_cal_list",
+    "pim_cal_upsert",
+    "pim_contacts_list",
+    "pim_contacts_upsert",
+)
 _MCP_PRIVILEGED_RUN_TOOLS: tuple[str, ...] = ("privileged_run",)
 _MCP_SYSTEM_OPS_TOOLS: tuple[str, ...] = (
     "gateway_system_upgrade",
@@ -234,6 +418,7 @@ ALL_MCP_TOOLS: tuple[str, ...] = (
     *_MCP_PRINCIPAL_IO_EXTENDED,
     *_MCP_MEDIA_TOOLS,
     *_MCP_BOARD_TOOLS,
+    *_MCP_PIM_TOOLS,
     *_MCP_PEERS_READ_TOOLS,
     *_MCP_PEERS_MANAGE_TOOLS,
     *_MCP_WORKFLOW_READ_EXEC_TOOLS,
@@ -267,6 +452,7 @@ class CallerIdentity:
     token_id: GatewayRoleTokenId
     role: GatewayTokenRole
     principal_verified: bool
+    cloud_restricted: bool = False
     capabilities: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -276,6 +462,12 @@ class CallerIdentity:
         if self.principal_verified != expected_verified:
             raise ValueError(
                 "principal_verified must be True strictly for token:desktop-bridge and False otherwise"
+            )
+        expected_cloud = self.token_id in CLOUD_RESTRICTED_TOKEN_IDS
+        if self.cloud_restricted != expected_cloud:
+            raise ValueError(
+                "cloud_restricted must be True strictly for cloud-scoped tokens "
+                "(token:admin-cloud, token:peer-cloud, token:limited) and False otherwise"
             )
 
     def has_capability(self, capability: str) -> bool:
@@ -291,6 +483,7 @@ class RoleTokenEntry:
     token_sha256: str
     principal_verified: bool
     capabilities: tuple[str, ...]
+    cloud_restricted: bool = False
     assigned_to: str = ""
     revoked: bool = False
 
@@ -299,6 +492,7 @@ class RoleTokenEntry:
             token_id=self.token_id,
             role=self.role,
             principal_verified=self.principal_verified,
+            cloud_restricted=self.cloud_restricted,
             capabilities=self.capabilities,
         )
 
@@ -308,13 +502,14 @@ class RoleTokenEntry:
             role=self.role,
             token_sha256=self.token_sha256,
             principal_verified=self.principal_verified,
+            cloud_restricted=self.cloud_restricted,
             capabilities=list(self.capabilities),
             assigned_to=self.assigned_to,
         )
 
 
 def _identity_from_db_row(row: Mapping[str, Any]) -> CallerIdentity | None:
-    """Validate a DB row from principal_role_tokens and enforce bridge-only principal_verified."""
+    """Validate a DB row from principal_role_tokens and enforce bridge & cloud_restricted invariants."""
     if row.get("revoked_at") is not None:
         return None
     raw_tid = str(row.get("token_id") or "").strip().lower()
@@ -335,6 +530,13 @@ def _identity_from_db_row(row: Mapping[str, Any]) -> CallerIdentity | None:
             token_id,
         )
         return None
+    expected_cloud = token_id in CLOUD_RESTRICTED_TOKEN_IDS
+    if "cloud_restricted" in row and bool(row.get("cloud_restricted")) != expected_cloud:
+        log.warning(
+            "Rejecting role token DB row with violated cloud_restricted invariant: %s",
+            token_id,
+        )
+        return None
     raw_caps = row.get("capabilities")
     if isinstance(raw_caps, Sequence) and not isinstance(raw_caps, (str, bytes)):
         caps = tuple(str(c) for c in raw_caps if str(c).strip())
@@ -346,12 +548,13 @@ def _identity_from_db_row(row: Mapping[str, Any]) -> CallerIdentity | None:
         token_id=token_id,
         role=role,
         principal_verified=expected_verified,
+        cloud_restricted=expected_cloud,
         capabilities=caps,
     )
 
 
 class RoleTokenRegistry:
-    """Constant-time SHA-256 registry for the 6 cryptographically role-bound Gateway tokens.
+    """Constant-time SHA-256 registry for the 8 cryptographically role-bound Gateway tokens.
 
     Seeds from MYPAI_TOKEN_* environment variables (or explicit tokens/hashes) and optionally
     syncs/reads against GatewayDatabase's ``principal_role_tokens`` table.
@@ -443,11 +646,12 @@ class RoleTokenRegistry:
             role=role,
             token_sha256=digest,
             principal_verified=(token_id == "token:desktop-bridge"),
+            cloud_restricted=(token_id in CLOUD_RESTRICTED_TOKEN_IDS),
             capabilities=eff_caps,
             assigned_to=eff_assigned,
             revoked=False,
         )
-        # Validate against M0 Pydantic schema invariants.
+        # Validate against Pydantic schema invariants.
         entry.to_record()
         self._entries[token_id] = entry
         return entry
@@ -475,6 +679,7 @@ class RoleTokenRegistry:
                 role=entry.role,
                 token_sha256=entry.token_sha256,
                 principal_verified=entry.principal_verified,
+                cloud_restricted=entry.cloud_restricted,
                 capabilities=list(entry.capabilities),
                 assigned_to=entry.assigned_to,
             )
@@ -549,9 +754,9 @@ def is_cloud_capable_identity(
     role: str | None = None,
     token_id: str | None = None,
 ) -> bool:
-    """Return True if a caller token is shared with cloud sandboxes (fail-closed)."""
+    """Return True if a caller token is cloud-restricted (fail-closed)."""
     if identity is not None:
-        return identity.token_id not in LOCAL_ONLY_TOKEN_IDS
+        return bool(identity.cloud_restricted) or (identity.token_id not in LOCAL_ONLY_TOKEN_IDS)
     clean_tid = (token_id or "").strip().lower()
     if clean_tid:
         return clean_tid not in LOCAL_ONLY_TOKEN_IDS
@@ -559,6 +764,23 @@ def is_cloud_capable_identity(
     if clean_role:
         return clean_role not in LOCAL_ONLY_ROLES
     return True
+
+
+def is_cloud_restricted(request: Request) -> bool:
+    """Return True when the verified request caller is cloud-restricted (fail-closed)."""
+    state_flag = getattr(request.state, "cloud_restricted", None)
+    if isinstance(state_flag, bool):
+        return state_flag
+    identity = getattr(request.state, "caller_identity", None)
+    if isinstance(identity, CallerIdentity):
+        return identity.cloud_restricted
+    token_id = getattr(request.state, "token_id", None)
+    caller_role = getattr(request.state, "caller_role", None)
+    return is_cloud_capable_identity(
+        None,
+        role=caller_role if isinstance(caller_role, str) else None,
+        token_id=token_id if isinstance(token_id, str) else None,
+    )
 
 
 def is_reserved_principal_sender(sender: str | None) -> bool:
@@ -587,72 +809,16 @@ def _check_route_authorization(
     path: str,
     identity: CallerIdentity,
 ) -> tuple[bool, str]:
-    """Enforce Gateway route access matrix strictly from verified CallerIdentity."""
+    """Enforce declarative ROUTE_POLICIES strictly from verified CallerIdentity (fail-closed)."""
     effective_method = "GET" if method.upper() == "HEAD" else method.upper()
 
-    # 1. Bridge-only routes: strictly token:desktop-bridge with principal_verified=True.
-    if any(effective_method == m and pat.match(path) for m, pat in _BRIDGE_ONLY_RULES):
-        if identity.role == "desktop-bridge" and identity.principal_verified:
-            return True, ""
-        return False, "Bridge callback route requires verified token:desktop-bridge"
+    for rule in ROUTE_POLICIES:
+        if rule.matches(method=effective_method, path=path):
+            allowed, reason = rule.authorize(identity)
+            if not allowed:
+                return False, reason
 
-    # 2. /v1/system/* host-op routes: strictly token:admin only.
-    if path == "/v1/system" or path.startswith("/v1/system/"):
-        if identity.role == "admin":
-            return True, ""
-        return False, "Route /v1/system/* requires token:admin"
-
-    # 3. /internal/* routes: strictly token:dagu-internal or token:desktop-bridge.
-    if path == "/internal" or path.startswith("/internal/"):
-        if identity.role in ("dagu-internal", "desktop-bridge"):
-            return True, ""
-        return False, "Route /internal/* requires token:dagu-internal or token:desktop-bridge"
-
-    # 4. GSConnect device actions: admin, coordinator, or desktop-bridge.
-    if effective_method == _DEVICE_ACTION_RULE[0] and _DEVICE_ACTION_RULE[1].match(path):
-        if identity.role in ("admin", "coordinator", "desktop-bridge"):
-            return True, ""
-        return False, "Device action route requires admin or coordinator role token"
-
-    # 4b. Managed session lifecycle (start/stop/abort): strictly admin or coordinator.
-    if effective_method == _SESSION_MANAGE_RULE[0] and _SESSION_MANAGE_RULE[1].match(path):
-        if identity.role in ("admin", "coordinator"):
-            return True, ""
-        return False, "Session lifecycle route requires admin or coordinator role token"
-
-    # 4c. Presence DND & routing mode mutations: strictly admin, coordinator, or desktop-bridge.
-    if effective_method == _PRESENCE_MUTATE_RULE[0] and _PRESENCE_MUTATE_RULE[1].match(path):
-        if identity.role in ("admin", "coordinator", "desktop-bridge"):
-            return True, ""
-        return (
-            False,
-            "Presence control route requires admin, coordinator, or desktop-bridge role token",
-        )
-
-    # 4d. Bio-Feedback check-in trigger: strictly admin, coordinator, or desktop-bridge.
-    if effective_method == _BIOFEEDBACK_CHECKIN_RULE[0] and _BIOFEEDBACK_CHECKIN_RULE[1].match(
-        path
-    ):
-        if identity.role in ("admin", "coordinator", "desktop-bridge"):
-            return True, ""
-        return (
-            False,
-            "Bio-Feedback check-in requires admin, coordinator, or desktop-bridge role token",
-        )
-
-    # 5. /v1/workflows/*: denied for limited token.
-    if path == "/v1/workflows" or path.startswith("/v1/workflows/"):
-        if identity.role == "limited":
-            return False, "Workflow routes are denied for token:limited"
-        return True, ""
-
-    # 6. /v1/privileged/run: denied for limited token.
-    if path == "/v1/privileged/run":
-        if identity.role in ("admin", "coordinator", "peer", "dagu-internal"):
-            return True, ""
-        return False, "Privileged run route is denied for this role token"
-
-    # 7. token:limited is strictly restricted to minimal inform/ask/media/capabilities endpoints.
+    # token:limited is strictly restricted to minimal inform/ask/media/capabilities endpoints.
     if identity.role == "limited":
         if any(effective_method == m and pat.match(path) for m, pat in _LIMITED_ALLOWED_RULES):
             return True, ""
@@ -662,11 +828,11 @@ def _check_route_authorization(
 
 
 class RoleBearerAuthMiddleware(BaseHTTPMiddleware):
-    """ASGI auth middleware enforcing the 6 cryptographically role-bound Gateway tokens.
+    """ASGI auth middleware enforcing the 8 cryptographically role-bound Gateway tokens.
 
-    Derives ``request.state.{caller_role, token_id, principal_verified, caller_capabilities,
-    caller_identity}`` strictly from constant-time SHA-256 verification against
-    ``RoleTokenRegistry`` (zero client role header trust).
+    Derives ``request.state.{caller_role, token_id, principal_verified, cloud_restricted,
+    caller_capabilities, caller_identity}`` strictly from constant-time SHA-256 verification
+    against ``RoleTokenRegistry`` (zero client role header trust).
     """
 
     def __init__(
@@ -689,6 +855,7 @@ class RoleBearerAuthMiddleware(BaseHTTPMiddleware):
         request.state.caller_role = None
         request.state.token_id = None
         request.state.principal_verified = False
+        request.state.cloud_restricted = True
         request.state.caller_capabilities = ()
         request.state.is_cloud_caller = True
 
@@ -727,6 +894,7 @@ class RoleBearerAuthMiddleware(BaseHTTPMiddleware):
         request.state.caller_role = identity.role
         request.state.token_id = identity.token_id
         request.state.principal_verified = identity.principal_verified
+        request.state.cloud_restricted = identity.cloud_restricted
         request.state.caller_capabilities = identity.capabilities
         request.state.is_cloud_caller = is_cloud_capable_identity(identity)
         return await call_next(request)
@@ -737,21 +905,25 @@ def compute_mcp_tool_surface(role: str | None, *, ephemeral: bool = False) -> di
 
     Role policy (fail-closed):
     - Unknown/missing role, ``limited``, or ``ephemeral=True``: minimal inform/ask/health + media only;
-      zero workflow, board, peer, desktop, privileged, or system tools.
-    - ``peer``: principal-io, board, media, read/send peers, workflows (read/watch/execute), priv-run;
-      no peer start/abort/stop, no workflow change, no MPRIS/sound, no system ops.
-    - ``coordinator``: peer + peer manage (start/abort/stop), workflow change, MPRIS/sound;
+      zero PIM, workflow, board, peer, desktop, privileged, or system tools.
+    - ``peer``: principal-io, board, local PIM, media, read/send peers, workflows (read/watch/execute),
+      priv-run; no peer start/abort/stop, no workflow change, no MPRIS/sound, no system ops.
+    - ``peer-cloud``: same as ``peer`` EXCEPT zero ``pim_*`` tools (``cloud_restricted=True``).
+    - ``coordinator``: peer + local PIM + peer manage (start/abort/stop), workflow change, MPRIS/sound;
       no ``gateway_system_*``.
-    - ``admin``: full surface including ``gateway_system_upgrade`` & ``gateway_system_restart``.
+    - ``admin``: full surface including local ``pim_*`` and ``gateway_system_{upgrade,restart}``.
+    - ``admin-cloud``: same as ``admin`` EXCEPT zero ``pim_*`` tools (``cloud_restricted=True``).
     """
     raw_role = str(role or "").strip().lower()
     norm_role: str = raw_role if raw_role in ROLE_TO_TOKEN_ID else "limited"
     is_ephemeral = bool(ephemeral)
     eff_role = "limited" if is_ephemeral else norm_role
+    cloud_restricted = eff_role in CLOUD_RESTRICTED_ROLES
 
     principal_io: list[str] = list(_MCP_PRINCIPAL_IO_MINIMAL)
     media: list[str] = list(_MCP_MEDIA_TOOLS)
     board: list[str] = []
+    pim: list[str] = []
     peers: list[str] = []
     workflows: list[str] = []
     desktop: list[str] = []
@@ -761,23 +933,29 @@ def compute_mcp_tool_surface(role: str | None, *, ephemeral: bool = False) -> di
     if eff_role == "dagu-internal":
         principal_io.extend(_MCP_PRINCIPAL_IO_EXTENDED)
         board.extend(_MCP_BOARD_TOOLS)
+        pim.extend(_MCP_PIM_TOOLS)
         privileged.extend(_MCP_PRIVILEGED_RUN_TOOLS)
-    elif eff_role == "peer":
+    elif eff_role in ("peer", "peer-cloud"):
         principal_io.extend(_MCP_PRINCIPAL_IO_EXTENDED)
         board.extend(_MCP_BOARD_TOOLS)
+        if not cloud_restricted:
+            pim.extend(_MCP_PIM_TOOLS)
         peers.extend(_MCP_PEERS_READ_TOOLS)
         workflows.extend(_MCP_WORKFLOW_READ_EXEC_TOOLS)
         privileged.extend(_MCP_PRIVILEGED_RUN_TOOLS)
     elif eff_role == "coordinator":
         principal_io.extend(_MCP_PRINCIPAL_IO_EXTENDED)
         board.extend(_MCP_BOARD_TOOLS)
+        pim.extend(_MCP_PIM_TOOLS)
         peers.extend([*_MCP_PEERS_READ_TOOLS, *_MCP_PEERS_MANAGE_TOOLS])
         workflows.extend([*_MCP_WORKFLOW_READ_EXEC_TOOLS, *_MCP_WORKFLOW_CHANGE_TOOLS])
         desktop.extend(_MCP_MPRIS_AUDIO_TOOLS)
         privileged.extend(_MCP_PRIVILEGED_RUN_TOOLS)
-    elif eff_role == "admin":
+    elif eff_role in ("admin", "admin-cloud"):
         principal_io.extend(_MCP_PRINCIPAL_IO_EXTENDED)
         board.extend(_MCP_BOARD_TOOLS)
+        if not cloud_restricted:
+            pim.extend(_MCP_PIM_TOOLS)
         peers.extend([*_MCP_PEERS_READ_TOOLS, *_MCP_PEERS_MANAGE_TOOLS])
         workflows.extend([*_MCP_WORKFLOW_READ_EXEC_TOOLS, *_MCP_WORKFLOW_CHANGE_TOOLS])
         desktop.extend(_MCP_MPRIS_AUDIO_TOOLS)
@@ -787,6 +965,7 @@ def compute_mcp_tool_surface(role: str | None, *, ephemeral: bool = False) -> di
     groups: dict[str, list[str]] = {
         "principal_io": sorted(principal_io),
         "board": sorted(board),
+        "pim": sorted(pim),
         "peers": sorted(peers),
         "workflows": sorted(workflows),
         "media": sorted(media),
@@ -803,15 +982,18 @@ def compute_mcp_tool_surface(role: str | None, *, ephemeral: bool = False) -> di
         "role": norm_role,
         "effective_role": eff_role,
         "ephemeral": is_ephemeral,
+        "cloud_restricted": cloud_restricted,
         "tools": allowed_tools,
         "tool_count": len(allowed_tools),
         "groups": groups,
         "categories": groups,
         "denied_tools": denied_tools,
-        "can_system_ops": eff_role == "admin",
-        "can_manage_peers": eff_role in ("coordinator", "admin"),
-        "can_mutate_workflows": eff_role in ("coordinator", "admin"),
-        "can_privileged_run": eff_role in ("peer", "coordinator", "admin", "dagu-internal"),
+        "can_pim": bool(pim),
+        "can_system_ops": eff_role in ("admin", "admin-cloud"),
+        "can_manage_peers": eff_role in ("coordinator", "admin", "admin-cloud"),
+        "can_mutate_workflows": eff_role in ("coordinator", "admin", "admin-cloud"),
+        "can_privileged_run": eff_role
+        in ("peer", "peer-cloud", "coordinator", "admin", "admin-cloud", "dagu-internal"),
     }
 
 
@@ -878,6 +1060,8 @@ def sanitize_child_gateway_env(
 __all__ = [
     "ALL_MCP_TOOLS",
     "CLOUD_CAPABLE_TOKEN_IDS",
+    "CLOUD_RESTRICTED_ROLES",
+    "CLOUD_RESTRICTED_TOKEN_IDS",
     "DEFAULT_ROLE_CAPABILITIES",
     "DEFAULT_TOKEN_ASSIGNMENTS",
     "LOCAL_ONLY_ROLES",
@@ -885,14 +1069,17 @@ __all__ = [
     "ROLE_TOKEN_ENV_VARS",
     "ROLE_TOKEN_IDS",
     "ROLE_TO_TOKEN_ID",
+    "ROUTE_POLICIES",
     "TOKEN_ID_TO_ROLE",
     "CallerIdentity",
     "RoleBearerAuthMiddleware",
     "RoleTokenEntry",
     "RoleTokenRegistry",
+    "RoutePolicyRule",
     "compute_mcp_tool_surface",
     "hash_role_token",
     "is_cloud_capable_identity",
+    "is_cloud_restricted",
     "is_reserved_principal_sender",
     "sanitize_child_gateway_env",
 ]

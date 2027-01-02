@@ -13,6 +13,7 @@ Security boundary (Real):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import math
@@ -21,6 +22,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import sys
 import time
 from collections.abc import Sequence
@@ -103,7 +105,11 @@ _SAFE_GH_PR_URL_RE = re.compile(
 )
 _SAFE_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _SAFE_TASK_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_HOTRUN_TITLE_RE = re.compile(r"^[A-Za-z0-9 _.:()-]{1,80}$")
 _SAFE_HTTPS_URL_RE = re.compile(r"^https://[^\s'\"`<>\\]{1,500}$")
+_PRIVATE_HOME_PATH_RE = re.compile(
+    r"(?:/home/[^/\s]+/[^\s]*|~/real_home(?:/[^\s]*)?|~/agent-private(?:/[^\s]*)?)"
+)
 _SECRET_TOKEN_SCRUB_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
@@ -143,6 +149,18 @@ def scrub_privileged_output(text: str, extra_secrets: Sequence[str] = ()) -> str
             out = out.replace(raw, "[REDACTED]")
     for pat in _SECRET_TOKEN_SCRUB_PATTERNS:
         out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def scrub_real_home_paths(text: str) -> str:
+    """Strip host $HOME / real_home / agent-private filenames so cloud callers never see them."""
+    if not text:
+        return text
+    out = scrub_privileged_output(text)
+    home_str = str(Path.home()).rstrip("/")
+    if home_str:
+        out = re.sub(re.escape(home_str) + r"(?:/[^\s'\"`<>]*)?", "[REDACTED_PATH]", out)
+    out = _PRIVATE_HOME_PATH_RE.sub("[REDACTED_PATH]", out)
     return out
 
 
@@ -415,6 +433,59 @@ def build_privileged_command(
         cmd_argv = [web_bin, *spec.fixed_prefix_args, *validated]
         return spec, cmd_argv, mounts, workdir
 
+    if spec.name == "hotrun-omp-real-home":
+        title = "hotrun-omp-real-home"
+        initial_prompt: str | None = None
+        i = 0
+        while i < len(raw_args):
+            tok = _assert_safe_privileged_arg(raw_args[i])
+            if tok == "--title":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("hotrun-omp-real-home flag '--title' requires a label")
+                val = _assert_safe_privileged_arg(raw_args[i + 1]).strip()
+                if not val or ".." in val or not _SAFE_HOTRUN_TITLE_RE.fullmatch(val):
+                    raise ValueError(f"Invalid hotrun-omp-real-home --title '{val}'")
+                title = val
+                i += 2
+                continue
+            if tok == "--reason":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("hotrun-omp-real-home flag '--reason' requires text")
+                val = _assert_safe_privileged_arg(raw_args[i + 1]).strip()
+                if not val or len(val) > 200:
+                    raise ValueError("hotrun-omp-real-home --reason must be 1..200 chars")
+                i += 2
+                continue
+            if tok == "--prompt":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("hotrun-omp-real-home flag '--prompt' requires text")
+                val = _assert_safe_privileged_arg(raw_args[i + 1]).strip()
+                if not val or len(val) > 500:
+                    raise ValueError("hotrun-omp-real-home --prompt must be 1..500 chars")
+                initial_prompt = val
+                i += 2
+                continue
+            if tok == "--timeout":
+                if i + 1 >= len(raw_args):
+                    raise ValueError("hotrun-omp-real-home flag '--timeout' requires seconds")
+                val = _assert_safe_privileged_arg(raw_args[i + 1]).strip()
+                if not val.isdigit() or not (60 <= int(val) <= int(spec.max_timeout_seconds)):
+                    raise ValueError(
+                        f"hotrun-omp-real-home --timeout must be 60..{int(spec.max_timeout_seconds)} seconds"
+                    )
+                i += 2
+                continue
+            raise ValueError(
+                f"Argument '{tok}' is not allowed for privileged profile 'hotrun-omp-real-home'"
+            )
+
+        # Fixed 100% local Strata omp command inside sandbox-ctl hotrun --all-access
+        omp_bin = shutil.which(spec.binary) or str(Path.home() / ".local" / "bin" / spec.binary)
+        cmd_argv = [omp_bin, *spec.fixed_prefix_args, "--title", title]
+        if initial_prompt:
+            cmd_argv.append(initial_prompt)
+        return spec, cmd_argv, mounts, workdir
+
     raise ValueError(f"Unhandled privileged profile '{spec.name}'")
 
 
@@ -456,6 +527,21 @@ def highlight_sensitive_git_edits(status_lines: list[str]) -> list[str]:
     return highlighted
 
 
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Terminate an entire subprocess session process group cleanly (with mock-safe fallback)."""
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
 async def _run_cmd(
     argv: list[str],
     *,
@@ -467,13 +553,21 @@ async def _run_cmd(
         cwd=str(cwd) if cwd is not None else None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
+        _kill_process_group(proc)
+        with contextlib.suppress(TimeoutError, Exception):
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
         return 124, "", f"Command timed out after {timeout}s"
+    except BaseException:
+        if proc.returncode is None:
+            _kill_process_group(proc)
+            with contextlib.suppress(Exception):
+                await proc.wait()
+        raise
     return (
         int(proc.returncode or 0),
         stdout_b.decode("utf-8", errors="replace"),
@@ -1033,6 +1127,16 @@ class SystemOpsManager:
                 "host-installed sandbox-ctl binary not found in ~/.local/bin or PATH"
             )
 
+        if spec.execution_mode == "hotrun_detached":
+            return await self._execute_hotrun_omp_real_home(
+                spec=spec,
+                sctl_path=sctl_path,
+                cmd_argv=cmd_argv,
+                approval_id=clean_approval_id,
+                verified_digest=verified_digest,
+                timeout_seconds=eff_timeout,
+            )
+
         sctl_cmd: list[str] = [
             str(sctl_path),
             "run",
@@ -1077,5 +1181,91 @@ class SystemOpsManager:
             "timed_out": rc == 124,
             "stdout": scrubbed_out,
             "stderr": scrubbed_err,
+            "duration_ms": duration_ms,
+        }
+
+    async def _execute_hotrun_omp_real_home(
+        self,
+        *,
+        spec: PrivilegedProfileSpec,
+        sctl_path: Path,
+        cmd_argv: Sequence[str],
+        approval_id: str,
+        verified_digest: str,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        """Launch a detached 100% local Strata omp session with ``sandbox-ctl hotrun --all-access``.
+
+        Registers natively on ``daemon.sock`` / ``#/sessions`` for local steering and NEVER
+        streams raw private ``$HOME`` filenames back to callers.
+        """
+        started = time.monotonic()
+        transient_name = f"mypai-hotrun-omp-{int(time.time())}-{secrets.token_hex(3)}"
+        session_title = "hotrun-omp-real-home"
+        for idx, tok in enumerate(cmd_argv):
+            if tok == "--title" and idx + 1 < len(cmd_argv):
+                session_title = str(cmd_argv[idx + 1])
+                break
+
+        hotrun_cmd: list[str] = [
+            "systemd-run",
+            "--user",
+            f"--unit={transient_name}",
+            "--collect",
+            "--quiet",
+            "--no-block",
+            f"--property=RuntimeMaxSec={max(60, int(math.ceil(timeout_seconds)))}",
+            "--setenv=MYPAI_LOCAL_ONLY=1",
+            "--setenv=MYPAI_ROUTER_CLIENT_ID=omp-hotrun-real-home",
+            str(sctl_path),
+            "hotrun",
+            "--all-access",
+            "--profile",
+            "local-lifeos",
+            "mypai",
+            "omp",
+            *cmd_argv[1:],
+        ]
+        rc, _out, err = await _run_cmd(hotrun_cmd, timeout=15.0)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        safe_err = scrub_real_home_paths(err).strip()
+        log.info(
+            "Privileged hotrun-omp-real-home dispatched (approval=%s, unit=%s, rc=%s, duration_ms=%s)",
+            approval_id,
+            transient_name,
+            rc,
+            duration_ms,
+        )
+        if rc != 0:
+            return {
+                "ok": False,
+                "profile": spec.name,
+                "approval_id": approval_id,
+                "digest": verified_digest,
+                "secret_keys": [],
+                "exit_code": rc,
+                "timed_out": rc == 124,
+                "transient_unit": f"{transient_name}.service",
+                "session_title": session_title,
+                "stdout": "",
+                "stderr": safe_err or f"systemd-run failed with exit code {rc}",
+                "duration_ms": duration_ms,
+            }
+        return {
+            "ok": True,
+            "profile": spec.name,
+            "approval_id": approval_id,
+            "digest": verified_digest,
+            "secret_keys": [],
+            "exit_code": 0,
+            "timed_out": False,
+            "transient_unit": f"{transient_name}.service",
+            "session_title": session_title,
+            "steerable_via": "daemon.sock / #/sessions (100% local Strata)",
+            "stdout": (
+                f"Started 100% local Strata omp session ({transient_name}.service, "
+                f"title={session_title!r}); steer locally via daemon.sock / #/sessions."
+            ),
+            "stderr": "",
             "duration_ms": duration_ms,
         }

@@ -58,10 +58,25 @@ from mypai.media_client import (
 log = logging.getLogger(__name__)
 
 
-def _caller_role(request: Request) -> Role:
-    """Derive caller role strictly from middleware-populated ``request.state.caller_role``."""
+def _raw_caller_role(request: Request) -> str:
+    """Return raw Gateway token role populated by ``RoleBearerAuthMiddleware``."""
     raw = getattr(request.state, "caller_role", None)
-    return normalize_peer_role(raw if isinstance(raw, str) else None)
+    return raw.strip().lower() if isinstance(raw, str) else ""
+
+
+def _caller_role(request: Request) -> Role:
+    """Derive 4-tier peer policy role from middleware-verified ``request.state.caller_role``.
+
+    Maps cloud-scoped variants (``admin-cloud`` -> ``admin``, ``peer-cloud`` -> ``peer``)
+    strictly for peer-airlock policy evaluation; capability & PIM gating always uses
+    ``_raw_caller_role(request)``.
+    """
+    raw = _raw_caller_role(request)
+    if raw == "admin-cloud":
+        return "admin"
+    if raw == "peer-cloud":
+        return "peer"
+    return normalize_peer_role(raw or None)
 
 
 def _caller_key(request: Request, role: Role) -> str:
@@ -273,7 +288,7 @@ def build_mcp_bridge_routes(
 
     # 1. Server-computed role-gated MCP capabilities
     async def mcp_capabilities(request: Request) -> JSONResponse:
-        role = _caller_role(request)
+        role = _raw_caller_role(request)
         ephemeral = _is_ephemeral_request(request)
         surface = compute_mcp_tool_surface(role, ephemeral=ephemeral)
         token_id = getattr(request.state, "token_id", None)
@@ -293,14 +308,43 @@ def build_mcp_bridge_routes(
         caller_key = _caller_key(request, role)
         hub = _get_hub()
         active_gui_turns = await _recent_gui_turns()
+        sessions_status = _sessions_status_list()
         payload = await hub.list_peers(
             role=role,
             caller_key=caller_key,
-            sessions_status=_sessions_status_list(),
+            sessions_status=sessions_status,
             active_gui_turns=active_gui_turns,
             include_host_procs=ctx.probe_external_overview,
             include_pulse=ctx.probe_external_overview,
         )
+        # Ensure every session agent accurately reflects its configured lane/backend
+        sessions_by_name = {
+            str(s.get("name") or ""): s for s in sessions_status if isinstance(s, dict)
+        }
+        for agent in payload.get("agents", []):
+            if not isinstance(agent, dict):
+                continue
+            aid = str(agent.get("id") or "")
+            if not aid.startswith("session:"):
+                continue
+            sname = aid.split(":", 1)[1]
+            sdata = sessions_by_name.get(sname)
+            if not isinstance(sdata, dict):
+                continue
+            raw_lane = str(sdata.get("lane") or "").strip().lower()
+            backend = str(sdata.get("backend") or "").strip().lower()
+            eff_lane = (
+                raw_lane
+                if raw_lane in ("local", "cloud")
+                else ("cloud" if backend == "headless-agy" or "agy" in sname.lower() else "local")
+            )
+            agent["llm"] = eff_lane
+            agent["lane"] = eff_lane
+            meta = agent.get("meta")
+            if isinstance(meta, dict):
+                meta["lane"] = eff_lane
+                if backend:
+                    meta["backend"] = backend
         return JSONResponse(_json_safe(payload), headers=NO_STORE_HEADERS)
 
     async def peers_send(request: Request) -> JSONResponse:

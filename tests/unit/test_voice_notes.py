@@ -11,7 +11,6 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from mypai.feedback_queue import FeedbackQueue
 from mypai.gateway.api import create_http_app
 from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
@@ -251,7 +250,6 @@ async def test_voice_note_router_routes_board_wish_note_and_chat_fallback(tmp_pa
     sessions = _StubSessions()
     chat = _StubChat()
     db = _StubDb()
-    queue = FeedbackQueue(tmp_path / "feedback")
 
     async with _mock_router(_handler) as http_client:
         vn = VoiceNoteRouter(
@@ -261,7 +259,6 @@ async def test_voice_note_router_routes_board_wish_note_and_chat_fallback(tmp_pa
             sessions=cast(Any, sessions),
             chat=cast(Any, chat),
             db=cast(Any, db),
-            feedback_queue=queue,
             http_client=http_client,
             prompts_dir=PROMPTS_ROOT,
         )
@@ -283,21 +280,30 @@ async def test_voice_note_router_routes_board_wish_note_and_chat_fallback(tmp_pa
         assert informs.items[-1]["urgency"] == "low"
         assert informs.items[-1]["source"] == "voice-note"
 
-        # 2. wish -> FeedbackQueue (source="voice") + quiet low inform
-        res_wish = await vn.route_transcript("Add to wish queue: tighten header", source="desktop")
+        # 2. wish -> Work Board ideas WK-* (privacy_scope="non_private", source="voice") + quiet low inform
+        res_wish = await vn.route_transcript(
+            "Add to wish queue: tighten header",
+            source="desktop",
+            metadata={"screenshot_attachment_id": "AT-shot-1"},
+        )
         assert res_wish.route == "wish"
         assert res_wish.auto_filed is True
-        assert res_wish.target_entity_id is not None and res_wish.target_entity_id.startswith("FB-")
-        items = queue.list_items()
-        assert len(items) == 1
-        assert items[0].source == "voice"
+        assert res_wish.target_entity_id is not None and res_wish.target_entity_id.startswith("WK-")
+        assert len(board.created) == 2
+        wish_req, wish_actor = board.created[1]
+        assert wish_actor == "voice-note"
+        assert wish_req.status == "ideas"
+        assert wish_req.privacy_scope == "non_private"
+        assert wish_req.metadata["origin"] == "ui_wish"
+        assert wish_req.metadata["source"] == "voice"
+        assert wish_req.metadata["attachment_ids"] == ["AT-shot-1"]
         assert informs.items[-1]["urgency"] == "low"
 
         # 3. wish containing private path cue -> REFUSED, audited, safely falls back to chat
         res_refused = await vn.route_transcript("Add wish for USER/STATE", source="desktop")
         assert res_refused.route == "chat"
         assert res_refused.auto_filed is False
-        assert len(queue.list_items()) == 1  # untouched
+        assert len(board.created) == 2  # untouched
         assert any(ev["event_kind"] == "voice_note_wish_refused" for ev in db.events)
         await asyncio.sleep(0)
         assert len(chat.turns) == 1
@@ -363,11 +369,11 @@ async def test_voice_note_audio_path_containment_and_dictation(tmp_path: Path) -
         )
 
     cfg = GatewayConfig(token_admin="tok", inbox_dir=allowed_dir)
-    queue = FeedbackQueue(tmp_path / "fb")
+    board = _StubBoard()
     async with _mock_router(_handler) as http_client:
         vn = VoiceNoteRouter(
             cfg,
-            feedback_queue=queue,
+            board=cast(Any, board),
             http_client=http_client,
             prompts_dir=PROMPTS_ROOT,
             allowed_audio_roots=[allowed_dir],
@@ -390,7 +396,7 @@ async def test_voice_note_audio_path_containment_and_dictation(tmp_path: Path) -
 def test_http_voice_notes_v1_and_ui_auth_contracts(tmp_path: Path) -> None:
     cfg = GatewayConfig(token_admin="vn-secret", ui_password="ui-secret-password")
     db = _StubDb()
-    queue = FeedbackQueue(tmp_path / "fb")
+    board = _StubBoard()
     informs = _StubInforms()
 
     def _handler(_request: httpx.Request) -> httpx.Response:
@@ -418,8 +424,8 @@ def test_http_voice_notes_v1_and_ui_auth_contracts(tmp_path: Path) -> None:
     http_client = _mock_router(_handler)
     vn_router = VoiceNoteRouter(
         cfg,
+        board=cast(Any, board),
         informs=cast(Any, informs),
-        feedback_queue=queue,
         http_client=http_client,
         prompts_dir=PROMPTS_ROOT,
     )
@@ -656,7 +662,6 @@ def test_http_voice_notes_rejects_audio_path_and_restricts_runtime_root(
     cfg.syncthing.inbox_dir = tmp_path / "sync-inbox"
     vn = VoiceNoteRouter(
         cfg,
-        feedback_queue=FeedbackQueue(tmp_path / "fb"),
         prompts_dir=Path(__file__).resolve().parents[2] / "omp" / "agent" / "prompts",
     )
     # desktop-bridge/callback.token MUST NOT be inside allowed audio roots

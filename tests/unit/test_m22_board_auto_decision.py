@@ -25,6 +25,7 @@ import httpx
 import pytest
 import yaml
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.testclient import TestClient
 
 from mypai.cli import board_stage
@@ -1156,8 +1157,15 @@ def test_board_http_routes_verify_applicable_verify_all_replan_and_merge_swap(
         probe_external_overview=False,
         board=board,
     )
-    app = Starlette(routes=[*build_board_routes(ctx), *build_ui_routes(ctx)])
-    client = TestClient(app)
+    from mypai.gateway.role_auth import RoleBearerAuthMiddleware, RoleTokenRegistry
+
+    registry = RoleTokenRegistry()
+    registry.seed_token("admin", "secret-board-tok")
+    app = Starlette(
+        routes=[*build_board_routes(ctx), *build_ui_routes(ctx)],
+        middleware=[Middleware(RoleBearerAuthMiddleware, registry=registry)],
+    )
+    client = TestClient(app, headers={"Authorization": "Bearer secret-board-tok"})
 
     # Create two cards
     r1 = client.post(
