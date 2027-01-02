@@ -30,27 +30,47 @@ ChatTurnKind = Literal[
 ReadChannel = Literal["desktop", "messenger", "ui", "terminal", "webui", "console", "signal"]
 GatewayTokenRole = Literal[
     "admin",
+    "admin-cloud",
     "coordinator",
     "peer",
+    "peer-cloud",
     "limited",
     "dagu-internal",
     "desktop-bridge",
 ]
 GatewayRoleTokenId = Literal[
     "token:admin",
+    "token:admin-cloud",
     "token:coordinator",
     "token:peer",
+    "token:peer-cloud",
     "token:limited",
     "token:dagu-internal",
     "token:desktop-bridge",
 ]
 ROLE_TOKEN_IDS: tuple[GatewayRoleTokenId, ...] = (
     "token:admin",
+    "token:admin-cloud",
     "token:coordinator",
     "token:peer",
+    "token:peer-cloud",
     "token:limited",
     "token:dagu-internal",
     "token:desktop-bridge",
+)
+CLOUD_RESTRICTED_TOKEN_IDS: frozenset[GatewayRoleTokenId] = frozenset(
+    {
+        "token:admin-cloud",
+        "token:peer-cloud",
+        "token:limited",
+    }
+)
+CLOUD_RESTRICTED_ROLES: frozenset[GatewayTokenRole] = frozenset(
+    {
+        "admin-cloud",
+        "peer-cloud",
+        "limited",
+    }
 )
 InformTier = Literal["work_complete", "alert", "info"]
 AttentionUrgency = Literal["low", "normal", "urgent"]
@@ -663,14 +683,24 @@ class ChatSettingsUpdateRequest(BaseModel):
 
 
 class RoleTokenRecord(BaseModel):
-    """Metadata for one of the 6 cryptographically role-bound Gateway tokens (never holds plaintext)."""
+    """Metadata for one of the 8 cryptographically role-bound Gateway tokens (never holds plaintext)."""
 
     token_id: GatewayRoleTokenId
     role: GatewayTokenRole
     token_sha256: str = Field(min_length=64, max_length=64)
     principal_verified: bool = False
+    cloud_restricted: bool = False
     capabilities: list[str] = Field(default_factory=list)
     assigned_to: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_cloud_restricted(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "cloud_restricted" not in data:
+            tid = str(data.get("token_id") or "").strip().lower()
+            data = dict(data)
+            data["cloud_restricted"] = tid in CLOUD_RESTRICTED_TOKEN_IDS
+        return data
 
     @model_validator(mode="after")
     def _enforce_role_token_invariants(self) -> RoleTokenRecord:
@@ -680,6 +710,12 @@ class RoleTokenRecord(BaseModel):
         if self.principal_verified != expected_verified:
             raise ValueError(
                 "principal_verified must be True strictly for token:desktop-bridge and False otherwise"
+            )
+        expected_cloud = self.token_id in CLOUD_RESTRICTED_TOKEN_IDS
+        if self.cloud_restricted != expected_cloud:
+            raise ValueError(
+                "cloud_restricted must be True strictly for cloud-scoped tokens "
+                "(token:admin-cloud, token:peer-cloud, token:limited) and False otherwise"
             )
         return self
 

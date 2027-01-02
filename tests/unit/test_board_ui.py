@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from PIL import Image
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.testclient import TestClient
 
 from mypai.gateway.board import BoardService
@@ -20,6 +21,7 @@ from mypai.gateway.context import GatewayContext
 from mypai.gateway.dagu_proxy import DaguReverseProxy
 from mypai.gateway.events import UiEventBus
 from mypai.gateway.presence import PrincipalPresenceState
+from mypai.gateway.role_auth import RoleBearerAuthMiddleware, RoleTokenRegistry
 from mypai.gateway.routes.board import build_board_routes
 from mypai.gateway.routing import PrincipalRoutingEngine
 from mypai.gateway.ui_auth import UiAuthManager
@@ -216,8 +218,13 @@ def test_board_v1_routes_crud_revision_and_privacy_scope(tmp_path: Path) -> None
         probe_external_overview=False,
         board=board,
     )
-    app = Starlette(routes=build_board_routes(ctx))
-    client = TestClient(app)
+    registry = RoleTokenRegistry()
+    registry.seed_token("admin", "secret-bearer")
+    app = Starlette(
+        routes=build_board_routes(ctx),
+        middleware=[Middleware(RoleBearerAuthMiddleware, registry=registry)],
+    )
+    client = TestClient(app, headers={"Authorization": "Bearer secret-bearer"})
 
     # Create non_private card
     r_create = client.post(

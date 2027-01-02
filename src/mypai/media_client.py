@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import mimetypes
 import os
 import re
 import shutil
+import signal
 import time
 import uuid
 from collections.abc import Sequence
@@ -175,6 +177,21 @@ def _resolve_output_path(
     return output_dir / f"{prefix}_{stamp}_{short_id}.{extension.lstrip('.')}"
 
 
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Terminate an entire subprocess session process group cleanly (with mock-safe fallback)."""
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
 class LocalMediaClient:
     """Async HTTP client wrapping local-router media endpoints via ``RouterClient``."""
 
@@ -210,8 +227,16 @@ class LocalMediaClient:
         )
         self.call_id = (call_id or "").strip() or None
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        call_id: str | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
         clean_path = path.lstrip("/")
+        eff_call_id = (call_id or self.call_id or "").strip() or None
         if self._external_client is not None:
             target = (
                 clean_path
@@ -221,7 +246,7 @@ class LocalMediaClient:
             router = RouterClient(
                 base_url=self.base_url,
                 client_id=self.client_id,
-                call_id=self.call_id,
+                call_id=eff_call_id,
                 timeout=self._timeout,
                 client=self._external_client,
             )
@@ -229,13 +254,13 @@ class LocalMediaClient:
         async with RouterClient(
             base_url=self.base_url,
             client_id=self.client_id,
-            call_id=self.call_id,
+            call_id=eff_call_id,
             timeout=self._timeout,
         ) as router:
             return await router.request(method, clean_path, **kwargs)
 
-    async def list_models(self) -> dict[str, Any]:
-        resp = await self._request("GET", "/models")
+    async def list_models(self, *, call_id: str | None = None) -> dict[str, Any]:
+        resp = await self._request("GET", "/models", call_id=call_id)
         payload = resp.json()
         models = [
             item["id"]
@@ -247,12 +272,81 @@ class LocalMediaClient:
             "models": models,
         }
 
+    async def dictate_audio(
+        self,
+        audio_path: str | Path | None = None,
+        *,
+        audio_bytes: bytes | None = None,
+        filename: str | None = None,
+        mime_type: str | None = None,
+        model: str = DEFAULT_LOCAL_STT_MODEL,
+        language: str = "auto",
+        style: str = "clean",
+        call_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Dictate audio via ``local-router`` ``POST /v1/audio/dictations`` (single timeout & call-id)."""
+        if audio_bytes is None:
+            if audio_path is None:
+                raise ValueError("dictate_audio requires audio_path or audio_bytes")
+            if self.allowed_input_roots is not None:
+                path = validate_media_input_path(
+                    str(audio_path), allowed_roots=self.allowed_input_roots
+                )
+            else:
+                path = Path(audio_path).expanduser().resolve()
+                if not path.is_file():
+                    raise ValueError(f"Audio file not found: {path}")
+            raw_bytes = path.read_bytes()
+            eff_name = filename or path.name
+            eff_mime = mime_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            resolved_path_str: str | None = str(path)
+        else:
+            raw_bytes = bytes(audio_bytes)
+            eff_name = filename or "audio.wav"
+            eff_mime = mime_type or mimetypes.guess_type(eff_name)[0] or "audio/wav"
+            resolved_path_str = str(audio_path) if audio_path is not None else None
+
+        if not raw_bytes:
+            raise ValueError("Audio payload is empty")
+        if len(raw_bytes) > MAX_AUDIO_BYTES:
+            raise ValueError(f"Audio payload exceeds {MAX_AUDIO_BYTES} bytes limit")
+
+        files = {"file": (eff_name, raw_bytes, eff_mime)}
+        data = {
+            "model": model,
+            "language": (language or "auto").strip() or "auto",
+            "style": (style or "clean").strip() or "clean",
+        }
+        resp = await self._request(
+            "POST",
+            "/audio/dictations",
+            data=data,
+            files=files,
+            call_id=call_id,
+        )
+        body = resp.json()
+        text = str(body.get("text") or "").strip()
+        raw_text = str(body.get("raw_text") or text).strip()
+        duration = (
+            body.get("duration_s") if body.get("duration_s") is not None else body.get("duration")
+        )
+        return {
+            "text": text,
+            "raw_text": raw_text,
+            "cleanup_fallback": bool(body.get("cleanup_fallback", False)),
+            "duration": float(duration) if duration is not None else None,
+            "model": model,
+            "audio_path": resolved_path_str,
+        }
+
     async def transcribe_audio(
         self,
         audio_path: str,
         language: str | None = None,
         model: str = DEFAULT_LOCAL_STT_MODEL,
         prompt: str | None = None,
+        *,
+        call_id: str | None = None,
     ) -> dict[str, Any]:
         if self.allowed_input_roots is not None:
             path = validate_media_input_path(audio_path, allowed_roots=self.allowed_input_roots)
@@ -278,7 +372,13 @@ class LocalMediaClient:
 
         audio_bytes = path.read_bytes()
         files = {"file": (path.name, audio_bytes, content_type)}
-        resp = await self._request("POST", "/audio/transcriptions", data=data, files=files)
+        resp = await self._request(
+            "POST",
+            "/audio/transcriptions",
+            data=data,
+            files=files,
+            call_id=call_id,
+        )
         result = resp.json()
         return {
             "text": result.get("text", ""),
@@ -288,27 +388,26 @@ class LocalMediaClient:
             "duration": result.get("duration"),
         }
 
-    async def speak_text(
+    async def synthesize_speech_bytes(
         self,
         text: str,
+        *,
         voice: str = DEFAULT_TTS_VOICE,
         model: str = DEFAULT_LOCAL_TTS_MODEL,
         response_format: str = "wav",
         speed: float = 1.0,
-        output_path: str | None = None,
-    ) -> dict[str, Any]:
+        call_id: str | None = None,
+    ) -> bytes:
+        """Synthesize *text* via ``POST /v1/audio/speech`` and return raw audio bytes."""
         if not text.strip():
             raise ValueError("Text to synthesize must not be empty")
-        fmt = response_format.lower().strip()
+        fmt = response_format.lower().strip().lstrip(".")
         if fmt not in ALLOWED_AUDIO_FORMATS:
             raise ValueError(
                 f"Unsupported response_format '{fmt}'; allowed: {sorted(ALLOWED_AUDIO_FORMATS)}"
             )
         if not (0.25 <= speed <= 4.0):
             raise ValueError(f"speed must be between 0.25 and 4.0, got {speed}")
-
-        if output_path and self.allowed_output_roots is not None:
-            validate_media_output_path(output_path, allowed_roots=self.allowed_output_roots)
 
         payload = {
             "model": model,
@@ -317,7 +416,32 @@ class LocalMediaClient:
             "response_format": fmt,
             "speed": speed,
         }
-        resp = await self._request("POST", "/audio/speech", json=payload)
+        resp = await self._request("POST", "/audio/speech", json=payload, call_id=call_id)
+        return resp.content
+
+    async def speak_text(
+        self,
+        text: str,
+        voice: str = DEFAULT_TTS_VOICE,
+        model: str = DEFAULT_LOCAL_TTS_MODEL,
+        response_format: str = "wav",
+        speed: float = 1.0,
+        output_path: str | None = None,
+        *,
+        call_id: str | None = None,
+    ) -> dict[str, Any]:
+        fmt = response_format.lower().strip().lstrip(".")
+        if output_path and self.allowed_output_roots is not None:
+            validate_media_output_path(output_path, allowed_roots=self.allowed_output_roots)
+
+        audio_bytes = await self.synthesize_speech_bytes(
+            text,
+            voice=voice,
+            model=model,
+            response_format=fmt,
+            speed=speed,
+            call_id=call_id,
+        )
         target = _resolve_output_path(
             output_path,
             self.output_dir,
@@ -325,10 +449,10 @@ class LocalMediaClient:
             fmt,
             allowed_output_roots=self.allowed_output_roots,
         )
-        target.write_bytes(resp.content)
+        target.write_bytes(audio_bytes)
         return {
             "output_path": str(target),
-            "bytes": len(resp.content),
+            "bytes": len(audio_bytes),
             "model": model,
             "voice": voice,
             "response_format": fmt,
@@ -511,19 +635,22 @@ class LocalMediaClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=xberg_env,
+            start_new_session=True,
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self._timeout)
         except TimeoutError as exc:
-            proc.kill()
-            await proc.communicate()
+            _kill_process_group(proc)
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
             raise RuntimeError(
                 f"xberg timed out after {self._timeout:.0f}s extracting {path}"
             ) from exc
         except BaseException:
             if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+                _kill_process_group(proc)
+                with contextlib.suppress(Exception):
+                    await proc.wait()
             raise
 
         if proc.returncode != 0:

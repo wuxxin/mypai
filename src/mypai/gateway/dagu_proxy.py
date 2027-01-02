@@ -16,6 +16,7 @@ from mypai.gateway.ui_auth import UiAuthManager
 
 log = logging.getLogger(__name__)
 
+DAGU_MOUNT_PREFIX = "/dagu"
 DAGU_STREAM_IDLE_TIMEOUT_SECONDS = 120.0
 
 _HOP_BY_HOP_HEADERS = frozenset(
@@ -68,6 +69,66 @@ def _dagu_host(dagu_base_url: str) -> str:
 def _has_bearer_auth(request: Request) -> bool:
     raw = request.headers.get("authorization", "").strip().lower()
     return raw.startswith("bearer ")
+
+
+def rewrite_dagu_location(
+    location: str,
+    *,
+    upstream_origin: str,
+    mount_prefix: str = DAGU_MOUNT_PREFIX,
+) -> str:
+    """Rewrite upstream Location headers strictly under ``/dagu/*`` (blocks open redirects)."""
+    raw = location.strip()
+    if not raw:
+        return ""
+    prefix = mount_prefix.rstrip("/") or DAGU_MOUNT_PREFIX
+    if "\\" in raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return prefix
+
+    parsed = urlparse(raw)
+    origin_parsed = urlparse(upstream_origin.rstrip("/"))
+
+    # Same-origin upstream absolute URL (exact scheme + netloc match; rejects userinfo/host suffix tricks)
+    if (
+        parsed.scheme
+        and parsed.netloc
+        and parsed.scheme.lower() == origin_parsed.scheme.lower()
+        and parsed.netloc.lower() == origin_parsed.netloc.lower()
+    ):
+        if ".." in (parsed.path or "").split("/"):
+            return prefix
+        rel = parsed.path or "/"
+        if parsed.query:
+            rel = f"{rel}?{parsed.query}"
+        if parsed.fragment:
+            rel = f"{rel}#{parsed.fragment}"
+        if (
+            rel == prefix
+            or rel.startswith(f"{prefix}/")
+            or rel.startswith(f"{prefix}?")
+            or rel.startswith(f"{prefix}#")
+        ):
+            return rel
+        return f"{prefix}{rel}" if rel.startswith("/") else f"{prefix}/{rel}"
+
+    # Block external URLs, scheme-relative // redirects, and non-HTTP schemes (javascript:, data:, etc.)
+    if parsed.scheme or parsed.netloc or raw.startswith("//"):
+        return prefix
+
+    if ".." in parsed.path.split("/"):
+        return prefix
+
+    if raw.startswith("/"):
+        if (
+            raw == prefix
+            or raw.startswith(f"{prefix}/")
+            or raw.startswith(f"{prefix}?")
+            or raw.startswith(f"{prefix}#")
+        ):
+            return raw
+        return f"{prefix}{raw}"
+
+    return f"{prefix}/{raw.lstrip('/')}"
 
 
 class DaguReverseProxy:
@@ -192,6 +253,15 @@ class DaguReverseProxy:
                 "set-cookie",
             ):
                 continue
+            if lk == "location":
+                rewritten_loc = rewrite_dagu_location(
+                    v,
+                    upstream_origin=self._upstream_origin,
+                    mount_prefix=DAGU_MOUNT_PREFIX,
+                )
+                if rewritten_loc:
+                    resp_headers["Location"] = rewritten_loc
+                continue
             resp_headers[k] = v
 
         media_type = upstream_resp.headers.get("content-type")
@@ -216,3 +286,11 @@ class DaguReverseProxy:
             headers=resp_headers,
             media_type=media_type,
         )
+
+
+__all__ = [
+    "DAGU_MOUNT_PREFIX",
+    "DAGU_STREAM_IDLE_TIMEOUT_SECONDS",
+    "DaguReverseProxy",
+    "rewrite_dagu_location",
+]

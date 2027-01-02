@@ -18,11 +18,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from mypai.feedback_queue import (
-    FeedbackQueue,
-    FeedbackSurface,
-    contains_private_path_cue,
-)
 from mypai.gateway.approvals import (
     dagu_run_url,
     format_approval_badge,
@@ -57,6 +52,7 @@ from mypai.ids import (
     short_handle,
 )
 from mypai.omp_mesh import probe_mesh_peers
+from mypai.privacy import contains_private_path_cue
 
 if TYPE_CHECKING:
     from mypai.gateway.context import GatewayContext
@@ -108,7 +104,7 @@ SLASH_COMMANDS: list[SlashCommandSpec] = [
         name="/wish",
         aliases=[],
         usage="/wish <note>",
-        summary="File a FB-<uuidv7> UI wish into the shared Wish Queue",
+        summary="File a UI wish into Work Board ideas (WK-*)",
         category="general",
     ),
     SlashCommandSpec(
@@ -338,7 +334,6 @@ class SlashCommandEnv:
     board: Any = None
     event_bus: Any = None
     biofeedback: Any = None
-    feedback_queue: FeedbackQueue | None = None
     surface: SlashCommandSurface = "ui"
     source_channel: str = "webui"
     principal_verified: bool = False
@@ -397,7 +392,6 @@ class SlashCommandEnv:
             board=board if isinstance(board, BoardService) else board,
             event_bus=getattr(router, "_event_bus", None),
             biofeedback=getattr(router, "_biofeedback", None),
-            feedback_queue=getattr(router, "_feedback_queue", None),
             surface="signal",
             source_channel="signal",
             principal_verified=True,
@@ -1693,7 +1687,7 @@ async def _cmd_wish(env: SlashCommandEnv, *, invoked_as: str, raw_args: str) -> 
             args="",
             category="general",
             surface=env.surface,
-            reply="⚠️ **Usage** · `/wish <note>` (files a `FB-` UI wish into the shared Wish Queue)",
+            reply="⚠️ **Usage** · `/wish <note>` (files a `WK-` UI wish into Work Board `ideas`)",
         )
     if contains_private_path_cue(note):
         return SlashCommandResult(
@@ -1705,21 +1699,38 @@ async def _cmd_wish(env: SlashCommandEnv, *, invoked_as: str, raw_args: str) -> 
             surface=env.surface,
             reply="🔒 **Refused** · UI wishes cannot reference private LifeOS paths.",
         )
-    queue = env.feedback_queue or FeedbackQueue()
+    if env.board is None or not hasattr(env.board, "create_card"):
+        return SlashCommandResult(
+            ok=False,
+            command="/wish",
+            invoked_as=invoked_as,
+            args=note,
+            category="general",
+            surface=env.surface,
+            reply="❌ **Work Board unavailable** · Cannot file UI wish right now.",
+        )
     title = note.splitlines()[0].strip()[:120]
-    surface_map: dict[str, FeedbackSurface] = {
+    surface_map: dict[str, str] = {
         "ui": "webui",
-        "signal": "other",
+        "signal": "signal",
         "tty": "desktop",
     }
+    card_req = BoardCardCreateRequest(
+        title=title,
+        description=note,
+        source="principal",
+        privacy_scope="non_private",
+        status="ideas",
+        metadata={
+            "origin": "ui_wish",
+            "source": "ui_wish",
+            "wish_source": "ui_wish",
+            "surface": surface_map.get(env.surface, "webui"),
+        },
+    )
     try:
-        item = queue.add_item(
-            title=title,
-            note=note,
-            source="cli",
-            surface=surface_map.get(env.surface, "webui"),
-        )
-    except ValueError as exc:
+        card = await env.board.create_card(card_req, actor="principal")
+    except (BoardError, ValueError) as exc:
         return SlashCommandResult(
             ok=False,
             command="/wish",
@@ -1729,9 +1740,11 @@ async def _cmd_wish(env: SlashCommandEnv, *, invoked_as: str, raw_args: str) -> 
             surface=env.surface,
             reply=f"❌ **Wish rejected** · {exc}",
         )
-    badge = short_handle(item.id)
-    await env.log_event(f"Principal ran `/wish` -> filed {badge}: {item.title}")
-    env.publish_bus("feedback", {"action": "wish_created", "feedback_id": item.id})
+    card_id = str(card.get("id") or "")
+    badge = short_handle(card_id) if card_id else "WK"
+    card_title = str(card.get("title") or title)
+    await env.log_event(f"Principal ran `/wish` -> filed Work Board idea {badge}: {card_title}")
+    env.publish_bus("board", {"action": "created", "card_id": card_id, "origin": "ui_wish"})
     return SlashCommandResult(
         ok=True,
         command="/wish",
@@ -1739,8 +1752,14 @@ async def _cmd_wish(env: SlashCommandEnv, *, invoked_as: str, raw_args: str) -> 
         args=note,
         category="general",
         surface=env.surface,
-        reply=f"✨ **UI Wish filed** · `{badge}` — {item.title}",
-        data={"feedback_id": item.id, "short_id": badge, "title": item.title},
+        reply=f"✨ **UI Wish filed** · `{badge}` — {card_title}",
+        data={
+            "card_id": card_id,
+            "short_id": badge,
+            "title": card_title,
+            "source": "ui_wish",
+            "card": card,
+        },
     )
 
 

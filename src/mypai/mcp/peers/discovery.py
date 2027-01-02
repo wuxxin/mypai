@@ -274,13 +274,27 @@ def _build_unified_agents(
 
         actions = policy.actions_for_gateway_session(enabled=enabled)
         sess_sid = str(sess.get("session_id") or "").strip() or None
+        raw_lane = str(sess.get("lane") or "").strip().lower()
+        sess_backend = str(sess.get("backend") or "").strip().lower()
+        if raw_lane in ("local", "cloud"):
+            sess_lane = raw_lane
+        elif sess_backend == "headless-agy" or "agy" in name.lower():
+            sess_lane = "cloud"
+        else:
+            sess_lane = "local"
+        sess_source = (
+            f"{pid}/agy"
+            if pid is not None and sess_lane == "cloud"
+            else (f"{pid}/omp" if pid is not None else f"session/{name}")
+        )
 
         agent_entry: dict[str, Any] = {
             "id": f"session:{name}",
             "pid": pid,
-            "source": f"{pid}/omp" if pid is not None else f"session/{name}",
+            "source": sess_source,
             "type": "headless-harness",
-            "llm": "local",
+            "llm": sess_lane,
+            "lane": sess_lane,
             "created_at": sess.get("started_at"),
             "title": name,
             "status": status,
@@ -290,6 +304,8 @@ def _build_unified_agents(
             "actions": actions,
             "meta": {
                 "kind": str(sess.get("kind") or "agent"),
+                "lane": sess_lane,
+                "backend": sess_backend or ("headless-agy" if sess_lane == "cloud" else "omp-rpc"),
                 "enabled": enabled,
                 "start": str(sess.get("start") or "on_demand"),
                 "peers_role": str(sess.get("peers_role") or "peer"),

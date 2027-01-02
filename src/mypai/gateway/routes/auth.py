@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
+import time
+from collections.abc import Callable
 from urllib.parse import urlencode
 
 from starlette.requests import Request
@@ -15,9 +18,89 @@ from mypai.gateway.ui_auth import sanitize_next_path
 from mypai.gateway.ui_login import render_login_page
 from mypai.rpc.process import iso_utc
 
+DEFAULT_LOGIN_MAX_FAILURES = 5
+DEFAULT_LOGIN_LOCKOUT_SECONDS = 30.0
+DEFAULT_LOGIN_FAILURE_WINDOW_SECONDS = 300.0
+_MAX_TRACKED_LOGIN_CLIENTS = 1024
 
-def build_auth_routes(ctx: GatewayContext) -> list[Route]:
+
+class LoginRateLimiter:
+    """In-memory per-client brute-force backoff for ``POST /ui/login`` (5 failures -> 30s lockout)."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = DEFAULT_LOGIN_MAX_FAILURES,
+        lockout_seconds: float = DEFAULT_LOGIN_LOCKOUT_SECONDS,
+        window_seconds: float = DEFAULT_LOGIN_FAILURE_WINDOW_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_failures = max(1, int(max_failures))
+        self._lockout_seconds = max(1.0, float(lockout_seconds))
+        self._window_seconds = max(1.0, float(window_seconds))
+        self._clock = clock
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+
+    def _prune(self, now: float) -> None:
+        expired_locks = [k for k, until in self._locked_until.items() if until <= now]
+        for k in expired_locks:
+            self._locked_until.pop(k, None)
+        cutoff = now - self._window_seconds
+        stale_keys: list[str] = []
+        for k, stamps in self._failures.items():
+            recent = [t for t in stamps if t >= cutoff]
+            if recent:
+                self._failures[k] = recent
+            else:
+                stale_keys.append(k)
+        for k in stale_keys:
+            self._failures.pop(k, None)
+        if len(self._failures) > _MAX_TRACKED_LOGIN_CLIENTS:
+            self._failures.clear()
+        if len(self._locked_until) > _MAX_TRACKED_LOGIN_CLIENTS:
+            self._locked_until.clear()
+
+    def check_locked(self, client_key: str) -> float:
+        """Return remaining lockout seconds (>0.0) if *client_key* is currently locked out."""
+        now = self._clock()
+        self._prune(now)
+        until = self._locked_until.get(client_key, 0.0)
+        rem = until - now
+        return rem if rem > 0.0 else 0.0
+
+    def record_failure(self, client_key: str) -> float:
+        """Record a failed login attempt; engage lockout on the Nth failure and return lockout secs."""
+        now = self._clock()
+        self._prune(now)
+        stamps = self._failures.setdefault(client_key, [])
+        stamps.append(now)
+        if len(stamps) >= self._max_failures:
+            self._failures.pop(client_key, None)
+            self._locked_until[client_key] = now + self._lockout_seconds
+            return self._lockout_seconds
+        return 0.0
+
+    def record_success(self, client_key: str) -> None:
+        """Clear recorded failures and lockout state for *client_key* after a valid login."""
+        self._failures.pop(client_key, None)
+        self._locked_until.pop(client_key, None)
+
+
+def _login_client_key(request: Request) -> str:
+    """Derive client key strictly from transport peer IP (never trusts spoofable forwarding headers)."""
+    if request.client is not None and request.client.host:
+        return str(request.client.host).strip()
+    return "unknown"
+
+
+def build_auth_routes(
+    ctx: GatewayContext,
+    *,
+    login_limiter: LoginRateLimiter | None = None,
+) -> list[Route]:
     """Build UI login, logout, ticket exchange, and bridge ticket-mint routes."""
+    limiter = login_limiter or LoginRateLimiter()
 
     login_headers = {
         **ctx.ui_sec_headers,
@@ -82,7 +165,51 @@ def build_auth_routes(ctx: GatewayContext) -> list[Route]:
             password = str(form.get("password") or "")
             next_path = sanitize_next_path(str(form.get("next") or "/ui"))
 
+        client_key = _login_client_key(request)
+        locked_for = limiter.check_locked(client_key)
+        if locked_for > 0.0:
+            retry_after = max(1, math.ceil(locked_for))
+            if "application/json" in content_type:
+                return JSONResponse(
+                    {
+                        "error": "Too many failed login attempts. Try again later.",
+                        "retry_after": retry_after,
+                    },
+                    status_code=429,
+                    headers={**ctx.ui_sec_headers, "Retry-After": str(retry_after)},
+                )
+            return HTMLResponse(
+                render_login_page(
+                    error=f"Too many failed login attempts. Please wait {retry_after}s and try again.",
+                    next_path=next_path,
+                    default_username=ctx.ui_auth.username,
+                ),
+                status_code=429,
+                headers={**login_headers, "Retry-After": str(retry_after)},
+            )
+
         if not ctx.ui_auth.verify_credentials(username, password):
+            lock_secs = limiter.record_failure(client_key)
+            if lock_secs > 0.0:
+                retry_after = max(1, math.ceil(lock_secs))
+                if "application/json" in content_type:
+                    return JSONResponse(
+                        {
+                            "error": "Too many failed login attempts. Try again later.",
+                            "retry_after": retry_after,
+                        },
+                        status_code=429,
+                        headers={**ctx.ui_sec_headers, "Retry-After": str(retry_after)},
+                    )
+                return HTMLResponse(
+                    render_login_page(
+                        error=f"Too many failed login attempts. Please wait {retry_after}s and try again.",
+                        next_path=next_path,
+                        default_username=ctx.ui_auth.username,
+                    ),
+                    status_code=429,
+                    headers={**login_headers, "Retry-After": str(retry_after)},
+                )
             if "application/json" in content_type:
                 return JSONResponse({"error": "Invalid credentials"}, status_code=401)
             return HTMLResponse(
@@ -95,6 +222,7 @@ def build_auth_routes(ctx: GatewayContext) -> list[Route]:
                 headers=login_headers,
             )
 
+        limiter.record_success(client_key)
         raw_token, session = await ctx.ui_auth.create_session(auth_method="password")
         await ctx.log_ui_mutation("login", f"UI login via password ({ctx.ui_auth.username})")
         if "application/json" in content_type:

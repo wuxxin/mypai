@@ -99,11 +99,17 @@ class _MockMprisBus:
 
 
 def test_privileged_profiles_registry_and_canonical_digest() -> None:
-    """Registry defines git-push, gh-pr-merge, web-task with fixed secret keys and canonical SHA-256."""
-    assert set(PRIVILEGED_PROFILES.keys()) == {"git-push", "gh-pr-merge", "web-task"}
+    """Registry defines git-push, gh-pr-merge, web-task, hotrun-omp-real-home with canonical SHA-256."""
+    assert set(PRIVILEGED_PROFILES.keys()) == {
+        "git-push",
+        "gh-pr-merge",
+        "web-task",
+        "hotrun-omp-real-home",
+    }
     assert PRIVILEGED_PROFILES["git-push"].secret_keys == ("GH_TOKEN",)
     assert PRIVILEGED_PROFILES["gh-pr-merge"].secret_keys == ("GH_TOKEN",)
     assert PRIVILEGED_PROFILES["web-task"].secret_keys == ("WEB_TASK_CREDENTIAL",)
+    assert PRIVILEGED_PROFILES["hotrun-omp-real-home"].secret_keys == ()
 
     args = ["origin", "main"]
     digest = compute_privileged_digest("git-push", args)

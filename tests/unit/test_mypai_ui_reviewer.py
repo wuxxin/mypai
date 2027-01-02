@@ -15,8 +15,6 @@ import httpx
 import pytest
 from PIL import Image
 
-from mypai.feedback_queue import FeedbackAnnotation, FeedbackQueue
-
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 PLUGIN_ROOT = REPO_ROOT / "gemini" / "config" / "plugins" / "mypai-ui-reviewer"
 
@@ -72,8 +70,8 @@ def test_plugin_layout_manifests_security_invariants_and_bundled_html() -> None:
 @pytest.mark.asyncio
 async def test_mcp_app_metadata_zero_frame_domains_and_tool_visibility(tmp_path: Path) -> None:
     mod = _load_server_module()
-    queue = FeedbackQueue(tmp_path / "ui-feedback")
-    server = mod.create_reviewer_server(queue=queue)
+    store = mod.ReviewDraftStore(tmp_path / "ui-reviewer")
+    server = mod.create_reviewer_server(store=store)
 
     # 1. UI resource MIME & zero frameDomains CSP invariant
     resources = await server.list_resources()
@@ -125,9 +123,9 @@ async def test_mcp_app_end_to_end_drop_annotate_flatten_flush_promote_and_delete
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mod = _load_server_module()
-    queue = FeedbackQueue(tmp_path / "ui-feedback")
+    store = mod.ReviewDraftStore(tmp_path / "ui-reviewer")
     server = mod.create_reviewer_server(
-        queue=queue,
+        store=store,
         gateway_url="http://gateway.local",
         bearer_token="test-tok",
     )
@@ -154,7 +152,7 @@ async def test_mcp_app_end_to_end_drop_annotate_flatten_flush_promote_and_delete
     )
     assert drop_res.is_error is False
     wish_id = drop_res.structured_content["item"]["id"]
-    assert wish_id.startswith("FB-")
+    assert wish_id.startswith("WK-")
 
     # 3. Private LifeOS path cues rejected
     with pytest.raises(Exception, match="private LifeOS"):
@@ -192,7 +190,7 @@ async def test_mcp_app_end_to_end_drop_annotate_flatten_flush_promote_and_delete
     assert ann_res.is_error is False
     ann_path = Path(ann_res.structured_content["item"]["annotated_path"])
     assert ann_path.is_file()
-    assert ann_path.resolve().is_relative_to(queue.root.resolve())
+    assert ann_path.resolve().is_relative_to(store.root.resolve())
     assert stat.S_IMODE(os.stat(ann_path).st_mode) == 0o600
     assert stat.S_IMODE(os.stat(ann_path.parent).st_mode) == 0o700
 
@@ -218,7 +216,7 @@ async def test_mcp_app_end_to_end_drop_annotate_flatten_flush_promote_and_delete
     assert sc["pills"][0]["_meta"]["com.google.antigravity/ui"]["label"] == "UI Wishes (1)"
     assert sc["pills"][1]["type"] == "resource_link"
     assert sc["pills"][1]["uri"] == f"ui://mypai-ui-reviewer/wishes/{wish_id}/annotated.png"
-    assert queue.get_item(wish_id).status == "sent"
+    assert store.get_item(wish_id).status == "sent"
 
     # 7. promote_to_board creates non_private Work Board idea and stamps board_card_id
     posted_cards: list[dict[str, Any]] = []
@@ -234,34 +232,36 @@ async def test_mcp_app_end_to_end_drop_annotate_flatten_flush_promote_and_delete
         kwargs["transport"] = httpx.MockTransport(_fake_gateway)
         return orig_client(*args, **kwargs)
 
-    monkeypatch.setattr("mypai.feedback_queue.httpx.Client", _patched_client)
+    monkeypatch.setattr(mod.httpx, "Client", _patched_client)
     promo_res = await server.call_tool("promote_to_board", {"wish_id": wish_id})
     assert promo_res.structured_content["board_card_id"] == "WK-0199idea1"
     assert posted_cards[0]["privacy_scope"] == "non_private"
-    assert posted_cards[0]["lane"] == "ideas"
-    assert queue.get_item(wish_id).status == "promoted"
+    assert posted_cards[0]["status"] == "ideas"
+    assert posted_cards[0]["metadata"]["origin"] == "ui_wish"
+    assert posted_cards[0]["metadata"]["source"] == "ui_wish"
+    assert store.get_item(wish_id).status == "promoted"
 
     # 8. delete_wish cleans up both original image and flattened annotated PNG
     del_res = await server.call_tool("delete_wish", {"wish_id": wish_id})
     assert del_res.structured_content["deleted_id"] == wish_id
     assert not ann_path.exists()
-    assert queue.list_items() == []
+    assert store.list_items() == []
 
 
 def test_render_annotated_png_rejects_symlink_escape(tmp_path: Path) -> None:
     mod = _load_server_module()
-    queue = FeedbackQueue(tmp_path / "ui-feedback")
-    item = queue.add_item(
+    store = mod.ReviewDraftStore(tmp_path / "ui-reviewer")
+    item = store.add_item(
         title="Symlink guard test",
         image_bytes=_make_sample_png(),
-        annotations=[FeedbackAnnotation(kind="rect", x=0.1, y=0.1, w=0.3, h=0.3, label="box")],
+        annotations=[mod.ReviewAnnotation(kind="rect", x=0.1, y=0.1, w=0.3, h=0.3, label="box")],
     )
     outside = tmp_path / "outside.png"
     outside.write_bytes(b"original")
-    ann_dir = queue.root / "annotated"
+    ann_dir = store.root / "annotated"
     ann_dir.mkdir(parents=True, exist_ok=True)
     os.symlink(outside, ann_dir / f"{item.id}.png")
 
     with pytest.raises(ValueError, match="symlink|escapes"):
-        mod.render_annotated_png(queue, item)
+        mod.render_annotated_png(store, item)
     assert outside.read_bytes() == b"original"

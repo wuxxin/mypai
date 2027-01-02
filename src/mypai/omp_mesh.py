@@ -508,21 +508,64 @@ class OmpMeshClient:
         self._receipt_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._reply_waiters: dict[int, list[asyncio.Future[tuple[dict[str, Any], str]]]] = {}
 
+    async def _reset_stale_transport(
+        self, *, expected_writer: asyncio.StreamWriter | None = None
+    ) -> None:
+        """Close and clear stale dead socket state so subsequent calls reconnect cleanly."""
+        if expected_writer is not None and self._writer is not expected_writer:
+            return
+        writer = self._writer
+        self._writer = None
+        self._reader = None
+        self.connected = False
+        if writer is not None:
+            await close_stream_writer(writer)
+
     async def _send_frame(self, payload: dict[str, Any]) -> None:
         async with self._write_lock:
-            if self._writer is None or self._writer.is_closing():
+            writer = self._writer
+            if writer is None or writer.is_closing():
+                self.connected = False
                 raise OmpMeshConnectionError("omp daemon mesh is not connected")
-            await write_json_line(self._writer, payload)
+            try:
+                await write_json_line(writer, payload)
+            except (OSError, ConnectionError, RuntimeError) as exc:
+                self.last_error = str(exc)
+                await self._reset_stale_transport(expected_writer=writer)
+                raise OmpMeshConnectionError(f"omp daemon mesh write failed: {exc}") from exc
 
     async def ensure_connected(self) -> bool:
-        if self.connected and self._writer is not None and not self._writer.is_closing():
+        if (
+            self.connected
+            and self._writer is not None
+            and not self._writer.is_closing()
+            and self._reader_task is not None
+            and not self._reader_task.done()
+        ):
             return True
         async with self._connect_lock:
-            if self.connected and self._writer is not None and not self._writer.is_closing():
+            if (
+                self.connected
+                and self._writer is not None
+                and not self._writer.is_closing()
+                and self._reader_task is not None
+                and not self._reader_task.done()
+            ):
                 return True
             return await self._connect()
 
     async def _connect(self) -> bool:
+        # Cleanly tear down any previous dead reader task / stale writer before opening a new socket
+        old_task = self._reader_task
+        self._reader_task = None
+        if old_task is not None and not old_task.done() and old_task is not asyncio.current_task():
+            old_task.cancel()
+            try:
+                await old_task
+            except asyncio.CancelledError:
+                pass
+        await self._reset_stale_transport()
+
         writer: asyncio.StreamWriter | None = None
         try:
             reader, writer, welcome = await open_mesh_session(
@@ -564,8 +607,10 @@ class OmpMeshClient:
             await asyncio.sleep(0.05)
             return True
         except BaseException as exc:
-            if writer is not None and self._writer is not writer:
-                await close_stream_writer(writer)
+            if writer is not None:
+                await self._reset_stale_transport(expected_writer=writer)
+                if self._writer is not writer:
+                    await close_stream_writer(writer)
             if isinstance(exc, Exception):
                 self.last_error = str(exc)
                 self.connected = False
@@ -573,10 +618,12 @@ class OmpMeshClient:
             raise
 
     async def _reader_loop(self) -> None:
-        assert self._reader is not None
+        reader = self._reader
+        writer = self._writer
+        assert reader is not None
         try:
             while True:
-                raw = await self._reader.readline()
+                raw = await reader.readline()
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").strip()
@@ -593,15 +640,18 @@ class OmpMeshClient:
         except Exception as exc:
             self.last_error = str(exc)
         finally:
-            self.connected = False
+            await self._reset_stale_transport(expected_writer=writer)
+            if self._reader_task is asyncio.current_task():
+                self._reader_task = None
+            disc_err = OmpMeshConnectionError("omp daemon mesh disconnected")
             for fut in self._receipt_waiters.values():
                 if not fut.done():
-                    fut.set_exception(RuntimeError("omp daemon mesh disconnected"))
+                    fut.set_exception(disc_err)
             self._receipt_waiters.clear()
             for waiters in self._reply_waiters.values():
                 for fut in waiters:
                     if not fut.done():
-                        fut.set_exception(RuntimeError("omp daemon mesh disconnected"))
+                        fut.set_exception(disc_err)
             self._reply_waiters.clear()
 
     async def _handle_mesh_down(self, msg: dict[str, Any]) -> None:
@@ -755,6 +805,33 @@ class OmpMeshClient:
             p for pid, p in sorted(self.peers.items()) if not exclude_self or pid != self.my_pid
         ]
 
+    def _match_inbox_entry_for_target(
+        self,
+        to_pid: int,
+        entry: dict[str, Any],
+    ) -> str | None:
+        """Check if a buffered inbox entry correlates to *to_pid* (exact > ancestor > sessionFile)."""
+        from_pid = int(entry.get("from_pid") or 0)
+        if from_pid <= 0:
+            return None
+        if from_pid == to_pid:
+            return "exact_pid"
+        ancestors = set(
+            self._ancestor_pids_fn(from_pid)
+            if self._ancestor_pids_fn is not None
+            else _ancestor_pids(from_pid)
+        )
+        owner_pid = _peer_owner_pid(self.peers.get(from_pid))
+        if owner_pid is not None and owner_pid != from_pid:
+            ancestors.add(owner_pid)
+        if to_pid in ancestors:
+            return "ancestor_pid"
+        sender_session = _peer_session_file(self.peers.get(from_pid))
+        waiter_session = _peer_session_file(self.peers.get(to_pid))
+        if sender_session and waiter_session and sender_session == waiter_session:
+            return "session_file"
+        return None
+
     async def send(
         self,
         *,
@@ -791,6 +868,27 @@ class OmpMeshClient:
         }
         try:
             await self._send_frame(payload)
+        except OmpMeshConnectionError:
+            # Stale dead connection detected on write -> reconnect once and retry cleanly
+            self._receipt_waiters.pop(req_id, None)
+            if reply_fut is not None:
+                self._remove_reply_waiter(to_pid, reply_fut)
+            if not await self.ensure_connected():
+                raise OmpMeshConnectionError(
+                    f"Cannot reconnect to omp daemon mesh: {self.last_error}"
+                )
+            receipt_fut = loop.create_future()
+            self._receipt_waiters[req_id] = receipt_fut
+            if wait_reply:
+                reply_fut = loop.create_future()
+                self._reply_waiters.setdefault(to_pid, []).append(reply_fut)
+            try:
+                await self._send_frame(payload)
+            except BaseException:
+                self._receipt_waiters.pop(req_id, None)
+                if reply_fut is not None:
+                    self._remove_reply_waiter(to_pid, reply_fut)
+                raise
         except BaseException:
             self._receipt_waiters.pop(req_id, None)
             if reply_fut is not None:
@@ -818,15 +916,67 @@ class OmpMeshClient:
             return result
 
         if reply_fut is not None:
-            try:
-                reply, matched_via = await asyncio.wait_for(reply_fut, timeout=timeout_s)
-                result["reply"] = reply
-                result["text"] = reply.get("body", "")
-                result["matched_via"] = matched_via
-            except TimeoutError:
-                self._remove_reply_waiter(to_pid, reply_fut)
-                result["reply"] = None
-                result["reply_timed_out"] = True
+            reply_deadline = time.monotonic() + max(0.05, float(timeout_s))
+            reconnected = False
+            backoff_s = 0.05
+            while True:
+                rem = reply_deadline - time.monotonic()
+                if rem <= 0:
+                    self._remove_reply_waiter(to_pid, reply_fut)
+                    result["reply"] = None
+                    result["reply_timed_out"] = True
+                    break
+                try:
+                    reply, matched_via = await asyncio.wait_for(reply_fut, timeout=rem)
+                    result["reply"] = reply
+                    result["text"] = reply.get("body", "")
+                    result["matched_via"] = matched_via
+                    if reconnected:
+                        result["mesh_reconnected"] = True
+                    break
+                except TimeoutError:
+                    self._remove_reply_waiter(to_pid, reply_fut)
+                    result["reply"] = None
+                    result["reply_timed_out"] = True
+                    break
+                except OmpMeshConnectionError:
+                    # Message was already delivered (receipt confirmed); reconnect & preserve waiter
+                    self._remove_reply_waiter(to_pid, reply_fut)
+                    matched_entry: tuple[dict[str, Any], str] | None = None
+                    while True:
+                        rem_conn = reply_deadline - time.monotonic()
+                        if rem_conn <= 0:
+                            break
+                        inbox_watermark = len(self.inbox)
+                        if await self.ensure_connected():
+                            reconnected = True
+                            backoff_s = 0.05
+                            for buffered in self.inbox[inbox_watermark:]:
+                                via = self._match_inbox_entry_for_target(to_pid, buffered)
+                                if via is not None:
+                                    matched_entry = (buffered, via)
+                                    break
+                            break
+                        sleep_for = min(backoff_s, max(0.01, reply_deadline - time.monotonic()))
+                        if sleep_for <= 0:
+                            break
+                        await asyncio.sleep(sleep_for)
+                        backoff_s = min(0.5, backoff_s * 2.0)
+
+                    if matched_entry is not None:
+                        reply, matched_via = matched_entry
+                        result["reply"] = reply
+                        result["text"] = reply.get("body", "")
+                        result["matched_via"] = matched_via
+                        result["mesh_reconnected"] = True
+                        break
+                    if not self.connected or reply_deadline - time.monotonic() <= 0:
+                        result["reply"] = None
+                        result["reply_timed_out"] = True
+                        result["mesh_disconnected"] = not self.connected
+                        break
+                    reply_fut = loop.create_future()
+                    self._reply_waiters.setdefault(to_pid, []).append(reply_fut)
         return result
 
     def read_inbox(self, *, clear: bool = True) -> list[dict[str, Any]]:

@@ -16,7 +16,7 @@ def _bootstrap_paths() -> None:
     # Prefer a surrounding repo checkout when launched directly from source
     for parent in plugin_root.parents:
         cand = parent / "src"
-        if (cand / "mypai" / "feedback_queue.py").is_file():
+        if (cand / "mypai" / "privacy.py").is_file():
             if str(cand) not in sys.path:
                 sys.path.insert(0, str(cand))
             return

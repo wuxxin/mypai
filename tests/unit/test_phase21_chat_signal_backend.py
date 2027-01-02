@@ -28,7 +28,6 @@ import pytest
 import yaml
 from starlette.testclient import TestClient
 
-from mypai.feedback_queue import FeedbackQueue
 from mypai.gateway.api import create_http_app
 from mypai.gateway.approvals import ApprovalService
 from mypai.gateway.asks import AskService
@@ -1000,7 +999,6 @@ async def test_all_six_new_slash_commands_and_parity(
         event_bus=bus,
     )
     board = BoardService(cfg, cast(Any, db), informs=informs, channel=ch, event_bus=bus)
-    fq = FeedbackQueue(tmp_path / "feedback")
 
     ap = await approvals.create_approval(
         source="omp", title="Restart router", summary="Need reload", deliver=False
@@ -1024,7 +1022,6 @@ async def test_all_six_new_slash_commands_and_parity(
         presence=pres,
         board=board,
         event_bus=bus,
-        feedback_queue=fq,
         surface="ui",
         source_channel="webui",
         principal_verified=True,
@@ -1060,13 +1057,18 @@ async def test_all_six_new_slash_commands_and_parity(
     assert "1️⃣ Fast" in r_askme.reply
     assert "2️⃣ Thorough" in r_askme.reply
 
-    # 4. /wish <note> (files FB- wish; blocks private LifeOS path cues)
+    # 4. /wish <note> (files WK- Work Board idea with source="ui_wish"; blocks private LifeOS path cues)
     r_wish_priv = await execute_slash_command(env, "/wish check agent-private/lifeos/USER/STATE")
     assert r_wish_priv is not None and not r_wish_priv.ok
     r_wish = await execute_slash_command(env, "/wish Make bottom dock 2px slimmer")
     assert r_wish is not None and r_wish.ok
-    assert str(r_wish.data["feedback_id"]).startswith("FB-")
-    assert len(fq.list_items()) == 1
+    assert str(r_wish.data["card_id"]).startswith("WK-")
+    assert r_wish.data["source"] == "ui_wish"
+    wish_card = await board.get_card(r_wish.data["card_id"])
+    assert wish_card["status"] == "ideas"
+    assert wish_card["privacy_scope"] == "non_private"
+    assert wish_card["metadata"]["origin"] == "ui_wish"
+    assert wish_card["metadata"]["source"] == "ui_wish"
 
     # 5. /bio triggers on-demand (Bio)-Feedback check-in AK- A2UI form
     r_bio = await execute_slash_command(env, "/bio")

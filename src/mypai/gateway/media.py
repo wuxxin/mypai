@@ -1,4 +1,4 @@
-"""Attachment staging (AttachmentStore / principal_attachments) and Whisper STT / Kokoro TTS."""
+"""Attachment staging (AttachmentStore / principal_attachments) and STT/TTS via shared LocalMediaClient."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from mypai.gateway.attachments import AttachmentStore
 from mypai.gateway.channels.base import ChannelAdapter, InboundAttachment
 from mypai.gateway.config import GatewayConfig
 from mypai.gateway.db import GatewayDatabase
+from mypai.media_client import LocalMediaClient
 
 log = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ class TranscriptionResult:
 
 
 class MediaPipeline:
-    """Downloads, validates, stages attachments via AttachmentStore, and runs STT/TTS."""
+    """Downloads, validates, stages attachments via AttachmentStore, and delegates STT/TTS to LocalMediaClient."""
 
     def __init__(
         self,
@@ -84,15 +85,34 @@ class MediaPipeline:
         *,
         attachments: AttachmentStore | None = None,
         http_client: httpx.AsyncClient | None = None,
+        media_client: LocalMediaClient | None = None,
     ) -> None:
         self._cfg = config
         self._db = db
         self._attachments = attachments or (AttachmentStore(config, db) if db is not None else None)
-        self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=config.whisper_timeout_seconds)
+        self._owns_client = http_client is None and media_client is None
+        self._client = (
+            http_client
+            if http_client is not None
+            else (
+                None
+                if media_client is not None
+                else httpx.AsyncClient(timeout=config.whisper_timeout_seconds)
+            )
+        )
+        self._media_client = media_client or LocalMediaClient(
+            base_url=config.router_base_url,
+            http_client=self._client,
+            timeout_seconds=config.whisper_timeout_seconds,
+            client_id="mypai",
+        )
+
+    @property
+    def media_client(self) -> LocalMediaClient:
+        return self._media_client
 
     async def close(self) -> None:
-        if self._owns_client:
+        if self._owns_client and self._client is not None:
             await self._client.aclose()
 
     async def stage_attachment(
@@ -178,43 +198,29 @@ class MediaPipeline:
         attachment: InboundAttachment,
         *,
         envelope_ts: int,
+        call_id: str | None = None,
     ) -> TranscriptionResult:
-        """Stage voice note and transcribe via local-router dictations (:21080/v1/audio/dictations)."""
+        """Stage voice note and transcribe via shared ``LocalMediaClient.dictate_audio``."""
         staged = await self.stage_attachment(
             channel,
             attachment,
             envelope_ts=envelope_ts,
             persist_pending=False,
         )
-        base = self._cfg.router_base_url.rstrip("/")
-        dictation_url = f"{base}/audio/dictations"
         try:
-            audio_bytes = staged.file_path.read_bytes()
-            files = {
-                "file": (staged.file_path.name, audio_bytes, staged.mime_type),
-            }
-            dictation_data = {
-                "model": self._cfg.whisper_model,
-                "language": "auto",
-                "style": "clean",
-            }
-            resp = await self._client.post(
-                dictation_url,
-                files=files,
-                data=dictation_data,
-                headers={"X-Client-Id": "mypai"},
-                timeout=self._cfg.whisper_timeout_seconds,
+            body = await self._media_client.dictate_audio(
+                audio_path=staged.file_path,
+                filename=staged.file_path.name,
+                mime_type=staged.mime_type,
+                model=self._cfg.whisper_model,
+                language="auto",
+                style="clean",
+                call_id=call_id,
             )
-            resp.raise_for_status()
-            body = resp.json()
             transcript = str(body.get("text") or "").strip()
             stt_raw = str(body.get("raw_text") or transcript).strip()
             cleanup_fallback = bool(body.get("cleanup_fallback", False))
-            duration = (
-                body.get("duration_s")
-                if body.get("duration_s") is not None
-                else body.get("duration")
-            )
+            duration = body.get("duration")
             dur_float = float(duration) if duration is not None else None
             if stt_raw and stt_raw != transcript:
                 log.info(
@@ -257,8 +263,9 @@ class MediaPipeline:
         voice: str | None = None,
         model: str | None = None,
         response_format: str = "mp3",
+        call_id: str | None = None,
     ) -> Path:
-        """Synthesize *text* via local-router (:21080/v1/audio/speech) into a temp audio file.
+        """Synthesize *text* via shared ``LocalMediaClient.synthesize_speech_bytes`` into a temp file.
 
         Caller is responsible for unlinking the returned file once delivery completes.
         Defaults to ``mp3`` (``audio/mpeg``) for broad Signal Mobile/Desktop inline playback.
@@ -267,20 +274,13 @@ class MediaPipeline:
         if not clean_text:
             raise ValueError("voice_text must not be empty")
         fmt = response_format.lower().strip().lstrip(".") or "mp3"
-        url = f"{self._cfg.router_base_url.rstrip('/')}/audio/speech"
-        payload = {
-            "model": (model or DEFAULT_TTS_MODEL).strip() or DEFAULT_TTS_MODEL,
-            "input": clean_text,
-            "voice": (voice or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE,
-            "response_format": fmt,
-        }
-        resp = await self._client.post(
-            url,
-            json=payload,
-            headers={"X-Client-Id": "mypai"},
-            timeout=self._cfg.whisper_timeout_seconds,
+        audio_bytes = await self._media_client.synthesize_speech_bytes(
+            clean_text,
+            voice=(voice or DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE,
+            model=(model or DEFAULT_TTS_MODEL).strip() or DEFAULT_TTS_MODEL,
+            response_format=fmt,
+            call_id=call_id,
         )
-        resp.raise_for_status()
         tmp_dir = self._cfg.inbox_dir / ".tts-tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
@@ -289,5 +289,5 @@ class MediaPipeline:
             dir=tmp_dir,
             delete=False,
         ) as fh:
-            fh.write(resp.content)
+            fh.write(audio_bytes)
             return Path(fh.name)

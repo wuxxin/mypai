@@ -39,8 +39,10 @@ from mypai.gateway.ui_auth import UiAuthManager
 
 TOKENS: dict[str, str] = {
     "admin": "priv-admin-tok",
+    "admin-cloud": "priv-admin-cloud-tok",
     "coordinator": "priv-coord-tok",
     "peer": "priv-peer-tok",
+    "peer-cloud": "priv-peer-cloud-tok",
     "limited": "priv-limited-tok",
     "dagu-internal": "priv-dagu-tok",
     "desktop-bridge": "priv-bridge-tok",
@@ -149,10 +151,16 @@ def _make_privileged_app(
 
 
 def test_privileged_digest_matches_cross_track_contract() -> None:
-    assert set(PRIVILEGED_PROFILES.keys()) == {"git-push", "gh-pr-merge", "web-task"}
+    assert set(PRIVILEGED_PROFILES.keys()) == {
+        "git-push",
+        "gh-pr-merge",
+        "web-task",
+        "hotrun-omp-real-home",
+    }
     assert PRIVILEGED_PROFILES["git-push"].secret_keys == ("GH_TOKEN",)
     assert PRIVILEGED_PROFILES["gh-pr-merge"].secret_keys == ("GH_TOKEN",)
     assert PRIVILEGED_PROFILES["web-task"].secret_keys == ("WEB_TASK_CREDENTIAL",)
+    assert PRIVILEGED_PROFILES["hotrun-omp-real-home"].secret_keys == ()
 
     args = ["origin", "main"]
     expected = hashlib.sha256(

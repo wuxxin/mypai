@@ -1,17 +1,15 @@
-"""Dev-only Antigravity ``aux_pane`` MCP App server for the shared MyPAI UI Wish-Queue.
+"""Dev-only Antigravity ``aux_pane`` MCP App server for visual UI wish annotation -> Work Board ``ideas``.
 
-SECURITY INVARIANTS (Phase 19 §2):
+SECURITY INVARIANTS:
 - ZERO ``frameDomains`` and ZERO iframe embedding of ``:22085/ui`` — live URLs open
   strictly via Antigravity's native ``com.google.antigravity/toggle-aux-pane``
   ``browserView`` tab (preserving ``X-Frame-Options: DENY`` and ``frame-ancestors 'none'``).
-- Queue root is strictly contained to ``~/agent-shared/ui-feedback/`` (or
-  ``MYPAI_FEEDBACK_DIR`` in hermetic tests) with ``realpath()`` traversal rejection,
+- Plugin-local scratchpad root is strictly contained with ``realpath()`` traversal rejection,
   ``0700``/``0600`` modes, and PNG header/size validation.
-- Refuses private LifeOS path cues (``agent-private``, ``LIFEOS_CWD``, ``USER/STATE``,
-  ``USER/MEMORY``, ``PIM/state``, ``MoodProtocol.md``) in titles, notes, routes,
-  and annotation labels.
-- Dev-only plugin under ``gemini/config/plugins/mypai-ui-reviewer/`` (never added to
-  ``omp/agent/mcp.json`` or the 4 core runtime MCP servers).
+- Uses canonical ``mypai.privacy.contains_private_path_cue`` to refuse private LifeOS path cues
+  in titles, notes, routes, and annotation labels.
+- Promotes wishes directly into ``non_private`` Work Board ``ideas`` (``WK-*``) with
+  ``metadata.origin="ui_wish"`` / ``metadata.source="ui_wish"``.
 """
 
 from __future__ import annotations
@@ -19,33 +17,53 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import fcntl
 import io
+import json
 import math
 import os
+import re
 import tempfile
+from collections.abc import Generator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 import mcp.types as mcp_types
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image, ImageDraw, ImageFont
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from mypai.feedback_queue import (
-    MAX_IMAGE_BYTES,
-    FeedbackAnnotation,
-    FeedbackItem,
-    FeedbackQueue,
-    FeedbackSurface,
-    FeedbackTheme,
-    contains_private_path_cue,
-    validate_png_bytes,
+from mypai.defaults import resolve_gateway_token, resolve_gateway_url
+from mypai.ids import (
+    PREFIX_WORK_CARD,
+    format_ambiguous_handle_error,
+    is_valid_entity_id,
+    new_work_card_id,
+    resolve_handle,
+    short_handle,
 )
-from mypai.ids import short_handle
+from mypai.privacy import contains_private_path_cue
 
 APP_URI = "ui://mypai-ui-reviewer/app.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 ANNOTATED_IMAGE_URI_TEMPLATE = "ui://mypai-ui-reviewer/wishes/{wish_id}/annotated.png"
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MiB
+
+ReviewSource = Literal["gtk4", "tray", "voice", "reviewer", "cli"]
+ReviewSurface = Literal["webui", "router-ui", "gtk4", "tray", "desktop", "other"]
+ReviewTheme = Literal["light", "dark", "unknown"]
+ReviewStatus = Literal["open", "sent", "promoted"]
+AnnotationKind = Literal["rect", "arrow"]
+
+_IMAGE_REL_RE = re.compile(
+    r"^images/WK-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$",
+    re.IGNORECASE,
+)
 
 # Strictly zero frameDomains / connectDomains / proxy headers
 APP_RESOURCE_META: dict[str, Any] = {
@@ -86,6 +104,437 @@ _TEXT_WHITE = (255, 255, 255, 255)
 _LABEL_BG = (15, 23, 42, 224)
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def validate_png_bytes(data: bytes) -> bytes:
+    """Validate that *data* is a non-empty PNG payload within the size limit."""
+    if not data:
+        raise ValueError("PNG image payload is empty")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"PNG image exceeds max size ({len(data)} > {MAX_IMAGE_BYTES} bytes)")
+    if not data.startswith(PNG_MAGIC):
+        raise ValueError("Image must be a valid PNG file (missing PNG magic header)")
+    return data
+
+
+def _default_scratch_dir() -> Path:
+    raw = (os.environ.get("MYPAI_UI_REVIEWER_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    xdg_cache = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
+    return base / "mypai-ui-reviewer"
+
+
+class ReviewAnnotation(BaseModel):
+    """Normalized ``0..1`` rectangle or arrow callout drawn over a wish screenshot."""
+
+    kind: AnnotationKind
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    w: float = Field(ge=-1.0, le=1.0)
+    h: float = Field(ge=-1.0, le=1.0)
+    label: str = Field(default="", max_length=500)
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> ReviewAnnotation:
+        if self.kind == "rect" and (self.w < 0.0 or self.h < 0.0):
+            raise ValueError("Rectangle annotations require non-negative width and height (0..1)")
+        return self
+
+
+class ReviewDraftItem(BaseModel):
+    """One plugin-local visual UI wish draft staged for annotation & Work Board promotion."""
+
+    id: str = Field(default_factory=new_work_card_id)
+    created_at: str = Field(default_factory=_utc_now_iso)
+    source: ReviewSource = "reviewer"
+    surface: ReviewSurface = "webui"
+    route: str | None = Field(default=None, max_length=512)
+    theme: ReviewTheme = "unknown"
+    title: str = Field(min_length=1, max_length=240)
+    note: str = Field(default="", max_length=8000)
+    image_path: str | None = None
+    annotations: list[ReviewAnnotation] = Field(default_factory=list)
+    status: ReviewStatus = "open"
+    board_card_id: str | None = Field(default=None, max_length=64)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not is_valid_entity_id(cleaned, prefix=PREFIX_WORK_CARD):
+            raise ValueError(f"Invalid draft ID {value!r} (expected WK-<uuidv7>)")
+        return cleaned
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, value: str) -> str:
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("title must not be empty")
+        return cleaned
+
+    @field_validator("image_path")
+    @classmethod
+    def _validate_image_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not _IMAGE_REL_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid image_path {value!r} (expected relative 'images/WK-<uuid>.png')"
+            )
+        return cleaned
+
+
+class _DraftStoreModel(BaseModel):
+    schema_version: int = 2
+    items: list[ReviewDraftItem] = Field(default_factory=list)
+
+
+ReviewAnnotation.model_rebuild()
+ReviewDraftItem.model_rebuild()
+_DraftStoreModel.model_rebuild()
+
+
+class ReviewDraftStore:
+    """Self-contained dev-plugin scratchpad backing Work Board ``ideas`` UI wish drafting."""
+
+    def __init__(self, root: Path | None = None) -> None:
+        self._root = (root or _default_scratch_dir()).expanduser()
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    @property
+    def items_path(self) -> Path:
+        return self._root / "drafts.json"
+
+    @property
+    def images_dir(self) -> Path:
+        return self._root / "images"
+
+    @property
+    def lock_path(self) -> Path:
+        return self._root / ".lock"
+
+    def _ensure_dirs(self) -> None:
+        self._root.mkdir(parents=True, exist_ok=True)
+        os.chmod(self._root, 0o700)
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.images_dir, 0o700)
+
+    def _assert_contained(self, candidate: Path) -> Path:
+        self._ensure_dirs()
+        real_root = Path(os.path.realpath(self._root))
+        real_candidate = Path(os.path.realpath(candidate))
+        try:
+            real_candidate.relative_to(real_root)
+        except ValueError as exc:
+            raise ValueError(f"Path escapes reviewer root {real_root}: {candidate}") from exc
+        return real_candidate
+
+    @contextlib.contextmanager
+    def _locked(self, *, exclusive: bool = True) -> Generator[None]:
+        self._ensure_dirs()
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.chmod(self.lock_path, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _read_unlocked(self) -> _DraftStoreModel:
+        if not self.items_path.exists():
+            return _DraftStoreModel()
+        self._assert_contained(self.items_path)
+        raw = self.items_path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return _DraftStoreModel()
+        return _DraftStoreModel.model_validate_json(raw)
+
+    def _write_bytes_atomic(self, target: Path, payload: bytes) -> None:
+        self._ensure_dirs()
+        if target.is_symlink():
+            raise ValueError(f"Refusing to write through symlink: {target}")
+        self._assert_contained(target.parent)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+            os.chmod(target, 0o600)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+
+    def _write_unlocked(self, store: _DraftStoreModel) -> None:
+        payload = (json.dumps(store.model_dump(mode="json"), indent=2) + "\n").encode("utf-8")
+        self._write_bytes_atomic(self.items_path, payload)
+
+    def _resolve_index_unlocked(self, store: _DraftStoreModel, handle: str) -> int:
+        ids = [item.id for item in store.items]
+        resolved, matches = resolve_handle(handle, ids, prefix=PREFIX_WORK_CARD)
+        if resolved is None:
+            if matches:
+                raise ValueError(format_ambiguous_handle_error(handle, matches))
+            raise KeyError(f"Review draft not found: {handle!r}")
+        for idx, item in enumerate(store.items):
+            if item.id == resolved:
+                return idx
+        raise KeyError(f"Review draft not found: {handle!r}")
+
+    def resolve_image_path(self, item: ReviewDraftItem) -> Path | None:
+        if not item.image_path:
+            return None
+        candidate = self._root / item.image_path
+        real_images = Path(os.path.realpath(self.images_dir))
+        real_candidate = self._assert_contained(candidate)
+        try:
+            real_candidate.relative_to(real_images)
+        except ValueError as exc:
+            raise ValueError(f"Image path escapes images/ directory: {item.image_path!r}") from exc
+        if not real_candidate.is_file():
+            return None
+        return real_candidate
+
+    def list_items(self, *, status: ReviewStatus | None = None) -> list[ReviewDraftItem]:
+        with self._locked(exclusive=False):
+            store = self._read_unlocked()
+        if status is None:
+            return list(store.items)
+        return [item for item in store.items if item.status == status]
+
+    def get_item(self, handle: str) -> ReviewDraftItem:
+        with self._locked(exclusive=False):
+            store = self._read_unlocked()
+            idx = self._resolve_index_unlocked(store, handle)
+            return store.items[idx]
+
+    def add_item(
+        self,
+        *,
+        title: str,
+        note: str = "",
+        source: ReviewSource = "reviewer",
+        surface: ReviewSurface = "webui",
+        route: str | None = None,
+        theme: ReviewTheme = "unknown",
+        image_bytes: bytes | None = None,
+        annotations: list[ReviewAnnotation] | None = None,
+    ) -> ReviewDraftItem:
+        _assert_no_private_cues(title, note, route, *(a.label for a in (annotations or [])))
+        if image_bytes is not None:
+            validate_png_bytes(image_bytes)
+        item_id = new_work_card_id()
+        rel_image: str | None = None
+        with self._locked(exclusive=True):
+            store = self._read_unlocked()
+            if image_bytes is not None:
+                rel_image = f"images/{item_id}.png"
+                self._write_bytes_atomic(self._root / rel_image, image_bytes)
+            item = ReviewDraftItem(
+                id=item_id,
+                source=source,
+                surface=surface,
+                route=route,
+                theme=theme,
+                title=title,
+                note=note,
+                image_path=rel_image,
+                annotations=list(annotations or []),
+                status="open",
+            )
+            store.items.append(item)
+            self._write_unlocked(store)
+        return item
+
+    def annotate_item(
+        self,
+        handle: str,
+        *,
+        annotations: list[ReviewAnnotation] | None = None,
+        title: str | None = None,
+        note: str | None = None,
+        route: str | None = None,
+        surface: ReviewSurface | None = None,
+        theme: ReviewTheme | None = None,
+        status: ReviewStatus | None = None,
+        board_card_id: str | None = None,
+    ) -> ReviewDraftItem:
+        with self._locked(exclusive=True):
+            store = self._read_unlocked()
+            idx = self._resolve_index_unlocked(store, handle)
+            current = store.items[idx]
+            updates: dict[str, Any] = {}
+            if annotations is not None:
+                updates["annotations"] = list(annotations)
+            if title is not None:
+                updates["title"] = title
+            if note is not None:
+                updates["note"] = note
+            if route is not None:
+                updates["route"] = route or None
+            if surface is not None:
+                updates["surface"] = surface
+            if theme is not None:
+                updates["theme"] = theme
+            if status is not None:
+                updates["status"] = status
+            if board_card_id is not None:
+                updates["board_card_id"] = board_card_id or None
+            updated = current.model_copy(update=updates)
+            validated = ReviewDraftItem.model_validate(updated.model_dump())
+            _assert_no_private_cues(
+                validated.title,
+                validated.note,
+                validated.route,
+                *(a.label for a in validated.annotations),
+            )
+            store.items[idx] = validated
+            self._write_unlocked(store)
+            return validated
+
+    def delete_item(self, handle: str) -> ReviewDraftItem:
+        with self._locked(exclusive=True):
+            store = self._read_unlocked()
+            idx = self._resolve_index_unlocked(store, handle)
+            removed = store.items.pop(idx)
+            self._write_unlocked(store)
+            img = self.resolve_image_path(removed)
+            if img is not None:
+                with contextlib.suppress(OSError):
+                    img.unlink()
+            return removed
+
+    def clear_items(
+        self,
+        *,
+        status: Literal["resolved", "sent", "promoted", "all"] = "resolved",
+    ) -> list[str]:
+        with self._locked(exclusive=True):
+            store = self._read_unlocked()
+            if status == "all":
+                to_remove = list(store.items)
+                kept: list[ReviewDraftItem] = []
+            elif status == "resolved":
+                to_remove = [it for it in store.items if it.status in ("sent", "promoted")]
+                kept = [it for it in store.items if it.status not in ("sent", "promoted")]
+            else:
+                to_remove = [it for it in store.items if it.status == status]
+                kept = [it for it in store.items if it.status != status]
+            removed_ids = [it.id for it in to_remove]
+            if removed_ids:
+                store.items = kept
+                self._write_unlocked(store)
+                for item in to_remove:
+                    img = self.resolve_image_path(item)
+                    if img is not None:
+                        with contextlib.suppress(OSError):
+                            img.unlink()
+            return removed_ids
+
+    def promote_item(
+        self,
+        handle: str,
+        *,
+        gateway_url: str | None = None,
+        bearer_token: str | None = None,
+        priority: int = 100,
+        timeout_seconds: float = 15.0,
+    ) -> tuple[ReviewDraftItem, dict[str, Any]]:
+        """Promote a draft UI wish into a ``non_private`` Work Board ``ideas`` card (``WK-*``)."""
+        item = self.get_item(handle)
+        _assert_no_private_cues(
+            item.title,
+            item.note,
+            item.route,
+            *(a.label for a in item.annotations),
+        )
+        body_parts: list[str] = []
+        if item.note:
+            body_parts.append(item.note.strip())
+        meta_lines = [
+            f"- Source: `ui_wish` (`{item.source}`) · Surface: `{item.surface}` · Theme: `{item.theme}`",
+        ]
+        if item.route:
+            meta_lines.append(f"- Route: `{item.route}`")
+        if item.image_path:
+            meta_lines.append(f"- Screenshot: `{item.image_path}`")
+        if item.annotations:
+            meta_lines.append(f"- Annotations: {len(item.annotations)}")
+        body_parts.append("\n".join(meta_lines))
+
+        payload: dict[str, Any] = {
+            "title": item.title,
+            "description": "\n\n".join(body_parts),
+            "status": "ideas",
+            "priority": priority,
+            "privacy_scope": "non_private",
+            "source": "principal",
+            "metadata": {
+                "origin": "ui_wish",
+                "source": "ui_wish",
+                "wish_source": "ui_wish",
+                "surface": item.surface,
+                "route": item.route,
+                "theme": item.theme,
+            },
+        }
+        url = f"{resolve_gateway_url(gateway_url)}/v1/board/cards"
+        token = (bearer_token if bearer_token is not None else resolve_gateway_token()).strip()
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        with httpx.Client(timeout=timeout_seconds) as client:
+            resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+
+        card = data.get("card") if isinstance(data, dict) else None
+        card_id = (
+            str(card.get("id") or "")
+            if isinstance(card, dict)
+            else str(data.get("id") or "")
+            if isinstance(data, dict)
+            else ""
+        ).strip()
+        if not card_id:
+            raise RuntimeError(f"Gateway did not return a card id: {data!r}")
+
+        updated = self.annotate_item(item.id, status="promoted", board_card_id=card_id)
+        return updated, data if isinstance(data, dict) else {"id": card_id}
+
+
+def _assert_no_private_cues(*values: str | None) -> None:
+    for val in values:
+        if contains_private_path_cue(val):
+            raise ValueError(
+                "Refusing private LifeOS path cue in UI wish "
+                "(delegate private LifeOS/PIM items locally instead)"
+            )
+
+
 def _default_app_html_path() -> Path:
     override = os.environ.get("MYPAI_UI_REVIEWER_HTML", "").strip()
     if override:
@@ -93,32 +542,32 @@ def _default_app_html_path() -> Path:
     return Path(__file__).resolve().parent / "assets" / "app.html"
 
 
-def _annotated_dir(queue: FeedbackQueue) -> Path:
-    ann_dir = queue.root / "annotated"
-    queue.root.mkdir(parents=True, exist_ok=True)
-    os.chmod(queue.root, 0o700)
+def _annotated_dir(store: ReviewDraftStore) -> Path:
+    ann_dir = store.root / "annotated"
+    store.root.mkdir(parents=True, exist_ok=True)
+    os.chmod(store.root, 0o700)
     ann_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(ann_dir, 0o700)
     return ann_dir
 
 
-def _assert_annotated_contained(queue: FeedbackQueue, target: Path) -> Path:
-    real_root = Path(os.path.realpath(queue.root))
-    real_ann = Path(os.path.realpath(_annotated_dir(queue)))
+def _assert_annotated_contained(store: ReviewDraftStore, target: Path) -> Path:
+    real_root = Path(os.path.realpath(store.root))
+    real_ann = Path(os.path.realpath(_annotated_dir(store)))
     real_target = Path(os.path.realpath(target))
     try:
         real_target.relative_to(real_ann)
         real_target.relative_to(real_root)
     except ValueError as exc:
-        raise ValueError(f"Annotated PNG path escapes queue root {real_root}: {target}") from exc
+        raise ValueError(f"Annotated PNG path escapes reviewer root {real_root}: {target}") from exc
     return real_target
 
 
-def _write_png_atomic(queue: FeedbackQueue, target: Path, payload: bytes) -> Path:
+def _write_png_atomic(store: ReviewDraftStore, target: Path, payload: bytes) -> Path:
     validate_png_bytes(payload)
     if target.is_symlink():
         raise ValueError(f"Refusing to write annotated PNG through symlink: {target}")
-    _assert_annotated_contained(queue, target)
+    _assert_annotated_contained(store, target)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp",
@@ -137,16 +586,16 @@ def _write_png_atomic(queue: FeedbackQueue, target: Path, payload: bytes) -> Pat
         with contextlib.suppress(OSError):
             tmp_path.unlink()
         raise
-    return _assert_annotated_contained(queue, target)
+    return _assert_annotated_contained(store, target)
 
 
-def _remove_annotated_png(queue: FeedbackQueue, item_id: str) -> None:
-    ann_dir = queue.root / "annotated"
+def _remove_annotated_png(store: ReviewDraftStore, item_id: str) -> None:
+    ann_dir = store.root / "annotated"
     if not ann_dir.is_dir():
         return
     target = ann_dir / f"{item_id}.png"
     with contextlib.suppress(ValueError, OSError):
-        real_target = _assert_annotated_contained(queue, target)
+        real_target = _assert_annotated_contained(store, target)
         if real_target.is_file():
             real_target.unlink()
 
@@ -155,13 +604,13 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
-def render_annotated_png(queue: FeedbackQueue, item: FeedbackItem) -> Path | None:
-    """Render a flattened PNG baking drawn rect/arrow callouts + badges inside ``queue.root/annotated/``."""
-    src_path = queue.resolve_image_path(item)
+def render_annotated_png(store: ReviewDraftStore, item: ReviewDraftItem) -> Path | None:
+    """Render a flattened PNG baking drawn rect/arrow callouts + badges inside ``store.root/annotated/``."""
+    src_path = store.resolve_image_path(item)
     if src_path is None:
         return None
 
-    ann_dir = _annotated_dir(queue)
+    ann_dir = _annotated_dir(store)
     target = ann_dir / f"{item.id}.png"
 
     with Image.open(src_path) as opened:
@@ -267,10 +716,10 @@ def render_annotated_png(queue: FeedbackQueue, item: FeedbackItem) -> Path | Non
 
     buf = io.BytesIO()
     base.save(buf, format="PNG")
-    return _write_png_atomic(queue, target, buf.getvalue())
+    return _write_png_atomic(store, target, buf.getvalue())
 
 
-def _serialize_item(item: FeedbackItem) -> dict[str, Any]:
+def _serialize_item(item: ReviewDraftItem) -> dict[str, Any]:
     data = item.model_dump(mode="json")
     data["short_id"] = short_handle(item.id)
     data["has_image"] = bool(item.image_path)
@@ -281,12 +730,10 @@ def _serialize_item(item: FeedbackItem) -> dict[str, Any]:
 
 
 def _check_no_private_cues(*values: str | None) -> None:
-    for val in values:
-        if contains_private_path_cue(val):
-            raise ToolError(
-                "Refusing private LifeOS path cue in shared UI wish queue "
-                "(delegate private LifeOS/PIM items locally instead)"
-            )
+    try:
+        _assert_no_private_cues(*values)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def _decode_png_base64(raw: str) -> bytes:
@@ -299,7 +746,6 @@ def _decode_png_base64(raw: str) -> bytes:
         if "image/png" not in header:
             raise ToolError("Only PNG images (image/png) are accepted")
         cleaned = cleaned[comma + 1 :].strip()
-    # Rough pre-check before allocating decoded buffer
     if len(cleaned) > int(MAX_IMAGE_BYTES * 1.45):
         raise ToolError(f"PNG base64 payload exceeds max size ({MAX_IMAGE_BYTES} bytes)")
     try:
@@ -313,7 +759,7 @@ def _decode_png_base64(raw: str) -> bytes:
 
 
 def format_batch_markdown(
-    items: list[FeedbackItem],
+    items: list[ReviewDraftItem],
     annotated_paths: dict[str, Path],
 ) -> str:
     """Format selected UI wishes into clean structured Markdown for chat / model context."""
@@ -351,7 +797,7 @@ def format_batch_markdown(
 
 
 def build_context_pills(
-    items: list[FeedbackItem],
+    items: list[ReviewDraftItem],
     markdown: str,
     annotated_paths: dict[str, Path],
 ) -> list[dict[str, Any]]:
@@ -385,20 +831,20 @@ def build_context_pills(
 
 def create_reviewer_server(
     *,
-    queue: FeedbackQueue | None = None,
+    store: ReviewDraftStore | None = None,
     html_path: Path | None = None,
     gateway_url: str | None = None,
     bearer_token: str | None = None,
 ) -> MCPServer:
     """Create the ``mypai-ui-reviewer`` MCPServer with ``aux_pane`` entrypoint & app-only tools."""
-    store = queue or FeedbackQueue()
+    draft_store = store or ReviewDraftStore()
     ui_html_path = html_path or _default_app_html_path()
     mcp = MCPServer("mypai-ui-reviewer")
 
     @mcp.resource(
         APP_URI,
         name="MyPAI UI Reviewer App",
-        description="Single-file MCP App UI for reviewing and annotating FB-* UI wishes.",
+        description="Single-file MCP App UI for annotating UI wishes and promoting them to Work Board ideas (WK-*).",
         mime_type=APP_MIME_TYPE,
         meta=APP_RESOURCE_META,
     )
@@ -415,10 +861,10 @@ def create_reviewer_server(
     )
     def wish_annotated_png_resource(wish_id: str) -> bytes:
         try:
-            item = store.get_item(wish_id)
+            item = draft_store.get_item(wish_id)
         except (KeyError, ValueError) as exc:
             raise FileNotFoundError(str(exc)) from exc
-        ann_path = render_annotated_png(store, item)
+        ann_path = render_annotated_png(draft_store, item)
         if ann_path is None or not ann_path.is_file():
             raise FileNotFoundError(f"Wish {item.id} has no screenshot image")
         return ann_path.read_bytes()
@@ -427,8 +873,8 @@ def create_reviewer_server(
         name="open_ui_reviewer",
         title="MyPAI UI Reviewer",
         description=(
-            "Open the MyPAI UI Reviewer side pane showing queued visual/voice UI wishes "
-            "(FB-<uuidv7>) from ~/agent-shared/ui-feedback/."
+            "Open the MyPAI UI Reviewer side pane showing staged UI wish drafts "
+            "ready for annotation and promotion to Work Board ideas (WK-*)."
         ),
         meta=PANE_ENTRYPOINT_META,
     )
@@ -437,12 +883,12 @@ def create_reviewer_server(
         selected_id: str | None = None,
     ) -> mcp_types.CallToolResult:
         filter_status = None if status in (None, "all") else status
-        items = store.list_items(status=filter_status)
-        open_count = sum(1 for it in store.list_items() if it.status == "open")
+        items = draft_store.list_items(status=filter_status)
+        open_count = sum(1 for it in draft_store.list_items() if it.status == "open")
         serialized = [_serialize_item(it) for it in items]
         summary_text = (
             f"MyPAI UI Reviewer ready ({open_count} open, {len(serialized)} shown "
-            f"from {store.root})."
+            f"from {draft_store.root})."
         )
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=summary_text)],
@@ -450,7 +896,7 @@ def create_reviewer_server(
                 "items": serialized,
                 "open_count": open_count,
                 "selected_id": selected_id or (serialized[0]["id"] if serialized else None),
-                "queue_dir": str(store.root),
+                "queue_dir": str(draft_store.root),
                 "targets": list(DEFAULT_BROWSER_TARGETS),
             },
         )
@@ -458,14 +904,14 @@ def create_reviewer_server(
     @mcp.tool(
         name="list_wishes",
         title="List UI Wishes",
-        description="List queued FB-* UI wishes from the shared feedback queue.",
+        description="List staged UI wish drafts.",
         meta=APP_ONLY_META,
     )
     def list_wishes(
         status: Literal["all", "open", "sent", "promoted"] = "all",
     ) -> mcp_types.CallToolResult:
         filter_status = None if status == "all" else status
-        all_items = store.list_items()
+        all_items = draft_store.list_items()
         shown = (
             all_items
             if filter_status is None
@@ -479,7 +925,7 @@ def create_reviewer_server(
                 "items": serialized,
                 "open_count": open_count,
                 "total_count": len(all_items),
-                "queue_dir": str(store.root),
+                "queue_dir": str(draft_store.root),
             },
         )
 
@@ -494,12 +940,14 @@ def create_reviewer_server(
         annotated: bool = False,
     ) -> mcp_types.CallToolResult:
         try:
-            item = store.get_item(wish_id)
+            item = draft_store.get_item(wish_id)
         except (KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
         img_path = (
-            render_annotated_png(store, item) if annotated else store.resolve_image_path(item)
+            render_annotated_png(draft_store, item)
+            if annotated
+            else draft_store.resolve_image_path(item)
         )
         if img_path is None or not img_path.is_file():
             return mcp_types.CallToolResult(
@@ -538,20 +986,20 @@ def create_reviewer_server(
         title: str | None = None,
         note: str | None = None,
         route: str | None = None,
-        surface: FeedbackSurface | None = None,
-        theme: FeedbackTheme | None = None,
+        surface: ReviewSurface | None = None,
+        theme: ReviewTheme | None = None,
     ) -> mcp_types.CallToolResult:
         _check_no_private_cues(title, note, route)
-        parsed_ann: list[FeedbackAnnotation] | None = None
+        parsed_ann: list[ReviewAnnotation] | None = None
         if annotations is not None:
             parsed_ann = []
             for entry in annotations:
-                ann = FeedbackAnnotation.model_validate(entry)
+                ann = ReviewAnnotation.model_validate(entry)
                 _check_no_private_cues(ann.label)
                 parsed_ann.append(ann)
 
         try:
-            updated = store.annotate_item(
+            updated = draft_store.annotate_item(
                 wish_id,
                 annotations=parsed_ann,
                 title=title,
@@ -563,7 +1011,7 @@ def create_reviewer_server(
         except (KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 
-        ann_path = render_annotated_png(store, updated) if updated.image_path else None
+        ann_path = render_annotated_png(draft_store, updated) if updated.image_path else None
         payload = _serialize_item(updated)
         payload["annotated_path"] = str(ann_path) if ann_path is not None else None
         return mcp_types.CallToolResult(
@@ -579,21 +1027,21 @@ def create_reviewer_server(
     @mcp.tool(
         name="add_wish_from_drop",
         title="Add Wish From Drop or Paste",
-        description="Create a new FB-* UI wish from a dropped/pasted PNG or text note.",
+        description="Create a new UI wish draft (WK-*) from a dropped/pasted PNG or text note.",
         meta=APP_ONLY_META,
     )
     def add_wish_from_drop(
         title: str,
         note: str = "",
-        surface: FeedbackSurface = "webui",
+        surface: ReviewSurface = "webui",
         route: str | None = None,
-        theme: FeedbackTheme = "unknown",
+        theme: ReviewTheme = "unknown",
         image_base64: str | None = None,
     ) -> mcp_types.CallToolResult:
         _check_no_private_cues(title, note, route)
         image_bytes = _decode_png_base64(image_base64) if image_base64 else None
         try:
-            item = store.add_item(
+            item = draft_store.add_item(
                 title=title,
                 note=note,
                 source="reviewer",
@@ -618,15 +1066,15 @@ def create_reviewer_server(
     @mcp.tool(
         name="delete_wish",
         title="Delete UI Wish",
-        description="Delete a wish item and its stored PNG files from the queue.",
+        description="Delete a staged UI wish draft and its PNG files.",
         meta=APP_ONLY_META,
     )
     def delete_wish(wish_id: str) -> mcp_types.CallToolResult:
         try:
-            removed = store.delete_item(wish_id)
+            removed = draft_store.delete_item(wish_id)
         except (KeyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
-        _remove_annotated_png(store, removed.id)
+        _remove_annotated_png(draft_store, removed.id)
         return mcp_types.CallToolResult(
             content=[
                 mcp_types.TextContent(type="text", text=f"Deleted {short_handle(removed.id)}")
@@ -637,13 +1085,13 @@ def create_reviewer_server(
     @mcp.tool(
         name="clear_resolved_wishes",
         title="Clear Resolved Wishes",
-        description="Remove all sent and promoted wishes and their cached PNG files.",
+        description="Remove all sent and promoted UI wish drafts and their cached PNG files.",
         meta=APP_ONLY_META,
     )
     def clear_resolved_wishes() -> mcp_types.CallToolResult:
-        removed_ids = store.clear_items(status="resolved")
+        removed_ids = draft_store.clear_items(status="resolved")
         for rid in removed_ids:
-            _remove_annotated_png(store, rid)
+            _remove_annotated_png(draft_store, rid)
         return mcp_types.CallToolResult(
             content=[
                 mcp_types.TextContent(
@@ -670,12 +1118,12 @@ def create_reviewer_server(
         if not wish_ids:
             raise ToolError("Select at least one wish item first")
 
-        resolved_items: list[FeedbackItem] = []
+        resolved_items: list[ReviewDraftItem] = []
         annotated_paths: dict[str, Path] = {}
         seen: set[str] = set()
         for raw_id in wish_ids:
             try:
-                item = store.get_item(raw_id)
+                item = draft_store.get_item(raw_id)
             except (KeyError, ValueError) as exc:
                 raise ToolError(str(exc)) from exc
             if item.id in seen:
@@ -691,11 +1139,11 @@ def create_reviewer_server(
                     f"Refusing to flush wish {item.id} containing private LifeOS path cues"
                 )
             if render_annotated and item.image_path:
-                ann_path = render_annotated_png(store, item)
+                ann_path = render_annotated_png(draft_store, item)
                 if ann_path is not None:
                     annotated_paths[item.id] = ann_path
             if mark_sent and item.status == "open":
-                item = store.annotate_item(item.id, status="sent")
+                item = draft_store.annotate_item(item.id, status="sent")
             resolved_items.append(item)
 
         markdown = format_batch_markdown(resolved_items, annotated_paths)
@@ -720,7 +1168,7 @@ def create_reviewer_server(
     @mcp.tool(
         name="promote_to_board",
         title="Promote Wish to Work Board Idea",
-        description="Promote a UI wish into a non_private Work Board idea card and stamp board_card_id.",
+        description="Promote a UI wish into a non_private Work Board idea card (WK-*) and stamp board_card_id.",
         meta=APP_ONLY_META,
     )
     def promote_to_board(
@@ -728,7 +1176,7 @@ def create_reviewer_server(
         priority: int = 100,
     ) -> mcp_types.CallToolResult:
         try:
-            updated, result = store.promote_item(
+            updated, result = draft_store.promote_item(
                 wish_id,
                 gateway_url=gateway_url,
                 bearer_token=bearer_token,
@@ -760,10 +1208,10 @@ def main(argv: list[str] | None = None) -> int:
         description="MyPAI UI Reviewer MCP App stdio server (dev-only Antigravity aux_pane).",
     )
     parser.add_argument(
-        "--feedback-dir",
+        "--scratch-dir",
         type=Path,
         default=None,
-        help="Override feedback queue directory (defaults to MYPAI_FEEDBACK_DIR or ~/agent-shared/ui-feedback).",
+        help="Override plugin scratch directory (defaults to MYPAI_UI_REVIEWER_DIR or ~/.cache/mypai-ui-reviewer).",
     )
     parser.add_argument(
         "--html",
@@ -772,8 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Override bundled single-file MCP App HTML path.",
     )
     args = parser.parse_args(argv)
-    queue = FeedbackQueue(args.feedback_dir) if args.feedback_dir else FeedbackQueue()
-    server = create_reviewer_server(queue=queue, html_path=args.html)
+    store = ReviewDraftStore(args.scratch_dir) if args.scratch_dir else ReviewDraftStore()
+    server = create_reviewer_server(store=store, html_path=args.html)
     server.run(transport="stdio")
     return 0
 

@@ -30,6 +30,7 @@ from mypai.gateway.telemetry import (
     compute_finished_agents,
 )
 from mypai.omp_mesh import probe_mesh_peers
+from mypai.privacy import contains_private_path_cue, is_private_path
 from mypai.rpc.process import (
     extract_session_id_from_file,
     iso_utc,
@@ -628,6 +629,82 @@ def _build_inference_router_snapshot(
     }
 
 
+_PRIVATE_OVERVIEW_SOURCES: frozenset[str] = frozenset(
+    {
+        "pim",
+        "biofeedback",
+        "lifeos",
+        "lifeos-ops",
+        "session:lifeos-ops",
+        "principal-chat",
+        "session:principal-chat",
+        "signal",
+        "syncthing",
+    }
+)
+
+_CHAT_PREVIEW_KEYS: frozenset[str] = frozenset(
+    {
+        "last_message",
+        "last_reply",
+        "last_user_message",
+        "last_assistant_message",
+        "preview",
+        "last_preview",
+        "recent_messages",
+        "session_title",
+        "cwd",
+    }
+)
+
+
+def _is_private_overview_item(item: dict[str, Any]) -> bool:
+    """Return True if an overview item belongs to a private source or references private paths."""
+    src = str(item.get("source") or "").strip().lower()
+    if src in _PRIVATE_OVERVIEW_SOURCES or any(
+        src.startswith(prefix)
+        for prefix in ("pim", "biofeedback", "lifeos", "session:lifeos", "session:principal-chat")
+    ):
+        return True
+    chan = str(item.get("channel") or "").strip().lower()
+    if chan in ("signal", "messenger", "syncthing"):
+        return True
+    for key in ("title", "body", "summary", "question", "note", "session_title", "plan_file_path"):
+        val = item.get(key)
+        if isinstance(val, str) and contains_private_path_cue(val):
+            return True
+    return False
+
+
+def _redact_chat_summary_for_cloud(chat_summary: dict[str, Any]) -> dict[str, Any]:
+    """Strip private chat previews, titles, and private paths from chat overview for cloud callers."""
+    redacted = {k: v for k, v in chat_summary.items() if k not in _CHAT_PREVIEW_KEYS}
+    redacted["redacted"] = True
+    return redacted
+
+
+def _redact_agent_for_cloud(agent: dict[str, Any]) -> dict[str, Any]:
+    """Strip private CWD and session titles from private agents for cloud callers."""
+    out = dict(agent)
+    cwd = out.get("cwd")
+    aid = str(out.get("id") or "").lower()
+    is_priv = (
+        aid in ("session:principal-chat", "session:lifeos-ops")
+        or (isinstance(cwd, str) and is_private_path(cwd))
+        or contains_private_path_cue(str(out.get("title") or "")) is not None
+        or contains_private_path_cue(str(out.get("session_title") or "")) is not None
+    )
+    if is_priv:
+        out["cwd"] = None
+        if aid.startswith("session:"):
+            out["title"] = aid.split(":", 1)[1]
+            out["session_title"] = None
+        else:
+            out["title"] = str(out.get("id") or "local-agent")
+            out["session_title"] = None
+    return out
+
+
 async def build_overview(
     *,
     config: GatewayConfig,
@@ -645,6 +722,7 @@ async def build_overview(
     started_at: datetime,
     probe_external: bool = True,
     include_host: bool = True,
+    cloud_restricted: bool = False,
     last_event_ts: str | None = None,
     agy_probe_fn: AgyProbeFn | None = None,
 ) -> dict[str, Any]:
@@ -847,13 +925,27 @@ async def build_overview(
             if isinstance(raw_stitle, str) and raw_stitle.strip()
             else (omp_session_titles.get(sid_str) if sid_str else None)
         )
+        raw_lane = str(st.get("lane") or "").strip().lower()
+        sess_backend = str(st.get("backend") or "").strip().lower()
+        if raw_lane in ("cloud", "local"):
+            sess_llm = raw_lane
+        elif sess_backend == "headless-agy" or "agy" in sess_name.lower():
+            sess_llm = "cloud"
+        else:
+            sess_llm = "local"
+        sess_source = (
+            f"{pid}/agy"
+            if isinstance(pid, int) and sess_llm == "cloud"
+            else (f"{pid}/omp" if isinstance(pid, int) else f"session/{sess_name}")
+        )
         agents.append(
             {
                 "id": f"session:{sess_name}",
                 "pid": pid,
-                "source": f"{pid}/omp" if isinstance(pid, int) else f"session/{sess_name}",
+                "source": sess_source,
                 "type": "headless-harness",
-                "llm": "local",
+                "llm": sess_llm,
+                "lane": sess_llm,
                 "created_at": st.get("started_at"),
                 "kind": str(st.get("kind") or "session"),
                 "title": stitle or sess_name,
@@ -1443,6 +1535,31 @@ async def build_overview(
             raw_board_cards = await db.list_board_cards(limit=200)
         except Exception:
             raw_board_cards = []
+    if cloud_restricted:
+        raw_board_cards = [
+            c
+            for c in raw_board_cards
+            if str(c.get("privacy_scope") or "private_required").strip().lower() == "non_private"
+        ]
+        chat_summary = _redact_chat_summary_for_cloud(chat_summary)
+        agents = [_redact_agent_for_cloud(a) for a in agents]
+        recent_informs = [it for it in recent_informs if not _is_private_overview_item(it)]
+        unread_informs = [it for it in unread_informs if not _is_private_overview_item(it)]
+        open_asks = [ak for ak in open_asks if not _is_private_overview_item(ak)]
+        open_approvals = [ap for ap in open_approvals if not _is_private_overview_item(ap)]
+        open_requests = [req for req in open_requests if not _is_private_overview_item(req)]
+        recent_history = [h for h in recent_history if not _is_private_overview_item(h)]
+        decision_audit = [d for d in decision_audit if not _is_private_overview_item(d)]
+        recent_events = [ev for ev in recent_events if not _is_private_overview_item(ev)]
+        status_summary = compute_status_summary(
+            agents=agents,
+            running_workflows=running_workflows_count,
+            unread_informs=len(unread_informs),
+            open_approvals=len(open_approvals),
+            open_asks=len(open_asks),
+        )
+        status_ribbon = format_status_ribbon(status_summary)
+
     board_summary = compute_board_summary(raw_board_cards, config.board)
     active_runs_summary = compute_active_runs_summary(
         session_statuses=session_statuses,
@@ -1450,8 +1567,8 @@ async def build_overview(
         board_summary=board_summary,
     )
 
-    # Strictly non-PII PIM counts/status only (validated via PimSummaryResponse)
-    if pim is not None and hasattr(pim, "summary"):
+    # Strictly non-PII PIM counts/status only (validated via PimSummaryResponse; suppressed for cloud)
+    if (not cloud_restricted) and pim is not None and hasattr(pim, "summary"):
         try:
             raw_pim = pim.summary()
             pim_summary = (
@@ -1501,6 +1618,7 @@ async def build_overview(
         "generated_at": iso_utc(now),
         "last_event_ts": last_event_ts,
         "include_host": include_host,
+        "cloud_restricted": cloud_restricted,
         "status_summary": status_summary,
         "status_ribbon": status_ribbon,
         "active_runs": active_runs_summary,
