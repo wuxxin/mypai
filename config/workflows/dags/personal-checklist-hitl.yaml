@@ -1,0 +1,113 @@
+description: "Reusable workflow_human_gate (human.task) personal checklist template + custom mypai chat starter ritual example"
+type: graph
+queue: exec-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: exec
+params:
+  - RITUAL_TOPIC: "weekly-reset"
+  - CHECKLIST_TITLE: "Personal Weekly Reset Checklist"
+  - CHECKLIST_ITEMS: "Review calendar;Triage inbox & Work Board ideas;Check body & energy trends"
+  - OPEN_CHAT_STARTER: "true"
+
+steps:
+  - id: prepare_checklist
+    description: "Render personal checklist artifact and wake Gateway workflow_human_gate bridge"
+    timeout_sec: 45
+    run: |
+      set -euo pipefail
+      ITER="${DAG_PUSHBACK_ITERATION:-0}"
+      FEEDBACK="${DAG_PUSHBACK:-none}"
+      ARTIFACT_DIR="${DAG_RUN_ARTIFACTS_DIR:-/tmp/mypai-checklist-${DAG_RUN_ID:-manual}}"
+      mkdir -p "${ARTIFACT_DIR}"
+      {
+        printf '# %s\n\n' "${CHECKLIST_TITLE}"
+        printf '- **Ritual Topic:** `%s`\n' "${RITUAL_TOPIC}"
+        printf '- **Iteration:** %s\n' "${ITER}"
+        printf '- **Prior Revision Feedback:** %s\n\n' "${FEEDBACK}"
+        printf '## Checklist Items\n\n'
+        IFS=';' read -r -a items <<< "${CHECKLIST_ITEMS}"
+        for item in "${items[@]}"; do
+          trimmed="$(printf '%s' "${item}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [[ -n "${trimmed}" ]]; then
+            printf -- '- [ ] %s\n' "${trimmed}"
+          fi
+        done
+      } > "${ARTIFACT_DIR}/checklist.md"
+      mypai workflow wake \
+        --target hitl \
+        --event pre_gate \
+        --dag "${DAG_NAME:-personal-checklist-hitl}" \
+        --run-id "${DAG_RUN_ID:-}" \
+        --step-id checklist_gate >/dev/null 2>&1 || true
+      cat "${ARTIFACT_DIR}/checklist.md"
+    output: CHECKLIST_MARKDOWN
+
+  - id: checklist_gate
+    depends:
+      - prepare_checklist
+    description: "Processless workflow_human_gate (human.task) confirming checklist completion or pushing back with adjustments"
+    action: human.task
+    with:
+      prompt: |
+        Complete **${CHECKLIST_TITLE}** (`${RITUAL_TOPIC}`).
+
+        Review `checklist.md`, tick completion, and add any reflection notes for the follow-up ritual chat starter (or push back with `feedback` to revise the checklist).
+      artifacts:
+        - checklist.md
+      form:
+        type: object
+        properties:
+          completed:
+            type: boolean
+            title: Checklist Completed
+            default: true
+          energy_note:
+            type: string
+            title: Energy / Focus Note
+          follow_up_focus:
+            type: string
+            title: Top Focus for Next Block
+        required:
+          - completed
+        additionalProperties: false
+      push_back:
+        rewind_to: prepare_checklist
+        form:
+          type: object
+          properties:
+            feedback:
+              type: string
+              title: Checklist Adjustment Feedback
+              minLength: 1
+          required:
+            - feedback
+          additionalProperties: false
+
+  - id: deliver_ritual_starter
+    depends:
+      - checklist_gate
+    description: "Open custom ritual conversation starter via mypai chat starter and record completion inform"
+    timeout_sec: 180
+    run: |
+      set -euo pipefail
+      if [[ "${OPEN_CHAT_STARTER:-true}" == "true" ]]; then
+        printf '%s\n' "${CHECKLIST_MARKDOWN}" | mypai chat starter \
+          --topic "${RITUAL_TOPIC}" \
+          --fallback-prompt "The principal just completed the '${CHECKLIST_TITLE}' checklist. Open a warm, concise check-in focusing on the next priority." \
+          --context-heading "## Completed Personal Checklist" \
+          --context-file - \
+          --preferred-if-unsure desktop \
+          --inactivity-threshold 7200 \
+          --urgency normal \
+          --from-dagu \
+          --source "workflow:personal-checklist-hitl"
+      else
+        mypai inform --from-dagu \
+          --step deliver_ritual_starter \
+          --tier info \
+          --urgency low \
+          --title "✅ Completed: ${CHECKLIST_TITLE}" \
+          --body "Checklist ritual \`${RITUAL_TOPIC}\` completed via workflow_human_gate."
+      fi

@@ -1,0 +1,106 @@
+"""Settle-down & anti-spam batched personal signal ingestion package (`mypai.ingest`)."""
+
+from __future__ import annotations
+
+from mypai.ingest.adapters import (
+    AdapterError,
+    YouTubeTrack,
+    YouTubeTracksConfig,
+    load_youtube_tracks_config,
+    parse_subtitle_text,
+    sync_github_stars,
+    sync_youtube_tracks,
+)
+from mypai.ingest.learning import (
+    LEARNING_CONSOLIDATION_SCHEMA,
+    LearningConsolidationError,
+    consolidate_learning,
+    default_local_additions_path,
+    load_local_additions_text,
+    scrub_non_pii_board_fix,
+    should_load_local_additions,
+    update_local_additions_file,
+)
+from mypai.ingest.ledger import (
+    LedgerEntry,
+    SignalIngestLedger,
+    compute_sha256,
+)
+from mypai.ingest.pipelines import (
+    SCREENSHOT_VISION_SCHEMA,
+    ScanReport,
+    ScreenshotClassification,
+    baseline_configured_roots,
+    baseline_root,
+    classify_screenshot_strata,
+    parse_bodyscale_and_welltrack_file,
+    parse_screenshot_classification,
+    prune_expired_junk_screenshots,
+    prune_verified_camera_copies,
+    run_scan_sync,
+    scan_personal_signals,
+)
+from mypai.ingest.settle import (
+    SettleDecision,
+    check_ledger_file_settled,
+    chunk_feasible_blocks,
+    evaluate_file_settle,
+    format_batch_digest,
+    is_ignored_ingest_path,
+)
+from mypai.ingest.storage import (
+    InitialScanMode,
+    StorageConfig,
+    StorageConfigError,
+    expand_glob_roots,
+    load_storage_config,
+    resolve_storage_config_path,
+)
+from mypai.ingest.watcher import InstantDropWatcher, WatchedRoot
+
+__all__ = [
+    "LEARNING_CONSOLIDATION_SCHEMA",
+    "SCREENSHOT_VISION_SCHEMA",
+    "AdapterError",
+    "InitialScanMode",
+    "InstantDropWatcher",
+    "LearningConsolidationError",
+    "LedgerEntry",
+    "ScanReport",
+    "ScreenshotClassification",
+    "SettleDecision",
+    "SignalIngestLedger",
+    "StorageConfig",
+    "StorageConfigError",
+    "WatchedRoot",
+    "YouTubeTrack",
+    "YouTubeTracksConfig",
+    "baseline_configured_roots",
+    "baseline_root",
+    "check_ledger_file_settled",
+    "chunk_feasible_blocks",
+    "classify_screenshot_strata",
+    "compute_sha256",
+    "consolidate_learning",
+    "default_local_additions_path",
+    "evaluate_file_settle",
+    "expand_glob_roots",
+    "format_batch_digest",
+    "is_ignored_ingest_path",
+    "load_local_additions_text",
+    "load_storage_config",
+    "load_youtube_tracks_config",
+    "parse_bodyscale_and_welltrack_file",
+    "parse_screenshot_classification",
+    "parse_subtitle_text",
+    "prune_expired_junk_screenshots",
+    "prune_verified_camera_copies",
+    "resolve_storage_config_path",
+    "run_scan_sync",
+    "scan_personal_signals",
+    "scrub_non_pii_board_fix",
+    "should_load_local_additions",
+    "sync_github_stars",
+    "sync_youtube_tracks",
+    "update_local_additions_file",
+]

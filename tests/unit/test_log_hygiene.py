@@ -16,10 +16,10 @@ from starlette.requests import Request
 
 from mypai.desktop.dbus_backend import DesktopDbusBackend
 from mypai.gateway.channels.signal import SignalChannel
-from mypai.gateway.channels.syncthing import SyncthingInboxWatcher
 from mypai.gateway.config import GatewayConfig, SyncthingConfig
 from mypai.inference import router as router_mod
 from mypai.inference.voice_realtime import VoiceActivityDetector
+from mypai.ingest.watcher import InstantDropWatcher, WatchedRoot
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -189,18 +189,24 @@ def test_syncthing_repeated_storm_suppressed_logs_debug_only(
             storm_threshold_files=2,
         )
     )
-    watcher = SyncthingInboxWatcher(cfg, db=None, on_event=AsyncMock())
+    watcher = InstantDropWatcher(
+        cfg,
+        db=None,
+        on_event=AsyncMock(),
+        watch_roots=[WatchedRoot(path=inbox, root_kind="device_inbox")],
+        settle_seconds=0.0,
+    )
 
     async def _run() -> None:
-        watcher._pending_paths.update(inbox.iterdir())
-        await watcher.flush_pending()
+        watcher.enqueue_paths(list(inbox.iterdir()))
+        await watcher.flush_pending(force_settled=True)
         # Write a second storm batch within cooldown
         for i in range(4, 8):
             (inbox / f"f{i}.txt").write_text("hi", encoding="utf-8")
-        watcher._pending_paths.update(inbox.iterdir())
-        await watcher.flush_pending()
+        watcher.enqueue_paths(list(inbox.iterdir()))
+        await watcher.flush_pending(force_settled=True)
 
-    with caplog.at_level(logging.INFO, logger="mypai.gateway.channels.syncthing"):
+    with caplog.at_level(logging.INFO, logger="mypai.ingest.watcher"):
         asyncio.run(_run())
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -214,10 +220,10 @@ def test_syncthing_repeated_storm_suppressed_logs_debug_only(
         (inbox / f"f{i}.txt").write_text("hi", encoding="utf-8")
 
     async def _run_debug() -> None:
-        watcher._pending_paths.update(inbox.iterdir())
-        await watcher.flush_pending()
+        watcher.enqueue_paths(list(inbox.iterdir()))
+        await watcher.flush_pending(force_settled=True)
 
-    with caplog.at_level(logging.DEBUG, logger="mypai.gateway.channels.syncthing"):
+    with caplog.at_level(logging.DEBUG, logger="mypai.ingest.watcher"):
         caplog.clear()
         asyncio.run(_run_debug())
     assert any(

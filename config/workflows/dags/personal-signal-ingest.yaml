@@ -1,0 +1,69 @@
+description: "Scheduled settle-down & anti-spam batched personal signal ingestion (bulk/archive scan + nightly YouTube & GitHub stars)"
+schedule: "15 */2 * * *"
+catchup_window: "2h"
+overlap_policy: "latest"
+queue: cron-local
+worker_selector:
+  lane: local
+  lifeos: "true"
+  tier: cron
+params:
+  - ROOT: ""
+  - PRUNE_CAMERA: "false"
+  - RUN_YOUTUBE: "auto"
+  - RUN_GITHUB_STARS: "auto"
+  - DRY_RUN: "false"
+
+steps:
+  - name: scan_personal_signals
+    description: "Run settle-debounced, bounded-batch scan across configured bulk/archive roots via mypai ingest scan"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      args=(ingest scan --notify --json)
+      if [[ -n "${ROOT:-}" ]]; then
+        args+=(--root "${ROOT}")
+      fi
+      if [[ "${PRUNE_CAMERA:-false}" == "true" ]]; then
+        args+=(--prune-camera)
+      fi
+      if [[ "${DRY_RUN:-false}" == "true" ]]; then
+        args+=(--dry-run)
+      fi
+      mypai "${args[@]}"
+
+  - name: sync_youtube_subtitles
+    depends:
+      - scan_personal_signals
+    description: "Nightly multi-track YouTube subtitle sync (runs when RUN_YOUTUBE=true or during 02:xx nightly window)"
+    timeout_sec: 300
+    run: |
+      set -euo pipefail
+      hour="$(date +%H)"
+      if [[ "${RUN_YOUTUBE:-auto}" != "true" ]] && ! { [[ "${RUN_YOUTUBE:-auto}" == "auto" ]] && [[ "${hour}" == "02" ]]; }; then
+        echo "Skipping YouTube subtitle sync (RUN_YOUTUBE=${RUN_YOUTUBE:-auto}, hour=${hour})"
+        exit 0
+      fi
+      args=(ingest youtube --json)
+      if [[ "${DRY_RUN:-false}" == "true" ]]; then
+        args+=(--dry-run)
+      fi
+      mypai "${args[@]}"
+
+  - name: sync_github_stars
+    depends:
+      - scan_personal_signals
+    description: "Nightly GitHub stars sync (runs when RUN_GITHUB_STARS=true or during 02:xx nightly window)"
+    timeout_sec: 120
+    run: |
+      set -euo pipefail
+      hour="$(date +%H)"
+      if [[ "${RUN_GITHUB_STARS:-auto}" != "true" ]] && ! { [[ "${RUN_GITHUB_STARS:-auto}" == "auto" ]] && [[ "${hour}" == "02" ]]; }; then
+        echo "Skipping GitHub stars sync (RUN_GITHUB_STARS=${RUN_GITHUB_STARS:-auto}, hour=${hour})"
+        exit 0
+      fi
+      args=(ingest github-stars --json)
+      if [[ "${DRY_RUN:-false}" == "true" ]]; then
+        args+=(--dry-run)
+      fi
+      mypai "${args[@]}" || true

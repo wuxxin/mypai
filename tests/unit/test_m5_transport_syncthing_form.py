@@ -15,7 +15,6 @@ from mypai.gateway.asks import AskService
 from mypai.gateway.backends import ChatTurnInput
 from mypai.gateway.channels.base import InboundAttachment, InboundEvent, OutboundResult
 from mypai.gateway.channels.signal import SignalChannel
-from mypai.gateway.channels.syncthing import SyncthingInboxWatcher, is_ignored_syncthing_path
 from mypai.gateway.chat import PrincipalChatController
 from mypai.gateway.config import GatewayConfig, NamedSessionConfig
 from mypai.gateway.form_bridge import (
@@ -27,6 +26,8 @@ from mypai.gateway.form_bridge import (
 from mypai.gateway.inbound import InboundRouter
 from mypai.gateway.media import MediaPipeline
 from mypai.gateway.presence import PrincipalPresenceState
+from mypai.ingest.settle import is_ignored_ingest_path
+from mypai.ingest.watcher import InstantDropWatcher, WatchedRoot
 
 
 class _FakeChannel:
@@ -209,14 +210,16 @@ class _FakeChat:
 def test_syncthing_ignored_paths(tmp_path: Path) -> None:
     inbox = tmp_path / "inbox"
     inbox.mkdir()
-    assert is_ignored_syncthing_path(inbox / ".syncthing.note.pdf.tmp", inbox) is True
-    assert is_ignored_syncthing_path(inbox / "~syncthing~photo.jpg.tmp", inbox) is True
-    assert is_ignored_syncthing_path(inbox / ".stfolder", inbox) is True
-    assert is_ignored_syncthing_path(inbox / ".stversions" / "old.txt", inbox) is True
-    assert is_ignored_syncthing_path(inbox / ".hidden", inbox) is True
-    assert is_ignored_syncthing_path(tmp_path / "outside.txt", inbox) is True
-    assert is_ignored_syncthing_path(inbox / "receipt.pdf", inbox) is False
-    assert is_ignored_syncthing_path(inbox / "sub" / "scan.png", inbox) is False
+    assert is_ignored_ingest_path(inbox / ".syncthing.note.pdf.tmp", inbox) is True
+    assert is_ignored_ingest_path(inbox / "~syncthing~photo.jpg.tmp", inbox) is True
+    assert is_ignored_ingest_path(inbox / "partial.part", inbox) is True
+    assert is_ignored_ingest_path(inbox / "scratch.tmp", inbox) is True
+    assert is_ignored_ingest_path(inbox / ".stfolder", inbox) is True
+    assert is_ignored_ingest_path(inbox / ".stversions" / "old.txt", inbox) is True
+    assert is_ignored_ingest_path(inbox / ".hidden", inbox) is True
+    assert is_ignored_ingest_path(tmp_path / "outside.txt", inbox) is True
+    assert is_ignored_ingest_path(inbox / "receipt.pdf", inbox) is False
+    assert is_ignored_ingest_path(inbox / "sub" / "scan.png", inbox) is False
 
 
 @pytest.mark.asyncio
@@ -242,12 +245,14 @@ async def test_syncthing_watermark_debounce_and_storm_cap(tmp_path: Path) -> Non
     async def _on_storm(paths: list[Path]) -> None:
         storms.append(paths)
 
-    watcher = SyncthingInboxWatcher(
+    watcher = InstantDropWatcher(
         cfg,
         cast(Any, db),
         _on_event,
+        watch_roots=[WatchedRoot(path=inbox, root_kind="device_inbox")],
         on_storm=_on_storm,
         storm_cooldown_seconds=60.0,
+        settle_seconds=0.02,
     )
     assert watcher.snapshot_watermark() == 1
 

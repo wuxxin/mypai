@@ -324,7 +324,7 @@ def test_dagu_shell_helpers(tmp_path: Any) -> None:
 
 
 def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
-    """All 25 Dagu DAGs use unified wrappers with zero raw HTTP/port literals and pass dagu validate."""
+    """All 27 Dagu DAGs use unified wrappers with zero raw HTTP/port literals and pass dagu validate."""
     import shutil
     import subprocess
 
@@ -336,7 +336,7 @@ def test_dagu_dags_use_unified_informs_and_wrappers(tmp_path: Path) -> None:
     assert not (dags_dir / "hybrid-coding.yaml").exists()
     assert not (dags_dir / "work-board-pipeline.yaml").exists()
     dag_files = sorted(dags_dir.glob("*.yaml"))
-    assert len(dag_files) == 25
+    assert len(dag_files) == 27
 
     retired = (
         "/v1/notifications",

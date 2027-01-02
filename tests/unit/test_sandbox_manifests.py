@@ -384,6 +384,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "lifeos-proposal-gc.yaml",
         "lifeos-state-log-pruning.yaml",
         "lifeos-security-hygiene.yaml",
+        "personal-signal-ingest.yaml",
         "pim-sync-local.yaml",
         "pricing-check.yaml",
     }
@@ -396,6 +397,7 @@ def test_dagu_dags_worker_selector_and_no_retired_wrappers() -> None:
         "monthly-review.yaml",
         "lifeos-memory-consolidation.yaml",
         "multimodal-ingest.yaml",
+        "personal-checklist-hitl.yaml",
         "plan-local.yaml",
         "build-local.yaml",
         "verify-local.yaml",
