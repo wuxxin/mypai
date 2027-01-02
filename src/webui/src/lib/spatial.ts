@@ -6,14 +6,14 @@ export type ConsoleMode = 'half' | 'full';
 export type SpatialDepth = 0 | 1 | 2;
 
 /**
- * Exact 5 vertical rows of the Milestone 22 2D Spatial Slide Matrix:
- * Sessions (row 1) ↑ Chat (row 2, home) ↓ Board (row 3) ↓ PIM+Bio (row 4) ↓ Host (row 5).
+ * Exact 5 vertical rows of the 2D Spatial Slide Matrix:
+ * Chat (1, home) ↓ Board (2) ↓ PIM (3) ↓ Sessions (4) ↓ Host (5).
  */
 export const SPATIAL_ROWS: readonly RouteView[] = [
-  'sessions',
   'chat',
   'board',
   'pim',
+  'sessions',
   'host',
 ] as const;
 
@@ -29,37 +29,37 @@ export interface SpatialRowMeta {
 }
 
 export const SPATIAL_ROW_META: Readonly<Record<RouteView, SpatialRowMeta>> = {
-  sessions: {
-    view: 'sessions',
-    index: 0,
-    hotkey: '1',
-    label: 'Sessions',
-    shortLabel: 'Sess',
-    depths: ['Roster', 'Live / Weekly', 'Fullscreen'],
-  },
   chat: {
     view: 'chat',
-    index: 1,
-    hotkey: '2',
+    index: 0,
+    hotkey: '1',
     label: 'Chat',
     shortLabel: 'Chat',
     depths: ['Unified Chat', 'Attention Inbox', 'Detail'],
   },
   board: {
     view: 'board',
-    index: 2,
-    hotkey: '3',
-    label: 'Work Board',
+    index: 1,
+    hotkey: '2',
+    label: 'Board',
     shortLabel: 'Board',
     depths: ['Pipeline', 'Card Detail', 'Fullscreen Diff/Plan'],
   },
   pim: {
     view: 'pim',
-    index: 3,
-    hotkey: '4',
+    index: 2,
+    hotkey: '3',
     label: 'PIM + Bio',
     shortLabel: 'PIM',
     depths: ['Agenda & Mail', 'BioFeedback', 'Detail'],
+  },
+  sessions: {
+    view: 'sessions',
+    index: 3,
+    hotkey: '4',
+    label: 'Sessions',
+    shortLabel: 'Sessions',
+    depths: ['Roster', 'Live / Weekly', 'Fullscreen'],
   },
   host: {
     view: 'host',
@@ -67,7 +67,7 @@ export const SPATIAL_ROW_META: Readonly<Record<RouteView, SpatialRowMeta>> = {
     hotkey: '5',
     label: 'Host',
     shortLabel: 'Host',
-    depths: ['Presence', 'Sub-Tab', 'Fullscreen'],
+    depths: ['Host', 'Presence & Config', 'Fullscreen'],
   },
 };
 
@@ -119,8 +119,7 @@ const VALID_BOARD_TABS: ReadonlySet<string> = new Set([
   'overview',
   'plan',
   'diff',
-  'run',
-  'routing',
+  'activity',
 ]);
 
 function resolveStorage(storage?: StorageLike | null): StorageLike | null {

@@ -500,7 +500,7 @@ describe('Phase 21 Work Board 50/50 grouping, inspector tabs & legacy deletions'
 
     expect(defaultInspectorTabForCard(review)).toBe('diff');
     expect(defaultInspectorTabForCard(plan)).toBe('plan');
-    expect(defaultInspectorTabForCard(building)).toBe('run');
+    expect(defaultInspectorTabForCard(building)).toBe('activity');
     expect(defaultInspectorTabForCard(backlog)).toBe('overview');
     expect(
       formatCompactWip({

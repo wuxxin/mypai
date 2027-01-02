@@ -383,17 +383,49 @@ class MockGatewayState:
     work_complete_enabled: bool = True
     preferences: dict[str, Any] = field(
         default_factory=lambda: {
+            "theme": "dark",
             "color_scheme": "dark",
             "font_scale": 100,
             "focus_halo": True,
-            "console_mode": "half",
+            "default_console_mode": "half",
             "half_console_position": "right",
             "show_myinfo": True,
+            "show_net_disk": True,
             "hide_activities_button": True,
+            "myinfo_position": "left",
+            "mypai_position": "right",
+            "myinfo_refresh_seconds": 2,
             "friction_capture_enabled": False,
-            "routing_mode": "auto",
-            "banner_enabled": True,
+            "bauchbinde_enabled": True,
+            "bauchbinde_source": "",
+            "bauchbinde_interval_seconds": 30,
+            "bauchbinde_duration_ms": 6000,
+            "default_audio_player": "strawberry",
         }
+    )
+    gateway_active_calls: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            {
+                "call_id": "CL-gw-e2e-1",
+                "parent_call_id": None,
+                "root_session_class": "gateway",
+                "actor": "review-judge",
+                "source": "review-judge",
+                "title": "Evaluate WK-0101 diff",
+                "model": "strata:chat",
+                "resolved_model": "strata:chat",
+                "lane": "local",
+                "runner": "gateway-llm",
+                "tools": [{"id": "t-gw-1", "name": "diff_inspect", "status": "done"}],
+                "thinking": "Checking contrast tokens and hairline borders.",
+                "text_preview": "No WCAG contrast regressions detected.",
+                "tokens": {"input": 420, "cached_input": 180, "output": 95, "total": 515},
+                "status": "running",
+                "abortable": True,
+                "started_at": "2027-01-02T13:59:10Z",
+                "updated_at": "2027-01-02T13:59:18Z",
+            }
+        ]
     )
 
     cards: list[dict[str, Any]] = field(default_factory=_seed_cards)
@@ -416,17 +448,47 @@ class MockGatewayState:
         self.friction_capture_enabled = False
         self.work_complete_enabled = True
         self.preferences = {
+            "theme": "dark",
             "color_scheme": "dark",
             "font_scale": 100,
             "focus_halo": True,
-            "console_mode": "half",
+            "default_console_mode": "half",
             "half_console_position": "right",
             "show_myinfo": True,
+            "show_net_disk": True,
             "hide_activities_button": True,
+            "myinfo_position": "left",
+            "mypai_position": "right",
+            "myinfo_refresh_seconds": 2,
             "friction_capture_enabled": False,
-            "routing_mode": "auto",
-            "banner_enabled": True,
+            "bauchbinde_enabled": True,
+            "bauchbinde_source": "",
+            "bauchbinde_interval_seconds": 30,
+            "bauchbinde_duration_ms": 6000,
+            "default_audio_player": "strawberry",
         }
+        self.gateway_active_calls = [
+            {
+                "call_id": "CL-gw-e2e-1",
+                "parent_call_id": None,
+                "root_session_class": "gateway",
+                "actor": "review-judge",
+                "source": "review-judge",
+                "title": "Evaluate WK-0101 diff",
+                "model": "strata:chat",
+                "resolved_model": "strata:chat",
+                "lane": "local",
+                "runner": "gateway-llm",
+                "tools": [{"id": "t-gw-1", "name": "diff_inspect", "status": "done"}],
+                "thinking": "Checking contrast tokens and hairline borders.",
+                "text_preview": "No WCAG contrast regressions detected.",
+                "tokens": {"input": 420, "cached_input": 180, "output": 95, "total": 515},
+                "status": "running",
+                "abortable": True,
+                "started_at": "2027-01-02T13:59:10Z",
+                "updated_at": "2027-01-02T13:59:18Z",
+            }
+        ]
         self.cards = _seed_cards()
         self.chat_turns = _seed_turns()
         self.next_turn_id = 3
@@ -501,6 +563,19 @@ class MockGatewayState:
                 "player": "org.mpris.MediaPlayer2.strawberry",
                 "title": "Ambient Focus Loop",
                 "artist": "MyPAI Radio",
+                "players": [
+                    {
+                        "name": "org.mpris.MediaPlayer2.strawberry",
+                        "identity": "Strawberry",
+                        "status": "paused",
+                        "title": "Ambient Focus Loop",
+                    },
+                    {
+                        "name": "org.mpris.MediaPlayer2.mpv",
+                        "identity": "mpv",
+                        "status": "stopped",
+                    },
+                ],
             },
             "mic_recording": {"active": False, "mode": "idle"},
         }
@@ -1285,7 +1360,12 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
         if err is not None:
             return err
         return JSONResponse(
-            {"ok": True, "preferences": copy.deepcopy(state.preferences), **state.preferences},
+            {
+                "ok": True,
+                "partial": False,
+                "host_bridge_online": True,
+                "preferences": copy.deepcopy(state.preferences),
+            },
             headers=UI_SECURITY_HEADERS,
         )
 
@@ -1295,22 +1375,25 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
             return err
         body = await request.json()
         if isinstance(body, dict):
+            if "color_scheme" in body and "theme" not in body:
+                body["theme"] = body["color_scheme"]
+            if "theme" in body and "color_scheme" not in body:
+                body["color_scheme"] = body["theme"]
             for k, v in body.items():
                 if k in state.preferences:
                     state.preferences[k] = v
-            if "routing_mode" in body and body["routing_mode"] in (
-                "auto",
-                "desktop",
-                "mobile",
-                "dnd",
-            ):
-                state.routing_mode = str(body["routing_mode"])
             if "friction_capture_enabled" in body:
                 state.friction_capture_enabled = bool(body["friction_capture_enabled"])
         state.action_log.append({"endpoint": "/ui/preferences", "patch": body})
         state.publish_sse("preferences", copy.deepcopy(state.preferences))
         return JSONResponse(
-            {"ok": True, "preferences": copy.deepcopy(state.preferences), **state.preferences},
+            {
+                "ok": True,
+                "partial": False,
+                "host_bridge_online": True,
+                "host_synced": True,
+                "preferences": copy.deepcopy(state.preferences),
+            },
             headers=UI_SECURITY_HEADERS,
         )
 
@@ -1641,6 +1724,24 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
             )
         return JSONResponse({"error": "Unknown subresource"}, status_code=404)
 
+    async def ui_board_card_evidence_diff(request: Request) -> Response:
+        _sess, err = _require_session(request)
+        if err is not None:
+            return err
+        pack_id = str(request.path_params["pack_id"])
+        html = (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<style>body{margin:0;padding:12px;font-family:ui-monospace,monospace;font-size:12px;"
+            "background:#0f172a;color:#e2e8f0;line-height:1.6} .add{color:#34d399} .del{color:#fb7185}"
+            ".hdr{color:#7dd3fc;margin-bottom:8px}</style></head><body>"
+            f"<div class='hdr'>diff --git a/src/webui/src/app.css b/src/webui/src/app.css ({pack_id})</div>"
+            "<div class='del'>- --surface-page: light-dark(#f8fafc, #020617);</div>"
+            "<div class='add'>+ --surface-canvas: light-dark(oklch(0.965 0.004 250), oklch(0.145 0.008 255));</div>"
+            "<div class='add'>+ --border-hairline: color-mix(in oklab, var(--text-primary) 9%, transparent);</div>"
+            "</body></html>"
+        )
+        return HTMLResponse(html, headers=UI_SECURITY_HEADERS)
+
     async def ui_board_card_action(request: Request) -> Response:
         _sess, err = _require_mutation(request)
         if err is not None:
@@ -1885,6 +1986,44 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
                         "log_tail": "42 passed in 2.1s",
                     }
                 ],
+                "active_calls": [
+                    {
+                        "call_id": "CL-dagu-e2e-1",
+                        "actor": "omp-call",
+                        "model": "strata:chat",
+                        "status": "running",
+                        "tools": [{"id": "dt-1", "name": "edit_file", "status": "running"}],
+                        "thinking": "Verifying E2E step parity.",
+                        "text_preview": "Running pytest assertions",
+                        "tokens": {"input": 320, "cached_input": 100, "output": 80, "total": 400},
+                    }
+                ],
+                "call_trees": [
+                    {
+                        "root_call_id": "CL-dagu-e2e-1",
+                        "node_count": 2,
+                        "max_depth": 1,
+                        "totals": {"total_tokens": 400},
+                        "router": {"available": True, "requests_total": 1, "error": None},
+                        "root": {
+                            "call_id": "CL-dagu-e2e-1",
+                            "status": "running",
+                            "depth": 0,
+                            "children": [],
+                        },
+                        "nodes": [],
+                    }
+                ],
+                "router_requests": [
+                    {
+                        "id": 7,
+                        "model": "strata:chat",
+                        "status_code": 200,
+                        "tok_per_sec": 88.5,
+                        "duration_ms": 640,
+                    }
+                ],
+                "router_available": True,
                 "read_only": True,
                 "steerable": False,
                 "lifecycle_state": "finished",
@@ -1896,14 +2035,48 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
         _sess, err = _require_session(request)
         if err is not None:
             return err
+        active = [c for c in state.gateway_active_calls if c.get("status") == "running"]
+        recent = [c for c in state.gateway_active_calls if c.get("status") != "running"]
         return JSONResponse(
             {
-                "session_name": "mypai-gateway",
-                "status": "idle",
-                "active_calls": [],
-                "recent_calls": [],
+                "id": "mypai-gateway",
+                "entity": "mypai-gateway",
+                "name": "mypai-gateway",
+                "kind": "gateway",
+                "root_session_class": "gateway",
+                "state": "running" if active else "idle",
+                "status": "running" if active else "idle",
+                "busy": bool(active),
+                "in_flight_count": len(active),
+                "active_model": active[0]["model"] if active else None,
+                "active_models": [active[0]["model"]] if active else [],
+                "active_tokens": active[0]["tokens"]
+                if active
+                else {"input": 0, "cached_input": 0, "output": 0, "total": 0},
+                "active_calls": copy.deepcopy(active),
+                "recent_calls": copy.deepcopy(recent),
                 "read_only": True,
             },
+            headers=UI_SECURITY_HEADERS,
+        )
+
+    async def ui_sessions_gateway_abort(request: Request) -> Response:
+        _sess, err = _require_mutation(request)
+        if err is not None:
+            return err
+        call_id = str(request.path_params["call_id"])
+        for c in state.gateway_active_calls:
+            if c.get("call_id") == call_id:
+                c["status"] = "cancelled"
+                c["abortable"] = False
+                state.action_log.append({"action": "gateway_call_abort", "call_id": call_id})
+                return JSONResponse(
+                    {"ok": True, "call_id": call_id, "aborted": True, "status": "cancelled"},
+                    headers=UI_SECURITY_HEADERS,
+                )
+        return JSONResponse(
+            {"ok": False, "call_id": call_id, "error": "Unknown call"},
+            status_code=404,
             headers=UI_SECURITY_HEADERS,
         )
 
@@ -2145,7 +2318,12 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
             methods=["GET", "PATCH", "DELETE"],
         ),
         Route(
-            "/ui/board/cards/{card_id}/{sub:plan|artifacts|run}",
+            "/ui/board/cards/{card_id}/evidence/{pack_id}/diff.html",
+            ui_board_card_evidence_diff,
+            methods=["GET"],
+        ),
+        Route(
+            "/ui/board/cards/{card_id}/{sub:str}",
             ui_board_card_subresource,
             methods=["GET"],
         ),
@@ -2161,6 +2339,11 @@ def create_mock_gateway_app(state: MockGatewayState) -> Starlette:
             methods=["GET"],
         ),
         Route("/ui/sessions/live/gateway", ui_sessions_live_gateway, methods=["GET"]),
+        Route(
+            "/ui/sessions/gateway/abort/{call_id}",
+            ui_sessions_gateway_abort,
+            methods=["POST"],
+        ),
         Route("/ui/sessions/steer", ui_sessions_steer, methods=["POST"]),
         Route("/ui/sessions/abort", ui_sessions_abort, methods=["POST"]),
         Route("/ui/telemetry/summary", ui_telemetry_summary, methods=["GET"]),

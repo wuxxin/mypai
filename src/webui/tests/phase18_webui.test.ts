@@ -137,8 +137,8 @@ class FakeVisibilityDoc implements VisibilityDocumentLike {
 }
 
 describe('Phase 18/21 routing, legacy deletions & SSE topics', () => {
-  test('ROUTE_VIEWS has 5 M22 spatial rows and redirects #/activity & #/attention to chat', () => {
-    expect(ROUTE_VIEWS).toEqual(['sessions', 'chat', 'board', 'pim', 'host']);
+  test('ROUTE_VIEWS has 5 M23 spatial rows and redirects #/activity & #/attention to chat', () => {
+    expect(ROUTE_VIEWS).toEqual(['chat', 'board', 'pim', 'sessions', 'host']);
     expect((ROUTE_VIEWS as readonly string[]).includes('activity')).toBe(false);
     expect((ROUTE_VIEWS as readonly string[]).includes('attention')).toBe(false);
 
@@ -663,20 +663,19 @@ describe('Phase 18 Svelte 5 SSR verification', () => {
     expect(body).not.toContain('>Mob<');
   });
 
-  test('HostPanel fuses System and Procs into 4 tabs (Presence, Inference, System, Devices) with font-scale controls', async () => {
+  test('HostPanel splits Host (Inference, System, Devices) and Presence & Config with /ui/preferences', async () => {
     const src = readFileSync(
       join(import.meta.dir, '..', 'src', 'components', 'HostPanel.svelte'),
       'utf8',
     );
-    expect(src).toContain("{ key: 'presence', num: 1, label: 'Presence' }");
-    expect(src).toContain("{ key: 'inference', num: 2, label: 'Inference' }");
-    expect(src).toContain("{ key: 'system', num: 3, label: 'System' }");
-    expect(src).toContain("{ key: 'devices', num: 4, label: 'Devices' }");
-    expect(src).not.toContain("{ key: 'processes'");
-    expect(src).not.toContain("{ key: 'sessions'");
+    expect(src).toContain("{ key: 'inference', num: 1, label: 'Inference' }");
+    expect(src).toContain("{ key: 'system', num: 2, label: 'System' }");
+    expect(src).toContain("{ key: 'devices', num: 3, label: 'Devices' }");
+    expect(src).toContain('data-testid="host-presence-config-pane"');
+    expect(src).toContain('data-testid="preferences-panel"');
     expect(src).toContain('Systemd Units &amp; Processes');
     expect(src).toContain('data-font-scale-controls="true"');
-    expect(src).toContain('24h Model → Agent Summary');
+    expect(src).toContain('24h Model → Agent');
   });
 });
 

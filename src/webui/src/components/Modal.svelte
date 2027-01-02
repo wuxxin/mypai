@@ -187,7 +187,7 @@
       class="flex flex-col overflow-hidden bg-white shadow-2xl focus:outline-none dark:bg-slate-900 {variant ===
       'drawer'
         ? `h-full w-full ${maxWidthClass} border-l border-slate-200 dark:border-slate-800`
-        : `max-h-[88vh] w-full ${maxWidthClass} rounded-xl border border-slate-200 dark:border-slate-700/90`} {panelClass}"
+        : `max-h-[88vh] w-full ${maxWidthClass} rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-overlay)]`} {panelClass}"
     >
       {#if header}
         <div class="shrink-0 border-b border-slate-200 bg-white px-5 py-3.5 dark:border-slate-800 dark:bg-slate-900">

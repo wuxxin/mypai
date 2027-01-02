@@ -78,7 +78,8 @@
   let sortMode = $state<BoardSortMode>(untrack(() => initialSort ?? 'priority'));
   let scopeFilter = $state<'all' | BoardPrivacyScope>(untrack(() => initialScope ?? 'all'));
   let showNewCardModal = $state<boolean>(false);
-  let archiveExpanded = $state<boolean>(false);
+  let parkedExpanded = $state<boolean>(true);
+  let shippedExpanded = $state<boolean>(false);
   let collapsedGroups = $state<Set<BoardPipelineGroupKey>>(
     untrack(() => new Set((initialCollapsedCols ?? []) as BoardPipelineGroupKey[])),
   );
@@ -131,7 +132,8 @@
     ...pipeline.in_flight,
     ...pipeline.backlog,
     ...pipeline.ideas,
-    ...(archiveExpanded ? [...pipeline.shipped, ...pipeline.parked] : []),
+    ...(parkedExpanded ? pipeline.parked : []),
+    ...(shippedExpanded ? pipeline.shipped : []),
   ]);
 
   const effectiveSelectedId = $derived.by<string | null>(() => {
@@ -176,6 +178,18 @@
   );
   const ideasRows = $derived(
     pipeline.ideas.map((card) => ({
+      card,
+      isSelected: effectiveSelectedId === card.id,
+    })),
+  );
+  const parkedRows = $derived(
+    pipeline.parked.map((card) => ({
+      card,
+      isSelected: effectiveSelectedId === card.id,
+    })),
+  );
+  const shippedRows = $derived(
+    pipeline.shipped.map((card) => ({
       card,
       isSelected: effectiveSelectedId === card.id,
     })),
@@ -451,9 +465,9 @@
     }
 
     const key = ev.key.toLowerCase();
-    // Remembered sub-tabs 1..5
-    const tabIdx = ['1', '2', '3', '4', '5'].indexOf(ev.key);
-    if (tabIdx >= 0 && selectedCard) {
+    // Remembered sub-tabs 1..4 (1 Overview · 2 Plan · 3 Evidence & Diff · 4 Activity)
+    const tabIdx = ['1', '2', '3', '4'].indexOf(ev.key);
+    if (tabIdx >= 0 && selectedCard && BOARD_INSPECTOR_TABS[tabIdx]) {
       ev.preventDefault();
       handleTabChange(BOARD_INSPECTOR_TABS[tabIdx].key);
       return;
@@ -794,11 +808,11 @@
       {#if showLeftPane}
         <div
           data-testid="board-pipeline-queue"
-          class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85"
+          class="ui-panel flex min-h-0 flex-col overflow-hidden"
         >
           <!-- Slim 1-Row Inline Toolbar (Zero Top Page Banner) -->
-          <div class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-slate-200 px-2.5 py-2 dark:border-slate-800">
-            <div class="relative min-w-[130px] flex-1">
+          <div class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] px-2.5 py-2">
+            <div class="relative min-w-[96px] flex-1">
               <input
                 bind:this={searchInputEl}
                 type="search"
@@ -808,8 +822,8 @@
                   preSearchSelectedId = effectiveSelectedId;
                 }}
                 onkeydown={handleSearchKeydown}
-                placeholder="Press / to search… (Enter to jump back)"
-                class="w-full rounded-md border border-slate-300 bg-slate-50 py-1 pr-6 pl-2.5 text-xs text-slate-900 placeholder-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder-slate-500"
+                placeholder="Search (/)…"
+                class="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--surface-canvas)] py-1 pr-6 pl-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-border)] focus:outline-none"
               />
               {#if searchQuery}
                 <button
@@ -862,7 +876,7 @@
             <span
               data-testid="board-wip-pill"
               title="Local & Cloud Work-In-Progress slots"
-              class="rounded-md border border-slate-200 bg-slate-100 px-2 py-1 font-mono text-[10px] font-medium text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
+              class="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-1.5 py-1 font-mono text-[10px] font-medium tabular-nums text-[var(--text-muted)]"
             >
               {wipPill}
             </span>
@@ -873,9 +887,9 @@
               disabled={appStore.boardVerifyAllBusy}
               onclick={() => void appStore.verifyAllCards()}
               title="Verify all backlog & ideas cards against HEAD (Shift+V)"
-              class="rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-200"
+              class="rounded-md border border-[var(--ok-border)] bg-[var(--ok-surface)] px-1.5 py-1 text-[11px] font-semibold text-[var(--tone-ok)] hover:opacity-90 disabled:opacity-50"
             >
-              {appStore.boardVerifyAllBusy ? 'Verifying…' : '✓ Verify All'}
+              {appStore.boardVerifyAllBusy ? 'Verifying…' : '✓ Verify'}
             </button>
 
             <button
@@ -885,7 +899,7 @@
                 if (selectedCard) boardModalKind = 'merge';
               }}
               title="Open Target vs Source Merge Modal (m)"
-              class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+              class="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-1.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
             >
               ⇄ Merge
             </button>
@@ -896,7 +910,7 @@
                 subTab = 'calibration';
                 void appStore.refreshCalibration();
               }}
-              class="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+              class="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-1.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
             >
               Calib
             </button>
@@ -904,7 +918,7 @@
             <button
               type="button"
               onclick={() => (showNewCardModal = true)}
-              class="rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500"
+              class="rounded-md bg-[var(--accent)] px-2 py-1 text-[11px] font-semibold text-white hover:opacity-90 dark:text-[oklch(0.14_0.015_245)]"
             >
               + New
             </button>
@@ -941,12 +955,12 @@
                       data-board-card-id={card.id}
                       data-focus-halo-item={isSelected ? 'true' : 'false'}
                       class="rounded-lg border px-3 py-2 transition {isSelected
-                        ? 'mypai-focus-halo bg-sky-500/10 dark:bg-sky-500/15'
+                        ? 'mypai-focus-halo ui-card-selected'
                         : wait?.severity === 'rose'
-                          ? 'border-rose-500/55 bg-rose-50/50 dark:bg-rose-950/20'
+                          ? 'border-[var(--border-hairline)] bg-[var(--bad-surface)] shadow-[inset_2px_0_0_var(--tone-bad)]'
                           : isReview
-                            ? 'border-emerald-500/45 bg-emerald-500/[0.04] dark:bg-emerald-950/15'
-                            : 'border-amber-500/45 bg-amber-500/[0.04] dark:bg-amber-950/15'}"
+                            ? 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] shadow-[inset_2px_0_0_var(--tone-ok)]'
+                            : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] shadow-[inset_2px_0_0_var(--tone-warn)]'}"
                     >
                       <div class="flex items-start justify-between gap-2">
                         <button
@@ -1093,7 +1107,7 @@
                     <div class="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        onclick={() => selectCard(card, 'run')}
+                        onclick={() => selectCard(card, 'activity')}
                         class="min-w-0 flex-1 text-left"
                       >
                         <div class="flex flex-wrap items-center gap-1.5">
@@ -1125,10 +1139,10 @@
 
                       <button
                         type="button"
-                        onclick={() => selectCard(card, 'run')}
+                        onclick={() => selectCard(card, 'activity')}
                         class="shrink-0 rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:border-sky-500/50 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                       >
-                        Live Log ↗
+                        Activity ↗
                       </button>
                     </div>
                   </div>
@@ -1314,61 +1328,120 @@
               </div>
             {/if}
 
-            <!-- 5. Collapsed SHIPPED · PARKED Archive Footer -->
-            <div class="pt-1">
+            <!-- 5. PARKED (blocked / paused-in-review / someday / obsolete — strictly separate from Shipped) -->
+            <div data-group="parked" class="space-y-1.5 pt-1">
               <button
                 type="button"
-                data-testid="board-archive-toggle"
-                onclick={() => (archiveExpanded = !archiveExpanded)}
-                aria-expanded={archiveExpanded}
-                class="flex w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-left text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-400 dark:hover:bg-slate-900"
+                data-testid="board-parked-toggle"
+                onclick={() => (parkedExpanded = !parkedExpanded)}
+                aria-expanded={parkedExpanded}
+                aria-label="Toggle Parked group"
+                class="flex w-full items-center justify-between px-1 py-0.5 text-left"
               >
-                <span>
-                  {archiveExpanded ? '▾' : '▸'} SHIPPED ({pipeline.shipped.length}) · PARKED ({pipeline.parked.length})
+                <span class="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+                  <span>{parkedExpanded ? '▾' : '▸'}</span>
+                  <span>PARKED</span>
+                  <span class="rounded-full bg-[color-mix(in_oklab,var(--text-primary)_8%,transparent)] px-1.5 py-0.2 font-mono text-[10px] tabular-nums">
+                    {pipeline.parked.length}
+                  </span>
                 </span>
               </button>
 
-              {#if archiveExpanded}
-                <div class="mt-1.5 space-y-1.5">
-                  {#each pipeline.parked as card (card.id)}
-                    <div class="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-2.5 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-950/50">
+              {#if parkedExpanded}
+                {#if pipeline.parked.length === 0}
+                  <div class="rounded-lg border border-dashed border-[var(--border-hairline)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+                    No parked cards.
+                  </div>
+                {:else}
+                  {#each parkedRows as { card, isSelected } (card.id)}
+                    <div
+                      data-board-card-id={card.id}
+                      data-focus-halo-item={isSelected ? 'true' : 'false'}
+                      class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition {isSelected
+                        ? 'mypai-focus-halo ui-card-selected'
+                        : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] hover:border-[var(--border-subtle)]'}"
+                    >
                       <button
                         type="button"
                         onclick={() => selectCard(card, 'overview')}
                         class="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                       >
-                        <code class="font-mono text-[10px] text-slate-500">{card.short_id}</code>
-                        <span class="rounded bg-slate-200 px-1 text-[9px] font-semibold text-slate-600 uppercase dark:bg-slate-800 dark:text-slate-400">
+                        <code class="font-mono text-[10px] font-semibold tabular-nums text-[var(--text-muted)]">
+                          {card.short_id}
+                        </code>
+                        <span class="rounded bg-[color-mix(in_oklab,var(--text-primary)_8%,transparent)] px-1 py-0.2 text-[9px] font-semibold text-[var(--text-muted)] uppercase">
                           {card.park_reason || 'parked'}
                         </span>
-                        <span class="truncate text-slate-700 dark:text-slate-300">{card.title}</span>
+                        <span class="truncate font-medium text-[var(--text-primary)]">{card.title}</span>
                       </button>
                       <button
                         type="button"
                         disabled={busyCardId === card.id}
                         onclick={() => void runQuickResume(card.id)}
-                        class="shrink-0 rounded border border-sky-500/45 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-200"
+                        class="shrink-0 rounded border border-[var(--accent-border)] bg-[var(--accent-surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)]"
                       >
                         {isObsoleteParkedCard(card) ? '↺ Restore' : 'Resume'}
                       </button>
                     </div>
                   {/each}
-                  {#each pipeline.shipped as card (card.id)}
-                    <button
-                      type="button"
-                      onclick={() => selectCard(card, 'diff')}
-                      class="flex w-full items-center justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.03] px-2.5 py-1.5 text-left text-xs hover:border-emerald-500/50"
+                {/if}
+              {/if}
+            </div>
+
+            <!-- 6. SHIPPED (dedicated last queue, collapsed by default) -->
+            <div data-group="shipped" class="space-y-1.5 pt-1">
+              <button
+                type="button"
+                data-testid="board-shipped-toggle"
+                onclick={() => (shippedExpanded = !shippedExpanded)}
+                aria-expanded={shippedExpanded}
+                aria-label="Toggle Shipped group"
+                class="flex w-full items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-canvas)] px-2.5 py-1.5 text-left text-[11px] font-semibold tracking-wider text-[var(--tone-ok)] uppercase hover:border-[var(--border-subtle)]"
+              >
+                <span class="flex items-center gap-1.5">
+                  <span>{shippedExpanded ? '▾' : '▸'}</span>
+                  <span>SHIPPED</span>
+                  <span class="rounded-full bg-[var(--ok-surface)] px-1.5 py-0.2 font-mono text-[10px] tabular-nums">
+                    {pipeline.shipped.length}
+                  </span>
+                </span>
+                <span class="font-mono text-[10px] font-normal tracking-normal text-[var(--text-muted)] normal-case">
+                  {shippedExpanded ? 'hide' : 'collapsed'}
+                </span>
+              </button>
+
+              {#if shippedExpanded}
+                {#if pipeline.shipped.length === 0}
+                  <div class="rounded-lg border border-dashed border-[var(--border-hairline)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+                    No shipped cards yet.
+                  </div>
+                {:else}
+                  {#each shippedRows as { card, isSelected } (card.id)}
+                    <div
+                      data-board-card-id={card.id}
+                      data-focus-halo-item={isSelected ? 'true' : 'false'}
+                      class="rounded-lg border transition {isSelected
+                        ? 'mypai-focus-halo ui-card-selected'
+                        : 'border-[var(--ok-border)] bg-[var(--ok-surface)] hover:border-[var(--border-subtle)]'}"
                     >
-                      <div class="flex min-w-0 items-center gap-1.5">
-                        <code class="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">{card.short_id}</code>
-                        <span class="truncate text-slate-700 dark:text-slate-300">{card.title}</span>
-                      </div>
-                      <span class="shrink-0 text-[10px] text-slate-500">
-                        {fmtRelativeTime(card.updated_at, nowMs)}
-                      </span>
-                    </button>
+                      <button
+                        type="button"
+                        onclick={() => selectCard(card, 'diff')}
+                        class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs"
+                      >
+                        <div class="flex min-w-0 items-center gap-1.5">
+                          <code class="font-mono text-[10px] font-semibold tabular-nums text-[var(--tone-ok)]">
+                            {card.short_id}
+                          </code>
+                          <span class="truncate font-medium text-[var(--text-primary)]">{card.title}</span>
+                        </div>
+                        <span class="shrink-0 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                          {fmtRelativeTime(card.updated_at, nowMs)}
+                        </span>
+                      </button>
+                    </div>
                   {/each}
-                </div>
+                {/if}
               {/if}
             </div>
           </div>
@@ -1429,9 +1502,14 @@
     onConfirmDelete={async () => {
       if (!selectedCard || selectedCard.active_dagu_run_id) return;
       const deletedId = selectedCard.id;
-      const ok = await appStore.deleteCard(deletedId);
+      const idx = visibleOrder.findIndex((c) => c.id === deletedId);
+      const neighborId =
+        idx >= 0
+          ? (visibleOrder[idx - 1]?.id ?? visibleOrder[idx + 1]?.id ?? null)
+          : null;
+      const ok = await appStore.deleteCard(deletedId, neighborId);
       if (ok) {
-        if (selectedIdLocal === deletedId) selectedIdLocal = null;
+        selectedIdLocal = neighborId;
         boardModalKind = null;
       }
     }}

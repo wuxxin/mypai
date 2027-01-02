@@ -161,10 +161,6 @@ def authenticated_page(
 
     try:
         yield page
-        # Known pre-existing Svelte 5 proxy bug in BoardInspectorPane.svelte:408
-        # (`structuredClone(card.stage_routes)` on a reactive $state proxy).
-        # Wave 2 W2-A will replace it with `$state.snapshot(card.stage_routes)`.
-        unexpected_errors = [err for err in page_errors if "structuredClone" not in err]
-        assert not unexpected_errors, f"Unhandled page errors during E2E test: {unexpected_errors}"
+        assert not page_errors, f"Unhandled page errors during E2E test: {page_errors}"
     finally:
         context.close()

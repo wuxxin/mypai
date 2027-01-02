@@ -427,6 +427,10 @@ export function resolveLiveTarget(ag: AgentSession): SessionLiveTarget | null {
   const rawSource = typeof ag.source === 'string' ? ag.source.trim() : '';
   const rawSid = typeof ag.session_id === 'string' ? ag.session_id.trim() : '';
 
+  if (rawId === 'mypai-gateway' || rawSource === 'mypai-gateway' || ag.kind === 'gateway') {
+    return { kind: 'gateway', title: 'mypai-gateway' };
+  }
+
   if (
     rawId.startsWith('session:') ||
     ag.type === 'rpc' ||
@@ -863,10 +867,10 @@ export function resolveSessionSteerability(
  * `steerable === true` and a non-empty `steer_target` to enable the inline Steer Bar.
  */
 export function resolveLivePayloadSteerability(
-  kind: 'dagu' | 'rpc',
+  kind: 'dagu' | 'rpc' | 'gateway',
   payload: Record<string, unknown> | null | undefined,
 ): SessionSteerability {
-  if (kind === 'dagu' || !payload) {
+  if (kind === 'dagu' || kind === 'gateway' || !payload) {
     return { steerable: false, steerTarget: null };
   }
   const steerable = payload.steerable === true;
@@ -931,6 +935,7 @@ export const ROOT_SESSION_CLASS_FILTERS: ReadonlyArray<{
   { key: 'interactive-terminal', label: 'Terminal' },
   { key: 'workflow', label: 'Workflow' },
   { key: 'chat', label: 'Chat' },
+  { key: 'gateway', label: 'Gateway' },
   { key: 'realtime-audio', label: 'Audio' },
 ] as const;
 
@@ -940,11 +945,15 @@ export function inferTurnRootClass(turn: NormalizedTurn): RootSessionClass {
     explicit === 'interactive-terminal' ||
     explicit === 'workflow' ||
     explicit === 'chat' ||
+    explicit === 'gateway' ||
     explicit === 'realtime-audio'
   ) {
     return explicit;
   }
   const src = `${turn.source} ${turn.harness_call ?? ''} ${turn.runner}`.toLowerCase();
+  if (src.includes('gateway') || src.includes('review-judge') || src.includes('policy-judge')) {
+    return 'gateway';
+  }
   if (src.includes('dagu') || src.includes('workflow') || src.includes('board-')) return 'workflow';
   if (src.includes('voice') || src.includes('audio') || src.includes('stt') || src.includes('tts')) {
     return 'realtime-audio';

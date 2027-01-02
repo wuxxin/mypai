@@ -439,13 +439,42 @@
     void handleSubmit();
   }
 
+  function scrollMessagesByPage(direction: -1 | 1, shiftHeld: boolean): void {
+    const el = messagesContainer;
+    if (!el) return;
+    const stepRatio = shiftHeld ? 0.92 : 0.78;
+    const delta = Math.max(120, Math.round(el.clientHeight * stepRatio)) * direction;
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const nextTop = Math.max(0, Math.min(maxTop, el.scrollTop + delta));
+    suppressScrollUntil = nowMs() + 300;
+    if (typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: nextTop, behavior: 'smooth' });
+    } else {
+      el.scrollTop = nextTop;
+    }
+    appStore.saveChatScroll(nextTop, el.scrollHeight, el.clientHeight);
+  }
+
   /**
    * Capture-phase key handler fixing FB-01a2aad5: intercepts Tab/Enter/ArrowUp/ArrowDown/Escape
-   * BEFORE browser focus traversal or form handlers can hijack them.
+   * and PgUp/PgDn (smooth timeline scroll while focused!) BEFORE browser handlers can hijack them.
    */
   function handleComposerKeydownCapture(ev: KeyboardEvent): void {
     lastKeydownShift = ev.shiftKey;
     if (isImeComposing(ev)) return;
+
+    if (
+      (ev.key === 'PageUp' || ev.key === 'PageDown' || ev.code === 'PageUp' || ev.code === 'PageDown') &&
+      !ev.altKey &&
+      !ev.ctrlKey &&
+      !ev.metaKey
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const dir: -1 | 1 = ev.key === 'PageUp' || ev.code === 'PageUp' ? -1 : 1;
+      scrollMessagesByPage(dir, ev.shiftKey);
+      return;
+    }
 
     if (showSlashPopover && filteredCommands.length > 0) {
       if (ev.key === 'ArrowDown') {
@@ -538,29 +567,32 @@
         composerEl?.focus();
         return;
       }
-      if (k === '1') {
-        ev.preventDefault();
-        appStore.focusChatInboxBox('approvals');
-        focusedInboxBox = 'approvals';
-        return;
-      }
-      if (k === '2') {
-        ev.preventDefault();
-        appStore.focusChatInboxBox('questions');
-        focusedInboxBox = 'questions';
-        return;
-      }
-      if (k === '3') {
-        ev.preventDefault();
-        appStore.focusChatInboxBox('notices');
-        focusedInboxBox = 'notices';
-        return;
-      }
-      if (k === '4') {
-        ev.preventDefault();
-        appStore.setChatRightTab('decisions');
-        focusedInboxBox = null;
-        return;
+      // In standalone Console (?surface=console), Alt+1..5 switches primary views cleanly.
+      if (!appStore.isDropdownSurface) {
+        if (k === '1') {
+          ev.preventDefault();
+          appStore.focusChatInboxBox('approvals');
+          focusedInboxBox = 'approvals';
+          return;
+        }
+        if (k === '2') {
+          ev.preventDefault();
+          appStore.focusChatInboxBox('questions');
+          focusedInboxBox = 'questions';
+          return;
+        }
+        if (k === '3') {
+          ev.preventDefault();
+          appStore.focusChatInboxBox('notices');
+          focusedInboxBox = 'notices';
+          return;
+        }
+        if (k === '4') {
+          ev.preventDefault();
+          appStore.setChatRightTab('decisions');
+          focusedInboxBox = null;
+          return;
+        }
       }
       if (k === 'w') {
         ev.preventDefault();
@@ -889,7 +921,8 @@
     <div
       bind:this={messagesContainer}
       onscroll={handleMessagesScroll}
-      class="thin-scroll flex-1 overflow-y-auto rounded-xl border border-slate-200/90 bg-white/85 px-3 pt-2.5 pb-3 dark:border-slate-800/90 dark:bg-slate-900/55"
+      data-testid="chat-messages-scroll"
+      class="thin-scroll ui-panel flex-1 overflow-y-auto px-3 pt-2.5 pb-3"
     >
       <div bind:this={messagesContentEl} class="min-h-full space-y-2.5">
       {#if appStore.chatHasMore}
@@ -1015,8 +1048,8 @@
             >
               <div
                 class="max-w-[78%] rounded-2xl border px-3 py-2 {isPrincipal
-                  ? 'rounded-br-sm border-sky-500/40 bg-sky-600 text-white dark:border-sky-400/40 dark:bg-sky-600/90'
-                  : 'rounded-bl-sm border-slate-200 bg-slate-50 text-slate-900 dark:border-slate-800 dark:bg-slate-900/95 dark:text-slate-100'}"
+                  ? 'rounded-br-sm border-[var(--accent-border)] bg-[var(--accent)] text-white dark:text-[oklch(0.14_0.015_245)]'
+                  : 'rounded-bl-sm border-[var(--border-hairline)] bg-[var(--surface-elevated)] text-[var(--text-primary)]'}"
               >
                 {#if starter}
                   <div class="mb-1 inline-flex items-center gap-1 rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.2 text-[9px] font-bold tracking-wide text-indigo-700 uppercase dark:text-indigo-200">
@@ -1039,9 +1072,9 @@
                 <AttachmentGallery attachments={turn.attachments} />
 
                 <div
-                  class="mt-1 flex items-center justify-end gap-1.5 text-[10px] {isPrincipal
-                    ? 'text-sky-100/85'
-                    : 'text-slate-400 dark:text-slate-500'}"
+                  class="mt-1 flex items-center justify-end gap-1.5 text-[10px] tabular-nums {isPrincipal
+                    ? 'text-white/85 dark:text-[oklch(0.14_0.015_245)]/75'
+                    : 'text-[var(--text-muted)]'}"
                 >
                   <span>{channelLabel(turn.source_channel)}</span>
                   <span>·</span>
@@ -1189,7 +1222,7 @@
     <!-- Naturally Fused Bottom Command Deck (One Rounded Surface) -->
     <div
       data-command-deck="true"
-      class="relative shrink-0 overflow-visible rounded-xl border border-slate-300/90 bg-white shadow-sm focus-within:border-sky-500/70 dark:border-slate-700/90 dark:bg-slate-900 {focusedInboxBox === null
+      class="relative shrink-0 overflow-visible rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] focus-within:border-[var(--accent-border)] {focusedInboxBox === null
         ? 'mypai-focus-halo'
         : ''}"
     >
@@ -1410,35 +1443,28 @@
                   </div>
                 </div>
 
-                <div class="flex items-center justify-between border-t border-slate-200 pt-2 dark:border-slate-800">
-                  <div>
-                    <div class="font-semibold text-slate-800 dark:text-slate-200">
-                      Friction Capture
-                    </div>
-                    <div class="text-[10px] text-slate-500">File session friction to Ideas</div>
-                  </div>
+                <div class="border-t border-[var(--border-hairline)] pt-2">
                   <button
                     type="button"
-                    role="switch"
-                    aria-checked={appStore.frictionCaptureEnabled}
-                    disabled={appStore.frictionCaptureBusy}
-                    onclick={() => void appStore.setFrictionCapture(!appStore.frictionCaptureEnabled)}
-                    class="rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold transition {appStore.frictionCaptureEnabled
-                      ? 'border-emerald-500 bg-emerald-500/20 text-emerald-700 dark:text-emerald-200'
-                      : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'}"
+                    onclick={() => {
+                      settingsOpen = false;
+                      appStore.navigate('host');
+                    }}
+                    class="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 py-1.5 text-left font-medium text-[var(--text-primary)] hover:border-[var(--accent-border)]"
                   >
-                    {appStore.frictionCaptureEnabled ? 'ON' : 'OFF'}
+                    <span>Preferences &amp; Friction Capture</span>
+                    <span class="font-mono text-[10px] text-[var(--text-muted)]">Host →</span>
                   </button>
                 </div>
 
-                <div class="border-t border-slate-200 pt-2 dark:border-slate-800">
+                <div class="border-t border-[var(--border-hairline)] pt-2">
                   <button
                     type="button"
                     onclick={() => {
                       settingsOpen = false;
                       appStore.chatWishModalOpen = true;
                     }}
-                    class="flex w-full items-center justify-between rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-1.5 text-left font-semibold text-violet-700 hover:bg-violet-500/20 dark:text-violet-200"
+                    class="flex w-full items-center justify-between rounded-lg border border-violet-500/30 bg-violet-500/10 px-2.5 py-1.5 text-left font-semibold text-violet-700 hover:bg-violet-500/20 dark:text-violet-200"
                   >
                     <span>Capture UI Wish</span>
                     <span class="font-mono text-[10px]">/wish</span>

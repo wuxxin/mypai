@@ -398,7 +398,7 @@
   data-testid="bio-feedback-pane"
   data-bio-focused={focused ? 'true' : 'false'}
   onpointerdown={() => onFocusRequest?.()}
-  class="flex h-full min-h-0 flex-col overflow-hidden rounded-xl border bg-white dark:bg-slate-900/85 {focused
+  class="ui-panel flex h-full min-h-0 flex-col overflow-hidden {focused
     ? 'mypai-focus-halo border-sky-500/60'
     : 'border-slate-200 dark:border-slate-800'}"
 >

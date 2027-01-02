@@ -347,7 +347,7 @@
         aria-label="PIM Mail and Agenda"
         data-testid="pim-left-pane"
         onpointerdown={() => setHalfPane('left')}
-        class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85 {activeHalfPane === 'left'
+        class="ui-panel flex min-h-0 flex-col overflow-hidden {activeHalfPane === 'left'
           ? 'mypai-focus-halo'
           : ''}"
       >

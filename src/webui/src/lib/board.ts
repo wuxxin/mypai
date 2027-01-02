@@ -740,7 +740,7 @@ export type BoardPipelineGroupKey =
   | 'shipped'
   | 'parked';
 
-export type BoardInspectorTab = 'overview' | 'plan' | 'diff' | 'run' | 'routing';
+export type BoardInspectorTab = 'overview' | 'plan' | 'diff' | 'activity';
 
 export interface BoardInspectorTabDef {
   key: BoardInspectorTab;
@@ -751,10 +751,80 @@ export interface BoardInspectorTabDef {
 export const BOARD_INSPECTOR_TABS: readonly BoardInspectorTabDef[] = [
   { key: 'overview', hotkey: '1', label: 'Overview' },
   { key: 'plan', hotkey: '2', label: 'Plan' },
-  { key: 'diff', hotkey: '3', label: 'Diff & Proofs' },
-  { key: 'run', hotkey: '4', label: 'Run Log' },
-  { key: 'routing', hotkey: '5', label: 'Routing' },
+  { key: 'diff', hotkey: '3', label: 'Evidence & Diff' },
+  { key: 'activity', hotkey: '4', label: 'Activity' },
 ] as const;
+
+export interface CardLifecycleSummary {
+  currentLabel: string;
+  nextLabel: string;
+  inStatusText: string;
+  privacyLabel: 'PRIVATE' | 'HYBRID';
+  laneLabel: string;
+}
+
+function formatCompactElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+/**
+ * Derive the pinned Lifecycle Header metadata (`[Current Step] -> Next: [Expected Next Step]`)
+ * and duration in status for the Work Board Card Detail view.
+ */
+export function getCardLifecycleSummary(
+  card: Pick<
+    BoardCard,
+    | 'status'
+    | 'park_reason'
+    | 'plan_approved'
+    | 'needs_plan_approval'
+    | 'privacy_scope'
+    | 'stage_routes'
+    | 'stage_started_at'
+    | 'updated_at'
+    | 'created_at'
+  >,
+  nowMs: number = Date.now(),
+): CardLifecycleSummary {
+  const col = resolveCardColumn(card);
+  const statusMap: Record<BoardColumnKey, { current: string; next: string }> = {
+    ideas: { current: 'Idea', next: 'Promote to Backlog' },
+    backlog: { current: 'Backlog', next: 'Plan' },
+    planning: { current: 'Planning', next: 'Plan Review' },
+    needs_plan_approval: { current: 'Plan Review', next: 'Approve Plan → Build' },
+    planned: { current: 'Planned', next: 'Build' },
+    building: { current: 'Building', next: 'Verify' },
+    verifying: { current: 'Verifying', next: 'Verify Review' },
+    review: { current: 'Verify Review', next: 'Approve & Ship' },
+    approved_to_ship: { current: 'Approved to Ship', next: 'Merge & Close' },
+    shipped: { current: 'Shipped', next: 'Done' },
+    parked: {
+      current: card.park_reason ? `Parked (${card.park_reason})` : 'Parked',
+      next: 'Resume',
+    },
+  };
+  const pair = statusMap[col] ?? { current: String(card.status || 'Backlog'), next: 'Plan' };
+  const refIso = card.stage_started_at ?? card.updated_at ?? card.created_at;
+  const refMs = refIso ? Date.parse(refIso) : NaN;
+  const inStatusText = Number.isNaN(refMs) ? '—' : formatCompactElapsed(nowMs - refMs);
+  const privacyLabel = card.privacy_scope === 'private_required' ? 'PRIVATE' : 'HYBRID';
+  return {
+    currentLabel: pair.current,
+    nextLabel: pair.next,
+    inStatusText,
+    privacyLabel,
+    laneLabel: formatStageRouteSummary(card),
+  };
+}
 
 export function resolvePipelineGroup(
   card: Pick<BoardCard, 'status' | 'plan_approved' | 'needs_plan_approval'>,
@@ -783,7 +853,7 @@ export function defaultInspectorTabForCard(
   if (col === 'review') return 'diff';
   if (col === 'needs_plan_approval' || col === 'planned') return 'plan';
   if (col === 'planning' || col === 'building' || col === 'verifying' || col === 'approved_to_ship') {
-    return 'run';
+    return 'activity';
   }
   return 'overview';
 }

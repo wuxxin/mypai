@@ -117,24 +117,39 @@ def test_login_and_ticket_auth_flow(
 def test_five_views_and_keyboard_navigation(authenticated_page: Any) -> None:
     page = authenticated_page
 
+    # Exact 5-view bottom dock order: Chat (1) · Board (2) · PIM (3) · Sessions (4) · Host (5)
+    dock_hrefs = page.eval_on_selector_all(
+        'footer[aria-label="Global navigation dock"] nav a[href^="#/"]',
+        "els => els.map(el => el.getAttribute('href'))",
+    )
+    assert dock_hrefs == ["#/chat", "#/board", "#/pim", "#/sessions", "#/host"]
+
     # Direct navigation across all 5 primary views via dock
-    for view in ("sessions", "chat", "board", "pim", "host"):
+    for view in ("chat", "board", "pim", "sessions", "host"):
         _navigate_view(page, view)
         active_row = page.locator(f'[data-row-view="{view}"]')
         assert active_row.get_attribute("aria-hidden") == "false"
 
-    # Focus non-editable body so keyboard shortcuts dispatch cleanly
-    page.locator("footer").click(position={"x": 4, "y": 4})
+    # F1–F5 everywhere (even while focused inside the Chat composer textarea!)
+    composer = page.locator('textarea[placeholder*="Message principal-chat"]')
+    _navigate_view(page, "chat")
+    composer.click()
+    for key, expected_view in (
+        ("F2", "board"),
+        ("F3", "pim"),
+        ("F4", "sessions"),
+        ("F5", "host"),
+        ("F1", "chat"),
+    ):
+        page.keyboard.press(key)
+        page.wait_for_selector(f'[data-spatial-row="{expected_view}"]', timeout=5_000)
 
-    # Alt+Shift+1..5 row jumps (resilient to row order changes via active-row verification)
-    visited: set[str] = set()
-    for digit in ("Digit1", "Digit2", "Digit3", "Digit4", "Digit5"):
-        page.keyboard.press(f"Alt+Shift+{digit}")
-        page.wait_for_timeout(80)
-        current = page.locator("[data-spatial-row]").first.get_attribute("data-spatial-row")
-        assert current in ("sessions", "chat", "board", "pim", "host")
-        visited.add(str(current))
-    assert visited == {"sessions", "chat", "board", "pim", "host"}
+    # Focus non-editable body so Alt+Shift+1..5 shortcuts dispatch cleanly
+    page.locator("footer").click(position={"x": 4, "y": 4})
+    expected_order = ("chat", "board", "pim", "sessions", "host")
+    for idx, expected_view in enumerate(expected_order, start=1):
+        page.keyboard.press(f"Alt+Shift+Digit{idx}")
+        page.wait_for_selector(f'[data-spatial-row="{expected_view}"]', timeout=5_000)
 
     # Vertical spatial step via Alt+Shift+W / Alt+Shift+S
     before = page.locator("[data-spatial-row]").first.get_attribute("data-spatial-row")
@@ -150,7 +165,6 @@ def test_five_views_and_keyboard_navigation(authenticated_page: Any) -> None:
     page.wait_for_selector(f'[data-console-mode="{expected_mode}"]', timeout=5_000)
 
     # Searchable /hotkeys modal (?) + layered Escape close
-    # Layer 1: Escape clears active search filter; Layer 2: Escape closes modal
     page.keyboard.press("?")
     search = page.locator('[data-testid="hotkeys-search-input"]')
     search.wait_for(state="visible", timeout=5_000)
@@ -202,20 +216,40 @@ def test_board_selection_inspector_and_actions(
 
     page.locator('[data-testid="board-pipeline-queue"]').wait_for(state="visible", timeout=5_000)
 
-    # Select seeded review card and verify inspector pane renders
+    # Dedicated Parked queue (expanded) separated from Shipped queue (collapsed by default)
+    parked_toggle = page.locator('[data-testid="board-parked-toggle"]')
+    shipped_toggle = page.locator('[data-testid="board-shipped-toggle"]')
+    assert parked_toggle.get_attribute("aria-expanded") == "true"
+    assert shipped_toggle.get_attribute("aria-expanded") == "false"
+
+    # Select seeded review card and verify inspector pane + pinned Lifecycle Header
     card_btn = page.get_by_text("Tighten OKLCH surface contrast in Half Console").first
     card_btn.click()
     inspector = page.locator('[data-testid="board-inspector-pane"]')
     inspector.wait_for(state="visible", timeout=5_000)
     assert "WK-0101" in (inspector.text_content() or "")
+    lifecycle = page.locator('[data-testid="board-lifecycle-header"]')
+    lifecycle.wait_for(state="visible", timeout=5_000)
+    assert "In status:" in (lifecycle.text_content() or "")
 
-    # Switch inspector tabs cleanly
+    # Exactly 4 remembered subtabs: 1 Overview · 2 Plan · 3 Evidence & Diff · 4 Activity
     tabs = inspector.locator('[role="tablist"][aria-label="Card inspector tabs"] [role="tab"]')
-    tab_count = tabs.count()
-    assert tab_count >= 3
-    tabs.nth(1).click()
-    page.wait_for_timeout(100)
-    assert tabs.nth(1).get_attribute("aria-selected") == "true"
+    assert tabs.count() == 4
+    tabs.nth(3).click()
+    page.wait_for_selector('[data-testid="board-activity-tab"]', timeout=5_000)
+    assert tabs.nth(3).get_attribute("aria-selected") == "true"
+
+    # Expand Shipped queue and verify active-selection cue
+    shipped_toggle.click()
+    assert shipped_toggle.get_attribute("aria-expanded") == "true"
+    page.get_by_text("Shipped baseline Playwright E2E harness").first.click()
+    page.wait_for_timeout(120)
+    assert (
+        page.locator(
+            '[data-board-card-id="WK-00000000-0000-7000-8000-000000000104"]'
+        ).get_attribute("data-focus-halo-item")
+        == "true"
+    )
 
     # Trigger an authenticated Board action on WK-0102 (Approve Plan)
     page.get_by_text("Add unified preferences facade for Console and WebUI").first.click()
@@ -228,7 +262,6 @@ def test_board_selection_inspector_and_actions(
             entry.get("action") == "board:approve-plan" for entry in mock_gateway.state.action_log
         )
     else:
-        # Fallback action button present across board layouts (Verify)
         verify_btn = inspector.locator("button").filter(has_text="Verify").first
         verify_btn.click()
         page.wait_for_timeout(250)
@@ -248,7 +281,14 @@ def test_sessions_roster_and_live_pane(
 
     roster = page.locator('[data-testid="sessions-left-roster"]')
     roster.wait_for(state="visible", timeout=5_000)
+    assert "mypai-gateway" in (roster.text_content() or "")
     assert "LifeOS Ops" in (roster.text_content() or "")
+
+    # Open Live view for mypai-gateway and verify in-flight call visibility
+    gw_live_btn = page.locator('button[aria-label="Live view mypai-gateway"]')
+    gw_live_btn.click()
+    page.locator('[data-testid="gateway-live-pane"]').wait_for(state="visible", timeout=5_000)
+    assert "CL-gw-e2e-1" in (page.locator('[data-testid="gateway-live-pane"]').text_content() or "")
 
     # Open Live view for session:lifeos-ops
     live_btn = page.locator('button[aria-label="Live view session:lifeos-ops"]')
@@ -282,17 +322,27 @@ def test_pim_biofeedback_host_and_preferences_contract(
     pim_text = page.locator('[data-testid="pim-bio-5050-view"]').text_content() or ""
     assert "Milestone 23 Review Notes" in pim_text or "Architecture Sync" in pim_text
 
-    # Host view renders daemons and supports routing mode switch
+    # Host | Presence & Config split renders left Host pane (MPRIS+) and right Preferences pane
     _navigate_view(page, "host")
-    host_row = page.locator('[data-row-view="host"]')
-    host_row.wait_for(state="visible", timeout=5_000)
-    dnd_btn = host_row.get_by_role("radio", name="DND").first
+    _set_console_mode(page, "full")
+    host_left = page.locator('[data-testid="host-left-pane"]')
+    host_right = page.locator('[data-testid="host-presence-config-pane"]')
+    host_left.wait_for(state="visible", timeout=5_000)
+    host_right.wait_for(state="visible", timeout=5_000)
+    assert page.locator('[data-testid="host-mpris-player-select"]').is_visible()
+    dnd_btn = host_right.get_by_role("radio", name="DND").first
     if dnd_btn.count() > 0:
         dnd_btn.click()
         page.wait_for_timeout(200)
         assert mock_gateway.state.routing_mode == "dnd"
 
-    # Verify /ui/preferences unified facade mock contract (ready for Wave 2 W2-A)
+    # Toggle a consolidated preference via the Presence & Config UI (PATCH /ui/preferences)
+    center_btn = host_right.locator('[data-pref-dock-position="center"]')
+    center_btn.click()
+    page.wait_for_timeout(200)
+    assert mock_gateway.state.preferences["half_console_position"] == "center"
+
+    # Verify /ui/preferences unified facade mock contract
     pref_result = page.evaluate(
         """async () => {
             const sess = await (await fetch('/ui/session', { credentials: 'include' })).json();
@@ -304,14 +354,14 @@ def test_pim_biofeedback_host_and_preferences_contract(
                     'Content-Type': 'application/json',
                     'X-CSRF-Token': sess.csrf_token,
                 },
-                body: JSON.stringify({ font_scale: 110, half_console_position: 'center' }),
+                body: JSON.stringify({ font_scale: 110, half_console_position: 'left' }),
             })).json();
             return { getRes, patchRes };
         }"""
     )
     assert pref_result["getRes"]["ok"] is True
     assert pref_result["patchRes"]["preferences"]["font_scale"] == 110
-    assert pref_result["patchRes"]["preferences"]["half_console_position"] == "center"
+    assert pref_result["patchRes"]["preferences"]["half_console_position"] == "left"
 
 
 def test_axe_core_zero_critical_violations(

@@ -1,6 +1,6 @@
 import type { RouteView } from './types';
 
-export const ROUTE_VIEWS: readonly RouteView[] = ['sessions', 'chat', 'board', 'pim', 'host'] as const;
+export const ROUTE_VIEWS: readonly RouteView[] = ['chat', 'board', 'pim', 'sessions', 'host'] as const;
 
 export const DEFAULT_VIEW: RouteView = 'chat';
 

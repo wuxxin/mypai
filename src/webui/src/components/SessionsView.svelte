@@ -32,6 +32,7 @@
   import type {
     AgentSession,
     CallTreeApiResponse,
+    GatewayLiveRosterResponse,
     NormalizedTurn,
     RouterSubRequest,
     SessionLiveDaguResponse,
@@ -63,6 +64,7 @@
     initialLiveTarget?: SessionLiveTarget | null;
     initialLiveRpc?: SessionLiveRpcResponse | null;
     initialLiveDagu?: SessionLiveDaguResponse | null;
+    initialGatewayLive?: GatewayLiveRosterResponse | null;
     initialWeekly?: WeeklyRollupsResponse | null;
     initialRoi?: TelemetryRoiResponse | null;
     initialCallTree?: CallTreeApiResponse | null;
@@ -83,6 +85,7 @@
     initialLiveTarget = null,
     initialLiveRpc = null,
     initialLiveDagu = null,
+    initialGatewayLive = null,
     initialWeekly = null,
     initialRoi = null,
     initialCallTree = null,
@@ -115,6 +118,13 @@
   const activeHalfPane = $derived<'left' | 'right'>(halfPaneProp ?? internalHalfPane);
   const isFullscreen = $derived<boolean>(fullscreenProp ?? internalFullscreen);
   const agents = $derived(initialAgents ?? appStore.overview?.agents ?? []);
+  const gatewayRoster = $derived<GatewayLiveRosterResponse | null>(
+    initialGatewayLive ?? appStore.gatewayLive,
+  );
+  const gatewayInFlightCount = $derived(gatewayRoster?.in_flight_count ?? 0);
+  const gatewayIsRunning = $derived(
+    Boolean(gatewayRoster?.busy || gatewayInFlightCount > 0 || gatewayRoster?.state === 'running'),
+  );
   const finishedAgents = $derived((appStore.overview?.finished_agents ?? []).slice(0, 5));
   const activeTelemetryView = $derived(initialTelemetryView ?? appStore.sessionsTelemetryView);
   const allUnifiedTurns = $derived(initialTurns ?? getUnifiedTurns(appStore.overview));
@@ -623,6 +633,7 @@
 
   const liveTabLabel = $derived.by(() => {
     if (!liveTarget) return 'Live';
+    if (liveTarget.kind === 'gateway') return 'Live: mypai-gateway';
     if (liveTarget.kind === 'rpc') return `Live: ${liveTarget.sessionName}`;
     return `Live: ${liveTarget.dagName}`;
   });
@@ -772,7 +783,7 @@
     {#if showLeftPane}
       <div
         data-testid="sessions-left-roster"
-        class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85"
+        class="ui-panel flex min-h-0 flex-col overflow-hidden"
       >
         <SessionsUsageStrip
           summary={initialSummary ?? appStore.telemetrySummary}
@@ -784,10 +795,10 @@
 
         <!-- Active & Named Sessions Roster -->
         <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div class="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 px-3 py-2 dark:border-slate-800">
+          <div class="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-3 py-2">
             <div class="flex flex-wrap items-center gap-1.5">
-              <h2 class="text-[11px] font-semibold tracking-wider text-sky-700 uppercase dark:text-sky-300">
-                Active &amp; Named Sessions ({agents.length})
+              <h2 class="text-[11px] font-semibold tracking-wider text-[var(--accent)] uppercase">
+                Active &amp; Named Sessions ({agents.length + 1})
               </h2>
               {#if runningRosterCount > 0}
                 <span class="rounded-full border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.2 text-[10px] font-semibold text-emerald-700 dark:text-emerald-200">
@@ -802,17 +813,92 @@
             </div>
             <button
               type="button"
-              onclick={() => void appStore.refreshOverview(true)}
-              class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+              onclick={() => {
+                void appStore.refreshOverview(true);
+                void appStore.refreshGatewayLive();
+              }}
+              class="rounded border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)]"
             >
               ↻ Refresh
             </button>
           </div>
 
           <div class="thin-scroll min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2.5">
+            <!-- First-Class Control-Plane Runner: mypai-gateway -->
+            <div
+              data-testid="roster-mypai-gateway"
+              data-lifecycle-state={gatewayIsRunning ? 'running' : 'idle'}
+              data-session-row-id="mypai-gateway"
+              class="rounded-lg border px-3 py-2 transition {selectedSessionFilter === 'mypai-gateway'
+                ? 'mypai-focus-halo ui-card-selected'
+                : gatewayIsRunning
+                  ? 'border-[var(--ok-border)] bg-[var(--ok-surface)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--surface-elevated)] hover:border-[var(--border-subtle)]'}"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  data-session-select-btn="true"
+                  onclick={() => {
+                    focusedPane = 'left';
+                    focusedAgentId = 'mypai-gateway';
+                    selectedSessionFilter =
+                      selectedSessionFilter === 'mypai-gateway' ? null : 'mypai-gateway';
+                    rootClassFilter = selectedSessionFilter === 'mypai-gateway' ? 'gateway' : 'all';
+                    rightTab = 'telemetry';
+                  }}
+                  class="min-w-0 flex-1 text-left focus:outline-none"
+                >
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span
+                      class="h-1.5 w-1.5 shrink-0 rounded-full {gatewayIsRunning
+                        ? 'animate-pulse bg-emerald-500 dark:bg-emerald-400'
+                        : 'bg-sky-500 dark:bg-sky-400'}"
+                    ></span>
+                    <span class="truncate font-mono text-xs font-semibold text-[var(--text-heading)]">
+                      mypai-gateway
+                    </span>
+                    <span
+                      class="rounded border px-1.5 py-0.2 text-[9px] font-semibold uppercase {gatewayIsRunning
+                        ? 'border-[var(--ok-border)] bg-[var(--ok-surface)] text-[var(--tone-ok)]'
+                        : 'border-[var(--accent-border)] bg-[var(--accent-surface)] text-[var(--accent)]'}"
+                    >
+                      {gatewayIsRunning ? 'running' : 'idle'}
+                    </span>
+                    {#if gatewayRoster?.active_model}
+                      <span class="font-mono text-[10px] text-[var(--text-muted)]">
+                        {gatewayRoster.active_model}
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="mt-0.5 flex flex-wrap items-center gap-1.5 pl-3 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                    <span>control-plane</span>
+                    <span>· {gatewayInFlightCount} in-flight</span>
+                    {#if (gatewayRoster?.active_tokens?.total ?? 0) > 0}
+                      <span>· {fmtCompactNumber(gatewayRoster?.active_tokens?.total ?? 0)} tok</span>
+                    {/if}
+                    {#if (gatewayRoster?.recent_calls?.length ?? 0) > 0}
+                      <span>· {gatewayRoster?.recent_calls?.length ?? 0} recent</span>
+                    {/if}
+                  </div>
+                </button>
+
+                <div class="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="Live view mypai-gateway"
+                    onclick={() => openLiveTarget({ kind: 'gateway', title: 'mypai-gateway' })}
+                    class="rounded border border-[var(--accent-border)] bg-[var(--accent-surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] hover:opacity-90"
+                  >
+                    Live
+                  </button>
+                </div>
+              </div>
+            </div>
+
             {#if agents.length === 0}
-              <p class="rounded-lg border border-dashed border-slate-200 py-8 text-center text-xs text-slate-500 dark:border-slate-800">
-                No active sessions or workflow runs.
+              <p class="rounded-lg border border-dashed border-[var(--border-hairline)] py-6 text-center text-xs text-[var(--text-muted)]">
+                No active agent sessions or workflow runs.
               </p>
             {:else}
               {#each agentViewRows as { ag, lc, steer, liveTarget: rowLive, abortTarget, ctxMeta, stallReason, filterKey, isStalled, isSelectedFilter, standbyLabel } (ag.id)}
@@ -990,7 +1076,7 @@
     {#if showRightPane}
       <div
         data-testid="sessions-right-slot"
-        class="flex min-h-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/85"
+        class="ui-panel flex min-h-0 flex-col overflow-hidden"
       >
         <!-- Top Right-Pane Tab Bar -->
         <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
@@ -1361,8 +1447,12 @@
             fullscreen={isFullscreen}
             initialRpc={initialLiveRpc}
             initialDagu={initialLiveDagu}
+            initialGateway={initialGatewayLive}
             onToggleFullscreen={() => setFullscreen(!isFullscreen)}
-            onSessionChanged={() => void appStore.refreshOverview(false)}
+            onSessionChanged={() => {
+              void appStore.refreshOverview(false);
+              void appStore.refreshGatewayLive();
+            }}
           />
         {/if}
       </div>

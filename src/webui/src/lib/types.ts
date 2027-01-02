@@ -787,11 +787,64 @@ export interface SilentHoursStatus {
   next_change_at?: string | null;
 }
 
+export interface MprisPlayerInfo {
+  name: string;
+  identity?: string;
+  status?: 'playing' | 'paused' | 'stopped' | string;
+  title?: string;
+  artist?: string;
+}
+
 export interface DesktopMusicState {
   status: 'playing' | 'paused' | 'stopped';
   player?: string;
   title?: string;
   artist?: string;
+  players?: MprisPlayerInfo[];
+}
+
+export type ConsoleDockPosition = 'left' | 'center' | 'right';
+export type UiThemePref = 'system' | 'dark' | 'light';
+export type UiConsoleModePref = 'half' | 'full';
+
+export interface UiPreferencesGateway {
+  theme: UiThemePref;
+  font_scale: number;
+  focus_halo: boolean;
+  default_console_mode: UiConsoleModePref;
+  friction_capture_enabled: boolean;
+  bauchbinde_enabled: boolean;
+  bauchbinde_source: string;
+  bauchbinde_interval_seconds: number;
+  bauchbinde_duration_ms: number;
+  default_audio_player: string;
+}
+
+export interface UiPreferencesHost {
+  half_console_position: ConsoleDockPosition;
+  show_myinfo: boolean;
+  show_net_disk: boolean;
+  hide_activities_button: boolean;
+  myinfo_position: ConsoleDockPosition;
+  mypai_position: ConsoleDockPosition;
+  myinfo_refresh_seconds: number;
+}
+
+export interface UiPreferencesPayload extends UiPreferencesGateway, UiPreferencesHost {
+  color_scheme?: UiThemePref;
+}
+
+export type UiPreferencesPatch = Partial<UiPreferencesPayload>;
+
+export interface UiPreferencesResponse {
+  ok: boolean;
+  partial?: boolean;
+  host_bridge_online?: boolean;
+  host_synced?: boolean;
+  host_error?: string | null;
+  preferences: UiPreferencesPayload;
+  gateway?: UiPreferencesGateway;
+  host?: UiPreferencesHost;
 }
 
 export interface MicRecordingState {
@@ -901,7 +954,8 @@ export type RootSessionClass =
   | 'interactive-terminal'
   | 'workflow'
   | 'chat'
-  | 'realtime-audio';
+  | 'realtime-audio'
+  | 'gateway';
 
 export interface NormalizedTurn {
   kind: 'rpc' | 'oneoff';
@@ -985,6 +1039,68 @@ export interface SessionLiveDaguStep {
   log_tail?: string | null;
 }
 
+export interface LiveCallTool {
+  id: string;
+  name: string;
+  status: string;
+  duration_ms?: number | null;
+  preview?: string | null;
+}
+
+export interface LiveCallTokens {
+  input: number;
+  cached_input: number;
+  output: number;
+  total: number;
+}
+
+export interface LiveCallSnapshot {
+  call_id: string;
+  parent_call_id?: string | null;
+  root_session_class?: string | null;
+  actor?: string | null;
+  source?: string | null;
+  dag_name?: string | null;
+  run_id?: string | null;
+  session_id?: string | null;
+  title?: string | null;
+  model?: string | null;
+  resolved_model?: string | null;
+  lane?: string | null;
+  runner?: string | null;
+  tools: LiveCallTool[];
+  thinking?: string | null;
+  text_preview?: string | null;
+  tokens?: LiveCallTokens | null;
+  status: string;
+  error_summary?: string | null;
+  abortable?: boolean;
+  started_at?: string | null;
+  updated_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface GatewayLiveRosterResponse {
+  id: string;
+  entity?: string;
+  name: string;
+  kind?: string;
+  root_session_class?: string;
+  state: 'idle' | 'running' | string;
+  status: 'idle' | 'running' | string;
+  busy: boolean;
+  in_flight_count: number;
+  active_model?: string | null;
+  active_models?: string[];
+  active_tokens?: LiveCallTokens | null;
+  active_calls: LiveCallSnapshot[];
+  recent_calls: LiveCallSnapshot[];
+  live_endpoint?: string;
+  abort_endpoint_template?: string;
+  read_only: boolean;
+}
+
 export interface SessionLiveDaguResponse {
   dag_name: string;
   run_id: string;
@@ -992,6 +1108,12 @@ export interface SessionLiveDaguResponse {
   started_at?: string | null;
   finished_at?: string | null;
   steps: SessionLiveDaguStep[];
+  active_calls?: LiveCallSnapshot[];
+  linked_turns?: NormalizedTurn[];
+  call_trees?: CallTreeApiResponse[];
+  router_requests?: RouterSubRequest[];
+  router_available?: boolean;
+  router_error?: string | null;
   read_only: boolean;
   steerable?: boolean;
   steer_target?: string | null;
@@ -1038,7 +1160,8 @@ export interface SessionLiveRpcResponse {
 
 export type SessionLiveTarget =
   | { kind: 'dagu'; dagName: string; runId: string; title?: string }
-  | { kind: 'rpc'; sessionName: string; title?: string };
+  | { kind: 'rpc'; sessionName: string; title?: string }
+  | { kind: 'gateway'; title?: string };
 
 export interface RouterHierarchyAgent {
   agent: string;
