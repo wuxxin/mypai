@@ -1,4 +1,4 @@
-"""Offline unit tests for extracted DesktopVoiceNoteController (mypai.desktop.voice_note)."""
+"""Offline unit tests for refactored Channel 2 DesktopVoiceNoteController (mypai.desktop.voice_note)."""
 
 from __future__ import annotations
 
@@ -11,13 +11,14 @@ from typing import Any
 import httpx
 import pytest
 
-from mypai.desktop.dictation import (
+from mypai.desktop.audio_capture import (
     DictationTranscriptionClient,
     MediaMuteController,
     PipeWireAudioRecorder,
     SandboxForbiddenError,
 )
 from mypai.desktop.voice_note import (
+    VOICE_NOTE_CHANNEL_HINT,
     VOICE_NOTE_SURFACE,
     DesktopVoiceNoteController,
     VoiceNoteCaptureResult,
@@ -50,21 +51,25 @@ def _make_fake_spawner() -> Any:
     return _spawn
 
 
-def test_voice_note_module_has_zero_gtk_or_attention_gui_dependencies() -> None:
+def test_voice_note_module_has_zero_gtk_dependencies_and_formats_biofeedback() -> None:
     assert "mypai.desktop.attention_gui" not in sys.modules
     assert "gi.repository.Gtk" not in sys.modules
     assert VOICE_NOTE_SURFACE == "console"
+    assert VOICE_NOTE_CHANNEL_HINT == "desktop_voice_note"
     assert "Unified Chat" in format_voice_note_receipt(
         VoiceNoteCaptureResult(ok=True, transcript="hello", route="chat")
+    )
+    assert "BioFeedback" in format_voice_note_receipt(
+        VoiceNoteCaptureResult(ok=True, transcript="weight 78.4", route="biofeedback")
     )
 
 
 @pytest.mark.asyncio
-async def test_voice_note_chat_route_auto_pops_console_dropdown(
+async def test_voice_note_chat_route_sends_channel_hint_and_auto_pops_console(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Target Architecture §8 zone 4: voice note routed to chat auto-pops Console."""
+    """Channel 2 posts channel_hint='desktop_voice_note' and auto-pops Console on chat intent."""
     monkeypatch.delenv("SANDBOX", raising=False)
     monkeypatch.delenv("SANDBOX_NAME", raising=False)
 
@@ -85,7 +90,7 @@ async def test_voice_note_chat_route_auto_pops_console_dropdown(
 
     async def _submit(payload: dict[str, Any]) -> dict[str, Any]:
         submitted.append(payload)
-        return {"ok": True, "route": "chat", "target_entity_id": "CT-101"}
+        return {"ok": True, "route": "chat", "target_entity_id": "CT-101", "pop_console": True}
 
     async def _open_dropdown(target: str) -> dict[str, Any]:
         dropdown_opens.append(target)
@@ -126,8 +131,83 @@ async def test_voice_note_chat_route_auto_pops_console_dropdown(
     assert dropdown_opens == ["chat"]
     assert submitted[0]["source"] == "desktop"
     assert submitted[0]["surface"] == "console"
+    assert submitted[0]["channel_hint"] == "desktop_voice_note"
     assert submitted[0]["metadata"]["surface"] == "console"
+    assert submitted[0]["metadata"]["channel_hint"] == "desktop_voice_note"
     assert "Unified Chat (CT-101)" in notices[-1][1]
+
+    await router_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_voice_note_multi_intent_banner_and_console_pop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-intent biofeedback+chat pops Console and skips duplicate notification when banner_emitted."""
+    monkeypatch.delenv("SANDBOX", raising=False)
+    monkeypatch.delenv("SANDBOX_NAME", raising=False)
+
+    dropdown_opens: list[str] = []
+    notices: list[tuple[str, str]] = []
+    router_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "text": "I have a headache, also check my calendar.",
+                    "raw_text": "headache check calendar",
+                },
+            )
+        ),
+        base_url="http://127.0.0.1:21080",
+    )
+
+    async def _submit(_payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "route": "biofeedback",
+            "target_entity_id": "bio:2027-01-02:pain",
+            "auto_filed": True,
+            "pop_console": True,
+            "banner_emitted": True,
+            "intents": [
+                {"route": "biofeedback", "auto_filed": True},
+                {"route": "chat", "auto_filed": False},
+            ],
+        }
+
+    async def _open_dropdown(target: str) -> dict[str, Any]:
+        dropdown_opens.append(target)
+        return {"ok": True}
+
+    async def _notify(title: str, body: str) -> None:
+        notices.append((title, body))
+
+    ctrl = DesktopVoiceNoteController(
+        media_mute=MediaMuteController(which=lambda _n: None),
+        recorder=PipeWireAudioRecorder(
+            runtime_dir=tmp_path / "rt",
+            which=lambda n: "/usr/bin/pw-record" if n == "pw-record" else None,
+            process_spawner=_make_fake_spawner(),
+        ),
+        transcriber=DictationTranscriptionClient(
+            router_base_url="http://127.0.0.1:21080/v1",
+            http_client=router_client,
+        ),
+        on_submit=_submit,
+        on_open_dropdown=_open_dropdown,
+        on_notify=_notify,
+    )
+
+    await ctrl.start()
+    res = await ctrl.stop()
+    assert res.ok is True
+    assert res.route == "biofeedback"
+    assert res.banner_emitted is True
+    assert res.dropdown_opened is True
+    assert dropdown_opens == ["chat"]
+    assert notices == []  # Bauchbinde already confirmed; no duplicate desktop notification
 
     await router_client.aclose()
 

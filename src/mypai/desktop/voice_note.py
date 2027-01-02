@@ -1,46 +1,46 @@
-"""Host-only PipeWire + MPRIS mute voice-note controller (Phase 21 extracted module).
+"""Channel 2 — Host-only Desktop Voice Note controller (``Super+Shift+E``).
 
-Cleanly extracted from retired ``attention_gui.py`` so ``mypai-desktop-bridge``
-handles ``Super+Shift+E`` (Voice Mode 2: Inbound Voice Note) with zero GTK4
-dependency.
+Delegates PipeWire capture, MPRIS/sink auto-mute, safety-cap timer, and temp WAV
+finalization to the single shared ``DesktopAudioCaptureController`` in
+``mypai.desktop.audio_capture``, then submits cleaned transcripts to Gateway
+``POST /v1/voice-notes`` with ``channel_hint="desktop_voice_note"``.
 
 SECURITY INVARIANTS:
 - Microphone capture MUST ONLY be initiated locally from host keyboard shortcut
-  (``Super+Shift+E``), GNOME top-bar indicator, or SNI tray — NEVER exposed over
+  (``Super+Shift+E``) or GNOME top-bar indicator — NEVER exposed over
   ``desktop-bridge.sock`` or ``/v1/*``.
 - Temporary WAV files live strictly inside ``0700`` ``$XDG_RUNTIME_DIR/mypai/dictation/``
   and are unlinked in ``finally:`` immediately after transcription returns.
 - PipeWire sink mute state and previously-playing MPRIS players are restored in
   ``finally:`` on stop, error, safety-cap timeout, or shutdown.
-- When a desktop voice note routes to ``chat`` (``surface="console"``),
-  automatically pops open the Console (``mypai-console``) via
-  D-Bus if currently closed (Target Architecture §8 zone 4).
+- When a desktop voice note routes to ``chat`` (single- or multi-intent),
+  automatically pops open the Console (``mypai-console``) via D-Bus.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from mypai.desktop.dictation import (
-    DEFAULT_MAX_DICTATION_SECONDS,
+from mypai.desktop.audio_capture import (
+    DEFAULT_MAX_CAPTURE_SECONDS,
+    DesktopAudioCaptureController,
     DictationTranscriptionClient,
     MediaMuteController,
     PipeWireAudioRecorder,
-    ensure_host_dictation_environment,
 )
 
 log = logging.getLogger("mypai.desktop.voice_note")
 
 VOICE_NOTE_SURFACE = "console"
+VOICE_NOTE_CHANNEL_HINT = "desktop_voice_note"
 
 __all__ = [
     "DesktopVoiceNoteController",
+    "VOICE_NOTE_CHANNEL_HINT",
     "VOICE_NOTE_SURFACE",
     "VoiceNoteCaptureResult",
     "format_voice_note_receipt",
@@ -49,7 +49,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class VoiceNoteCaptureResult:
-    """Result of one host-local voice-note start/stop & Gateway routing cycle."""
+    """Result of one host-local Channel 2 voice-note start/stop & Gateway routing cycle."""
 
     ok: bool
     recording: bool = False
@@ -61,6 +61,7 @@ class VoiceNoteCaptureResult:
     detail: str = ""
     error: str | None = None
     dropdown_opened: bool = False
+    banner_emitted: bool = False
 
 
 def format_voice_note_receipt(result: VoiceNoteCaptureResult) -> str:
@@ -72,6 +73,7 @@ def format_voice_note_receipt(result: VoiceNoteCaptureResult) -> str:
     if not result.transcript:
         return "Voice note empty — nothing sent"
     route_labels = {
+        "biofeedback": "BioFeedback",
         "board": "Work Board",
         "wish": "UI Wish Queue",
         "note": "LifeOS Note",
@@ -83,11 +85,25 @@ def format_voice_note_receipt(result: VoiceNoteCaptureResult) -> str:
     return f"Voice note -> {label}"
 
 
-class DesktopVoiceNoteController:
-    """Host-only voice-note recorder reusing PipeWire + MPRIS mute + ``/v1/audio/dictations``.
+def _response_requests_console_pop(resp: dict[str, Any], primary_route: str) -> bool:
+    if resp.get("pop_console") is True:
+        return True
+    if primary_route == "chat":
+        return True
+    raw_intents = resp.get("intents")
+    if isinstance(raw_intents, list):
+        for item in raw_intents:
+            if isinstance(item, dict) and str(item.get("route") or "").strip().lower() == "chat":
+                return True
+    return False
 
-    When ``POST /v1/voice-notes`` routes to ``chat`` (``surface="console"``),
-    invokes ``on_open_dropdown("chat")`` to auto-pop the Console if closed.
+
+class DesktopVoiceNoteController:
+    """Channel 2 host-only voice-note controller backed by ``DesktopAudioCaptureController``.
+
+    Posts cleaned transcripts to Gateway ``POST /v1/voice-notes`` with
+    ``channel_hint="desktop_voice_note"``. When Gateway routes (or includes) a
+    ``chat`` intent, invokes ``on_open_dropdown("chat")`` to pop the Console.
     """
 
     def __init__(
@@ -98,125 +114,62 @@ class DesktopVoiceNoteController:
         transcriber: DictationTranscriptionClient | None = None,
         on_submit: Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
         on_open_dropdown: Callable[[str], Awaitable[Any]] | None = None,
-        max_duration_seconds: float = DEFAULT_MAX_DICTATION_SECONDS,
+        max_duration_seconds: float = DEFAULT_MAX_CAPTURE_SECONDS,
         on_state_changed: Callable[[bool], Any] | None = None,
         on_notify: Callable[[str, str], Awaitable[Any]] | None = None,
     ) -> None:
-        self._media_mute = media_mute or MediaMuteController()
-        self._recorder = recorder or PipeWireAudioRecorder()
-        self._transcriber = transcriber or DictationTranscriptionClient()
+        self._capture = DesktopAudioCaptureController(
+            label="Voice note",
+            task_name="mypai-voice-note-safety-cap",
+            media_mute=media_mute,
+            recorder=recorder,
+            transcriber=transcriber,
+            max_duration_seconds=max_duration_seconds,
+            on_state_changed=on_state_changed,
+            on_cap_reached=self.stop,
+        )
         self._on_submit = on_submit
         self._on_open_dropdown = on_open_dropdown
-        self._max_duration_seconds = max(1.0, float(max_duration_seconds))
-        self._on_state_changed = on_state_changed
         self._on_notify = on_notify
-
-        self._lock = asyncio.Lock()
-        self._recording = False
-        self._cap_task: asyncio.Task[None] | None = None
 
     @property
     def recording(self) -> bool:
-        return self._recording
+        return self._capture.recording
 
     @property
     def max_duration_seconds(self) -> float:
-        return self._max_duration_seconds
+        return self._capture.max_duration_seconds
 
-    def _emit_recording_state(self, active: bool) -> None:
-        self._recording = active
-        if self._on_state_changed is not None:
-            with contextlib.suppress(Exception):
-                self._on_state_changed(active)
-
-    def _cancel_cap_timer(self) -> None:
-        task = self._cap_task
-        self._cap_task = None
-        if task is not None and not task.done():
-            current = asyncio.current_task()
-            if task is not current:
-                task.cancel()
-
-    async def _cap_timer_runner(self) -> None:
-        try:
-            await asyncio.sleep(self._max_duration_seconds)
-            if self._recording:
-                log.info(
-                    "Voice note reached safety cap (%.0fs); stopping automatically",
-                    self._max_duration_seconds,
-                )
-                await self.stop()
-        except asyncio.CancelledError:
-            return
+    @property
+    def capture(self) -> DesktopAudioCaptureController:
+        return self._capture
 
     async def toggle(self) -> VoiceNoteCaptureResult:
         """Toggle voice-note recording: trigger 1 starts, trigger 2 stops, transcribes & routes."""
-        if not self._recording:
+        if not self.recording:
             return await self.start()
         return await self.stop()
 
     async def start(self) -> VoiceNoteCaptureResult:
         """Start host-local media-muting PipeWire voice-note capture."""
-        async with self._lock:
-            if self._recording:
-                return VoiceNoteCaptureResult(ok=True, recording=True)
-            ensure_host_dictation_environment()
-            try:
-                await self._media_mute.mute_and_pause()
-                await self._recorder.start()
-            except Exception as exc:
-                await self._media_mute.restore()
-                self._emit_recording_state(False)
-                if self._on_notify is not None:
-                    with contextlib.suppress(Exception):
-                        await self._on_notify("Voice note unavailable", str(exc))
-                return VoiceNoteCaptureResult(ok=False, error=str(exc))
-            except BaseException:
-                await self._media_mute.restore()
-                self._emit_recording_state(False)
-                raise
-
-            self._emit_recording_state(True)
-            self._cap_task = asyncio.create_task(
-                self._cap_timer_runner(),
-                name="mypai-voice-note-safety-cap",
-            )
-            return VoiceNoteCaptureResult(ok=True, recording=True)
+        ok, err = await self._capture.start()
+        if not ok:
+            if self._on_notify is not None and err:
+                with contextlib.suppress(Exception):
+                    await self._on_notify("Voice note unavailable", err)
+            return VoiceNoteCaptureResult(ok=False, error=err)
+        return VoiceNoteCaptureResult(ok=True, recording=True)
 
     async def stop(self) -> VoiceNoteCaptureResult:
         """Stop capture, restore media, transcribe, unlink temp WAV, and post to ``/v1/voice-notes``."""
-        wav_path: Path | None = None
-        async with self._lock:
-            if not self._recording and not self._recorder.recording:
-                return VoiceNoteCaptureResult(ok=True, recording=False)
-            self._cancel_cap_timer()
-            wav_hint = self._recorder.wav_path
-            try:
-                wav_path = await self._recorder.stop()
-            except BaseException:
-                if wav_hint is not None:
-                    with contextlib.suppress(OSError):
-                        wav_hint.unlink(missing_ok=True)
-                raise
-            finally:
-                await self._media_mute.restore()
-                self._emit_recording_state(False)
-
-        if wav_path is None or not wav_path.is_file():
-            return VoiceNoteCaptureResult(ok=False, error="No recorded voice-note audio found")
-
-        try:
-            transcript = await self._transcriber.transcribe_wav(wav_path)
-        except Exception as exc:
-            log.warning("Voice-note transcription failed: %s", exc)
-            if self._on_notify is not None:
+        was_active, transcript, err = await self._capture.stop_and_transcribe()
+        if not was_active:
+            return VoiceNoteCaptureResult(ok=True, recording=False)
+        if err is not None or transcript is None:
+            if self._on_notify is not None and err:
                 with contextlib.suppress(Exception):
-                    await self._on_notify("Voice note failed", str(exc))
-            return VoiceNoteCaptureResult(ok=False, error=str(exc))
-        finally:
-            # Security invariant: unlink temp WAV immediately after transcription returns
-            with contextlib.suppress(OSError):
-                wav_path.unlink(missing_ok=True)
+                    await self._on_notify("Voice note failed", err)
+            return VoiceNoteCaptureResult(ok=False, error=err or "Voice-note transcription failed")
 
         cleaned = transcript.text.strip()
         if not cleaned:
@@ -226,11 +179,13 @@ class DesktopVoiceNoteController:
             "transcript": cleaned,
             "source": "desktop",
             "surface": VOICE_NOTE_SURFACE,
+            "channel_hint": VOICE_NOTE_CHANNEL_HINT,
             "metadata": {
                 "raw_text": transcript.raw_text,
                 "cleanup_fallback": transcript.cleanup_fallback,
                 "duration_s": transcript.duration_s,
                 "surface": VOICE_NOTE_SURFACE,
+                "channel_hint": VOICE_NOTE_CHANNEL_HINT,
             },
         }
         if self._on_submit is None:
@@ -270,9 +225,12 @@ class DesktopVoiceNoteController:
         route = str(resp.get("route") or "").strip().lower()
         ok = bool(resp.get("ok", True))
 
-        # Target Architecture §8 zone 4: auto-pop Console when routed to chat
         dropdown_opened = False
-        if ok and route == "chat" and self._on_open_dropdown is not None:
+        if (
+            ok
+            and _response_requests_console_pop(resp, route)
+            and self._on_open_dropdown is not None
+        ):
             try:
                 open_res = await self._on_open_dropdown("chat")
                 dropdown_opened = bool(
@@ -296,25 +254,13 @@ class DesktopVoiceNoteController:
             detail=str(resp.get("detail") or ""),
             error=str(resp["error"]) if resp.get("error") else None,
             dropdown_opened=dropdown_opened,
+            banner_emitted=bool(resp.get("banner_emitted", False)),
         )
-        if self._on_notify is not None:
+        if self._on_notify is not None and not result.banner_emitted:
             with contextlib.suppress(Exception):
                 await self._on_notify("Voice note", format_voice_note_receipt(result))
         return result
 
     async def shutdown(self) -> None:
         """Abort any active voice-note recording, restoring media and unlinking WAV."""
-        async with self._lock:
-            self._cancel_cap_timer()
-            wav_path: Path | None = self._recorder.wav_path
-            try:
-                if self._recording or self._recorder.recording:
-                    stopped_path = await self._recorder.stop()
-                    if stopped_path is not None:
-                        wav_path = stopped_path
-            finally:
-                await self._media_mute.restore()
-                self._emit_recording_state(False)
-                if wav_path is not None:
-                    with contextlib.suppress(OSError):
-                        wav_path.unlink(missing_ok=True)
+        await self._capture.shutdown()
