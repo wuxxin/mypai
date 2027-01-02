@@ -62,9 +62,10 @@ Deferred cleanly from the Milestone 23 Tier 2 `arch-dedup-auditor` review for Mi
 
 ## Known Issues
 
-*(All Milestone 22 / start-of-M23 telemetry, `omp_mesh`, `list_peers`, Work Board 3-toast, `tiny` `16k`, `499` error inflation, `range=24h`, and Tier 2 security/arch-dedup issues were resolved during Milestone 23. Log any newly observed live anomalies here per [Milestone Playbook](milestone-playbook.md).)*
+*(All Milestone 22 / start-of-M23 telemetry, `omp_mesh`, `list_peers`, Work Board 3-toast, `tiny` `16k`, `499` error inflation, `range=24h`, Syncthing folder overlap check (`0` overlaps confirmed live), and Tier 2 security/arch-dedup issues were resolved during Milestone 23. Log any newly observed live anomalies here per [Milestone Playbook](milestone-playbook.md).)*
 
-- **Syncthing parent `~/device` share check (verify post-upgrade):** Ensure running `~/.local/sandbox/syncthing/.config/syncthing/config.xml` (`:8384`) has no overlapping whole-`~/device` parent share alongside its 5 child shares.
+- **`benchmarks/bench_audio_igpu.py` TTS path vs production `kokoro_ctl`:** Benchmark TTS runner imports `kokoro_onnx` (not installed in host `/usr/bin/python3`) while production `local-tts` runs `mypai.inference.kokoro_ctl` on raw `onnxruntime`; align benchmark TTS path to production `kokoro_ctl` (or `:20095/v1/audio/speech`) in M24.
+- **`local-router` `/v1/models` advertises disabled backends:** `fim` and `rerank` still appear in `GET :21080/v1/models` while `enabled: false` (requests correctly fail fast with `503` in `2 ms`); filter disabled backends out of `/v1/models` in M24.
 
 ---
 

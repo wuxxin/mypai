@@ -71,7 +71,7 @@ steps:
           --source "workflow:multimodal-ingest"
         attach_args+=(--attachment "${audio_out}")
       fi
-      printf '%s\n' "${SUMMARY}" | mypai inform --from-dagu \ \
+      printf '%s\n' "${SUMMARY}" | mypai inform --from-dagu \
         --step deliver \
         --tier info \
         --title "📄 Multimodal Ingest (${MODE})" \

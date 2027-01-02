@@ -86,7 +86,7 @@ steps:
         --stage build \
         --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
-        --token "${PLAN_ID}" \ \
+        --token "${PLAN_ID}" \
         --write-run-card \
         --print-work-root 2>"${TMP_ERR}"; then
         cat "${TMP_ERR}" >&2
@@ -128,5 +128,5 @@ steps:
         --stage-lane LOCAL \
         --run-id "${DAG_RUN_ID}" \
         --outcome ok \
-        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \ \
+        --payload-file "${WORK_ROOT}/.runs/${DAG_RUN_ID}/payload.json" \
         2>&1 | tee "${ERR_FILE}"

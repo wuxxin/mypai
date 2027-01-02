@@ -528,3 +528,37 @@ def test_every_lifeos_or_local_queue_dag_is_blocked_for_cloud_callers() -> None:
                 f"Non-private DAG {dag_name!r} was unexpectedly blocked: {denial}"
             )
     assert checked_private >= 20
+
+
+def test_all_dagu_workflow_shell_blocks_syntax_and_continuations() -> None:
+    """Every Dagu YAML bash step/handler must pass ``bash -n`` and have zero stray ``\\ \\`` continuations."""
+    for path in sorted(DAGU_ROOT.rglob("*.yaml")):
+        raw_text = path.read_text(encoding="utf-8")
+        assert "\\ \\" not in raw_text, (
+            f"{path.name}: contains stray double-backslash continuation (`\\ \\`)"
+        )
+        data = yaml.safe_load(raw_text) or {}
+        if not isinstance(data, dict):
+            continue
+        scripts: list[tuple[str, str]] = []
+        for step in data.get("steps") or []:
+            if isinstance(step, dict) and isinstance(step.get("run"), str):
+                scripts.append((str(step.get("name") or "?"), step["run"]))
+        handler_on = data.get("handler_on") or {}
+        if isinstance(handler_on, dict):
+            for hk, hv in handler_on.items():
+                if isinstance(hv, dict) and isinstance(hv.get("run"), str):
+                    scripts.append((f"handler_on.{hk}", hv["run"]))
+        for name, code in scripts:
+            norm = code.replace("${consts.", "${CONSTS_")
+            proc = subprocess.run(
+                ["bash", "-n"],
+                input=norm,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f"{path.name} [{name}] failed `bash -n`: {proc.stderr.strip()}"
+            )
+

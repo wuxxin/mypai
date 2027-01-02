@@ -26,7 +26,7 @@ steps:
     run: |
       set -euo pipefail
       SEED_JSON=$(python3 -c 'import json, os; print(json.dumps({"topic": "Weekly LifeOS Review", "context_ref": {"dag": "weekly-review", "run_id": os.environ.get("DAG_RUN_ID", "")}}))')
-      printf '%s\n' "${WEEKLY_REPORT}" | mypai inform --from-dagu \ \
+      printf '%s\n' "${WEEKLY_REPORT}" | mypai inform --from-dagu \
         --step seed_conversation \
         --tier info \
         --title "Weekly LifeOS Review" \
