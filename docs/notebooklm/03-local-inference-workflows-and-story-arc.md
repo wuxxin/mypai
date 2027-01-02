@@ -1,69 +1,92 @@
-# Local-First Hybrid Stack, Workflows & the 21-Milestone Story Arc
+# Local Inference, Personal Signal Ingestion, Work Board & the 23-Milestone Arc
 
-## One Bare-Metal Workstation + Isolated Cloud Muscle
+## Self-Contained Local Inference Behind `local-router`
 
-Running local AI smoothly on a single workstation fails the moment an IDE autocomplete burst or background hook stalls your primary chat model. MyPAI eliminates contention through strict **hardware-lane partitioning** behind one OpenAI-compatible router (`local-router` on `127.0.0.1:21080`), while pairing cleanly with **isolated cloud frontier coding agents** for heavy non-private engineering.
+MyPAI eliminates GPU contention on a single workstation through strict **hardware-lane partitioning** behind one OpenAI-compatible router (`local-router` on `127.0.0.1:21080`), while pairing cleanly with isolated cloud frontier agents when heavy non-private coding helps.
 
-Every caller requests capabilities by **logical alias** (`chat`, `tiny`, `embedding`, `fim`, `stt`, `tts`, `image`) — never hardcoded model filenames. `local-router` resolves the active backend, enforces queue admission, catches backend timeouts (`504`) and client disconnects (`499`) with instant slot release, fast-sheds saturated IDE autocomplete queues (`429`) so interactive work never stalls, and streams live usage telemetry to the WebUI over SSE.
+Callers request **logical aliases** (`chat`, `tiny`, `embedding`, `stt`, `tts`, `image`) — never hardcoded model filenames. `local-router` handles slot admission, automatic `local-tiny` `16k`-context overflow escalation to `chat` (`X-MyPAI-Fallback-From: tiny`), separate tracking for benign client aborts (`499`) versus real backend errors (`5xx`/`504`), and live SSE telemetry.
 
-### The Three Zero-Contention Local Hardware Lanes
+### Three Zero-Contention Local Hardware Lanes
 
 1. **Dedicated dGPU Lane (24 GiB RX 7900 XTX, `concurrency=1`):**
-   Runs **`local-chat-strata`** (`Strata v0.2.44`) serving a hybrid GPU/RAM Mixture-of-Experts chat and vision model with bilingual speculative drafting, RDNA3 TTM-aware elastic KV caching, and persistent NVMe conversation spill surviving restarts. Nothing else touches the discrete GPU. Before host S3 deep suspend, a systemd sleep hook cleanly drains and reclaims GPU memory via `SIGUSR1` so suspend/resume stays rock-solid.
+   Runs **`local-chat-strata`** (`Strata v0.2.48` + `python-llguidance 1.11.0`) serving a hybrid GPU/RAM Mixture-of-Experts chat and Elastic Vision model with constrained JSON schema token masks, NVMe conversation spill surviving restarts, and a systemd S3 deep-sleep hook reclaiming GPU memory via `SIGUSR1`.
 
-2. **Isolated iGPU Lane (8 GiB Radeon UMA, `Vulkan0`, ROCm/HIP hidden):**
-   Three always-warm utility models run continuously with **zero discrete GPU impact**:
+2. **Isolated iGPU Lane (8 GiB Radeon UMA, `Vulkan0`, `ggml 1.3.0` / `llama-cpp 1.2.0`):**
+   Always-warm utility models with zero discrete GPU impact:
 
-   - **`tiny` (`Nanbeige4.3-3B`):** Structured JSON classification, chat idle summaries, Work Board privacy triage, voice dictation cleanup, and **lightweight LifeOS hooks** — moving prompt-processing hooks off the busy dGPU slashed hook latency from ~18.6 seconds down to under 2 seconds.
-   - **`embedding` (`Qwen3-Embedding-0.6B`):** 1024-dimensional normalized vectors powering hybrid PostgreSQL `pgvector` + full-text recall and local agent memory.
-   - **`fim` (`Qwen2.5-Coder-1.5B`, `f16` KV cache):** Real-time Fill-in-the-Middle code completion integrated cleanly into Zed (`"subtle"` mode) with zero interference on active agent turns.
+   - **`tiny` (`Nanbeige4.3-3B`):** Structured classification, chat summaries, Work Board privacy triage, dictation cleanup, and sub-2-second LifeOS hooks.
+   - **`embedding` (`Qwen3-Embedding-0.6B`):** 1024-dimensional normalized vectors powering PostgreSQL `pgvector` + `pgroonga` hybrid recall.
+   - **`local-fim` cleanly paused for iGPU headroom:** Fill-in-the-Middle completion is switched `enabled: false` (retaining its config plus an optional `"mode": "manual"` Zed example) to free iGPU VRAM/Vulkan headroom for Milestone 23's CPU-vs-iGPU audio benchmark (`benchmarks/bench_audio_igpu.py`).
 
-3. **Passive CPU Lane (0 MiB GPU VRAM):**
-   Runs bilingual speech engines with passive OpenMP threading so desktop rendering and GPU inference stay fluid:
+3. **Passive CPU Speech Lane (`bin/local-stt`, `bin/local-tts`):**
+   Engine-agnostic launchers named 1:1 with `local-stt.service` and `local-tts.service` keep desktop rendering fluid:
 
-   - **`stt` (`sherpa-onnx` Parakeet-TDT-0.6B-v3):** Auto-detects 25 European languages (including German and English) at 17–21× real-time on CPU with automatic valley-RMS chunking.
-   - **`tts` (`kokoro-onnx` 82M):** Natural bilingual German/English streaming speech with `<250 ms` time-to-first-audio, chosen after a live German A/B benchmark showing roughly 2× stronger round-trip intelligibility in a single resident process.
+   - **`stt` (`sherpa-onnx` Parakeet-TDT-0.6B-v3):** Bilingual German/English auto-detection across 25 European languages at 17–21× real-time on CPU.
+   - **`tts` (`kokoro-onnx` 82M):** Natural bilingual German/English streaming synthesis (`<250 ms` time-to-first-audio) inside one resident process.
 
-### Seamless Hybrid Pairing with Isolated Cloud Frontier Agents
+### 2-Year ISO-Week Rollups & SSOT Pricing
 
-When a non-private coding task benefits from frontier cloud reasoning, MyPAI dispatches it either to interactive cloud coding harnesses, warm **`session:agy-ops`** (eliminating cold startup overhead), or Dagu's cloud coding queues (`plan-cloud`, `build-cloud`, `verify-cloud`). Cloud workers run inside isolated git worktrees with **zero private LifeOS mount**, while local private sessions run 100% locally on Strata and iGPU/CPU backends — giving the Principal frontier software engineering speed alongside uncompromised local privacy.
-
----
-
-## 2-Year ISO-Week Rollups & SSOT Pricing (`config/pricing.yml`)
-
-Even when local inference and flat-rate subscriptions incur **`$0.00` marginal per-token cost**, operators need honest long-horizon visibility into volume, cache efficiency, speed, and reliability:
-
-- **SSOT Reference Pricing (`config/pricing.yml`):** Mounted read-only into both `local-router` and `mypai-gateway`. Telemetry computes **`Estimated API Price`** (`api_equiv_usd`) alongside `$0.00` actual local spend, flags stale pricing tables (`>90 days`), and runs a monthly read-only drift check (`pricing-check.yaml`) that proposes diffs as Work Board ideas without auto-overwriting config.
-- **2-Year (`104`-Week) ISO-Week (`Mo–So`) Rollups:** Both `mypai-gateway` (PostgreSQL) and `local-router` (SQLite) persist compact weekly rollup snapshots alongside 30-day granular logs. In `#/sessions → Weekly (2y)`, native inline SVG charts compare any two weeks (`W` vs `W-1` or `YoY W-52`) across local vs. cloud tokens, estimated API value, cache-hit percentages, median/p95 `tok/s`, and HTTP error counts (`5xx`/`504`/`499`).
+Reference pricing (`config/pricing.yml`) is mounted read-only into both `local-router` and `mypai-gateway`, computing **`Estimated API Price`** alongside `$0.00` actual local spend. Both PostgreSQL (`mypai-gateway`) and SQLite (`local-router`) maintain **104-week (2-year) ISO-week rollups** surfaced in `#/sessions` for cache-hit, `tok/s`, error-rate, and local-vs-cloud volume comparisons.
 
 ---
 
-## Dagu Workflows: 7 Queues, Strictly 2 Persistent Worker Classes
+## Settle/Batch Personal Signal Ingestion & Local Learning
 
-Scheduled rituals, multi-step pipelines, and durable background tasks run on **Dagu `v2.32.1`** (intentionally held before upstream's breaking `v3.0` namespace rewrite) across 7 purpose-built queues:
+Personal files arrive continuously from phones, cameras, downloads, and screenshots. **`src/mypai/ingest/`** prevents duplicate watchers, partial-file errors, and notification storms through four hard invariants:
 
-- **Local private queues (`cron-local`, `intake-local`, `exec-local`):** Run on local private workers with `max-active-runs=1` GPU serialization on `exec-local`.
-- **Cloud coding queues (`plan-cloud`, `build-cloud`, `verify-cloud`):** Run on isolated non-private cloud workers inside dedicated git worktrees.
-- **Serial shipping queue (`ship-serial`):** Executes final human-approved merges cleanly one at a time.
+- **Instant vs. batch split:** Lightweight live `watchfiles` runs **strictly on instant drop roots** (`~/device/*/audionotes` and `~/device/inbox`). All bulk/archive roots (`~/document`, `~/download`, `~/device/*/camera`, `~/device/*/documents`, screenshots) run via scheduled Dagu `mypai ingest scan` jobs sharing one `0600` WAL ledger (`signal-ingest-ledger.db`) and declarative `USER/CONFIG/storage.yml`.
+- **Settle-down debounce:** Ignores temporary transfer files (`.syncthing.*.tmp`, `*.part`, `*.tmp`) and waits for unchanged `(mtime, size)` before enqueueing.
+- **Anti-spam bounded batches:** Coalesces bursts into manageable blocks emitting at most one concise batch digest — never per-file alerts or LLM storms.
+- **Safe `baseline_only` default:** New watched roots baseline safely with zero destructive sweeps on legacy archives.
 
-Because high-privilege operations delegate dynamically to zero-daemon ephemeral workers (`mypai-priv-<uuid>.service`), MyPAI needs **strictly 2 persistent worker classes** (`local` private vs. `cloud` isolated) — neither class ever holds KeePassXC access or write credentials.
-
-Signature workflows include:
-
-- **Daily Life & PIM:** 30-minute read-only PIM sync (with read-only credentials scoped exclusively to `pim-sync-local.yaml`), Morning Brief & Evening Review driven via surface-aware `ConversationStarter`, nightly memory consolidation, and monthly pricing checks.
-- **8-DAG Work Board Pipeline:** `intake-local` classifies privacy scope (fail-closed `private_required` default) → `plan-{local,cloud}` proposes a structured plan for review → `build-{local,cloud}` implements in an isolated worktree → `verify-{local,cloud}` produces deterministic test + diff + audit evidence packs (with measured-keep discipline and explicit stop reasons) → `ship-serial` lands approved changes cleanly.
-- **Bounded Local Optimization (`hillclimb-local`):** Integrates LifeOS's HillClimbing loop strictly on local storage (`survey → start --budget N → exp/measure → plateau → close`), surfacing winning diffs as standard Gateway approvals.
+Integrated pipelines cover public library `xberg` indexing, hash-verified phone-camera filing (safe 6-month cleanup only when archive-verified), phone documents, Strata Elastic Vision screenshot triage, `0`-LLM bodyscale + lossless WellTrack import (`body.jsonl`), GitHub stars, and multi-track YouTube subtitles. Nightly local learning routes non-PII fixes to Work Board `ideas` via `WorkRedact` and personal preferences to host-local `0600` **`~/.omp/agent/LOCAL_ADDITIONS.local.md`** (excluded from cloud, ephemeral, and workflow runs).
 
 ---
 
-## The 21-Milestone Story Arc
+## Automated Judge, Auto-Decision Work Board & Unified Live Visibility
 
-MyPAI matured deliberately across twenty-one disciplined Milestones rather than a brittle monolithic rewrite:
+MyPAI turns routine triage into calm, auditable automation while keeping humans firmly in charge of consequential choices:
 
-- **Foundation (Milestones 0–7):** Established declarative `systemd --user` + `sandbox-ctl` v2 confinement, partitioned dGPU/iGPU/CPU inference behind `local-router`, wired LifeOS onto `omp`, and stood up the deterministic Principal Gateway over Signal, GNOME Desktop, and PostgreSQL.
-- **Unified Control Plane & Hybrid Execution (Milestones 8–15):** Unified informs, asks, approvals, and chat timelines; added Work Board dual private/non-private workspaces, `DecisionEngine` + Evidence Packs, read-only local PIM pipelines, and local voice/dictation.
-- **Hardening, Ergonomics & Dogfooding (Milestones 16–20):** Delivered the Svelte 5 Control Plane, 4-mode presence routing, Bio-Feedback, head-to-head German TTS evaluation, hot-path `tiny` hook offloading, call-tree telemetry parentage, and SSOT pricing.
-- **Milestone 21 — Unified Experience, Role-Bound Security & Zero-Bloat Consolidation:** Completed a full core-technology sweep (`omp v19.8.15`, `Dagu v2.32.1`, `Strata v0.2.44`, `signal-cli` + `libsignal 0.109.2`, `Vite 8.4.6` Rolldown); replaced shared tokens and spoofable headers with 6 cryptographically role-bound tokens, one role-gated `mypai` MCP, single-origin `/pulse/*` and `/dagu/*` proxies, and host-brokered ephemeral privileged workers; unified the entire WebUI into zero-top-chrome 50/50 views alongside a `<30ms` GNOME 51 Console and upgraded Signal companion (`✓✓` receipts, all-message reactions, `1,2,4` multi-select, Priority-0 `xxx` purge-stop); added formal Session Lifecycles, Two-Stage Stall Watchdog, `session:agy-ops`, and 2-year ISO-week rollups; retired legacy shims and 9 redundant UI components cleanly.
+- **Constrained-Decoding `DecisionEngine` (`workflow_human_gate`):** Uses `Strata` + `llguidance` token masks across approvals, asks, Work Board reviews, and Dagu human gates. A **hard non-overridable floor** requires human approval for high-risk actions (upgrades, restarts, privileged profiles, destructive actions, privacy downgrades); malformed JSON, low confidence, or timeouts always fail closed to the Principal.
+- **Auto-Decision Work Board:** Automatically verifies whether cards are still applicable (`Verify Still Applicable`) before burning build compute and runs `Verify-Before-Merge` ahead of shipping. Separates collapsed **`Shipped`** from **`Parked`**, pins a live **Lifecycle Header** above 4 remembered subtabs (`1 Overview · 2 Plan · 3 Evidence & Diff · 4 Activity`), and strips private paths/details via `WorkRedact` before any cloud lane touches a card.
+- **Unified Live Visibility (`mypai-gateway` Roster Entity + RAM-Only Traces):** Every Gateway-internal LLM call (judges, verifiers, `AudioIntentRouter`, memory summaries) flows through **`GatewayLlmRunner`** into a RAM-only **`LiveCallRegistry`** (ring buffer with TTL eviction, SSE fan-out). PostgreSQL `principal_turn_telemetry` (`001`–`019` migrations) stays **strictly numeric and metadata-only**, while `#/sessions` renders **`mypai-gateway`** alongside named sessions and gives Dagu `omp-call`/`agy-call`/`llm-call` runs full live `tools[]`, thinking, token, and Call-Tree parity.
 
-The result is a fast, quiet, user-owned personal AI: **local by default, hybrid when useful, deterministic whenever possible, and strictly under human control.**
+```mermaid
+flowchart LR
+    GWCalls["GatewayLlmRunner<br/>(Judges, Verify, Audio, Memory)"] --> Reg["RAM-Only LiveCallRegistry<br/>(TTL Ring Buffer + SSE)"]
+    DaguRuns["Dagu Runs (27 DAGs)<br/>omp-call / agy-call / llm-call"] --> Reg
+    Named["Named RPC Sessions<br/>(principal-chat, lifeos-ops, agy-ops)"] --> Reg
+    Reg --> UI["#/sessions Unified Live View<br/>Roster: mypai-gateway + Abort"]
+```
+
+---
+
+## Dagu `v2.32.1`: 27 Canonical DAGs, 7 Queues & Zero Raw HTTP
+
+Dagu `v2.32.1` (held before upstream's breaking `v3.0` namespace rewrite) orchestrates **27 canonical DAGs** across **7 queues** and strictly **2 persistent worker classes** (`local` private vs. `cloud` isolated — never privileged daemons):
+
+- **Local private queues:** `cron-local` (2), `intake-local` (1), `exec-local` (1, GPU-serialized).
+- **Cloud coding queues:** `plan-cloud` (3), `build-cloud` (3), `verify-cloud` (3) inside isolated git worktrees.
+- **Serial ship queue:** `ship-serial` (1) landing approved merges one at a time.
+
+Every DAG talks to the Gateway cleanly via the single **`bin/mypai`** CLI (zero inline `curl`/`urllib`/`fetch` calls). Workflows span daily rituals (`morning-brief`, `evening-review`, `weekly-review`, `monthly-review`, `pim-sync-local`, `pricing-check`), personal automation (`personal-signal-ingest`, `personal-checklist-hitl`), LifeOS maintenance (`lifeos-memory-consolidation`, `lifeos-cost-aggregation`, `lifeos-security-hygiene`, `lifeos-state-log-pruning`, `lifeos-proposal-gc`, `lifeos-vigil-tick`), the full Work Board pipeline (`intake-local`, `board-dedup-triage`, `plan/build/verify-{local,cloud}`, `ship-serial`), bounded local optimization (`hillclimb-local`), and evaluation (`assay-evals`, `multimodal-ingest`, `hitl-smoke`).
+
+---
+
+## 4-Layer Automated E2E Pyramid & the 23-Milestone Story Arc
+
+MyPAI protects its desktop and WebUI experience with a fast, layered automated test pyramid:
+
+1. **Layer 1 — `bun` + `happy-dom` (`~2s`):** Store and component unit tests (`make all` + CI).
+2. **Layer 2 — Playwright WebKit + `axe-core` (`~20s`):** Full keyboard navigation across all 5 views, accessibility contrast audit, and Half/Full × Light/Dark screenshots (`make web-e2e` + CI).
+3. **Layer 3 — Real `mypai-console` under headless `weston` (`~15s`):** Real GTK4 + `WebKitGTK 6.0` D-Bus lifecycle, cookie-only `401` enforcement, deep links, and preference sync (`make console-e2e` + CI).
+4. **Layer 4 — Headless GNOME Shell 51 (`~25s`):** Local Arch host verification of `mypai@mypai` 3-way docking, `Bauchbinde` overlay, and prefs (`make gnome-e2e`).
+
+### Evolution Across 23 Disciplined Milestones
+
+- **Foundations (Milestones 0–7):** Declarative `systemd --user` + `sandbox-ctl` v2 confinement, hardware-lane partitioning behind `local-router`, LifeOS on `omp`, and the deterministic Gateway over Signal, GNOME, and PostgreSQL.
+- **Unified Control Plane & Hybrid Execution (Milestones 8–15):** Unified timelines, dual private/non-private Work Board workspaces, `DecisionEngine` + Evidence Packs, local PIM, and local desktop voice/dictation.
+- **Ergonomics, Hardening & Telemetry (Milestones 16–22):** Svelte 5 Control Plane, 4-mode presence routing, Bio-Feedback, German TTS A/B benchmark, `tiny` hook offloading, zero-polling SSE architecture, unified `mypai@mypai` extension, `omp v19.9.1`, `Strata v0.2.48` + `llguidance`, and `LifeOS v10.0.311.1`.
+- **Milestone 23 — Sovereignty, Unified UX & Automated Quality:** Reconsolidated repo layout (`src/{webui,gnome-extension,diff-renderer}`, `config/workflows/`, `benchmarks/`, `tests/{unit,contracts,pg,e2e,ts}`); unified **26 clean `bin/` executables** centered on **`bin/mypai`** and engine-agnostic **`bin/local-stt`/`bin/local-tts`**; rolled out the **8-token cryptographic local-vs-cloud split** and **Gateway sole PIM vault** (47 MCP tools incl. 11 local `pim_*` + `desktop_banner`); added path-symmetric Private Tier mounts and `hotrun-omp-real-home`; launched **`src/mypai/ingest/`** settle/batch ingestion + `LOCAL_ADDITIONS.local.md`; added the **6-channel `AudioIntentRouter`**, smooth click-through **`Bauchbinde`** banners, multi-player **MPRIS+**, and unified `GET/PATCH /ui/preferences`; shipped **OKLCH Half/Full 5-view WebUI** (`F1–F5`, 4-tab Work Card Detail, `Shipped` vs `Parked`), **Unified Live Visibility** (`mypai-gateway` Roster entity, RAM-only `LiveCallRegistry`, Dagu live parity across 27 DAGs & 7 queues), and the **4-layer E2E pyramid** (`make e2e`).
+
+The result is a calm, fast, verifiable, user-owned personal AI: **natural anywhere, sovereign by design, automated safely, and strictly under human control.**
